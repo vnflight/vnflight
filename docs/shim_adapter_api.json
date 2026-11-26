@@ -1,0 +1,29 @@
+{
+  "revision": 1,
+  "calls": [
+    "_vnf_require_shim_api", "_vnf_declare_ending_events", "_vnf_text", "_vnf_is_mapping", "_vnf_is_sequence",
+    "_vnf_normalize_quotes", "_vnf_substitute", "_vnf_log", "_vnf_clock",
+    "_vnf_get_focus_screen_name", "_vnf_get_showing_screens", "_vnf_collect_button_actions",
+    "_vnf_walk_screen", "_vnf_button_locator", "_vnf_live_button_action",
+    "_vnf_scrape_visible_screens", "_vnf_group_by_section", "_vnf_native_pending",
+    "_vnf_add_action_transform", "_vnf_add_screen_transform", "_vnf_add_menu_augmenter",
+    "_vnf_add_alias_provider", "_vnf_register_button_category", "_vnf_set_diag_state_vars",
+    "_vnf_set_screen_display_name", "_vnf_set_timer_description", "_vnf_exempt_screen_timers", "_vnf_promote_choice",
+    "_vnf_queue_native_click", "_vnf_queue_command_click", "_vnf_receipt", "_vnf_refusal", "_vnf_defer_command",
+    "_vnf_register_label_callback", "_vnf_register_overlay_screen", "_vnf_set_overlay_presentation",
+    "_vnf_register_visual_screen", "_vnf_finish_visual_view",
+    "_vnf_register_menu_screen", "_vnf_set_screen_section_depth", "_vnf_register_start_labels",
+    "_vnf_add_command_handler", "_vnf_register_setting", "_vnf_add_event_hook",
+    "_vnf_add_menu_hook", "_vnf_add_anomaly_callback", "_vnf_set_progress_graph",
+    "_vnf_add_progress_node", "_vnf_add_progress_checker", "_vnf_set_progress_interpreter",
+    "_vnf_register_periodic", "_vnf_include_screen", "_vnf_menu_active",
+    "_vnf_pause_autoskip", "_vnf_operator_debug_enabled", "_vnf_publish_narration"
+  ],
+  "overrides": [
+    "_vnf_get_inventory_stats", "_vnf_apply_inventory_changes", "_vnf_apply_stats_changes"
+  ],
+  "values": [
+    "_CONTROL_EXCEPTIONS", "_VNF_NATIVE_DICT_TYPE", "_VNF_NATIVE_LIST_TYPE", "_VNF_NATIVE_SET_TYPE",
+    "vnf_player"
+  ]
+}

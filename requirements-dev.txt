@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8.2
+hypothesis>=6,<7
+# Image tests and tools/select_visual_motion.py.
+Pillow>=10

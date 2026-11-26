@@ -1,0 +1,24 @@
+{
+  "7.4.11": {
+    "source": "renpy/python.py",
+    "source_sha256": "681bf3d406df135e9b1e0ccd6d217394f507f7831df26acdc7470b3854e6f475",
+    "excerpts": {
+      "load_failed": "def load_failed(self):\n    \"\"\"\n    This is called to try to recover when rollback fails.\n    \"\"\"\n\n    lfl = renpy.config.load_failed_label\n    if callable(lfl):\n        lfl = lfl()\n\n    if not lfl:\n        raise Exception(\"Couldn't find a place to stop rolling back. Perhaps the script changed in an incompatible way?\")\n\n    rb = self.log.pop()\n    rb.rollback()\n\n    while renpy.exports.call_stack_depth():\n        renpy.exports.pop_call()\n\n    renpy.game.contexts[0].force_checkpoint = True\n    renpy.game.contexts[0].goto_label(lfl)\n\n    raise renpy.game.RestartTopContext()\n"
+    }
+  },
+  "8.2.3": {
+    "source": "renpy/rollback.py",
+    "source_sha256": "c1821711230709398a0f72f509441cb034cb441db0e63444660c89c26405179a",
+    "excerpts": {
+      "load_failed": "def load_failed(self):\n    \"\"\"\n    This is called to try to recover when rollback fails.\n    \"\"\"\n\n    lfl = renpy.config.load_failed_label\n    if callable(lfl):\n        lfl = lfl()\n\n    if not lfl:\n        raise Exception(\"Couldn't find a place to stop rolling back. Perhaps the script changed in an incompatible way?\")\n\n    rb = self.log.pop()\n    rb.rollback()\n\n    while renpy.exports.call_stack_depth():\n        renpy.exports.pop_call()\n\n    renpy.game.contexts[0].force_checkpoint = True\n    renpy.game.contexts[0].goto_label(lfl)\n\n    raise renpy.game.RestartTopContext()\n"
+    }
+  },
+  "8.5.2": {
+    "source": "renpy/rollback.py",
+    "source_sha256": "50fd54102c907e06c9e85b802fa842f613833dfb0e0f588be612c11b974e69d9",
+    "excerpts": {
+      "load_failed": "def load_failed(self):\n    \"\"\"\n    This is called to try to recover when rollback fails.\n    \"\"\"\n\n    lfl = renpy.config.load_failed_label\n    if callable(lfl):\n        lfl = lfl()\n\n    if not lfl:\n        raise Exception(\n            \"Couldn't find a place to stop rolling back. Perhaps the script changed in an incompatible way?\"\n        )\n\n    rb = self.log.pop()\n    rb.rollback()\n\n    while renpy.exports.call_stack_depth():\n        renpy.exports.pop_call()\n\n    renpy.game.contexts[0].force_checkpoint = True\n    renpy.game.contexts[0].goto_label(lfl)\n\n    raise renpy.game.RestartTopContext()\n",
+      "unfreeze_core": "def unfreeze_core(self, roots, label=None):\n    \"\"\"\n    Called after an UnfreezeException is raised to actually perform\n    the unfreeze.\n    \"\"\"\n\n    # Fix up old screens.\n    renpy.display.screen.before_restart()\n\n    # Set us up as the game log.\n    renpy.game.log = self\n\n    renpy.python.clean_stores()\n\n    store_dicts = renpy.python.store_dicts\n\n    for name, value in roots.items():\n        if \".\" in name:\n            store_name, name = name.rsplit(\".\", 1)\n        else:\n            store_name = \"store\"\n\n        if store_name not in store_dicts:\n            continue\n\n        store = store_dicts[store_name]\n        store.ever_been_changed.add(name)\n\n        if value is deleted:\n            if name in store:\n                del store[name]\n        else:\n            store[name] = value\n\n    # Now, rollback to an acceptable point.\n\n    greedy = getattr(renpy.store, \"_greedy_rollback\", True)\n    greedy = renpy.session.pop(\"_greedy_rollback\", greedy)\n\n    self.rollback_core(0, label=label, greedy=greedy, on_load=True)\n\n    # Because of the rollback, we never make it this far.\n"
+    }
+  }
+}

@@ -1,0 +1,128 @@
+"""A bounded Windows argv census never grants authority to a reused PID."""
+import json
+import os
+import subprocess
+
+import pytest
+
+from vnflight import process_ownership as ownership
+
+pytestmark = pytest.mark.skipif(os.name != 'nt', reason='Windows native census')
+
+
+@pytest.fixture
+def census(tmp_path, monkeypatch):
+    executable = tmp_path/'runtime/python.exe'
+    executable.parent.mkdir()
+    executable.touch()
+    project = tmp_path/'game/start.py'
+    identity = dict(pid=12345, created_at=100.0, executable=str(executable))
+    rows = [dict(identity, name='python.exe', parent_pid=90)]
+    calls = []
+    commands = {identity['pid']: '"{}" "{}"'.format(executable, project)}
+    monkeypatch.setattr(ownership, '_windows_process_rows', lambda: iter(rows))
+    monkeypatch.setattr(ownership, 'read_owned_process', lambda pid: dict(identity))
+    def query(pids):
+        calls.append(pids)
+        return dict(commands)
+    monkeypatch.setattr(ownership, '_windows_command_lines', query)
+    def state():
+        return ownership.runtime_process_state([executable.parent], str(project))
+    return dict(identity=identity, rows=rows, commands=commands, calls=calls,
+                state=state, root=executable.parent, project=project)
+
+
+def test_all_candidate_arguments_share_one_query(census, monkeypatch):
+    identities = {}
+    census['rows'].clear()
+    for pid in range(100, 154):
+        record = dict(census['identity'], pid=pid)
+        identities[pid] = record
+        census['rows'].append(dict(record, name='python.exe', parent_pid=90))
+        census['commands'][pid] = '"{}" other.py'.format(record['executable'])
+    monkeypatch.setattr(ownership, 'read_owned_process', lambda pid: identities[pid])
+    assert census['state']() == 'dead'
+    assert census['calls'] == [list(range(100, 154))]
+
+
+@pytest.mark.parametrize('change', ['missing', 'denied', 'reused', 'changed_executable', 'malformed_argv'])
+def test_incomplete_or_reused_live_row_stays_unknown(census, monkeypatch, change):
+    if change == 'missing':
+        census['commands'].clear()
+    elif change == 'denied':
+        def denied(pid):
+            raise PermissionError('native identity unavailable')
+        monkeypatch.setattr(ownership, 'read_owned_process', denied)
+    elif change == 'reused':
+        monkeypatch.setattr(ownership, 'read_owned_process',
+            lambda pid: dict(census['identity'], created_at=101.0))
+    elif change == 'changed_executable':
+        monkeypatch.setattr(ownership, 'read_owned_process',
+            lambda pid: dict(census['identity'], executable='C:/other/python.exe'))
+    else:
+        census['commands'][12345] = '"unfinished'
+    assert census['state']() == 'unknown'
+
+
+@pytest.mark.parametrize('query_fails', [False, True])
+def test_only_native_exit_proof_discards_a_missing_cim_row(census, monkeypatch, query_fails):
+    census['commands'].clear()
+    if query_fails:
+        def timeout(pids):
+            raise subprocess.TimeoutExpired('census', 15)
+        monkeypatch.setattr(ownership, '_windows_command_lines', timeout)
+    assert census['state']() == 'unknown'
+    def exited(pid):
+        raise ProcessLookupError(pid)
+    monkeypatch.setattr(ownership, 'read_owned_process', exited)
+    assert census['state']() == 'dead'
+
+
+def test_proven_live_candidate_wins_over_unknown_rows(census, monkeypatch):
+    census['rows'].insert(0, dict(census['identity'], pid=12344))
+    monkeypatch.setattr(ownership, 'read_owned_process',
+        lambda pid: dict(census['identity'], pid=pid))
+    assert census['state']() == 'alive'
+
+
+def test_unreadable_native_identity_is_not_ignored(census):
+    census['rows'][:] = [dict(pid=12345, name='python.exe')]
+    assert census['state']() == 'unknown'
+    assert census['calls'] == []
+
+
+def test_no_argv_query_for_unscoped_or_empty_runtime(census):
+    assert ownership.runtime_process_state([census['root']]) == 'alive'
+    census['rows'].clear()
+    assert census['state']() == 'dead'
+    assert census['calls'] == []
+
+
+@pytest.mark.parametrize('payload, expected', [
+    ('', {}), ('[]', {}),
+    (json.dumps(dict(ProcessId=10, CommandLine='python đường.py')), {10: 'python đường.py'}),
+    (json.dumps([dict(ProcessId=10, CommandLine=None), dict(ProcessId=11, CommandLine='python 日本.py')]),
+     {10: None, 11: 'python 日本.py'}),
+])
+def test_batch_decoder_and_bounded_single_subprocess(monkeypatch, payload, expected):
+    calls = []
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return payload
+    monkeypatch.setattr(ownership.subprocess, 'check_output', run)
+    assert ownership._windows_command_lines([10, 11]) == expected
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert 'ProcessId = 10 OR ProcessId = 11' in argv[-1]
+    assert kwargs['timeout'] == 15
+    assert kwargs['encoding'] == 'utf-8'
+    assert kwargs['creationflags'] == subprocess.CREATE_NO_WINDOW
+
+
+@pytest.mark.parametrize('payload', ['null', 'true', '{', '{}',
+    '[{"ProcessId":10,"CommandLine":"x"},{"ProcessId":10,"CommandLine":"y"}]',
+    '[{"ProcessId":99,"CommandLine":"x"}]', '[{"ProcessId":10,"CommandLine":12}]'])
+def test_batch_decoder_refuses_unbound_or_malformed_rows(monkeypatch, payload):
+    monkeypatch.setattr(ownership.subprocess, 'check_output', lambda *a, **kw: payload)
+    with pytest.raises(ValueError):
+        ownership._windows_command_lines([10])

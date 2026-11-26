@@ -1,0 +1,55 @@
+{
+  "vnflight.rpy": [
+    "_VNF_CLI_COMMAND_NAMES",
+    "_VNF_CLI_VERBS",
+    "_VNF_DRAG_ENGINE_SOURCES",
+    "_VNF_QUOTE_MAP",
+    "_VNF_SCREEN_CATEGORIES"
+  ],
+  "echoes_of_tomorrow/echoes_of_tomorrow.rpy": [
+    "_VNF_EOT_AUDIT_DATASET_LABELS",
+    "_VNF_EOT_BAND_LABELS",
+    "_VNF_EOT_CONTENT_OVERLAYS",
+    "_VNF_EOT_CONTENT_OVERLAY_NAMES",
+    "_VNF_EOT_DEVELOPER_BUTTONS",
+    "_VNF_EOT_ITEM_LABELS",
+    "_VNF_EOT_LOCATION_LABELS",
+    "_VNF_EOT_MAP_BUTTON_LABELS",
+    "_VNF_EOT_MARCUS_LOC_LABELS",
+    "_VNF_EOT_MUSIC_DEBUG_FUNCTIONS",
+    "_VNF_EOT_NAV_SCREENS",
+    "_VNF_EOT_PAUSE_SCREENS",
+    "_VNF_EOT_REGION_LABELS",
+    "_VNF_EOT_TOPIC_SCREENS"
+  ],
+  "echoes_of_tomorrow/echoes_progress.rpy": ["_vnf_eot_progress_graph"],
+  "long_live_the_queen/long_live_the_queen.rpy": [
+    "_VNF_LLTQ_SIDEBAR_LABELS",
+    "_VNF_LLTQ_TUTORIAL_CHOICES",
+    "_VNF_LLTQ_WEEKEND_MAP_LABELS"
+  ],
+  "mystic_cafe/mystic_cafe.rpy": ["_vnf_mc_progress_graph"],
+  "roadwarden/roadwarden.rpy": [
+    "_VNF_ROADWARDEN_ALWAYS_VISITED",
+    "_VNF_ROADWARDEN_DEPARTURE_POINTS",
+    "_VNF_ROADWARDEN_DIFFICULTY_FIELDS",
+    "_VNF_ROADWARDEN_DIFFICULTY_SECONDARY",
+    "_VNF_ROADWARDEN_EXTRA_AREA_NAMES",
+    "_VNF_ROADWARDEN_FACILITIES",
+    "_VNF_ROADWARDEN_MAP_NAMES",
+    "_VNF_ROADWARDEN_SHORTCUT_NAMES",
+    "_VNF_ROADWARDEN_VARPREFIX",
+    "_VNF_RW_ARCHIVE_NAV_LABELS",
+    "_VNF_RW_CHOICE_IMAGE_TAGS",
+    "_VNF_RW_IMAGE_TAGS",
+    "_VNF_RW_INV_CATEGORIES",
+    "_VNF_RW_ITEM_CATEGORY",
+    "_VNF_RW_ITEM_NAMES",
+    "_VNF_RW_JOURNAL_TABS",
+    "_VNF_RW_NAV_BUTTONS",
+    "_VNF_RW_NAV_LABELS",
+    "_VNF_RW_OVERLAY_SCREENS"
+  ],
+  "roadwarden/roadwarden_progress.rpy": ["_vnf_rw_progress_graph"],
+  "slay_the_princess/slay_the_princess.rpy": []
+}

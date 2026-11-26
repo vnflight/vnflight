@@ -1,0 +1,138 @@
+{
+  "6.99.12": {
+    "push_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "a4e6c31bd647dfba32bb23b532a1e6c16ec00c5b0fc3ce97f87ae52c2e9c6fee",
+      "line": 672,
+      "source": "def push_current_screen(screen):\n    global _current_screen\n    current_screen_stack.append(_current_screen)\n    _current_screen = screen\n",
+      "source_sha256": "7fb585ff6ba319248d94929022c107f3d955deb6654eb88f0d0f466ddcd2d4b7",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "pop_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "a4e6c31bd647dfba32bb23b532a1e6c16ec00c5b0fc3ce97f87ae52c2e9c6fee",
+      "line": 678,
+      "source": "def pop_current_screen():\n    _current_screen = current_screen_stack.pop()\n\n# A map from (screen_name, variant) tuples to screen.\n",
+      "source_sha256": "2dbb36cc48ad89f434cb50bd6e8959903f4906370bd27c22bda6f59a91004ef7",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "a4e6c31bd647dfba32bb23b532a1e6c16ec00c5b0fc3ce97f87ae52c2e9c6fee",
+      "line": 1166,
+      "source": "def current_screen():\n    return _current_screen\n",
+      "source_sha256": "fbfa50d5645502861528188c70a611e287f18bd2fd51d4598f458c6b8f319574",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "set_screen_variable_call": {
+      "path": "renpy/common/00action_data.rpy",
+      "file_sha256": "bd80e8a556ad0dc2618e37bc0b19f5c40061fafe601e61ca31c1ce6b042358f9",
+      "line": 104,
+      "source": "def __call__(self):\n\n    cs = renpy.current_screen()\n\n    if cs is None:\n        return\n\n    cs.scope[self.name] = self.value\n    renpy.restart_interaction()\n",
+      "source_sha256": "1827d4cbbb551ec8455efdabb69c3f63dc8c94db4a3f007ca9bc0f640f9f58b7",
+      "license": "\ufeff# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    }
+  },
+  "7.4.11": {
+    "push_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "bf8e740f93e385e50bfa19e09d487e00a8af65abde5bd1ebd0d1415b5e5832fb",
+      "line": 758,
+      "source": "def push_current_screen(screen):\n    global _current_screen\n    current_screen_stack.append(_current_screen)\n    _current_screen = screen\n",
+      "source_sha256": "7fb585ff6ba319248d94929022c107f3d955deb6654eb88f0d0f466ddcd2d4b7",
+      "license": "# Copyright 2004-2021 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "pop_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "bf8e740f93e385e50bfa19e09d487e00a8af65abde5bd1ebd0d1415b5e5832fb",
+      "line": 764,
+      "source": "def pop_current_screen():\n    global _current_screen\n    _current_screen = current_screen_stack.pop()\n\n\n# A map from (screen_name, variant) tuples to screen.\n",
+      "source_sha256": "f2bc6fb0b44dcfae89e3dc41ec93be3a64d97ca890e3eeb27daa835beaea0306",
+      "license": "# Copyright 2004-2021 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "bf8e740f93e385e50bfa19e09d487e00a8af65abde5bd1ebd0d1415b5e5832fb",
+      "line": 1293,
+      "source": "def current_screen():\n    return _current_screen\n",
+      "source_sha256": "fbfa50d5645502861528188c70a611e287f18bd2fd51d4598f458c6b8f319574",
+      "license": "# Copyright 2004-2021 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "set_screen_variable_call": {
+      "path": "renpy/common/00action_data.rpy",
+      "file_sha256": "4fb69113144e3a210f04346b4ca41eb782187fa5564eb2c285e91794bc6df0ac",
+      "line": 138,
+      "source": "def __call__(self):\n\n    cs = renpy.current_screen()\n\n    if cs is None:\n        return\n\n    cs.scope[self.name] = self.value\n    renpy.restart_interaction()\n",
+      "source_sha256": "1827d4cbbb551ec8455efdabb69c3f63dc8c94db4a3f007ca9bc0f640f9f58b7",
+      "license": "\ufeff# Copyright 2004-2021 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    }
+  },
+  "7.5.2": {
+    "push_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "e5501e51a07ed14b39b1e09f9e1718d176403f0abd07a24d1dba545675356c91",
+      "line": 779,
+      "source": "def push_current_screen(screen):\n    global _current_screen\n    current_screen_stack.append(_current_screen)\n    _current_screen = screen\n",
+      "source_sha256": "7fb585ff6ba319248d94929022c107f3d955deb6654eb88f0d0f466ddcd2d4b7",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "pop_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "e5501e51a07ed14b39b1e09f9e1718d176403f0abd07a24d1dba545675356c91",
+      "line": 785,
+      "source": "def pop_current_screen():\n    global _current_screen\n    _current_screen = current_screen_stack.pop()\n\n\n# A map from (screen_name, variant) tuples to screen.\n",
+      "source_sha256": "f2bc6fb0b44dcfae89e3dc41ec93be3a64d97ca890e3eeb27daa835beaea0306",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "e5501e51a07ed14b39b1e09f9e1718d176403f0abd07a24d1dba545675356c91",
+      "line": 1347,
+      "source": "def current_screen(): # type: () -> ScreenDisplayable|None\n    \"\"\"\n    :doc: screens\n    :name: renpy.current_screen\n\n    Returns the ScreendDisplayable corresponding to the screen currently being\n    updated, rendered, or processing an\n\n    See :func:`get_screen` for documented fields on ScreenDisplayable.\n    \"\"\"\n\n    return _current_screen\n",
+      "source_sha256": "094e587cdc7864f315bf50d09b8af041e81210976b0f270472b3c23d8826a872",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "set_screen_variable_call": {
+      "path": "renpy/common/00action_data.rpy",
+      "file_sha256": "fcaa6b5a9b553e7336f7e43eb265de58e6d105ad99d0b67e55dde9dd872f790f",
+      "line": 144,
+      "source": "def __call__(self):\n\n    cs = renpy.current_screen()\n\n    if cs is None:\n        return\n\n    cs.scope[self.name] = self.value\n    renpy.restart_interaction()\n",
+      "source_sha256": "1827d4cbbb551ec8455efdabb69c3f63dc8c94db4a3f007ca9bc0f640f9f58b7",
+      "license": "\ufeff# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    }
+  },
+  "8.5.2": {
+    "push_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "56dfe3568afc1dcba0ce48a64493ba65cff747a83d32b1ec5da26594bff964e6",
+      "line": 841,
+      "source": "def push_current_screen(screen):\n    global _current_screen\n    current_screen_stack.append(_current_screen)\n    _current_screen = screen\n",
+      "source_sha256": "7fb585ff6ba319248d94929022c107f3d955deb6654eb88f0d0f466ddcd2d4b7",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "pop_current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "56dfe3568afc1dcba0ce48a64493ba65cff747a83d32b1ec5da26594bff964e6",
+      "line": 847,
+      "source": "def pop_current_screen():\n    global _current_screen\n    _current_screen = current_screen_stack.pop()\n\n\n# A map from (screen_name, variant) tuples to screen.\n",
+      "source_sha256": "f2bc6fb0b44dcfae89e3dc41ec93be3a64d97ca890e3eeb27daa835beaea0306",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "current_screen": {
+      "path": "renpy/display/screen.py",
+      "file_sha256": "56dfe3568afc1dcba0ce48a64493ba65cff747a83d32b1ec5da26594bff964e6",
+      "line": 1523,
+      "source": "def current_screen():  # type: () -> ScreenDisplayable|None\n    \"\"\"\n    :doc: screens\n    :name: renpy.current_screen\n\n    Returns information about the screen currently being\n    updated, rendered, or processed.\n\n    See :func:`get_screen` for documented fields on the returned object.\n    \"\"\"\n\n    if _current_screen and _current_screen.copied_from:\n        return _current_screen.copied_from\n\n    return _current_screen\n",
+      "source_sha256": "9e293a17071ee0718e833e3e4800c348ea56bde8c0635ded61a1b15ba6db5fe8",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    },
+    "set_screen_variable_call": {
+      "path": "renpy/common/00action_data.rpy",
+      "file_sha256": "7bf9055be4bbdebe74906d5e77af5c116f7d2ba1efd1655a0107543209d8ff31",
+      "line": 129,
+      "source": "def __call__(self):\n    cs = renpy.current_screen()\n\n    if cs is None:\n        return\n\n    cs.scope[self.name] = self.value_to_set()\n    renpy.restart_interaction()\n",
+      "source_sha256": "850ac0d320c64aac646b036f9b79178a0e8d65fc6a1093e20190ce4802d5e683",
+      "license": "\ufeff# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n"
+    }
+  }
+}

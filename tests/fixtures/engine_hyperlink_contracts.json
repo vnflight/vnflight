@@ -1,0 +1,444 @@
+{
+  "6.99.4": {
+    "callback": {
+      "path": "renpy-6.99.4-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 120,
+      "file_sha256": "e147e1b2b0ad0293ccda9a2e23b63675871bab02ca4d2ae12cee6c90a1125890",
+      "source": "def hyperlink_function(target):\n    if \":\" in target:\n        try:\n            import webbrowser\n            webbrowser.open(target)\n        except:\n            pass\n    else:\n        renpy.call_in_new_context(target)\n",
+      "source_sha256": "cd901d436a428f2a89f01482caed6824f5de1c9323674f216bc66d8a4233767e",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "event": {
+      "path": "renpy-6.99.4-sdk\\renpy\\text\\text.py",
+      "line": 1449,
+      "file_sha256": "65704f1e0f764892cb71621ff6c9d191dc04036880b99ff4754bb44e7396d067",
+      "source": "def event(self, ev, x, y, st):\n    \"\"\"\n    Space, Enter, or Click ends slow, if it's enabled.\n    \"\"\"\n\n    if self.slow and renpy.display.behavior.map_event(ev, \"dismiss\") and self.style.slow_abortable:\n        self.call_slow_done(st)\n        self.slow = False\n        raise renpy.display.core.IgnoreEvent()\n\n    layout = self.get_layout()\n    if layout is None:\n        return\n\n    for d, xo, yo, _ in layout.displayable_blits:\n        rv = d.event(ev, x - xo - layout.xoffset, y - yo - layout.yoffset, st)\n        if rv is not None:\n            return rv\n\n    if (self.is_focused() and\n        renpy.display.behavior.map_event(ev, \"button_select\")):\n\n        clicked = self.style.hyperlink_functions[1]\n\n        if clicked is not None:\n            target = layout.hyperlink_targets.get(renpy.display.focus.argument, None)\n\n            rv = self.style.hyperlink_functions[1](target)\n            return rv\n",
+      "source_sha256": "ffc0c5c659cbce6d99a6ffba73d6e67ead3e7510cc4338a197758f918072fe50",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_custom_tags": {
+      "path": "renpy-6.99.4-sdk\\renpy\\text\\text.py",
+      "line": 1658,
+      "file_sha256": "65704f1e0f764892cb71621ff6c9d191dc04036880b99ff4754bb44e7396d067",
+      "source": "def apply_custom_tags(self, tokens):\n    \"\"\"\n    Apply new-style custom text tags.\n    \"\"\"\n\n    rv = [ ]\n\n    while tokens:\n\n        t = tokens.pop(0)\n        kind, text = t\n\n        if kind != TAG:\n            rv.append(t)\n            continue\n\n        else:\n\n            tag, _, value = text.partition(\"=\")\n\n            func = renpy.config.custom_text_tags.get(tag, None)\n\n            if func is None:\n                rv.append(t)\n                continue\n\n            # The contents of this tag.\n            contents = [ ]\n\n            # The close tag we're lookin for.\n            close = \"/\" + tag\n\n            # The number of open tags.\n            count = 1\n\n            while tokens:\n\n                # Count the number of `tag` tags that are still open.\n                t2 = tokens.pop(0)\n\n                kind2, text2 = t2\n\n                if kind2 == TAG:\n                    tag2, _, _ = text2.partition(\"=\")\n\n                    if tag2 == tag:\n                        count += 1\n                    elif tag2 == close:\n                        count -= 1\n                        if not count:\n                            break\n\n                contents.append(t2)\n\n            if count:\n                raise Exception(\"Text ended while the '{}' text tag was still open.\".format(tag))\n\n            new_contents = func(tag, value, contents)\n\n            new_tokens = [ ]\n\n            for kind2, text2 in new_contents:\n                if isinstance(text2, str):\n                    text2 = unicode(text2)\n\n                new_tokens.append((kind2, text2))\n\n            new_tokens.extend(tokens)\n            tokens = new_tokens\n\n    return rv\n",
+      "source_sha256": "d80c48c369d3bd63429bb53ed8c330a6635ac8fe5e341104246e87151d3cdc54",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "protocol_settings": false
+  },
+  "7.4.11": {
+    "callback": {
+      "path": "renpy-7.4.11-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 189,
+      "file_sha256": "e3ee6529776b5d53eea3701d885e5fe402ccc8998854cbf5b0757936ff7ac2ee",
+      "source": "def hyperlink_function(target):\n\n    if \":\" not in target:\n        target = config.hyperlink_protocol + \":\" + target\n\n    protocol, _, value = target.partition(\":\")\n\n    if protocol in config.hyperlink_handlers:\n        return config.hyperlink_handlers[protocol](value)\n    else:\n        try:\n            import webbrowser\n            webbrowser.open(target)\n        except:\n            pass\n",
+      "source_sha256": "bef3a825f31e2b19f3de04873346d965641674529f5d54d15587c5c90acb48a0",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "event": {
+      "path": "renpy-7.4.11-sdk\\renpy\\text\\text.py",
+      "line": 1982,
+      "file_sha256": "06809dc5814416486c61378474714f2ee0690aaaa3e5616272f6e8e5ed42c249",
+      "source": "def event(self, ev, x, y, st):\n    \"\"\"\n    Space, Enter, or Click ends slow, if it's enabled.\n    \"\"\"\n\n    if self.slow and renpy.display.behavior.map_event(ev, \"dismiss\") and self.style.slow_abortable:\n\n        for i in slow_text:\n            if i.slow:\n                i.call_slow_done(st)\n                i.slow = False\n\n        raise renpy.display.core.IgnoreEvent()\n\n    layout = self.get_layout()\n\n    if layout is None:\n        return\n\n    if layout.redraw_typewriter(st) is None:\n        if self.slow:\n            self.call_slow_done(st)\n            self.slow = False\n\n    for d, xo, yo in self.displayable_offsets:\n        rv = d.event(ev, x - xo, y - yo, st)\n        if rv is not None:\n            return rv\n\n    if (self.is_focused() and\n            renpy.display.behavior.map_event(ev, \"button_select\")):\n\n        renpy.exports.play(self.style.activate_sound)\n\n        clicked = self.style.hyperlink_functions[1]\n\n        if clicked is not None:\n            target = layout.hyperlink_targets.get(renpy.display.focus.argument, None)\n\n            if not self.hyperlink_sensitive(target):\n                return None\n\n            rv = self.style.hyperlink_functions[1](target)\n\n            if rv is None:\n                raise renpy.display.core.IgnoreEvent()\n\n            return rv\n",
+      "source_sha256": "3b06d4eb124ec6657366f21bc669fa23cd40e1b024e0ad134862ecfecb45bbab",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "hyperlink_sensitive": {
+      "path": "renpy-7.4.11-sdk\\renpy\\text\\text.py",
+      "line": 1970,
+      "file_sha256": "06809dc5814416486c61378474714f2ee0690aaaa3e5616272f6e8e5ed42c249",
+      "source": "def hyperlink_sensitive(self, target):\n    \"\"\"\n    Returns true of the hyperlink is sensitive, False otherwise.\n    \"\"\"\n\n    funcs = self.style.hyperlink_functions\n\n    if len(funcs) < 4:\n        return True\n\n    return funcs[3](target)\n",
+      "source_sha256": "cdc85f6afe80c3dbdc02720cd24cf78ec6d977d7ff18d007f8d60a03fe2102cb",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_custom_tags": {
+      "path": "renpy-7.4.11-sdk\\renpy\\text\\text.py",
+      "line": 2280,
+      "file_sha256": "06809dc5814416486c61378474714f2ee0690aaaa3e5616272f6e8e5ed42c249",
+      "source": "def apply_custom_tags(self, tokens):\n    \"\"\"\n    Apply new-style custom text tags.\n    \"\"\"\n\n    rv = [ ]\n\n    while tokens:\n\n        t = tokens.pop(0)\n        kind, text = t\n\n        if kind == TEXT and renpy.config.replace_text:\n            rv.append((TEXT, str(renpy.config.replace_text(text))))\n\n        elif kind != TAG:\n            rv.append(t)\n\n        else:\n\n            tag, _, value = text.partition(\"=\")\n\n            func = renpy.config.custom_text_tags.get(tag, None)\n\n            if func is None:\n                func = renpy.config.self_closing_custom_text_tags.get(tag, None)\n                self_closing = True\n            else:\n                self_closing = False\n\n            if func is None:\n                rv.append(t)\n                continue\n\n            if not self_closing:\n\n                # The contents of this tag.\n                contents = [ ]\n\n                # The close tag we're lookin for.\n                close = \"/\" + tag\n\n                # The number of open tags.\n                count = 1\n\n                while tokens:\n\n                    # Count the number of `tag` tags that are still open.\n                    t2 = tokens.pop(0)\n\n                    kind2, text2 = t2\n\n                    if kind2 == TAG:\n                        tag2, _, _ = text2.partition(\"=\")\n\n                        if tag2 == tag:\n                            count += 1\n                        elif tag2 == close:\n                            count -= 1\n                            if not count:\n                                break\n\n                    contents.append(t2)\n\n                if count:\n                    raise Exception(\"Text ended while the '{}' text tag was still open.\".format(tag))\n\n                new_contents = func(tag, value, contents)\n\n            else:\n\n                new_contents = func(tag, value)\n\n            new_tokens = [ ]\n\n            for kind2, text2 in new_contents:\n                if isinstance(text2, bytes):\n                    text2 = str(text2)\n\n                new_tokens.append((kind2, text2))\n\n            new_tokens.extend(tokens)\n            tokens = new_tokens\n\n    return rv\n",
+      "source_sha256": "e3a6f99f0a6279f448eeff010c7a38953604a490b43ffb452c0555d0d6392dc6",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "protocol_settings": true,
+    "jump_handler": {
+      "path": "renpy-7.4.11-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 154,
+      "file_sha256": "e3ee6529776b5d53eea3701d885e5fe402ccc8998854cbf5b0757936ff7ac2ee",
+      "source": "def jump_handler(value):\n    renpy.jump(value)\n",
+      "source_sha256": "73eace9f751c55cb6a40afbdf7aec0db2ea5b80686c0e0998f69f746453451c5",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_handler": {
+      "path": "renpy-7.4.11-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 157,
+      "file_sha256": "e3ee6529776b5d53eea3701d885e5fe402ccc8998854cbf5b0757936ff7ac2ee",
+      "source": "def call_handler(value):\n    renpy.call(value)\n",
+      "source_sha256": "d02620b4143f54fca2255df91829537bef6690b308fba26bd2f87c46f415c86c",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_in_new_context_handler": {
+      "path": "renpy-7.4.11-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 160,
+      "file_sha256": "e3ee6529776b5d53eea3701d885e5fe402ccc8998854cbf5b0757936ff7ac2ee",
+      "source": "def call_in_new_context_handler(value):\n    renpy.call_in_new_context(value)\n",
+      "source_sha256": "98a4728753f73e1b35e173a1afd30d3f8effbe9b3d4b3ef302304e0e8214e147",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "show_handler": {
+      "path": "renpy-7.4.11-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 163,
+      "file_sha256": "e3ee6529776b5d53eea3701d885e5fe402ccc8998854cbf5b0757936ff7ac2ee",
+      "source": "def show_handler(value):\n    renpy.run(Show(value))\n",
+      "source_sha256": "9b72edaeaaf0af4e12316ffc3830384f10d23ea1e92df9b376fe552a282fb7d1",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "showmenu_handler": {
+      "path": "renpy-7.4.11-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 166,
+      "file_sha256": "e3ee6529776b5d53eea3701d885e5fe402ccc8998854cbf5b0757936ff7ac2ee",
+      "source": "def showmenu_handler(value):\n    renpy.run(ShowMenu(value))\n",
+      "source_sha256": "e9918b2a5988cce7c5c9c9f69ff5ab74ab91dabedaaf669001f32f431df92329",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    }
+  },
+  "7.5.2": {
+    "callback": {
+      "path": "renpy-7.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 189,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def hyperlink_function(target):\n\n    if \":\" not in target:\n        target = config.hyperlink_protocol + \":\" + target\n\n    protocol, _, value = target.partition(\":\")\n\n    if protocol in config.hyperlink_handlers:\n        return config.hyperlink_handlers[protocol](value)\n    else:\n        try:\n            import webbrowser\n            webbrowser.open(target)\n        except Exception:\n            pass\n",
+      "source_sha256": "fd520c08d7a5b52b4a5a418b61e19fad92413a03a809dc7c69df740f99f3ea30",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "event": {
+      "path": "renpy-7.5.2-sdk\\renpy\\text\\text.py",
+      "line": 2001,
+      "file_sha256": "6deb5dc508e872ef38dac34e285b980f7c3b06841be31244cbf461e9ed4a2184",
+      "source": "def event(self, ev, x, y, st):\n    \"\"\"\n    Space, Enter, or Click ends slow, if it's enabled.\n    \"\"\"\n\n    if self.slow and renpy.display.behavior.map_event(ev, \"dismiss\") and self.style.slow_abortable:\n\n        for i in slow_text:\n            if i.slow:\n                i.call_slow_done(st)\n\n        raise renpy.display.core.IgnoreEvent()\n\n    layout = self.get_layout()\n\n    if layout is None:\n        return\n\n    for d, xo, yo in self.displayable_offsets:\n        rv = d.event(ev, x - xo, y - yo, st)\n        if rv is not None:\n            return rv\n\n    if (self.is_focused() and\n            renpy.display.behavior.map_event(ev, \"button_select\")):\n\n        renpy.exports.play(self.style.activate_sound)\n\n        clicked = self.style.hyperlink_functions[1]\n\n        if clicked is not None:\n            target = layout.hyperlink_targets.get(renpy.display.focus.argument, None)\n\n            if not self.hyperlink_sensitive(target):\n                return None\n\n            rv = self.style.hyperlink_functions[1](target)\n\n            if rv is None:\n                raise renpy.display.core.IgnoreEvent()\n\n            return rv\n",
+      "source_sha256": "c28087b5077e0b40aa8209014a8fe9aa9dd7f4f1d783b3ce824e644404d42dac",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "hyperlink_sensitive": {
+      "path": "renpy-7.5.2-sdk\\renpy\\text\\text.py",
+      "line": 1989,
+      "file_sha256": "6deb5dc508e872ef38dac34e285b980f7c3b06841be31244cbf461e9ed4a2184",
+      "source": "def hyperlink_sensitive(self, target):\n    \"\"\"\n    Returns true of the hyperlink is sensitive, False otherwise.\n    \"\"\"\n\n    funcs = self.style.hyperlink_functions\n\n    if len(funcs) < 4:\n        return True\n\n    return funcs[3](target)\n",
+      "source_sha256": "cdc85f6afe80c3dbdc02720cd24cf78ec6d977d7ff18d007f8d60a03fe2102cb",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_custom_tags": {
+      "path": "renpy-7.5.2-sdk\\renpy\\text\\text.py",
+      "line": 2294,
+      "file_sha256": "6deb5dc508e872ef38dac34e285b980f7c3b06841be31244cbf461e9ed4a2184",
+      "source": "def apply_custom_tags(tokens):\n    \"\"\"\n    Apply new-style custom text tags.\n    \"\"\"\n\n    rv = [ ]\n\n    while tokens:\n\n        t = tokens.pop(0)\n        kind, text = t\n\n        if kind == TEXT and renpy.config.replace_text:\n            rv.append((TEXT, str(renpy.config.replace_text(text))))\n\n        elif kind != TAG:\n            rv.append(t)\n\n        else:\n\n            tag, _, value = text.partition(\"=\")\n\n            func = renpy.config.custom_text_tags.get(tag, None)\n\n            if func is None:\n                func = renpy.config.self_closing_custom_text_tags.get(tag, None)\n                self_closing = True\n            else:\n                self_closing = False\n\n            if func is None:\n                rv.append(t)\n                continue\n\n            if not self_closing:\n\n                # The contents of this tag.\n                contents = [ ]\n\n                # The close tag we're lookin for.\n                close = \"/\" + tag\n\n                # The number of open tags.\n                count = 1\n\n                while tokens:\n\n                    # Count the number of `tag` tags that are still open.\n                    t2 = tokens.pop(0)\n\n                    kind2, text2 = t2\n\n                    if kind2 == TAG:\n                        tag2, _, _ = text2.partition(\"=\")\n\n                        if tag2 == tag:\n                            count += 1\n                        elif tag2 == close:\n                            count -= 1\n                            if not count:\n                                break\n\n                    contents.append(t2)\n\n                if count:\n                    raise Exception(\"Text ended while the '{}' text tag was still open.\".format(tag))\n\n                new_contents = func(tag, value, contents)\n\n            else:\n\n                new_contents = func(tag, value)\n\n            new_tokens = [ ]\n\n            for kind2, text2 in new_contents:\n                if isinstance(text2, bytes):\n                    text2 = str(text2)\n\n                new_tokens.append((kind2, text2))\n\n            new_tokens.extend(tokens)\n            tokens = new_tokens\n\n    return rv\n",
+      "source_sha256": "3b1d69f6c914a818eeba0c82398a1c0ea09208943ba1512832dc14c4e0a0dcfe",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "protocol_settings": true,
+    "jump_handler": {
+      "path": "renpy-7.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 154,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def jump_handler(value):\n    renpy.jump(value)\n",
+      "source_sha256": "73eace9f751c55cb6a40afbdf7aec0db2ea5b80686c0e0998f69f746453451c5",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_handler": {
+      "path": "renpy-7.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 157,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def call_handler(value):\n    renpy.call(value)\n",
+      "source_sha256": "d02620b4143f54fca2255df91829537bef6690b308fba26bd2f87c46f415c86c",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_in_new_context_handler": {
+      "path": "renpy-7.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 160,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def call_in_new_context_handler(value):\n    renpy.call_in_new_context(value)\n",
+      "source_sha256": "98a4728753f73e1b35e173a1afd30d3f8effbe9b3d4b3ef302304e0e8214e147",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "show_handler": {
+      "path": "renpy-7.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 163,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def show_handler(value):\n    renpy.run(Show(value))\n",
+      "source_sha256": "9b72edaeaaf0af4e12316ffc3830384f10d23ea1e92df9b376fe552a282fb7d1",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "showmenu_handler": {
+      "path": "renpy-7.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 166,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def showmenu_handler(value):\n    renpy.run(ShowMenu(value))\n",
+      "source_sha256": "e9918b2a5988cce7c5c9c9f69ff5ab74ab91dabedaaf669001f32f431df92329",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    }
+  },
+  "8.0.3": {
+    "callback": {
+      "path": "renpy-8.0.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 189,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def hyperlink_function(target):\n\n    if \":\" not in target:\n        target = config.hyperlink_protocol + \":\" + target\n\n    protocol, _, value = target.partition(\":\")\n\n    if protocol in config.hyperlink_handlers:\n        return config.hyperlink_handlers[protocol](value)\n    else:\n        try:\n            import webbrowser\n            webbrowser.open(target)\n        except Exception:\n            pass\n",
+      "source_sha256": "fd520c08d7a5b52b4a5a418b61e19fad92413a03a809dc7c69df740f99f3ea30",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "event": {
+      "path": "renpy-8.0.3-sdk\\renpy\\text\\text.py",
+      "line": 2001,
+      "file_sha256": "6deb5dc508e872ef38dac34e285b980f7c3b06841be31244cbf461e9ed4a2184",
+      "source": "def event(self, ev, x, y, st):\n    \"\"\"\n    Space, Enter, or Click ends slow, if it's enabled.\n    \"\"\"\n\n    if self.slow and renpy.display.behavior.map_event(ev, \"dismiss\") and self.style.slow_abortable:\n\n        for i in slow_text:\n            if i.slow:\n                i.call_slow_done(st)\n\n        raise renpy.display.core.IgnoreEvent()\n\n    layout = self.get_layout()\n\n    if layout is None:\n        return\n\n    for d, xo, yo in self.displayable_offsets:\n        rv = d.event(ev, x - xo, y - yo, st)\n        if rv is not None:\n            return rv\n\n    if (self.is_focused() and\n            renpy.display.behavior.map_event(ev, \"button_select\")):\n\n        renpy.exports.play(self.style.activate_sound)\n\n        clicked = self.style.hyperlink_functions[1]\n\n        if clicked is not None:\n            target = layout.hyperlink_targets.get(renpy.display.focus.argument, None)\n\n            if not self.hyperlink_sensitive(target):\n                return None\n\n            rv = self.style.hyperlink_functions[1](target)\n\n            if rv is None:\n                raise renpy.display.core.IgnoreEvent()\n\n            return rv\n",
+      "source_sha256": "c28087b5077e0b40aa8209014a8fe9aa9dd7f4f1d783b3ce824e644404d42dac",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "hyperlink_sensitive": {
+      "path": "renpy-8.0.3-sdk\\renpy\\text\\text.py",
+      "line": 1989,
+      "file_sha256": "6deb5dc508e872ef38dac34e285b980f7c3b06841be31244cbf461e9ed4a2184",
+      "source": "def hyperlink_sensitive(self, target):\n    \"\"\"\n    Returns true of the hyperlink is sensitive, False otherwise.\n    \"\"\"\n\n    funcs = self.style.hyperlink_functions\n\n    if len(funcs) < 4:\n        return True\n\n    return funcs[3](target)\n",
+      "source_sha256": "cdc85f6afe80c3dbdc02720cd24cf78ec6d977d7ff18d007f8d60a03fe2102cb",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_custom_tags": {
+      "path": "renpy-8.0.3-sdk\\renpy\\text\\text.py",
+      "line": 2294,
+      "file_sha256": "6deb5dc508e872ef38dac34e285b980f7c3b06841be31244cbf461e9ed4a2184",
+      "source": "def apply_custom_tags(tokens):\n    \"\"\"\n    Apply new-style custom text tags.\n    \"\"\"\n\n    rv = [ ]\n\n    while tokens:\n\n        t = tokens.pop(0)\n        kind, text = t\n\n        if kind == TEXT and renpy.config.replace_text:\n            rv.append((TEXT, str(renpy.config.replace_text(text))))\n\n        elif kind != TAG:\n            rv.append(t)\n\n        else:\n\n            tag, _, value = text.partition(\"=\")\n\n            func = renpy.config.custom_text_tags.get(tag, None)\n\n            if func is None:\n                func = renpy.config.self_closing_custom_text_tags.get(tag, None)\n                self_closing = True\n            else:\n                self_closing = False\n\n            if func is None:\n                rv.append(t)\n                continue\n\n            if not self_closing:\n\n                # The contents of this tag.\n                contents = [ ]\n\n                # The close tag we're lookin for.\n                close = \"/\" + tag\n\n                # The number of open tags.\n                count = 1\n\n                while tokens:\n\n                    # Count the number of `tag` tags that are still open.\n                    t2 = tokens.pop(0)\n\n                    kind2, text2 = t2\n\n                    if kind2 == TAG:\n                        tag2, _, _ = text2.partition(\"=\")\n\n                        if tag2 == tag:\n                            count += 1\n                        elif tag2 == close:\n                            count -= 1\n                            if not count:\n                                break\n\n                    contents.append(t2)\n\n                if count:\n                    raise Exception(\"Text ended while the '{}' text tag was still open.\".format(tag))\n\n                new_contents = func(tag, value, contents)\n\n            else:\n\n                new_contents = func(tag, value)\n\n            new_tokens = [ ]\n\n            for kind2, text2 in new_contents:\n                if isinstance(text2, bytes):\n                    text2 = str(text2)\n\n                new_tokens.append((kind2, text2))\n\n            new_tokens.extend(tokens)\n            tokens = new_tokens\n\n    return rv\n",
+      "source_sha256": "3b1d69f6c914a818eeba0c82398a1c0ea09208943ba1512832dc14c4e0a0dcfe",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "protocol_settings": true,
+    "jump_handler": {
+      "path": "renpy-8.0.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 154,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def jump_handler(value):\n    renpy.jump(value)\n",
+      "source_sha256": "73eace9f751c55cb6a40afbdf7aec0db2ea5b80686c0e0998f69f746453451c5",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_handler": {
+      "path": "renpy-8.0.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 157,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def call_handler(value):\n    renpy.call(value)\n",
+      "source_sha256": "d02620b4143f54fca2255df91829537bef6690b308fba26bd2f87c46f415c86c",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_in_new_context_handler": {
+      "path": "renpy-8.0.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 160,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def call_in_new_context_handler(value):\n    renpy.call_in_new_context(value)\n",
+      "source_sha256": "98a4728753f73e1b35e173a1afd30d3f8effbe9b3d4b3ef302304e0e8214e147",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "show_handler": {
+      "path": "renpy-8.0.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 163,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def show_handler(value):\n    renpy.run(Show(value))\n",
+      "source_sha256": "9b72edaeaaf0af4e12316ffc3830384f10d23ea1e92df9b376fe552a282fb7d1",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "showmenu_handler": {
+      "path": "renpy-8.0.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 166,
+      "file_sha256": "6c25a523de62217dfd2ec5ff2c0895cfcb22cf31c7cfdf7400588eaa217bb4c1",
+      "source": "def showmenu_handler(value):\n    renpy.run(ShowMenu(value))\n",
+      "source_sha256": "e9918b2a5988cce7c5c9c9f69ff5ab74ab91dabedaaf669001f32f431df92329",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    }
+  },
+  "8.2.3": {
+    "callback": {
+      "path": "renpy-8.2.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 218,
+      "file_sha256": "114dac4127bb1961d95a842e1971fc0def3425d6fdd30b6ec2308377d55c43f2",
+      "source": "def hyperlink_function(target):\n\n    if \":\" not in target:\n        target = config.hyperlink_protocol + \":\" + target\n\n    protocol, _, value = target.partition(\":\")\n\n    if protocol in config.hyperlink_handlers:\n        return config.hyperlink_handlers[protocol](value)\n    else:\n        try:\n            import webbrowser\n            webbrowser.open(target)\n        except Exception:\n            pass\n",
+      "source_sha256": "fd520c08d7a5b52b4a5a418b61e19fad92413a03a809dc7c69df740f99f3ea30",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "event": {
+      "path": "renpy-8.2.3-sdk\\renpy\\text\\text.py",
+      "line": 2151,
+      "file_sha256": "f76fd997b0856ddbe23e59213aae05e1b5359965f1bd6f2c88140dcbd56d171a",
+      "source": "def event(self, ev, x, y, st):\n    \"\"\"\n    Space, Enter, or Click ends slow, if it's enabled.\n    \"\"\"\n\n    if (self.slow_done is not None) and not self.slow:\n\n        if ev.type == renpy.display.core.TIMEEVENT and ev.modal:\n            renpy.game.interface.timeout(0.05)\n            return\n\n        try:\n            self.slow_done()\n        finally:\n            self.slow_done = None\n\n    if self.slow and renpy.display.behavior.map_event(ev, \"dismiss\") and self.style.slow_abortable:\n\n        for i in slow_text:\n            if i.slow:\n                i.slow = False\n\n            if i.slow_done is not None:\n                try:\n                    i.slow_done()\n                finally:\n                    i.slow_done = None\n\n        raise renpy.display.core.IgnoreEvent()\n\n    layout = self.get_layout()\n\n    if layout is None:\n        return\n\n    for d, xo, yo in self.displayable_offsets:\n        rv = d.event(ev, x - xo, y - yo, st)\n        if rv is not None:\n            return rv\n\n    if (self.is_focused() and\n            renpy.display.behavior.map_event(ev, \"button_select\")):\n\n        renpy.exports.play(self.style.activate_sound)\n\n        clicked = self.style.hyperlink_functions[1]\n\n        if clicked is not None:\n            target = layout.hyperlink_targets.get(renpy.display.focus.argument, None)\n\n            if not self.hyperlink_sensitive(target):\n                return None\n\n            rv = self.style.hyperlink_functions[1](target)\n\n            if rv is None:\n                raise renpy.display.core.IgnoreEvent()\n\n            return rv\n",
+      "source_sha256": "dc02fdd8888044e4a3f3f29de42fbb2f15773c8990448fc5f40d6bf6108185c9",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "hyperlink_sensitive": {
+      "path": "renpy-8.2.3-sdk\\renpy\\text\\text.py",
+      "line": 2139,
+      "file_sha256": "f76fd997b0856ddbe23e59213aae05e1b5359965f1bd6f2c88140dcbd56d171a",
+      "source": "def hyperlink_sensitive(self, target):\n    \"\"\"\n    Returns true of the hyperlink is sensitive, False otherwise.\n    \"\"\"\n\n    funcs = self.style.hyperlink_functions\n\n    if len(funcs) < 4:\n        return True\n\n    return funcs[3](target)\n",
+      "source_sha256": "cdc85f6afe80c3dbdc02720cd24cf78ec6d977d7ff18d007f8d60a03fe2102cb",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_custom_tags": {
+      "path": "renpy-8.2.3-sdk\\renpy\\text\\text.py",
+      "line": 2464,
+      "file_sha256": "f76fd997b0856ddbe23e59213aae05e1b5359965f1bd6f2c88140dcbd56d171a",
+      "source": "def apply_custom_tags(tokens):\n    \"\"\"\n    Apply new-style custom text tags.\n    \"\"\"\n\n    rv = [ ]\n\n    while tokens:\n\n        t = tokens.pop(0)\n        kind, text = t\n\n        if kind == TEXT and renpy.config.replace_text:\n            rv.append((TEXT, str(renpy.config.replace_text(text))))\n\n        elif kind != TAG:\n            rv.append(t)\n\n        else:\n\n            tag, _, value = text.partition(\"=\")\n\n            func = renpy.config.custom_text_tags.get(tag, None)\n\n            if func is None:\n                func = renpy.config.self_closing_custom_text_tags.get(tag, None)\n                self_closing = True\n            else:\n                self_closing = False\n\n            if func is None:\n                rv.append(t)\n                continue\n\n            if not self_closing:\n\n                # The contents of this tag.\n                contents = [ ]\n\n                # The close tag we're lookin for.\n                close = \"/\" + tag\n\n                # The number of open tags.\n                count = 1\n\n                while tokens:\n\n                    # Count the number of `tag` tags that are still open.\n                    t2 = tokens.pop(0)\n\n                    kind2, text2 = t2\n\n                    if kind2 == TAG:\n                        tag2, _, _ = text2.partition(\"=\")\n\n                        if tag2 == tag:\n                            count += 1\n                        elif tag2 == close:\n                            count -= 1\n                            if not count:\n                                break\n\n                    contents.append(t2)\n\n                new_contents = func(tag, value, contents)\n\n            else:\n\n                new_contents = func(tag, value)\n\n            new_tokens = [ ]\n\n            for kind2, text2 in new_contents:\n                if isinstance(text2, bytes):\n                    text2 = str(text2)\n\n                new_tokens.append((kind2, text2))\n\n            new_tokens.extend(tokens)\n            tokens = new_tokens\n\n    return rv\n",
+      "source_sha256": "2300525fdf06c2491f518715107e12c4fb81ba5db856b055bcd51ec048fcc40c",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "protocol_settings": true,
+    "jump_handler": {
+      "path": "renpy-8.2.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 183,
+      "file_sha256": "114dac4127bb1961d95a842e1971fc0def3425d6fdd30b6ec2308377d55c43f2",
+      "source": "def jump_handler(value):\n    renpy.jump(value)\n",
+      "source_sha256": "73eace9f751c55cb6a40afbdf7aec0db2ea5b80686c0e0998f69f746453451c5",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_handler": {
+      "path": "renpy-8.2.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 186,
+      "file_sha256": "114dac4127bb1961d95a842e1971fc0def3425d6fdd30b6ec2308377d55c43f2",
+      "source": "def call_handler(value):\n    renpy.call(value)\n",
+      "source_sha256": "d02620b4143f54fca2255df91829537bef6690b308fba26bd2f87c46f415c86c",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_in_new_context_handler": {
+      "path": "renpy-8.2.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 189,
+      "file_sha256": "114dac4127bb1961d95a842e1971fc0def3425d6fdd30b6ec2308377d55c43f2",
+      "source": "def call_in_new_context_handler(value):\n    renpy.call_in_new_context(value)\n",
+      "source_sha256": "98a4728753f73e1b35e173a1afd30d3f8effbe9b3d4b3ef302304e0e8214e147",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "show_handler": {
+      "path": "renpy-8.2.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 192,
+      "file_sha256": "114dac4127bb1961d95a842e1971fc0def3425d6fdd30b6ec2308377d55c43f2",
+      "source": "def show_handler(value):\n    renpy.run(Show(value))\n",
+      "source_sha256": "9b72edaeaaf0af4e12316ffc3830384f10d23ea1e92df9b376fe552a282fb7d1",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "showmenu_handler": {
+      "path": "renpy-8.2.3-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 195,
+      "file_sha256": "114dac4127bb1961d95a842e1971fc0def3425d6fdd30b6ec2308377d55c43f2",
+      "source": "def showmenu_handler(value):\n    renpy.run(ShowMenu(value))\n",
+      "source_sha256": "e9918b2a5988cce7c5c9c9f69ff5ab74ab91dabedaaf669001f32f431df92329",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    }
+  },
+  "8.5.2": {
+    "callback": {
+      "path": "renpy-8.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 218,
+      "file_sha256": "ea42bca8124da9c1c9154358b00d7d9cdece2b999d33272c5dd08b6b444508f0",
+      "source": "def hyperlink_function(target):\n\n    if \":\" not in target:\n        target = config.hyperlink_protocol + \":\" + target\n\n    protocol, _, value = target.partition(\":\")\n\n    if protocol in config.hyperlink_handlers:\n        return config.hyperlink_handlers[protocol](value)\n    else:\n        renpy.open_url(target)\n",
+      "source_sha256": "db3431128cc1e8acc05db5338d6a8781860c1ee729ca56ebd4b5558d36d8b3d3",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "event": {
+      "path": "renpy-8.5.2-sdk\\renpy\\text\\text.py",
+      "line": 2629,
+      "file_sha256": "159c71d9d5c8308e30c6342ec521a88b498356c801056b0df7baed46529635f7",
+      "source": "def event(self, ev, x, y, st):\n    \"\"\"\n    Space, Enter, or Click ends slow, if it's enabled.\n    \"\"\"\n\n    if (self.slow_done is not None) and not self.slow:\n        if ev.type == renpy.display.core.TIMEEVENT and ev.modal:\n            renpy.game.interface.timeout(0.05)\n            return\n\n        try:\n            self.slow_done()\n        finally:\n            self.slow_done = None\n\n    if self.slow and renpy.display.behavior.map_event(ev, \"dismiss\") and self.style.slow_abortable:\n        for i in slow_text:\n            if i.slow:\n                i.slow = False\n\n            if i.slow_done is not None:\n                try:\n                    i.slow_done()\n                finally:\n                    i.slow_done = None\n\n        raise renpy.display.core.IgnoreEvent()\n\n    layout = self.get_layout()\n\n    if layout is None:\n        return\n\n    for d, xo, yo in self.displayable_offsets:\n        rv = d.event(ev, x - xo, y - yo, st)\n        if rv is not None:\n            return rv\n\n    if self.is_focused() and renpy.display.behavior.map_event(ev, \"button_select\"):\n        renpy.exports.play(self.style.activate_sound)\n\n        clicked = self.style.hyperlink_functions[1]\n\n        if clicked is not None:\n            target = layout.hyperlink_targets.get(renpy.display.focus.argument, None)\n\n            if not self.hyperlink_sensitive(target):\n                return None\n\n            rv = self.style.hyperlink_functions[1](target)\n\n            if rv is None:\n                raise renpy.display.core.IgnoreEvent()\n\n            return rv\n",
+      "source_sha256": "bd7dc38ba8dbfc293c2c627f4d340f65c159e337179ef92f6e6d28d41dd77c17",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "hyperlink_sensitive": {
+      "path": "renpy-8.5.2-sdk\\renpy\\text\\text.py",
+      "line": 2617,
+      "file_sha256": "159c71d9d5c8308e30c6342ec521a88b498356c801056b0df7baed46529635f7",
+      "source": "def hyperlink_sensitive(self, target):\n    \"\"\"\n    Returns true of the hyperlink is sensitive, False otherwise.\n    \"\"\"\n\n    funcs = self.style.hyperlink_functions\n\n    if len(funcs) < 4:\n        return True\n\n    return funcs[3](target)\n",
+      "source_sha256": "cdc85f6afe80c3dbdc02720cd24cf78ec6d977d7ff18d007f8d60a03fe2102cb",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_custom_tags": {
+      "path": "renpy-8.5.2-sdk\\renpy\\text\\text.py",
+      "line": 2981,
+      "file_sha256": "159c71d9d5c8308e30c6342ec521a88b498356c801056b0df7baed46529635f7",
+      "source": "def apply_custom_tags(tokens):\n    \"\"\"\n    Apply new-style custom text tags.\n    \"\"\"\n\n    rv = []\n\n    while tokens:\n        t = tokens.pop(0)\n        kind, text = t\n\n        if kind == TEXT and renpy.config.replace_text:\n            rv.append((TEXT, str(renpy.config.replace_text(text))))\n\n        elif kind != TAG:\n            rv.append(t)\n\n        else:\n            tag, _, value = text.partition(\"=\")\n\n            func = renpy.config.custom_text_tags.get(tag, None)\n\n            if func is None:\n                func = renpy.config.self_closing_custom_text_tags.get(tag, None)\n                self_closing = True\n            else:\n                self_closing = False\n\n            if func is None:\n                rv.append(t)\n                continue\n\n            if not self_closing:\n                # The contents of this tag.\n                contents = []\n\n                # The close tag we're lookin for.\n                close = \"/\" + tag\n\n                # The number of open tags.\n                count = 1\n\n                while tokens:\n                    # Count the number of `tag` tags that are still open.\n                    t2 = tokens.pop(0)\n\n                    kind2, text2 = t2\n\n                    if kind2 == TAG:\n                        tag2, _, _ = text2.partition(\"=\")\n\n                        if tag2 == tag:\n                            count += 1\n                        elif tag2 == close:\n                            count -= 1\n                            if not count:\n                                break\n\n                    contents.append(t2)\n\n                new_contents = func(tag, value, contents)\n\n            else:\n                new_contents = func(tag, value)\n\n            new_tokens = []\n\n            for kind2, text2 in new_contents:\n                if isinstance(text2, bytes):\n                    text2 = str(text2)\n\n                new_tokens.append((kind2, text2))\n\n            new_tokens.extend(tokens)\n            tokens = new_tokens\n\n    return rv\n",
+      "source_sha256": "4fcfe3808004360628d1711efa9873976503043550318443dad644bc50290b18",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "predict_extend": {
+      "path": "renpy-8.5.2-sdk\\renpy\\character.py",
+      "line": 777,
+      "file_sha256": "1780eb23eb5d7a6f1fe7329f2f3313b00319ae45506eca21edfef40cda13eab2",
+      "source": "if renpy.config.scry_extend:\n    scry = renpy.exports.scry()\n\n    if scry is not None:\n        scry = scry.next()\n    scry_count = 0\n\n    while scry and scry_count < 64:\n        if scry.extend_text is renpy.ast.DoesNotExtend:\n            break\n        elif scry.extend_text is not None:\n            try:\n                extend_text += renpy.substitutions.substitute(\n                    scry.extend_text, scope=None, force=False, translate=True\n                )[0]\n            except Exception:\n                pass\n\n        scry = scry.next()\n        scry_count += 1\n\n    if extend_text:\n        extend_text = \"{done}\" + extend_text\n\n        if last_pause and ctc_pause:\n            what_ctc = ctc_pause  # show ctc_pause when using extend\n",
+      "source_sha256": "f59e319632901597138be95c0c09aba4f378ae469c6509ddd63d41d20372c73a",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "apply_extend": {
+      "path": "renpy-8.5.2-sdk\\renpy\\character.py",
+      "line": 869,
+      "file_sha256": "1780eb23eb5d7a6f1fe7329f2f3313b00319ae45506eca21edfef40cda13eab2",
+      "source": "if what_text.text[0] == what_string:\n    if extend_text:\n        what_text.text[0] += extend_text\n\n    # Update the properties of the what_text widget.\n    what_text.afm_start = afm_start\n    what_text.start = start\n    what_text.end = end\n    what_text.slow = slow\n    what_text.slow_done = slow_done\n\n    what_text.update()\n\nelif renpy.config.developer:\n    raise Exception(\n        \"The displayable with id 'what' was not given the exact contents of the what variable given to the say screen.\"\n    )\n",
+      "source_sha256": "8686ba68745aa1f65a21196e0f6be1f791fcd3ae1b616f7a0f594f4e001e6bde",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_in_new_context": {
+      "path": "renpy-8.5.2-sdk\\renpy\\game.py",
+      "line": 301,
+      "file_sha256": "552538e22075050fa369a73bd1345cc18e86cd69a525da4c41b5126d69f6c918",
+      "source": "def call_in_new_context(label, *args, **kwargs):\n    \"\"\"\n    :doc: context\n\n    This creates a new context, and then starts executing Ren'Py script\n    from the given label in that context. Rollback is disabled in the\n    new context, and saving/loading will occur in the top level\n    context.\n\n    Use this to begin a second interaction with the user while\n    inside an interaction.\n\n    This takes an optional  keyword argument:\n\n    `_clear_layers`\n        If True (the default), the layers are cleared before the new\n        interaction starts. If False, the layers are not cleared. If a\n        list, only the layers in the list are cleared.\n    \"\"\"\n\n    clear = kwargs.pop(\"_clear_layers\", True)\n\n    if renpy.game.log.current is not None:\n        renpy.game.log.complete()\n\n    renpy.display.focus.clear_focus()\n\n    context = renpy.execution.Context(False, contexts[-1], clear=clear)\n    contexts.append(context)\n\n    if renpy.display.interface is not None:\n        renpy.display.interface.enter_context()\n\n    if args:\n        renpy.store._args = args\n    else:\n        renpy.store._args = None\n\n    if kwargs:\n        renpy.store._kwargs = renpy.revertable.RevertableDict(kwargs)\n    else:\n        renpy.store._kwargs = None\n\n    try:\n        context.goto_label(label)\n        return renpy.execution.run_context(False)\n\n    except renpy.game.JumpOutException as e:\n        contexts[-2].force_checkpoint = True\n        contexts[-2].abnormal = True\n        raise renpy.game.JumpException(e.args[0])\n\n    finally:\n        contexts.pop()\n        contexts[-1].do_deferred_rollback()\n\n        if interface and interface.restart_interaction and contexts:\n            contexts[-1].scene_lists.focused = None\n",
+      "source_sha256": "cb307e0d5c51d08391f7d8bb113abe6d84f8024445e7d637ddb9d36ff3e56575",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "run": {
+      "path": "renpy-8.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 384,
+      "file_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+      "source": "def run(action, *args, **kwargs):\n    \"\"\"\n    :doc: run\n    :name: renpy.run\n    :args: (action)\n\n    Run an action or list of actions. A single action is called with no\n    arguments, a list of actions is run in order using this function, and\n    None is ignored.\n\n    Returns the result of the last action to return a value.\n    \"\"\"\n\n    if action is None:\n        return None\n\n    if isinstance(action, (list, tuple)):\n        rv = None\n\n        for i in action:\n            new_rv = run(i, *args, **kwargs)\n\n            if new_rv is not None:\n                rv = new_rv\n\n        return rv\n\n    return action(*args, **kwargs)\n",
+      "source_sha256": "92a71298780abd497556f228b4562cc78239f5a1b99a5ee27f9f625863f6d51a",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "keymap_event": {
+      "path": "renpy-8.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 550,
+      "file_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+      "source": "def event(self, ev, x, y, st):\n    # This field is created by Button.\n    if getattr(ev, \"_suppressed\", False):\n        return\n\n    for name, action in self.keymap.items():\n        if map_event(ev, name):\n            renpy.exports.play(self.style.activate_sound)\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            if self.capture:\n                raise renpy.display.core.IgnoreEvent()\n",
+      "source_sha256": "51a7b12ad47edec4fec1e3b7a30ace94b0e541da221aceed1e34f86fadd5f311",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "protocol_settings": true,
+    "jump_handler": {
+      "path": "renpy-8.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 183,
+      "file_sha256": "ea42bca8124da9c1c9154358b00d7d9cdece2b999d33272c5dd08b6b444508f0",
+      "source": "def jump_handler(value):\n    renpy.jump(value)\n",
+      "source_sha256": "73eace9f751c55cb6a40afbdf7aec0db2ea5b80686c0e0998f69f746453451c5",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_handler": {
+      "path": "renpy-8.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 186,
+      "file_sha256": "ea42bca8124da9c1c9154358b00d7d9cdece2b999d33272c5dd08b6b444508f0",
+      "source": "def call_handler(value):\n    renpy.call(value)\n",
+      "source_sha256": "d02620b4143f54fca2255df91829537bef6690b308fba26bd2f87c46f415c86c",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "call_in_new_context_handler": {
+      "path": "renpy-8.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 189,
+      "file_sha256": "ea42bca8124da9c1c9154358b00d7d9cdece2b999d33272c5dd08b6b444508f0",
+      "source": "def call_in_new_context_handler(value):\n    renpy.call_in_new_context(value)\n",
+      "source_sha256": "98a4728753f73e1b35e173a1afd30d3f8effbe9b3d4b3ef302304e0e8214e147",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "show_handler": {
+      "path": "renpy-8.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 192,
+      "file_sha256": "ea42bca8124da9c1c9154358b00d7d9cdece2b999d33272c5dd08b6b444508f0",
+      "source": "def show_handler(value):\n    renpy.run(Show(value))\n",
+      "source_sha256": "9b72edaeaaf0af4e12316ffc3830384f10d23ea1e92df9b376fe552a282fb7d1",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    },
+    "showmenu_handler": {
+      "path": "renpy-8.5.2-sdk\\renpy\\common\\00defaults.rpy",
+      "line": 195,
+      "file_sha256": "ea42bca8124da9c1c9154358b00d7d9cdece2b999d33272c5dd08b6b444508f0",
+      "source": "def showmenu_handler(value):\n    renpy.run(ShowMenu(value))\n",
+      "source_sha256": "e9918b2a5988cce7c5c9c9f69ff5ab74ab91dabedaaf669001f32f431df92329",
+      "license": "Ren'Py SDK source, MIT; see upstream renpy/LICENSE.txt."
+    }
+  }
+}

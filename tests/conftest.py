@@ -1,0 +1,174 @@
+"""Shared test configuration — ensure src/vnflight package is importable."""
+
+import os
+import sys
+
+_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_src = os.path.join(_root, "src")
+
+# Insert src/ at the front of sys.path so the vnflight *package* is found
+# first.  The single-file build lives in dist/ (not on sys.path), so it
+# cannot shadow the package; the guards below stay for tests that load
+# the artifact on purpose.
+if _src not in sys.path:
+    sys.path.insert(0, _src)
+if _root not in sys.path:
+    sys.path.insert(1, _root)
+
+# Clear any cached single-file vnflight import so the package is discovered.
+if "vnflight" in sys.modules and not hasattr(sys.modules["vnflight"], "__path__"):
+    del sys.modules["vnflight"]
+
+# The shim calls selected built-ins through ``_vnf_bi_<name>`` aliases that its
+# first init block captures from the store, since a game variable may shadow a
+# built-in. Fixtures compile shim functions into plain namespaces, so expose the
+# same aliases via builtins.
+import builtins as _builtins
+from python_runtime_helpers import SHIM_BUILTIN_ALIASES as _SHIM_BUILTIN_ALIASES
+for _name in _SHIM_BUILTIN_ALIASES:
+    setattr(_builtins, "_vnf_bi_" + _name, getattr(_builtins, _name))
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _private_launch_claim_store(tmp_path_factory, request, monkeypatch):
+    import hashlib
+    from vnflight import launch_execution
+    directory = tmp_path_factory.getbasetemp() / 'claims' / hashlib.sha256(request.node.nodeid.encode()).hexdigest()
+    monkeypatch.setattr(launch_execution, '_install_claim_directory', lambda: directory)
+
+
+@pytest.fixture(autouse=True)
+def _bridge_journals_outside_the_checkout(tmp_path_factory, request, monkeypatch):
+    """A GameState without storage journals under the test's temp folder.
+
+    Only from the checkout root: a test that changed into its own temporary
+    directory keeps the working-directory default it may assert on.
+    """
+    import hashlib
+    from vnflight import bridge
+    directory = (tmp_path_factory.getbasetemp() / 'bridge-logs'
+                 / hashlib.sha256(request.node.nodeid.encode()).hexdigest()[:24])
+    real = bridge.default_logs_dir
+    def logs_dir():
+        if os.path.normcase(os.path.realpath(os.getcwd())) == os.path.normcase(os.path.realpath(_root)):
+            return str(directory)
+        return real()
+    monkeypatch.setattr(bridge, 'default_logs_dir', logs_dir)
+
+
+@pytest.fixture(autouse=True)
+def _refusal_log_outside_user_data(tmp_path_factory, monkeypatch):
+    """Core refusal evidence never lands in the real per-user data folder."""
+    import os
+    from vnflight import refusal_log
+    real = refusal_log.user_data_dir
+    fallback = tmp_path_factory.getbasetemp() / "user-data"
+    monkeypatch.setattr(refusal_log, "user_data_dir",
+                        lambda: real() if os.environ.get("VNFLIGHT_DATA_DIR") else fallback)
+
+
+@pytest.fixture(autouse=True)
+def _game_text_guard_default(monkeypatch):
+    """Tests see the shipped default (guard off) unless they opt in."""
+    monkeypatch.delenv("VNFLIGHT_GAME_TEXT_GUARD", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _dedupe_echoes_default(monkeypatch):
+    """Tests see the shipped default (echo deduplication on)."""
+    for name in ("VNFLIGHT_DEDUPE_ECHOES", "VNFLIGHT_DEDUPE_SPOKEN_CHOICE",
+                 "VNFLIGHT_DEDUPE_MENU_CAPTION"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def game_text_guard(monkeypatch):
+    """Opt into quoting game text that resembles generated markers."""
+    monkeypatch.setenv("VNFLIGHT_GAME_TEXT_GUARD", "1")
+
+
+@pytest.fixture(autouse=True)
+def _cli_text_interface():
+    """run_server marks its process as MCP; each test starts as the CLI."""
+    from vnflight import format as vnflight_format
+    vnflight_format._TEXT_INTERFACE[0] = "cli"
+    yield
+    vnflight_format._TEXT_INTERFACE[0] = "cli"
+
+
+@pytest.fixture(autouse=True)
+def _vnflight_package_isolation():
+    """Keep the src/vnflight PACKAGE discoverable for every test.
+
+    Some test modules (test_spawners, test_cli_runner) insert the repo root
+    ahead of src/ at import time and then trigger an ``import vnflight``, which
+    resolves to the single-file vnflight.py and caches it in sys.modules —
+    shadowing the package for any LATER test that lazily imports
+    ``vnflight.format`` (e.g. test_vn_anomaly via _format_state_for_ui), whose
+    output then silently changes (the import falls back to a different anomaly
+    summary). After each test, drop a single-file cache and re-assert src-first
+    so the package is rediscovered. Tests that need the single-file bind it at
+    import time, so clearing the sys.modules cache here doesn't disturb their
+    already-bound reference.
+    """
+    # Collection of another test tree can import the flat artifact after this
+    # conftest was initialized but before the first test body runs. Repair both
+    # sides of the test boundary, not only teardown from an earlier test.
+    if "vnflight" in sys.modules and not hasattr(sys.modules["vnflight"], "__path__"):
+        del sys.modules["vnflight"]
+    try:
+        sys.path.remove(_src)
+    except ValueError:
+        pass
+    sys.path.insert(0, _src)
+    yield
+    if "vnflight" in sys.modules and not hasattr(sys.modules["vnflight"], "__path__"):
+        del sys.modules["vnflight"]
+    try:
+        sys.path.remove(_src)
+    except ValueError:
+        pass
+    sys.path.insert(0, _src)
+
+
+# Engine-contract tests read Ren'Py SDK sources from ../renpy-<version>-sdk
+# (or VNFLIGHT_SDK_ROOT). A checkout without that SDK skips them; an SDK that
+# is present but lacks the file is still a failure.
+import re as _re
+import pytest as _pytest
+
+_SDK_DIR = _re.compile(r"^(.*?[\\/]renpy-[0-9][0-9.]*-sdk)(?:[\\/]|$)")
+
+
+def _missing_sdk(exc):
+    if not isinstance(exc, FileNotFoundError) or not exc.filename:
+        return None
+    match = _SDK_DIR.match(os.fspath(exc.filename))
+    if match and not os.path.isdir(match.group(1)):
+        return os.path.basename(match.group(1))
+    return None
+
+
+@_pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    try:
+        return (yield)
+    except FileNotFoundError as exc:
+        sdk = _missing_sdk(exc)
+        if sdk:
+            raise _pytest.skip.Exception(sdk + " is not installed (set VNFLIGHT_SDK_ROOT)") from None
+        raise
+
+
+@_pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    try:
+        return (yield)
+    except FileNotFoundError as exc:
+        sdk = _missing_sdk(exc)
+        if sdk:
+            raise _pytest.skip.Exception(sdk + " is not installed (set VNFLIGHT_SDK_ROOT)") from None
+        raise

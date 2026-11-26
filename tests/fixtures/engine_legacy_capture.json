@@ -1,0 +1,47 @@
+{
+  "6.99.12": {
+    "path": "renpy-6.99.12.4-sdk/renpy/display/core.py",
+    "sha256": "956a5801a13d1c3b9049923a4c8b66b0a4530223f083d26496c529a97ffcc8ad",
+    "line": 1329,
+    "mouse_move": "class MouseMove(object):\n    \"\"\"\n    This contains information about the current mouse move.\n    \"\"\"\n\n    def __init__(self, x, y, duration):\n        self.start = get_time()\n\n        if duration is not None:\n            self.duration = duration\n        else:\n            self.duration = 0\n\n        self.start_x, self.start_y = renpy.display.draw.get_mouse_pos()\n\n        self.end_x = x\n        self.end_y = y\n\n    def perform(self):\n        \"\"\"\n        Performs the mouse move. Returns True if this should be called\n        again, or False if the move has finished.\n        \"\"\"\n\n        elapsed = get_time() - self.start\n\n        if elapsed >= self.duration:\n            renpy.display.draw.set_mouse_pos(self.end_x, self.end_y)\n            return False\n\n        done = 1.0 * elapsed / self.duration\n\n        x = int(self.start_x + done * (self.end_x - self.start_x))\n        y = int(self.start_y + done * (self.end_y - self.start_y))\n\n        renpy.display.draw.set_mouse_pos(x, y)\n        return True\n\n\n",
+    "take_screenshot": "    def take_screenshot(self, scale, background=False):\n        \"\"\"\n        This takes a screenshot of the current screen, and stores it so\n        that it can gotten using get_screenshot()\n\n        `background`\n           If true, we're in a background thread. So queue the request\n           until it can be handled by the main thread.\n        \"\"\"\n\n        # Do nothing before the first interaction.\n        if not self.started:\n            return\n\n        if background:\n            self.bgscreenshot_event.clear()\n            self.bgscreenshot_needed = True\n\n            if not self.bgscreenshot_event.wait(1.0):\n                raise Exception(\"Screenshot timed out.\")\n\n            surf = self.bgscreenshot_surface\n            self.bgscreenshot_surface = None\n\n        else:\n\n            surf = renpy.display.draw.screenshot(self.surftree, self.fullscreen_video)\n\n        surf = renpy.display.scale.smoothscale(surf, scale)\n\n        renpy.display.render.mutated_surface(surf)\n\n        self.screenshot_surface = surf\n\n        sio = cStringIO.StringIO()\n        renpy.display.module.save_png(surf, sio, 0)\n        self.screenshot = sio.getvalue()\n        sio.close()\n",
+    "take_screenshot_line": 1967
+  },
+  "7.5.2": {
+    "path": "renpy-7.5.2-sdk/renpy/display/core.py",
+    "sha256": "06293c3534b95029f37588812cbf32433ce6d02d3f4eea5943c7941f6f148a7a",
+    "line": 1615,
+    "mouse_move": "class MouseMove(object):\n    \"\"\"\n    This contains information about the current mouse move.\n    \"\"\"\n\n    def __init__(self, x, y, duration):\n        self.start = get_time()\n\n        if duration is not None:\n            self.duration = duration\n        else:\n            self.duration = 0\n\n        self.start_x, self.start_y = renpy.display.draw.get_mouse_pos()\n\n        self.end_x = x\n        self.end_y = y\n\n    def perform(self):\n        \"\"\"\n        Performs the mouse move. Returns True if this should be called\n        again, or False if the move has finished.\n        \"\"\"\n\n        elapsed = get_time() - self.start\n\n        if elapsed >= self.duration:\n            renpy.display.draw.set_mouse_pos(self.end_x, self.end_y)\n            return False\n\n        done = 1.0 * elapsed / self.duration\n\n        x = int(self.start_x + done * (self.end_x - self.start_x))\n        y = int(self.start_y + done * (self.end_y - self.start_y))\n\n        renpy.display.draw.set_mouse_pos(x, y)\n        return True\n\n\n"
+  },
+  "8.5.2": {
+    "path": "renpy-8.5.2-sdk/renpy/display/core.py",
+    "sha256": "23746623c8623146824c5e26f93a500f91c400a74bcd532cabd3134f66df4e59",
+    "line": 194,
+    "mouse_move": "class MouseMove:\n    \"\"\"\n    This contains information about the current mouse move.\n    \"\"\"\n\n    def __init__(self, x: int, y: int, duration: float | None):\n        self.start = get_time()\n\n        if duration is not None:\n            self.duration = duration\n            self.start_x, self.start_y = renpy.display.draw.get_mouse_pos()\n        else:\n            self.duration = 4 / 60.0\n            self.start_x, self.start_y = x, y\n\n        self.end_x = x\n        self.end_y = y\n\n    def perform(self) -> bool:\n        \"\"\"\n        Performs the mouse move. Returns True if this should be called\n        again, or False if the move has finished.\n        \"\"\"\n\n        elapsed = get_time() - self.start\n\n        if elapsed >= self.duration:\n            renpy.display.draw.set_mouse_pos(self.end_x, self.end_y)\n            return False\n\n        done = 1.0 * elapsed / self.duration\n\n        x = int(self.start_x + done * (self.end_x - self.start_x))\n        y = int(self.start_y + done * (self.end_y - self.start_y))\n\n        renpy.display.draw.set_mouse_pos(x, y)\n        return True\n\n\n"
+  },
+  "license": [
+    "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>",
+    "#",
+    "# Permission is hereby granted, free of charge, to any person",
+    "# obtaining a copy of this software and associated documentation files",
+    "# (the \"Software\"), to deal in the Software without restriction,",
+    "# including without limitation the rights to use, copy, modify, merge,",
+    "# publish, distribute, sublicense, and/or sell copies of the Software,",
+    "# and to permit persons to whom the Software is furnished to do so,",
+    "# subject to the following conditions:",
+    "#",
+    "# The above copyright notice and this permission notice shall be",
+    "# included in all copies or substantial portions of the Software.",
+    "#",
+    "# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,",
+    "# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF",
+    "# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND",
+    "# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE",
+    "# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION",
+    "# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION",
+    "# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+    "",
+    "# This file contains code for initializing and managing the display",
+    "# window."
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "6.99.4": {
+    "common": "def _tts_common(self, default_alt=None):\n\n    rv = [ ]\n\n    for i in self.visit():\n        if i is not None:\n            rv.append(i._tts())\n\n    rv = \" \".join(rv)\n\n    alt = self.style.alt\n\n    if alt is None:\n        alt = default_alt\n\n    if alt is not None:\n        rv = renpy.substitutions.substitute(alt, scope={ \"text\" : rv })[0]\n\n    return rv\n",
+    "button": "def _tts_all(self):\n    return self._tts_common(alt(self.action))\n",
+    "hashes": {
+      "renpy/display/core.py": "0909b79d47d6723b500959c7a46f2ace494b0e646af1a2752a5504a3fdb6f391",
+      "renpy/display/behavior.py": "97b8adcff077ea3e6aa93c475f5e80e777f31b1b28876fbc3662a7beb34838d8"
+    }
+  },
+  "7.4.11": {
+    "common": "def _tts_common(self, default_alt=None, reverse=False):\n\n    rv = [ ]\n\n    if reverse:\n        order = 1\n    else:\n        order = -1\n\n    speech = \"\"\n\n    for i in self.visit()[::order]:\n        if i is not None:\n            speech = i._tts()\n\n            if speech.strip():\n                rv.append(speech)\n\n                if isinstance(speech, renpy.display.tts.TTSDone):\n                    break\n\n    rv = \": \".join(rv)\n    rv = rv.replace(\"::\", \":\")\n    rv = rv.replace(\": :\", \":\")\n\n    alt = self.style.alt\n\n    if alt is None:\n        alt = default_alt\n\n    if alt is not None:\n        rv = renpy.substitutions.substitute(alt, scope={ \"text\" : rv })[0]\n\n    rv = type(speech)(rv)\n\n    return rv\n",
+    "button": "def _tts_all(self):\n    rv = self._tts_common(alt(self.action))\n\n    if self.is_selected():\n        rv += \" \" + renpy.minstore.__(\"selected\")\n\n    return rv\n",
+    "hashes": {
+      "renpy/display/core.py": "6ac82776685c4abe3a52952234de4a21b3644037daf989b3689fc7aebd3596ba",
+      "renpy/display/behavior.py": "97eeec31b4b23b907f5d9f7b04b92007717b09038d73be1a5d49d69494790cfc"
+    }
+  },
+  "7.5.2": {
+    "common": "def _tts_common(self, default_alt=None, reverse=False):\n\n    rv = [ ]\n\n    if reverse:\n        order = -1\n    else:\n        order = 1\n\n    speech = \"\"\n\n    for i in self.visit()[::order]:\n        if i is not None:\n            speech = i._tts()\n\n            if speech.strip():\n                if isinstance(speech, renpy.display.tts.TTSDone):\n                    rv = [ speech ]\n                else:\n                    rv.append(speech)\n\n\n    rv = \": \".join(rv)\n    rv = rv.replace(\"::\", \":\")\n    rv = rv.replace(\": :\", \":\")\n\n    alt = self.style.alt\n\n    if alt is None:\n        alt = default_alt\n\n    if alt is not None:\n        rv = renpy.substitutions.substitute(alt, scope={ \"text\" : rv })[0]\n\n    rv = type(speech)(rv)\n\n    return rv\n",
+    "button": "def _tts_all(self):\n    rv = self._tts_common(alt(self.action))\n\n    if self.is_selected():\n        rv += \" \" + renpy.minstore.__(\"selected\")\n\n    return rv\n",
+    "hashes": {
+      "renpy/display/core.py": "06293c3534b95029f37588812cbf32433ce6d02d3f4eea5943c7941f6f148a7a",
+      "renpy/display/behavior.py": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9"
+    }
+  },
+  "8.0.3": {
+    "common": "def _tts_common(self, default_alt=None, reverse=False):\n\n    rv = [ ]\n\n    if reverse:\n        order = -1\n    else:\n        order = 1\n\n    speech = \"\"\n\n    for i in self.visit()[::order]:\n        if i is not None:\n            speech = i._tts()\n\n            if speech.strip():\n                if isinstance(speech, renpy.display.tts.TTSDone):\n                    rv = [ speech ]\n                else:\n                    rv.append(speech)\n\n\n    rv = \": \".join(rv)\n    rv = rv.replace(\"::\", \":\")\n    rv = rv.replace(\": :\", \":\")\n\n    alt = self.style.alt\n\n    if alt is None:\n        alt = default_alt\n\n    if alt is not None:\n        rv = renpy.substitutions.substitute(alt, scope={ \"text\" : rv })[0]\n\n    rv = type(speech)(rv)\n\n    return rv\n",
+    "button": "def _tts_all(self):\n    rv = self._tts_common(alt(self.action))\n\n    if self.is_selected():\n        rv += \" \" + renpy.minstore.__(\"selected\")\n\n    return rv\n",
+    "hashes": {
+      "renpy/display/core.py": "1c11e7988d6611667344c32725557e59c3b5a7d3ddd61ee107a5d8d89acf5069",
+      "renpy/display/behavior.py": "eb58a153db55da392df9e96a7f9099aa36f924aec23179c19af5e1b50d654ad2"
+    }
+  },
+  "8.2.3": {
+    "common": "def _tts_common(self, default_alt=None, reverse=False):\n\n    rv = [ ]\n\n    if reverse:\n        order = -1\n    else:\n        order = 1\n\n    speech = \"\"\n\n    for i in self.visit()[::order]:\n        if i is not None:\n            speech = i._tts()\n\n            if speech.strip():\n                rv.append(speech)\n                if isinstance(speech, renpy.display.tts.TTSDone):\n                    rv = [ speech ]\n                    break\n\n\n    rv = \": \".join(rv)\n    rv = rv.replace(\"::\", \":\")\n    rv = rv.replace(\": :\", \":\")\n\n    alt = self.style.alt\n\n    if alt is None:\n        alt = default_alt\n\n    if alt is not None:\n        rv = renpy.substitutions.substitute(alt, scope={ \"text\" : rv })[0]\n\n    rv = type(speech)(rv)\n\n    return rv\n",
+    "button": "def _tts_all(self):\n    rv = self._tts_common(alt(self.action))\n\n    if self.is_selected() and (self.style.alt == self.style._hover_alt()):\n        rv += \" \" + renpy.minstore.__(\"selected\")\n\n    return rv\n",
+    "hashes": {
+      "renpy/display/displayable.py": "900bd6f926fca24ea4d608a5acb60f17bab51da9c4f922e73a95596262077901",
+      "renpy/display/behavior.py": "109e12c2edbef4c3aa3ded734561f18ab0bca2c9ebf18741b4e5af3494116f56"
+    }
+  },
+  "8.5.2": {
+    "common": "def _tts_common(self, default_alt: str | None = None, reverse: bool = False, raw: bool = False) -> str:\n    rv = []\n\n    children = self.visit()\n    if reverse:\n        children = reversed(children)\n\n    speech = \"\"\n\n    for i in children:\n        if i is not None:\n            speech = i._tts(raw=raw)\n\n            if isinstance(speech, renpy.display.tts.TTSDone):\n                if speech.strip():\n                    rv = [speech]\n                else:\n                    rv = []\n                break\n\n            if speech.strip():\n                rv.append(speech)\n\n    rv = \": \".join(rv)\n    rv = rv.replace(\"::\", \":\")\n    rv = rv.replace(\": :\", \":\")\n\n    alt = self.style.alt\n\n    if alt is None:\n        alt = default_alt\n\n    if alt is not None:\n        if raw:\n            rv = alt\n        else:\n            rv = renpy.substitutions.substitute(alt, scope={\"text\": rv})[0]\n\n    rv = type(speech)(rv)\n\n    return rv\n",
+    "button": "def _tts_all(self, raw: bool) -> str:\n    rv = self._tts_common(alt(self.action), raw=raw)\n\n    if self.style.prefix.startswith(\"selected_\") and (self.style.alt == self.style._hover_alt()):\n        rv += \" selected\" if raw else \" \" + renpy.minstore.__(\"selected\")\n\n    return rv\n",
+    "hashes": {
+      "renpy/display/displayable.py": "b6d6e0212f9f27baccf4be3866f40dff3edbec5568d5913c6f68afe8add39065",
+      "renpy/display/behavior.py": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a"
+    }
+  }
+}

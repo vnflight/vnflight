@@ -1,0 +1,8 @@
+{
+  "version": "8.5.2",
+  "path": "renpy/sl2/slast.py",
+  "first_line": 975,
+  "last_line": 985,
+  "source": "widget_id = keywords.pop(\"id\", None)\ntransform = keywords.pop(\"at\", None)\nprefer_screen_to_id = keywords.pop(\"prefer_screen_to_id\", False)\n\nif widget_id and (widget_id in screen.widget_properties):\n    if prefer_screen_to_id:\n        new_keywords = screen.widget_properties[widget_id].copy()\n        new_keywords.update(keywords)\n        keywords = new_keywords\n    else:\n        keywords.update(screen.widget_properties[widget_id])\n",
+  "source_sha256": "d598c1968be9403ce09fb303a435311b9398448bfa59ddb3cf0bece144385ecd"
+}

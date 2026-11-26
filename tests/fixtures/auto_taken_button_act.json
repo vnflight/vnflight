@@ -1,0 +1,1879 @@
+{
+ "upcoming_row": {
+  "message": "Command 'act' submitted.",
+  "action_nonce": "59c52a505ddf4e81a317cdbcaeccccca",
+  "action_id": 29,
+  "slot_id": 29,
+  "reset_generation": 1,
+  "submitted_target": "Story line 10.",
+  "request_fingerprint": "f624f2e9a82239b386434dfa17c890f60e958cc164e7d5c106e9d70bd3690242",
+  "transaction_state": "settled",
+  "initial_request_id": null,
+  "accepted_at": 1793804389.411874,
+  "accepted_event_seq": 375,
+  "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+  "_source_seq": 318,
+  "ok": true,
+  "success": true,
+  "_dispatch_previously_possible": false,
+  "resolved_as": "button",
+  "timeline_serial": 1,
+  "story_entry": null,
+  "screen": "nvl",
+  "interaction_type": "topic",
+  "execution_pending": false,
+  "wait_after_action": null,
+  "label": "Story line 10.",
+  "causal_boundary": false,
+  "note": "Action queued natively (after highlight).",
+  "binding_validation": "matched",
+  "click_executed": true,
+  "binding_counts": {
+   "binding_unproven_refusals": 0,
+   "unverified_executions": 9,
+   "matched_executions": 2,
+   "binding_changed_refusals": 0
+  },
+  "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+  "_applied_source_seq": 323,
+  "wait": {
+   "text": "Story line 9.\n\nStory line 3.\n\nStory line 4.\n(only option, taken automatically: Reply 5.)\nStory line 12.\n\nStory line 1.\n(only option, taken automatically: Reply 2.)\nStory line 13.\n\nStory line 2.\n(only option, taken automatically: Reply 4.)",
+   "_story_render_sections": [
+    {
+     "channel": "text",
+     "text": "Story line 9.\n\nStory line 3.\n\nStory line 4.",
+     "occurrence_ids": [
+      "source:4ea113fc-3324-4347-adf6-dfa157c2966e:326"
+     ],
+     "_bridge_seq": 385
+    },
+    {
+     "channel": "text",
+     "text": "(only option, taken automatically: Reply 5.)",
+     "occurrence_ids": [
+      "source:4ea113fc-3324-4347-adf6-dfa157c2966e:327:auto_skipped"
+     ],
+     "_bridge_seq": 386
+    },
+    {
+     "channel": "text",
+     "text": "Story line 12.\n\nStory line 1.",
+     "occurrence_ids": [
+      "source:4ea113fc-3324-4347-adf6-dfa157c2966e:330"
+     ],
+     "_bridge_seq": 391
+    },
+    {
+     "channel": "text",
+     "text": "(only option, taken automatically: Reply 2.)",
+     "occurrence_ids": [
+      "source:4ea113fc-3324-4347-adf6-dfa157c2966e:331:auto_skipped"
+     ],
+     "_bridge_seq": 392
+    },
+    {
+     "channel": "text",
+     "text": "Story line 13.\n\nStory line 2.",
+     "occurrence_ids": [
+      "source:4ea113fc-3324-4347-adf6-dfa157c2966e:334"
+     ],
+     "_bridge_seq": 396
+    },
+    {
+     "channel": "text",
+     "text": "(only option, taken automatically: Reply 4.)",
+     "occurrence_ids": [
+      "source:4ea113fc-3324-4347-adf6-dfa157c2966e:335:auto_skipped"
+     ],
+     "_bridge_seq": 397
+    }
+   ],
+   "pending": "--- THE SCENE CONTINUES ---\n  (only option, will be taken automatically: Reply 3.)\n\nThis moves on by itself; wait() to follow it.",
+   "_pending_raw": {
+    "type": "choice_request",
+    "id": "",
+    "choices": [
+     {
+      "label": "Reply 3.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 3."
+     }
+    ],
+    "full_items": [
+     {
+      "label": "Reply 3.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 3."
+     }
+    ],
+    "_auto_advancing": true,
+    "button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "_screen_choices": true
+   },
+   "buttons": "--- NAVIGATION ---\n  Inventory  |  Wait (disabled)  |  Settings  |  Q. Save — Quick save.  |  Q. Load — Quick load. (disabled)  |  Archive",
+   "_footer": "  Day 1 | Camp",
+   "playback_status": {
+    "auto_advance_requested": true,
+    "pause_reason": null,
+    "native_afm_enabled": true,
+    "mode": "afm"
+   },
+   "controls": [
+    {
+     "label": "Reply 3.",
+     "is_selected": false,
+     "disabled": false,
+     "index": 1,
+     "id": "nvl:Reply 3.",
+     "number": 1,
+     "source": "choice",
+     "section": "pending"
+    }
+   ],
+   "_delivered_output": true,
+   "_title_boundary": false,
+   "_foreign_action_boundary": false,
+   "_data": {
+    "story": [
+     {
+      "type": "narration",
+      "text": "Story line 9.\n\nStory line 7.\n\nStory line 15.",
+      "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:326",
+      "_bridge_seq": 385,
+      "_mode": "nvl"
+     },
+     {
+      "type": "narration",
+      "source": "auto_skipped",
+      "label": "Reply 5.",
+      "text": "(only option, taken automatically: Reply 5.)",
+      "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:327:auto_skipped",
+      "_bridge_seq": 386
+     },
+     {
+      "type": "narration",
+      "text": "Story line 12.\n\nStory line 5.",
+      "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:330",
+      "_bridge_seq": 391,
+      "_mode": "nvl"
+     },
+     {
+      "type": "narration",
+      "source": "auto_skipped",
+      "label": "Reply 2.",
+      "text": "(only option, taken automatically: Reply 2.)",
+      "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:331:auto_skipped",
+      "_bridge_seq": 392
+     },
+     {
+      "type": "narration",
+      "text": "Story line 13.\n\nStory line 6.",
+      "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:334",
+      "_bridge_seq": 396,
+      "_mode": "nvl"
+     },
+     {
+      "type": "narration",
+      "source": "auto_skipped",
+      "label": "Reply 4.",
+      "text": "(only option, taken automatically: Reply 4.)",
+      "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:335:auto_skipped",
+      "_bridge_seq": 397
+     }
+    ],
+    "status": {
+     "auto_skipped": [
+      "Reply 5.",
+      "Reply 2.",
+      "Reply 4."
+     ]
+    },
+    "pending": {
+     "type": "choice",
+     "id": "",
+     "choices": [
+      {
+       "label": "Reply 3.",
+       "is_selected": false,
+       "disabled": false,
+       "index": 1,
+       "id": "nvl:Reply 3."
+      }
+     ],
+     "_button_categories": {
+      "shop": {
+       "compact": false,
+       "header": "SHOP"
+      },
+      "map": {
+       "compact": false,
+       "header": "MAP"
+      },
+      "rest_util": {
+       "compact": false,
+       "header": "OPTIONS"
+      },
+      "journal_action": {
+       "compact": false,
+       "header": "JOURNAL"
+      },
+      "journal_entry": {
+       "compact": false,
+       "header": "ENTRIES"
+      },
+      "topics": {
+       "compact": false,
+       "header": "TOPICS"
+      },
+      "wait_until": {
+       "compact": false,
+       "header": "WAIT UNTIL..."
+      },
+      "rest_paid": {
+       "compact": false,
+       "header": "RENT A BED"
+      },
+      "journal_tab": {
+       "compact": false,
+       "header": "TABS"
+      },
+      "rest_free": {
+       "compact": false,
+       "header": "SLEEP (FREE)"
+      },
+      "wait_for": {
+       "compact": false,
+       "header": "WAIT FOR..."
+      }
+     },
+     "auto_advancing": true
+    },
+    "_pending_raw": {
+     "type": "choice_request",
+     "id": "",
+     "choices": [
+      {
+       "label": "Reply 3.",
+       "is_caption": false,
+       "is_disabled": false,
+       "is_selected": false,
+       "id": "nvl:Reply 3."
+      }
+     ],
+     "full_items": [
+      {
+       "label": "Reply 3.",
+       "is_caption": false,
+       "is_disabled": false,
+       "is_selected": false,
+       "id": "nvl:Reply 3."
+      }
+     ],
+     "_auto_advancing": true,
+     "button_categories": {
+      "shop": {
+       "compact": false,
+       "header": "SHOP"
+      },
+      "map": {
+       "compact": false,
+       "header": "MAP"
+      },
+      "rest_util": {
+       "compact": false,
+       "header": "OPTIONS"
+      },
+      "journal_action": {
+       "compact": false,
+       "header": "JOURNAL"
+      },
+      "journal_entry": {
+       "compact": false,
+       "header": "ENTRIES"
+      },
+      "topics": {
+       "compact": false,
+       "header": "TOPICS"
+      },
+      "wait_until": {
+       "compact": false,
+       "header": "WAIT UNTIL..."
+      },
+      "rest_paid": {
+       "compact": false,
+       "header": "RENT A BED"
+      },
+      "journal_tab": {
+       "compact": false,
+       "header": "TABS"
+      },
+      "rest_free": {
+       "compact": false,
+       "header": "SLEEP (FREE)"
+      },
+      "wait_for": {
+       "compact": false,
+       "header": "WAIT FOR..."
+      }
+     },
+     "_screen_choices": true
+    },
+    "buttons": [
+     {
+      "label": "Inventory",
+      "is_selected": false,
+      "id": "quick_menu:Inventory",
+      "screen": "quick_menu",
+      "index": 1,
+      "_category": "navigation"
+     },
+     {
+      "label": "Wait",
+      "is_selected": false,
+      "id": "quick_menu:Wait",
+      "screen": "quick_menu",
+      "disabled": true,
+      "_category": "navigation"
+     },
+     {
+      "label": "Settings",
+      "is_selected": false,
+      "id": "quick_menu:Settings",
+      "screen": "quick_menu",
+      "index": 2,
+      "_category": "navigation"
+     },
+     {
+      "label": "Q. Save",
+      "description": "Quick save.",
+      "is_selected": false,
+      "id": "quick_menu:Q. Save",
+      "screen": "quick_menu",
+      "index": 3,
+      "_category": "navigation"
+     },
+     {
+      "label": "Q. Load",
+      "description": "Quick load.",
+      "is_selected": false,
+      "id": "quick_menu:Q. Load",
+      "screen": "quick_menu",
+      "disabled": true,
+      "_category": "navigation"
+     },
+     {
+      "label": "Archive",
+      "is_selected": false,
+      "id": "quick_menu:Archive",
+      "screen": "quick_menu",
+      "index": 4,
+      "_category": "navigation"
+     }
+    ],
+    "_button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "_footer": "  Day 1 | Camp",
+    "playback_status": {
+     "auto_advance_requested": true,
+     "pause_reason": null,
+     "native_afm_enabled": true,
+     "mode": "afm"
+    }
+   }
+  },
+  "transaction": {
+   "action_nonce": "59c52a505ddf4e81a317cdbcaeccccca",
+   "action_id": 29,
+   "slot_id": 29,
+   "reset_generation": 1,
+   "submitted_target": "Story line 10.",
+   "request_fingerprint": "f624f2e9a82239b386434dfa17c890f60e958cc164e7d5c106e9d70bd3690242",
+   "transaction_state": "settled",
+   "initial_request_id": null,
+   "accepted_at": 1793804389.411874,
+   "accepted_event_seq": 375,
+   "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+   "_source_seq": 318,
+   "_dispatch_previously_possible": false,
+   "resolved_as": "button",
+   "timeline_serial": 1,
+   "story_entry": null,
+   "screen": "nvl",
+   "interaction_type": "topic",
+   "execution_pending": false,
+   "wait_after_action": null,
+   "label": "Story line 10.",
+   "causal_boundary": false,
+   "applied_at": 1793804390.4458492,
+   "note": "Action queued natively (after highlight).",
+   "binding_validation": "matched",
+   "click_executed": true,
+   "binding_counts": {
+    "binding_unproven_refusals": 0,
+    "unverified_executions": 9,
+    "matched_executions": 2,
+    "binding_changed_refusals": 0
+   },
+   "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+   "_applied_source_seq": 323,
+   "pending": false,
+   "ok": true,
+   "success": true,
+   "delivery_cursor": 4,
+   "delivery_end": 4
+  },
+  "transaction_pending": false,
+  "text": "Story line 9.\n\nStory line 3.\n\nStory line 4.\n(only option, taken automatically: Reply 5.)\nStory line 12.\n\nStory line 1.\n(only option, taken automatically: Reply 2.)\nStory line 13.\n\nStory line 2.\n(only option, taken automatically: Reply 4.)",
+  "pending": "--- THE SCENE CONTINUES ---\n  (only option, will be taken automatically: Reply 3.)\n\nThis moves on by itself; wait() to follow it.",
+  "playback_status": {
+   "auto_advance_requested": true,
+   "pause_reason": null,
+   "native_afm_enabled": true,
+   "mode": "afm"
+  },
+  "buttons": "--- NAVIGATION ---\n  Inventory  |  Wait (disabled)  |  Settings  |  Q. Save — Quick save.  |  Q. Load — Quick load. (disabled)  |  Archive",
+  "controls": [
+   {
+    "label": "Reply 3.",
+    "is_selected": false,
+    "disabled": false,
+    "index": 1,
+    "id": "nvl:Reply 3.",
+    "number": 1,
+    "source": "choice",
+    "section": "pending"
+   }
+  ],
+  "_footer": "  Day 1 | Camp",
+  "_data": {
+   "story": [
+    {
+     "type": "narration",
+     "text": "Story line 9.\n\nStory line 7.\n\nStory line 15.",
+     "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:326",
+     "_bridge_seq": 385,
+     "_mode": "nvl"
+    },
+    {
+     "type": "narration",
+     "source": "auto_skipped",
+     "label": "Reply 5.",
+     "text": "(only option, taken automatically: Reply 5.)",
+     "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:327:auto_skipped",
+     "_bridge_seq": 386
+    },
+    {
+     "type": "narration",
+     "text": "Story line 12.\n\nStory line 5.",
+     "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:330",
+     "_bridge_seq": 391,
+     "_mode": "nvl"
+    },
+    {
+     "type": "narration",
+     "source": "auto_skipped",
+     "label": "Reply 2.",
+     "text": "(only option, taken automatically: Reply 2.)",
+     "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:331:auto_skipped",
+     "_bridge_seq": 392
+    },
+    {
+     "type": "narration",
+     "text": "Story line 13.\n\nStory line 6.",
+     "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:334",
+     "_bridge_seq": 396,
+     "_mode": "nvl"
+    },
+    {
+     "type": "narration",
+     "source": "auto_skipped",
+     "label": "Reply 4.",
+     "text": "(only option, taken automatically: Reply 4.)",
+     "_occurrence_id": "source:4ea113fc-3324-4347-adf6-dfa157c2966e:335:auto_skipped",
+     "_bridge_seq": 397
+    }
+   ],
+   "status": {
+    "auto_skipped": [
+     "Reply 5.",
+     "Reply 2.",
+     "Reply 4."
+    ]
+   },
+   "pending": {
+    "type": "choice",
+    "id": "",
+    "choices": [
+     {
+      "label": "Reply 3.",
+      "is_selected": false,
+      "disabled": false,
+      "index": 1,
+      "id": "nvl:Reply 3."
+     }
+    ],
+    "_button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "auto_advancing": true
+   },
+   "_pending_raw": {
+    "type": "choice_request",
+    "id": "",
+    "choices": [
+     {
+      "label": "Reply 3.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 3."
+     }
+    ],
+    "full_items": [
+     {
+      "label": "Reply 3.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 3."
+     }
+    ],
+    "_auto_advancing": true,
+    "button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "_screen_choices": true
+   },
+   "buttons": [
+    {
+     "label": "Inventory",
+     "is_selected": false,
+     "id": "quick_menu:Inventory",
+     "screen": "quick_menu",
+     "index": 1,
+     "_category": "navigation"
+    },
+    {
+     "label": "Wait",
+     "is_selected": false,
+     "id": "quick_menu:Wait",
+     "screen": "quick_menu",
+     "disabled": true,
+     "_category": "navigation"
+    },
+    {
+     "label": "Settings",
+     "is_selected": false,
+     "id": "quick_menu:Settings",
+     "screen": "quick_menu",
+     "index": 2,
+     "_category": "navigation"
+    },
+    {
+     "label": "Q. Save",
+     "description": "Quick save.",
+     "is_selected": false,
+     "id": "quick_menu:Q. Save",
+     "screen": "quick_menu",
+     "index": 3,
+     "_category": "navigation"
+    },
+    {
+     "label": "Q. Load",
+     "description": "Quick load.",
+     "is_selected": false,
+     "id": "quick_menu:Q. Load",
+     "screen": "quick_menu",
+     "disabled": true,
+     "_category": "navigation"
+    },
+    {
+     "label": "Archive",
+     "is_selected": false,
+     "id": "quick_menu:Archive",
+     "screen": "quick_menu",
+     "index": 4,
+     "_category": "navigation"
+    }
+   ],
+   "_button_categories": {
+    "shop": {
+     "compact": false,
+     "header": "SHOP"
+    },
+    "map": {
+     "compact": false,
+     "header": "MAP"
+    },
+    "rest_util": {
+     "compact": false,
+     "header": "OPTIONS"
+    },
+    "journal_action": {
+     "compact": false,
+     "header": "JOURNAL"
+    },
+    "journal_entry": {
+     "compact": false,
+     "header": "ENTRIES"
+    },
+    "topics": {
+     "compact": false,
+     "header": "TOPICS"
+    },
+    "wait_until": {
+     "compact": false,
+     "header": "WAIT UNTIL..."
+    },
+    "rest_paid": {
+     "compact": false,
+     "header": "RENT A BED"
+    },
+    "journal_tab": {
+     "compact": false,
+     "header": "TABS"
+    },
+    "rest_free": {
+     "compact": false,
+     "header": "SLEEP (FREE)"
+    },
+    "wait_for": {
+     "compact": false,
+     "header": "WAIT FOR..."
+    }
+   },
+   "_footer": "  Day 1 | Camp",
+   "playback_status": {
+    "auto_advance_requested": true,
+    "pause_reason": null,
+    "native_afm_enabled": true,
+    "mode": "afm"
+   }
+  },
+  "_pending_raw": {
+   "type": "choice_request",
+   "id": "",
+   "choices": [
+    {
+     "label": "Reply 3.",
+     "is_caption": false,
+     "is_disabled": false,
+     "is_selected": false,
+     "id": "nvl:Reply 3."
+    }
+   ],
+   "full_items": [
+    {
+     "label": "Reply 3.",
+     "is_caption": false,
+     "is_disabled": false,
+     "is_selected": false,
+     "id": "nvl:Reply 3."
+    }
+   ],
+   "_auto_advancing": true,
+   "button_categories": {
+    "shop": {
+     "compact": false,
+     "header": "SHOP"
+    },
+    "map": {
+     "compact": false,
+     "header": "MAP"
+    },
+    "rest_util": {
+     "compact": false,
+     "header": "OPTIONS"
+    },
+    "journal_action": {
+     "compact": false,
+     "header": "JOURNAL"
+    },
+    "journal_entry": {
+     "compact": false,
+     "header": "ENTRIES"
+    },
+    "topics": {
+     "compact": false,
+     "header": "TOPICS"
+    },
+    "wait_until": {
+     "compact": false,
+     "header": "WAIT UNTIL..."
+    },
+    "rest_paid": {
+     "compact": false,
+     "header": "RENT A BED"
+    },
+    "journal_tab": {
+     "compact": false,
+     "header": "TABS"
+    },
+    "rest_free": {
+     "compact": false,
+     "header": "SLEEP (FREE)"
+    },
+    "wait_for": {
+     "compact": false,
+     "header": "WAIT FOR..."
+    }
+   },
+   "_screen_choices": true
+  },
+  "_title_boundary": false,
+  "_foreign_action_boundary": false,
+  "_story_render_sections": [
+   {
+    "channel": "text",
+    "text": "Story line 9.\n\nStory line 3.\n\nStory line 4.",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:326"
+    ],
+    "_bridge_seq": 385
+   },
+   {
+    "channel": "text",
+    "text": "(only option, taken automatically: Reply 5.)",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:327:auto_skipped"
+    ],
+    "_bridge_seq": 386
+   },
+   {
+    "channel": "text",
+    "text": "Story line 12.\n\nStory line 1.",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:330"
+    ],
+    "_bridge_seq": 391
+   },
+   {
+    "channel": "text",
+    "text": "(only option, taken automatically: Reply 2.)",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:331:auto_skipped"
+    ],
+    "_bridge_seq": 392
+   },
+   {
+    "channel": "text",
+    "text": "Story line 13.\n\nStory line 2.",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:334"
+    ],
+    "_bridge_seq": 396
+   },
+   {
+    "channel": "text",
+    "text": "(only option, taken automatically: Reply 4.)",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:335:auto_skipped"
+    ],
+    "_bridge_seq": 397
+   }
+  ],
+  "_carries_script_story": true
+ },
+ "taken_row": {
+  "message": "Command 'act' submitted.",
+  "action_nonce": "afd6887d62b64d62b2f3712f197972e5",
+  "action_id": 34,
+  "slot_id": 29,
+  "reset_generation": 1,
+  "submitted_target": "Story line 14.",
+  "request_fingerprint": "2bbae33d12859382816c8e50d685321d2537432e574437222056d91c878257e9",
+  "transaction_state": "settled",
+  "initial_request_id": null,
+  "accepted_at": 1793804472.9700856,
+  "accepted_event_seq": 479,
+  "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+  "_source_seq": 401,
+  "ok": true,
+  "success": true,
+  "_dispatch_previously_possible": false,
+  "resolved_as": "button",
+  "timeline_serial": 1,
+  "story_entry": null,
+  "screen": "nvl",
+  "interaction_type": "topic",
+  "execution_pending": false,
+  "wait_after_action": null,
+  "label": "Story line 14.",
+  "causal_boundary": false,
+  "note": "Action queued natively (after highlight).",
+  "binding_validation": "matched",
+  "click_executed": true,
+  "binding_counts": {
+   "binding_unproven_refusals": 0,
+   "unverified_executions": 10,
+   "matched_executions": 5,
+   "binding_changed_refusals": 0
+  },
+  "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+  "_applied_source_seq": 406,
+  "wait": {
+   "pending": "--- THE SCENE CONTINUES ---\n  (only option, will be taken automatically: Reply 1.)\n\nThis moves on by itself; wait() to follow it.",
+   "_pending_raw": {
+    "type": "choice_request",
+    "id": "",
+    "choices": [
+     {
+      "label": "Reply 1.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 1."
+     }
+    ],
+    "full_items": [
+     {
+      "label": "Reply 1.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 1."
+     }
+    ],
+    "_auto_advancing": true,
+    "button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "_screen_choices": true
+   },
+   "buttons": "--- NAVIGATION ---\n  Inventory  |  Wait (disabled)  |  Settings  |  Q. Save — Quick save.  |  Q. Load — Quick load. (disabled)  |  Archive  |  Journal",
+   "_footer": "  Day 1 | Camp",
+   "playback_status": {
+    "auto_advance_requested": true,
+    "pause_reason": null,
+    "native_afm_enabled": true,
+    "mode": "afm"
+   },
+   "controls": [
+    {
+     "label": "Reply 1.",
+     "is_selected": false,
+     "disabled": false,
+     "index": 1,
+     "id": "nvl:Reply 1.",
+     "number": 1,
+     "source": "choice",
+     "section": "pending"
+    }
+   ],
+   "_delivered_output": false,
+   "_title_boundary": false,
+   "_foreign_action_boundary": false,
+   "transaction": {
+    "action_nonce": "afd6887d62b64d62b2f3712f197972e5",
+    "action_id": 34,
+    "slot_id": 29,
+    "reset_generation": 1,
+    "submitted_target": "Story line 14.",
+    "request_fingerprint": "2bbae33d12859382816c8e50d685321d2537432e574437222056d91c878257e9",
+    "transaction_state": "settled",
+    "initial_request_id": null,
+    "accepted_at": 1793804472.9700856,
+    "accepted_event_seq": 479,
+    "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+    "_source_seq": 401,
+    "_dispatch_previously_possible": false,
+    "resolved_as": "button",
+    "timeline_serial": 1,
+    "story_entry": null,
+    "screen": "nvl",
+    "interaction_type": "topic",
+    "execution_pending": false,
+    "wait_after_action": null,
+    "label": "Story line 14.",
+    "causal_boundary": false,
+    "applied_at": 1793804473.6386585,
+    "note": "Action queued natively (after highlight).",
+    "binding_validation": "matched",
+    "click_executed": true,
+    "binding_counts": {
+     "binding_unproven_refusals": 0,
+     "unverified_executions": 10,
+     "matched_executions": 5,
+     "binding_changed_refusals": 0
+    },
+    "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+    "_applied_source_seq": 406,
+    "pending": false,
+    "ok": true,
+    "success": true,
+    "delivery_cursor": 4,
+    "delivery_end": 4
+   },
+   "action_nonce": "afd6887d62b64d62b2f3712f197972e5",
+   "action_id": 34,
+   "transaction_state": "settled",
+   "binding_validation": "matched",
+   "binding_counts": {
+    "binding_unproven_refusals": 0,
+    "unverified_executions": 10,
+    "matched_executions": 5,
+    "binding_changed_refusals": 0
+   },
+   "click_executed": true,
+   "transaction_pending": false,
+   "_data": {
+    "transaction": {
+     "action_nonce": "afd6887d62b64d62b2f3712f197972e5",
+     "action_id": 34,
+     "slot_id": 29,
+     "reset_generation": 1,
+     "submitted_target": "Story line 14.",
+     "request_fingerprint": "2bbae33d12859382816c8e50d685321d2537432e574437222056d91c878257e9",
+     "transaction_state": "settled",
+     "initial_request_id": null,
+     "accepted_at": 1793804472.9700856,
+     "accepted_event_seq": 479,
+     "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+     "_source_seq": 401,
+     "_dispatch_previously_possible": false,
+     "resolved_as": "button",
+     "timeline_serial": 1,
+     "story_entry": null,
+     "screen": "nvl",
+     "interaction_type": "topic",
+     "execution_pending": false,
+     "wait_after_action": null,
+     "label": "Story line 14.",
+     "causal_boundary": false,
+     "applied_at": 1793804473.6386585,
+     "note": "Action queued natively (after highlight).",
+     "binding_validation": "matched",
+     "click_executed": true,
+     "binding_counts": {
+      "binding_unproven_refusals": 0,
+      "unverified_executions": 10,
+      "matched_executions": 5,
+      "binding_changed_refusals": 0
+     },
+     "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+     "_applied_source_seq": 406,
+     "pending": false,
+     "ok": true,
+     "success": true,
+     "delivery_cursor": 4,
+     "delivery_end": 4
+    },
+    "pending": {
+     "type": "choice",
+     "id": "",
+     "choices": [
+      {
+       "label": "Reply 1.",
+       "is_selected": false,
+       "disabled": false,
+       "index": 1,
+       "id": "nvl:Reply 1."
+      }
+     ],
+     "_button_categories": {
+      "shop": {
+       "compact": false,
+       "header": "SHOP"
+      },
+      "map": {
+       "compact": false,
+       "header": "MAP"
+      },
+      "rest_util": {
+       "compact": false,
+       "header": "OPTIONS"
+      },
+      "journal_action": {
+       "compact": false,
+       "header": "JOURNAL"
+      },
+      "journal_entry": {
+       "compact": false,
+       "header": "ENTRIES"
+      },
+      "topics": {
+       "compact": false,
+       "header": "TOPICS"
+      },
+      "wait_until": {
+       "compact": false,
+       "header": "WAIT UNTIL..."
+      },
+      "rest_paid": {
+       "compact": false,
+       "header": "RENT A BED"
+      },
+      "journal_tab": {
+       "compact": false,
+       "header": "TABS"
+      },
+      "rest_free": {
+       "compact": false,
+       "header": "SLEEP (FREE)"
+      },
+      "wait_for": {
+       "compact": false,
+       "header": "WAIT FOR..."
+      }
+     },
+     "auto_advancing": true
+    },
+    "_pending_raw": {
+     "type": "choice_request",
+     "id": "",
+     "choices": [
+      {
+       "label": "Reply 1.",
+       "is_caption": false,
+       "is_disabled": false,
+       "is_selected": false,
+       "id": "nvl:Reply 1."
+      }
+     ],
+     "full_items": [
+      {
+       "label": "Reply 1.",
+       "is_caption": false,
+       "is_disabled": false,
+       "is_selected": false,
+       "id": "nvl:Reply 1."
+      }
+     ],
+     "_auto_advancing": true,
+     "button_categories": {
+      "shop": {
+       "compact": false,
+       "header": "SHOP"
+      },
+      "map": {
+       "compact": false,
+       "header": "MAP"
+      },
+      "rest_util": {
+       "compact": false,
+       "header": "OPTIONS"
+      },
+      "journal_action": {
+       "compact": false,
+       "header": "JOURNAL"
+      },
+      "journal_entry": {
+       "compact": false,
+       "header": "ENTRIES"
+      },
+      "topics": {
+       "compact": false,
+       "header": "TOPICS"
+      },
+      "wait_until": {
+       "compact": false,
+       "header": "WAIT UNTIL..."
+      },
+      "rest_paid": {
+       "compact": false,
+       "header": "RENT A BED"
+      },
+      "journal_tab": {
+       "compact": false,
+       "header": "TABS"
+      },
+      "rest_free": {
+       "compact": false,
+       "header": "SLEEP (FREE)"
+      },
+      "wait_for": {
+       "compact": false,
+       "header": "WAIT FOR..."
+      }
+     },
+     "_screen_choices": true
+    },
+    "buttons": [
+     {
+      "label": "Inventory",
+      "is_selected": false,
+      "id": "quick_menu:Inventory",
+      "screen": "quick_menu",
+      "index": 1,
+      "_category": "navigation"
+     },
+     {
+      "label": "Wait",
+      "is_selected": false,
+      "id": "quick_menu:Wait",
+      "screen": "quick_menu",
+      "disabled": true,
+      "_category": "navigation"
+     },
+     {
+      "label": "Settings",
+      "is_selected": false,
+      "id": "quick_menu:Settings",
+      "screen": "quick_menu",
+      "index": 2,
+      "_category": "navigation"
+     },
+     {
+      "label": "Q. Save",
+      "description": "Quick save.",
+      "is_selected": false,
+      "id": "quick_menu:Q. Save",
+      "screen": "quick_menu",
+      "index": 3,
+      "_category": "navigation"
+     },
+     {
+      "label": "Q. Load",
+      "description": "Quick load.",
+      "is_selected": false,
+      "id": "quick_menu:Q. Load",
+      "screen": "quick_menu",
+      "disabled": true,
+      "_category": "navigation"
+     },
+     {
+      "label": "Archive",
+      "is_selected": false,
+      "id": "quick_menu:Archive",
+      "screen": "quick_menu",
+      "index": 4,
+      "_category": "navigation"
+     },
+     {
+      "label": "Journal",
+      "is_selected": false,
+      "id": "quick_menu:Journal",
+      "screen": "quick_menu",
+      "index": 5,
+      "_category": "navigation"
+     }
+    ],
+    "_button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "_footer": "  Day 1 | Camp",
+    "playback_status": {
+     "auto_advance_requested": true,
+     "pause_reason": null,
+     "native_afm_enabled": true,
+     "mode": "afm"
+    }
+   }
+  },
+  "pending": "--- THE SCENE CONTINUES ---\n  (only option, will be taken automatically: Reply 1.)\n\nThis moves on by itself; wait() to follow it.",
+  "playback_status": {
+   "auto_advance_requested": true,
+   "pause_reason": null,
+   "native_afm_enabled": true,
+   "mode": "afm"
+  },
+  "buttons": "--- NAVIGATION ---\n  Inventory  |  Wait (disabled)  |  Settings  |  Q. Save — Quick save.  |  Q. Load — Quick load. (disabled)  |  Archive  |  Journal",
+  "controls": [
+   {
+    "label": "Reply 1.",
+    "is_selected": false,
+    "disabled": false,
+    "index": 1,
+    "id": "nvl:Reply 1.",
+    "number": 1,
+    "source": "choice",
+    "section": "pending"
+   }
+  ],
+  "_footer": "  Day 1 | Camp",
+  "_data": {
+   "transaction": {
+    "action_nonce": "afd6887d62b64d62b2f3712f197972e5",
+    "action_id": 34,
+    "slot_id": 29,
+    "reset_generation": 1,
+    "submitted_target": "Story line 14.",
+    "request_fingerprint": "2bbae33d12859382816c8e50d685321d2537432e574437222056d91c878257e9",
+    "transaction_state": "settled",
+    "initial_request_id": null,
+    "accepted_at": 1793804472.9700856,
+    "accepted_event_seq": 479,
+    "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+    "_source_seq": 401,
+    "_dispatch_previously_possible": false,
+    "resolved_as": "button",
+    "timeline_serial": 1,
+    "story_entry": null,
+    "screen": "nvl",
+    "interaction_type": "topic",
+    "execution_pending": false,
+    "wait_after_action": null,
+    "label": "Story line 14.",
+    "causal_boundary": false,
+    "applied_at": 1793804473.6386585,
+    "note": "Action queued natively (after highlight).",
+    "binding_validation": "matched",
+    "click_executed": true,
+    "binding_counts": {
+     "binding_unproven_refusals": 0,
+     "unverified_executions": 10,
+     "matched_executions": 5,
+     "binding_changed_refusals": 0
+    },
+    "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+    "_applied_source_seq": 406,
+    "pending": false,
+    "ok": true,
+    "success": true,
+    "delivery_cursor": 4,
+    "delivery_end": 4
+   },
+   "pending": {
+    "type": "choice",
+    "id": "",
+    "choices": [
+     {
+      "label": "Reply 1.",
+      "is_selected": false,
+      "disabled": false,
+      "index": 1,
+      "id": "nvl:Reply 1."
+     }
+    ],
+    "_button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "auto_advancing": true
+   },
+   "_pending_raw": {
+    "type": "choice_request",
+    "id": "",
+    "choices": [
+     {
+      "label": "Reply 1.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 1."
+     }
+    ],
+    "full_items": [
+     {
+      "label": "Reply 1.",
+      "is_caption": false,
+      "is_disabled": false,
+      "is_selected": false,
+      "id": "nvl:Reply 1."
+     }
+    ],
+    "_auto_advancing": true,
+    "button_categories": {
+     "shop": {
+      "compact": false,
+      "header": "SHOP"
+     },
+     "map": {
+      "compact": false,
+      "header": "MAP"
+     },
+     "rest_util": {
+      "compact": false,
+      "header": "OPTIONS"
+     },
+     "journal_action": {
+      "compact": false,
+      "header": "JOURNAL"
+     },
+     "journal_entry": {
+      "compact": false,
+      "header": "ENTRIES"
+     },
+     "topics": {
+      "compact": false,
+      "header": "TOPICS"
+     },
+     "wait_until": {
+      "compact": false,
+      "header": "WAIT UNTIL..."
+     },
+     "rest_paid": {
+      "compact": false,
+      "header": "RENT A BED"
+     },
+     "journal_tab": {
+      "compact": false,
+      "header": "TABS"
+     },
+     "rest_free": {
+      "compact": false,
+      "header": "SLEEP (FREE)"
+     },
+     "wait_for": {
+      "compact": false,
+      "header": "WAIT FOR..."
+     }
+    },
+    "_screen_choices": true
+   },
+   "buttons": [
+    {
+     "label": "Inventory",
+     "is_selected": false,
+     "id": "quick_menu:Inventory",
+     "screen": "quick_menu",
+     "index": 1,
+     "_category": "navigation"
+    },
+    {
+     "label": "Wait",
+     "is_selected": false,
+     "id": "quick_menu:Wait",
+     "screen": "quick_menu",
+     "disabled": true,
+     "_category": "navigation"
+    },
+    {
+     "label": "Settings",
+     "is_selected": false,
+     "id": "quick_menu:Settings",
+     "screen": "quick_menu",
+     "index": 2,
+     "_category": "navigation"
+    },
+    {
+     "label": "Q. Save",
+     "description": "Quick save.",
+     "is_selected": false,
+     "id": "quick_menu:Q. Save",
+     "screen": "quick_menu",
+     "index": 3,
+     "_category": "navigation"
+    },
+    {
+     "label": "Q. Load",
+     "description": "Quick load.",
+     "is_selected": false,
+     "id": "quick_menu:Q. Load",
+     "screen": "quick_menu",
+     "disabled": true,
+     "_category": "navigation"
+    },
+    {
+     "label": "Archive",
+     "is_selected": false,
+     "id": "quick_menu:Archive",
+     "screen": "quick_menu",
+     "index": 4,
+     "_category": "navigation"
+    },
+    {
+     "label": "Journal",
+     "is_selected": false,
+     "id": "quick_menu:Journal",
+     "screen": "quick_menu",
+     "index": 5,
+     "_category": "navigation"
+    }
+   ],
+   "_button_categories": {
+    "shop": {
+     "compact": false,
+     "header": "SHOP"
+    },
+    "map": {
+     "compact": false,
+     "header": "MAP"
+    },
+    "rest_util": {
+     "compact": false,
+     "header": "OPTIONS"
+    },
+    "journal_action": {
+     "compact": false,
+     "header": "JOURNAL"
+    },
+    "journal_entry": {
+     "compact": false,
+     "header": "ENTRIES"
+    },
+    "topics": {
+     "compact": false,
+     "header": "TOPICS"
+    },
+    "wait_until": {
+     "compact": false,
+     "header": "WAIT UNTIL..."
+    },
+    "rest_paid": {
+     "compact": false,
+     "header": "RENT A BED"
+    },
+    "journal_tab": {
+     "compact": false,
+     "header": "TABS"
+    },
+    "rest_free": {
+     "compact": false,
+     "header": "SLEEP (FREE)"
+    },
+    "wait_for": {
+     "compact": false,
+     "header": "WAIT FOR..."
+    }
+   },
+   "_footer": "  Day 1 | Camp",
+   "playback_status": {
+    "auto_advance_requested": true,
+    "pause_reason": null,
+    "native_afm_enabled": true,
+    "mode": "afm"
+   }
+  },
+  "_pending_raw": {
+   "type": "choice_request",
+   "id": "",
+   "choices": [
+    {
+     "label": "Reply 1.",
+     "is_caption": false,
+     "is_disabled": false,
+     "is_selected": false,
+     "id": "nvl:Reply 1."
+    }
+   ],
+   "full_items": [
+    {
+     "label": "Reply 1.",
+     "is_caption": false,
+     "is_disabled": false,
+     "is_selected": false,
+     "id": "nvl:Reply 1."
+    }
+   ],
+   "_auto_advancing": true,
+   "button_categories": {
+    "shop": {
+     "compact": false,
+     "header": "SHOP"
+    },
+    "map": {
+     "compact": false,
+     "header": "MAP"
+    },
+    "rest_util": {
+     "compact": false,
+     "header": "OPTIONS"
+    },
+    "journal_action": {
+     "compact": false,
+     "header": "JOURNAL"
+    },
+    "journal_entry": {
+     "compact": false,
+     "header": "ENTRIES"
+    },
+    "topics": {
+     "compact": false,
+     "header": "TOPICS"
+    },
+    "wait_until": {
+     "compact": false,
+     "header": "WAIT UNTIL..."
+    },
+    "rest_paid": {
+     "compact": false,
+     "header": "RENT A BED"
+    },
+    "journal_tab": {
+     "compact": false,
+     "header": "TABS"
+    },
+    "rest_free": {
+     "compact": false,
+     "header": "SLEEP (FREE)"
+    },
+    "wait_for": {
+     "compact": false,
+     "header": "WAIT FOR..."
+    }
+   },
+   "_screen_choices": true
+  },
+  "_title_boundary": false,
+  "_foreign_action_boundary": false,
+  "transaction": {
+   "action_nonce": "afd6887d62b64d62b2f3712f197972e5",
+   "action_id": 34,
+   "slot_id": 29,
+   "reset_generation": 1,
+   "submitted_target": "Story line 14.",
+   "request_fingerprint": "2bbae33d12859382816c8e50d685321d2537432e574437222056d91c878257e9",
+   "transaction_state": "settled",
+   "initial_request_id": null,
+   "accepted_at": 1793804472.9700856,
+   "accepted_event_seq": 479,
+   "_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+   "_source_seq": 401,
+   "_dispatch_previously_possible": false,
+   "resolved_as": "button",
+   "timeline_serial": 1,
+   "story_entry": null,
+   "screen": "nvl",
+   "interaction_type": "topic",
+   "execution_pending": false,
+   "wait_after_action": null,
+   "label": "Story line 14.",
+   "causal_boundary": false,
+   "applied_at": 1793804473.6386585,
+   "note": "Action queued natively (after highlight).",
+   "binding_validation": "matched",
+   "click_executed": true,
+   "binding_counts": {
+    "binding_unproven_refusals": 0,
+    "unverified_executions": 10,
+    "matched_executions": 5,
+    "binding_changed_refusals": 0
+   },
+   "_applied_source_id": "4ea113fc-3324-4347-adf6-dfa157c2966e",
+   "_applied_source_seq": 406,
+   "pending": false,
+   "ok": true,
+   "success": true,
+   "delivery_cursor": 4,
+   "delivery_end": 4
+  },
+  "transaction_pending": false,
+  "_story_render_sections": [
+   {
+    "channel": "text",
+    "text": "Story line 8.",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:409"
+    ],
+    "_bridge_seq": 488
+   },
+   {
+    "channel": "text",
+    "text": "(only option, taken automatically: Reply 1.)",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:410:auto_skipped"
+    ],
+    "_bridge_seq": 489
+   },
+   {
+    "channel": "text",
+    "text": "Story line 11.",
+    "occurrence_ids": [
+     "source:4ea113fc-3324-4347-adf6-dfa157c2966e:411"
+    ],
+    "_bridge_seq": 490
+   }
+  ],
+  "text": "Story line 8.\n(only option, taken automatically: Reply 1.)\nStory line 11.",
+  "_carries_script_story": true
+ },
+ "_about": "Button-act results recorded from a commercial Ren'Py game, captured where the act rule ran (diagnostic dump, Nov 4 2026), pruned to rendering fields, game text replaced by neutral lines. taken_row: the story shows the row taken; upcoming_row: the row is genuinely next. Sections are as story_section built them before auto_taken_label."
+}

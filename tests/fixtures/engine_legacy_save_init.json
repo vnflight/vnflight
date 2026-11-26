@@ -1,0 +1,9 @@
+{
+  "version": "6.99.12.4.2187",
+  "path": "renpy/savelocation.py",
+  "engine_file_sha256": "4cd288ff84c0b78cb30ca808248e60fc726e2bf9fb788ac871c5a9d794827d36",
+  "line": 520,
+  "source": "def init():\n    global scan_thread\n\n    location = MultiLocation()\n\n    # 1. User savedir.\n    location.add(FileLocation(renpy.config.savedir))\n\n    # 2. Game-local savedir.\n    if (not renpy.mobile) and (not renpy.macapp):\n        path = os.path.join(renpy.config.gamedir, \"saves\")\n        location.add(FileLocation(path))\n\n    # Scan the location once.\n    location.scan()\n\n    renpy.loadsave.location = location\n\n    scan_thread = threading.Thread(target=run_scan_thread)\n    scan_thread.start()\n",
+  "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n",
+  "source_sha256": "37eb0b657cfce627821897bce0646e819da74f3c4cda37c66144b19323adec10"
+}

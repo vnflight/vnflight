@@ -1,0 +1,104 @@
+{
+  "6.99.12": [
+    {
+      "name": "__ErrorQuit",
+      "path": "renpy/common/_errorhandling.rpym",
+      "line": 488,
+      "file_sha256": "6790b3c3a56823060e6b3ce5649ff0deb94143cd18ed10df7cfa5d58a7641d7c",
+      "source": "class __ErrorQuit(Action):\n    \"\"\"\n    An action that quits with an error status.\n    \"\"\"\n\n    def __call__(self):\n        renpy.quit(status=1)\n\n",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n#\n# This file contains the code for in-game Ren'Py error handling. It's a\n# module (as opposed to a .rpy file) because that allows us to ensure\n# that it is fully loaded or run before any other Ren'Py code runs."
+    },
+    {
+      "name": "rollback_action",
+      "path": "renpy/display/error.py",
+      "line": 49,
+      "file_sha256": "bd6a9b2595c1c7bab23cb95f09e5ad9dba53893ff7e588d957ba53d4ca86c281",
+      "source": "def rollback_action():\n    renpy.exports.rollback(force=True)\n\n\n",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains code to handle GUI-based error reporting."
+    },
+    {
+      "name": "_returns",
+      "path": "renpy/ui.py",
+      "line": 1332,
+      "file_sha256": "d8ed9bf359427f286ec43ea628feb9a99e1b68ee79a5d066a887696a3fd38b8a",
+      "source": "def _returns(v):\n\n    return v\n\n",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains functions that can be used to display a UI on the\n# screen.  The UI isn't implemented here (rather, in\n# renpy.display). Instead, these functions provide a simple interface\n# that allows a user to procedurally create a UI.\n\n# All functions in the is file should be documented in the wiki."
+    },
+    {
+      "name": "utter_restart",
+      "path": "renpy/exports.py",
+      "line": 1517,
+      "file_sha256": "7e36cd2a0e33042ecd5d11c8c6dc4027659d26f05111bff48e0a46d52eca7217",
+      "source": "def utter_restart():\n    \"\"\"\n    :undocumented: Used in the implementation of shift+R.\n\n    Causes an utter restart of Ren'Py. This reloads the script and\n    re-runs initialization.\n    \"\"\"\n\n    raise renpy.game.UtterRestartException()\n\n\n",
+      "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains functions that are exported to the script namespace.\n# Functions defined in this file can be updated by the user to change\n# their behavior, while functions imported in are probably best left\n# alone as part of the api."
+    }
+  ],
+  "7.5.2": [
+    {
+      "name": "__ErrorQuit",
+      "path": "renpy/common/_errorhandling.rpym",
+      "line": 522,
+      "file_sha256": "ca76f91c397d9e5c2602ad7eb6e710b695740ba9503c4893597cbd1b458b8a4d",
+      "source": "class __ErrorQuit(Action):\n    \"\"\"\n    An action that quits with an error status.\n    \"\"\"\n\n    def __call__(self):\n        # We use 'exception' instead of exports.quit\n        # to not call quit label since it may raise another error.\n        raise renpy.game.QuitException(status=1)\n\n",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n#\n# This file contains the code for in-game Ren'Py error handling. It's a\n# module (as opposed to a .rpy file) because that allows us to ensure\n# that it is fully loaded or run before any other Ren'Py code runs."
+    },
+    {
+      "name": "rollback_action",
+      "path": "renpy/display/error.py",
+      "line": 54,
+      "file_sha256": "7e45d09935fd49bf79b6311cfae28049a632073b659f32ebdd9bd71b100b909e",
+      "source": "def rollback_action():\n    renpy.exports.rollback(force=True)\n\n\n",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains code to handle GUI-based error reporting."
+    },
+    {
+      "name": "_returns",
+      "path": "renpy/ui.py",
+      "line": 1408,
+      "file_sha256": "97d7a13db2483a5ae951a99355d6f0c4abd36e7bceec5ac5c4a891679de8990e",
+      "source": "def _returns(v):\n\n    return v\n\n\n",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains functions that can be used to display a UI on the\n# screen.  The UI isn't implemented here (rather, in\n# renpy.display). Instead, these functions provide a simple interface\n# that allows a user to procedurally create a UI.\n\n# All functions in the is file should be documented in the wiki."
+    },
+    {
+      "name": "utter_restart",
+      "path": "renpy/exports.py",
+      "line": 1801,
+      "file_sha256": "57e470629f272f968343a32bf0828c02610cffd7c5cbc42ca2d9584413de4051",
+      "source": "def utter_restart(keep_renderer=False):\n    \"\"\"\n    :undocumented: Used in the implementation of shift+R.\n\n    Causes an utter restart of Ren'Py. This reloads the script and\n    re-runs initialization.\n    \"\"\"\n\n    renpy.session[\"_keep_renderer\"] = keep_renderer\n\n    raise renpy.game.UtterRestartException()\n\n",
+      "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains functions that are exported to the script namespace as\n# the renpy namespace. (So renpy.say, renpy.pause, and so on.)"
+    }
+  ],
+  "8.5.2": [
+    {
+      "name": "__ErrorQuit",
+      "path": "renpy/common/_errorhandling.rpym",
+      "line": 724,
+      "file_sha256": "559920a4906bebfd8bbc391d9f5ac76db7273377f317b49e415bc2c30a45118c",
+      "source": "class __ErrorQuit(Action):\n    \"\"\"\n    An action that quits with an error status.\n    \"\"\"\n\n    def __call__(self):\n        # We use 'exception' instead of exports.quit\n        # to not call quit label since it may raise another error.\n        raise renpy.game.QuitException(status=1)\n\n",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n#\n# This file contains the code for in-game Ren'Py error handling. It's a\n# module (as opposed to a .rpy file) because that allows us to ensure\n# that it is fully loaded or run before any other Ren'Py code runs."
+    },
+    {
+      "name": "rollback_action",
+      "path": "renpy/display/error.py",
+      "line": 50,
+      "file_sha256": "e2d044458707f320509992b47329de2ee7311929773b4a5a3c7f622d3850c4b6",
+      "source": "def rollback_action():\n    renpy.exports.rollback(force=True)\n\n\n",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains code to handle GUI-based error reporting."
+    },
+    {
+      "name": "_returns",
+      "path": "renpy/ui.py",
+      "line": 1419,
+      "file_sha256": "79177cfbb1437e4e39d7ecb5b12c2e6e8ac38312031cea9e8d972b9b62c4c385",
+      "source": "def _returns(v):\n    return v\n\n\n",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This file contains functions that can be used to display a UI on the\n# screen.  The UI isn't implemented here (rather, in\n# renpy.display). Instead, these functions provide a simple interface\n# that allows a user to procedurally create a UI.\n\n# All functions in the is file should be documented in the wiki."
+    },
+    {
+      "name": "utter_restart",
+      "path": "renpy/exports/restartexports.py",
+      "line": 54,
+      "file_sha256": "7615c4e7fe2bd7602cc2a424c6f4c1c33cc5ae25b35edcbe77a9ee278b246c5f",
+      "source": "def utter_restart(keep_renderer=False):\n    \"\"\"\n    :undocumented: Used in the implementation of shift+R.\n\n    Causes an utter restart of Ren'Py. This reloads the script and\n    re-runs initialization.\n    \"\"\"\n\n    renpy.session[\"_keep_renderer\"] = keep_renderer\n\n    raise renpy.game.UtterRestartException()\n\n\n",
+      "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+    }
+  ]
+}

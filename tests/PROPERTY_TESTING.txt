@@ -1,0 +1,111 @@
+Property testing acceptance record (2026-10-03)
+=============================================
+
+Production baseline: b6c126c (runtime cb054a4).
+Historical comparison: 893208d, in a separate detached checkout.
+Environment: Windows, Python 3.13, Hypothesis 6.168.3.
+
+Normal suite
+------------
+Install requirements-dev.txt, then run:
+  python -m pytest tests/test_act_lifecycle_properties.py tests/test_public_play_properties.py
+
+The bridge model runs 150 generated histories, up to 30 steps each. It tracks
+the selected timeline, menu, target occurrence and unrelated controls without
+calling the production decision validator to decide its expected outcomes.
+It exercises valid and stale admission, leased dispatch, rollback/native load,
+receipts and exact-nonce retries. It allows lease re-delivery and distinguishes
+applied from settled; neither alone proves duplicate execution.
+
+The public test runs 12 generated loops and two explicit representative loops.
+It exercises public handle_tool dispatch, the real client and an HTTP bridge,
+with an engine stand-in publishing receipts and successive two-choice menus.
+It varies text/JSON, numbered targets and whether act, wait or state returns the
+next menu. It checks the numbers and labels in the public result, then checks
+that answering a number dispatches the corresponding row. The final returned
+menu is answered too. Each example owns its server, storage and credentials.
+
+State does not acknowledge unread output from a prior act. The state variant
+therefore drains that output through act first, then observes state. The first
+draft incorrectly demanded an immediate new act after act(wait=False), state;
+the existing unread-output refusal correctly rejected it. This was a test-model
+correction, not a production fix. Production clocks and sleeps are untouched.
+
+Acceptance evidence
+-------------------
+1. On the current baseline, 2,000 bridge histories (up to 50 steps) passed in
+   18.48 seconds. The default short model and related existing tests passed.
+2. All three deliberate policy mutations were detected: refuse every act,
+   accept every decision, and recheck the screen after dispatch. Hypothesis
+   reduced each to a short sequence. The first draft missed the last mutation
+   because few histories reached dispatch; starting scenarios now reach all
+   three stages through actual admission/polling, without installing fake state.
+3. Against actual historical source 893208d, the bridge model fails with:
+     begin(numbered=False, choice=False, stage='selected')
+     unrelated_control_changes()
+     submit()
+   The real regression refuses the unchanged target after an unrelated HUD
+   change. The same test passes on the current baseline.
+4. The public loop fails on 893208d with stale_numbered_surface after a returned
+   menu. Both explicit text and JSON examples reproduce it. A separate run of
+   the same test body with generated inputs only (no explicit examples) also
+   found it and shrank it to text mode, steps=[('act', 1), ('act', 1)]: state
+   shows menu 0, act 1 shows menu 1, and the next act 1 is incorrectly refused.
+   Its counterpart on
+   the current baseline passes; a final run with assertions on the returned
+   numbered table took 65.62 seconds. The combined related run passed 33 tests
+   in 81.74 seconds before the returned-table assertions were strengthened;
+   the strengthened public test was then rerun separately and passed.
+
+Reproduction and larger runs
+----------------------------
+  python tools/check_act_property_sensitivity.py --baseline --examples 2000
+  python tools/check_act_property_sensitivity.py
+  python tools/check_act_property_sensitivity.py --public
+
+To check a historical checkout using these same current test files:
+  python tools/check_act_property_sensitivity.py --source-tree ../old-tree --baseline
+  python tools/check_act_property_sensitivity.py --source-tree ../old-tree --public
+
+The runner prints and verifies the production import location. Historical
+failures exit nonzero intentionally; they are not part of the normal suite.
+Mutation checks patch only the running process and restore each patch.
+Use the larger run for lifecycle changes or an explicitly configured scheduled
+job. No scheduled job was created as part of this experiment.
+
+Limits
+------
+These checks do not establish native Ren'Py callback ordering, shim execution
+deduplication, actual concurrent journal durability, CLI continuation across
+processes, or MCP schema/transport correctness. The public loop enters the shared
+public handler dispatcher, not a separate CLI or MCP process. It models one
+engine's deterministic menu progression, not arbitrary game scripts. Existing
+native, concurrency, persistence and frontend tests remain necessary.
+
+The initial experiment changed no production source and removed no existing test.
+
+Decision lifecycle follow-up
+----------------------------
+The mixed play generator now varies request-backed menus and button-only screens,
+including transitions between them. Refused advance and failed composition reads
+also have generated positive checks. A minimized button -> menu -> number trace
+found a deadline-exhausted follow-up dropping the complete presentation; it now
+uses the complete observation already obtained by polling.
+
+The bridge model adds out-of-order screenshot serials and acknowledgement after
+retirement. One starting scenario reaches dispatched -> rollback -> drain through
+real methods, proving compaction occurred before random later receipts. The
+expanded model passed 2,000 histories; all three mutation policies are detected.
+
+Request-scope properties generate reissues, unrelated successor requests, normal
+resolution and BaseException exits for menu/input owners. Real R7/R8 tutorial
+checks separately exercise Jump and resync-then-answer, since the model cannot
+prove native callback ordering. No production clock or sleep is replaced.
+
+Reload follow-up (2026-10-03): the act lifecycle model now includes explicit
+bridge reset/shim reload, with a fresh serial and delayed old screenshots.
+A separate generated positive property mixes reload, rollback and old frames,
+then sends the resulting act through real bridge admission and shim validation.
+It fails on b1dbd83. Deliberately retaining the serial at reset or allowing
+screenshots to establish authority are both caught. This scopes serial
+monotonicity to the existing bridge reset generation, without new identity fields.

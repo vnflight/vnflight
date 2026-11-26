@@ -1,0 +1,95 @@
+{
+  "description": "Verbatim SDK store-reset/reuse methods and reload removal loop; runtime services supplied by tests.",
+  "engines": [
+    {
+      "version": "7.5.2",
+      "files": {
+        "renpy/python.py": {
+          "sha256": "8f1b265fcf324019f8d28b101e0a9d4b81f5aaccc52620129a9fce78d1404649",
+          "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+        },
+        "renpy/__init__.py": {
+          "sha256": "38068d82a0bd25d55f63f0750f4be02ec4f7562305ffe8ab9564030dc598f453",
+          "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+        }
+      },
+      "excerpts": {
+        "StoreDict.__init__": {
+          "file": "renpy/python.py",
+          "line": 116,
+          "sha256": "211082af9bfda9c3c50a3a125638f0e07177d638369c1a171b6569f9c4689e3b",
+          "code": "def __init__(self):\n\n    # The value of this dictionary at the start of the current\n    # rollback period (when begin() was last called).\n    self.old = DictItems(self)\n\n    # The set of variables in this StoreDict that changed since the\n    # end of the init phase.\n    self.ever_been_changed = set()\n"
+        },
+        "StoreDict.reset": {
+          "file": "renpy/python.py",
+          "line": 126,
+          "sha256": "ffbf9d9d91834c2afec79d12ff12f0c79a15a7b3dd4faa59b2348fecb4c922f2",
+          "code": "def reset(self):\n    \"\"\"\n    Called to reset this to its initial conditions.\n    \"\"\"\n\n    self.ever_been_changed = set()\n    self.clear()\n    self.old = DictItems(self)\n"
+        },
+        "create_store": {
+          "file": "renpy/python.py",
+          "line": 198,
+          "sha256": "6873b555ef3d5fc3d2e07f55ff94c2389cb7da455078584c6abd9f237ccc1ebd",
+          "code": "def create_store(name):\n    \"\"\"\n    Creates the store with `name`.\n    \"\"\"\n\n    parent, _, var = name.rpartition('.')\n\n    if parent:\n        create_store(parent)\n\n    name = str(name)\n\n    if name in initialized_store_dicts:\n        return\n\n    initialized_store_dicts.add(name)\n\n    # Create the dict.\n    d = store_dicts.setdefault(name, StoreDict())\n    d.reset()\n\n    pyname = pystr(name)\n\n    # Set the name.\n    d[\"__name__\"] = pyname\n    d[\"__package__\"] = pyname\n\n    # Set up the default contents of the store.\n    eval(\"1\", d)\n\n    for k, v in renpy.minstore.__dict__.items():\n        if (k not in d) and k != \"__all__\":\n            d[k] = v\n\n    # Create or reuse the corresponding module.\n    if name in store_modules:\n        sys.modules[pyname] = store_modules[name]\n    else:\n        store_modules[name] = sys.modules[pyname] = StoreModule(d) # type: ignore\n\n    if parent:\n        store_dicts[parent][var] = sys.modules[pyname]\n"
+        },
+        "issubmodule": {
+          "file": "renpy/__init__.py",
+          "line": 607,
+          "sha256": "f1630dbae365d8f1ad355d9b58aed986ac75323799ff6cf0d21358a97e415991",
+          "code": "def issubmodule(sub, module):\n    return sub == module or sub.startswith(module + \".\")\n"
+        },
+        "reload_store_modules": {
+          "file": "renpy/__init__.py",
+          "line": 652,
+          "sha256": "ba238d0dbb87609ca2b1cd22f843c5e557f416b7f1464982dbfa3a3f1a813ac9",
+          "code": "for i in list(sys.modules.keys()):\n    if issubmodule(i, \"store\") or i == \"renpy.store\":\n        m = sys.modules[i]\n\n        if m is not None:\n            m.__dict__.reset() # type: ignore\n\n        del sys.modules[i]\n\n    elif any(issubmodule(i, m) for m in reload_modules):\n        del sys.modules[i]\n"
+        }
+      }
+    },
+    {
+      "version": "8.5.2",
+      "files": {
+        "renpy/python.py": {
+          "sha256": "a31e53b912d00e39af0bbdba5e2f8b669b777bf8dfb4299c16f85f13e25e1017",
+          "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+        },
+        "renpy/__init__.py": {
+          "sha256": "a2a75442152b1fd89f848aaf400c36a531d2cde5d53aed3260a520e8618872f6",
+          "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+        }
+      },
+      "excerpts": {
+        "StoreDict.__init__": {
+          "file": "renpy/python.py",
+          "line": 126,
+          "sha256": "5b6fab30c1182d179dd339ccde285b3e9091e0d9dda54b84db192f636d13613e",
+          "code": "def __init__(self):\n    # The value of this dictionary at the start of the current\n    # rollback period (when begin() was last called).\n    self.old = DictItems(self)\n\n    # The set of variables in this StoreDict that changed since the\n    # end of the init phase.\n    self.ever_been_changed = set()\n"
+        },
+        "StoreDict.reset": {
+          "file": "renpy/python.py",
+          "line": 135,
+          "sha256": "ffbf9d9d91834c2afec79d12ff12f0c79a15a7b3dd4faa59b2348fecb4c922f2",
+          "code": "def reset(self):\n    \"\"\"\n    Called to reset this to its initial conditions.\n    \"\"\"\n\n    self.ever_been_changed = set()\n    self.clear()\n    self.old = DictItems(self)\n"
+        },
+        "create_store": {
+          "file": "renpy/python.py",
+          "line": 220,
+          "sha256": "df4ff7a756381c68e24b37449172640495b9df7d6b4c36dde434de5d02eafa17",
+          "code": "def create_store(name):\n    \"\"\"\n    Creates the store with `name`.\n    \"\"\"\n\n    if name == \"store.store\":\n        raise NameError('Namespaces may not begin with \"store\".')\n\n    parent, _, var = name.rpartition(\".\")\n\n    if parent:\n        create_store(parent)\n\n    name = str(name)\n\n    if name in initialized_store_dicts:\n        return\n\n    initialized_store_dicts.add(name)\n\n    # Create the dict.\n    d = store_dicts.setdefault(name, StoreDict())\n    d.reset()\n\n    pyname = pystr(name)\n\n    # Set the name.\n    d.update(__name__=pyname, __package__=pyname)\n\n    # Set up the default contents of the store.\n    eval(\"1\", d)\n\n    for k, v in renpy.minstore.__dict__.items():\n        if k in (\"__all__\", \"__name__\", \"__doc__\", \"__package__\", \"__loader__\", \"__spec__\", \"__file__\", \"__cached__\"):\n            continue\n\n        if k in d:\n            continue\n\n        d[k] = v\n\n    # Create or reuse the corresponding module.\n    if name in store_modules:\n        sys.modules[pyname] = store_modules[name]\n    else:\n        store_modules[name] = sys.modules[pyname] = StoreModule(d)  # type: ignore\n\n    if parent:\n        store_dicts[parent][var] = sys.modules[pyname]\n"
+        },
+        "issubmodule": {
+          "file": "renpy/__init__.py",
+          "line": 640,
+          "sha256": "f1630dbae365d8f1ad355d9b58aed986ac75323799ff6cf0d21358a97e415991",
+          "code": "def issubmodule(sub, module):\n    return sub == module or sub.startswith(module + \".\")\n"
+        },
+        "reload_store_modules": {
+          "file": "renpy/__init__.py",
+          "line": 682,
+          "sha256": "508938282f34dc8c62ee6c5fbce2aa9231cde351d9d9e30ac333697dffb67348",
+          "code": "for i in list(sys.modules.keys()):\n    if issubmodule(i, \"store\") or i == \"renpy.store\":\n        m = sys.modules[i]\n\n        if m is not None:\n            m.__dict__.reset()  # type: ignore\n\n        del sys.modules[i]\n\n    elif any(issubmodule(i, m) for m in reload_modules):\n        del sys.modules[i]\n"
+        }
+      }
+    }
+  ]
+}

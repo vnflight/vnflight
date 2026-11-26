@@ -1,0 +1,242 @@
+"""Native extension identity survives transport batching and incremental reads."""
+from types import SimpleNamespace as NS
+import pytest
+from vnflight.format import build_wait_data, format_wait_text, format_event
+from vnflight.shim_schema import shim_payload_error
+from vnflight.presentation import normalize_sections, merge_sections_by_bridge_sequence, _join_story_text
+from test_shim_static import load_shim_functions
+
+
+def events():
+    return [dict(type='dialogue', character='Ada', text=text, story_id=str(seq),
+                 _seq=seq, **extra) for seq, text, extra in (
+        (1, 'Base', {}), (2, 'Base plus', dict(extends='1', append_text=' plus')),
+        (3, 'Base plus end', dict(extends='2', append_text=' end')))]
+
+
+@pytest.mark.parametrize('cut', [0, 1, 2, 3])
+def test_extend_batches_and_incremental_reads_preserve_exact_new_text(cut):
+    rows = events()
+    rendered = [build_wait_data(part) for part in (rows[:cut], rows[cut:]) if part]
+    assert ''.join(item['text'] for data in rendered for item in data['story']) == 'Base plus end'
+    sections = [section for data in rendered for section in
+                format_wait_text(data)['_story_render_sections']]
+    assert [identity for section in sections for identity in section['occurrence_ids']] == [
+        'bridge:1', 'bridge:2', 'bridge:3']
+    assert all(shim_payload_error(row) is None for row in rows)
+    assert format_event(rows[1], colour=False) == '[Ada] [continued] plus'
+
+
+def test_equal_dialogue_and_unproven_replacements_are_not_prefix_deduplicated():
+    rows = [dict(type='narration', text=text, story_id=str(i), _seq=i)
+            for i, text in enumerate(('Echo', 'Echo', 'Echo again'), 1)]
+    data = build_wait_data(rows)
+    assert [row['text'] for row in data['story']] == ['Echo', 'Echo', 'Echo again']
+    assert format_wait_text(data)['text'] == 'Echo\nEcho\nEcho again'
+    replacement = dict(type='narration', text='Changed prefix', story_id='4', extends='3')
+    assert build_wait_data([replacement])['story'][0]['replaces_previous'] is True
+
+
+@pytest.mark.parametrize('fmt', ['text', 'json'])
+@pytest.mark.parametrize('adopt_state', [True, False])
+@pytest.mark.parametrize('first,next_', [(slice(0, 1), slice(None)), (slice(0, 2), slice(1, 3)),
+                                       (slice(0, 1), slice(1, 3))])
+def test_composed_wait_replaces_the_folded_prefix_and_preserves_all_identities(fmt, adopt_state, first, next_):
+    from vnflight import handlers
+    rows = events()
+    first_data, next_data = build_wait_data(rows[first]), build_wait_data(rows[next_])
+    first = format_wait_text(first_data, fmt=fmt)
+    followup = format_wait_text(next_data, fmt=fmt)
+    first['_data'], followup['_data'] = first_data, next_data
+    handlers._merge_newer_render(first, followup, keep_story=True, adopt_state=adopt_state)
+    if fmt == 'json':
+        assert [row['text'] for row in first['story']] == ['Base plus end']
+    else:
+        assert first['text'] == '[Ada] Base plus end'
+        assert first['_story_render_sections'][0]['occurrence_ids'] == ['bridge:1', 'bridge:2', 'bridge:3']
+
+
+def test_late_screen_observation_splits_extend_at_its_native_position():
+    rows = events()
+    late = dict(channel='screen_text', text='Terminal', _bridge_seq=2, delivery_ids=[9])
+    rows[0]['_seq'], rows[1]['_seq'], rows[2]['_seq'] = 1, 3, 4
+    base = format_wait_text(build_wait_data(rows))['_story_render_sections']
+    merged = merge_sections_by_bridge_sequence(base, [late], join_story_text=_join_story_text)
+    assert [row['text'] for row in merged] == ['[Ada] Base', 'Terminal', '[Ada] [continued] plus end']
+    assert [row['_bridge_seq'] for row in merged] == [1, 2, 3]
+
+
+def test_legacy_nvl_suppressed_speaker_does_not_erase_the_extended_lines_speaker():
+    rows = events()
+    for row in rows:
+        row['mode'] = 'nvl'
+    rows[-1].update(type='narration')
+    rows[-1].pop('character')
+    result = build_wait_data(rows)['story']
+    assert len(result) == 1 and result[0]['character'] == 'Ada'
+    assert result[0]['text'] == 'Base plus end'
+
+
+def test_extend_scope_preserves_engine_metadata_and_never_crosses_context_or_exception():
+    outer, child = object(), object()
+    stack, pushed = [outer], []
+    runtime = NS(timeline_serial=3)
+    ns = load_shim_functions('_vnf_wrap_extend', namespace={
+        '_vnf_runtime': runtime, 'vnf_player': NS(enabled=True),
+        '_vnf_client': NS(push_event=lambda row: pushed.append(dict(row))),
+        '_vnf_flush_nvl_entries': lambda reason: None,
+        'renpy': NS(game=NS(context=lambda: stack[-1], contexts=stack)),
+    })
+    publish = ns['_vnf_publish_story_event']
+    publish(dict(type='narration', text='Base'))
+    def native(text):
+        stack.append(child)
+        publish(dict(type='narration', text='Nested'))
+        stack.pop()
+        assert ns['_vnf_extend_delta']('Base plus') == ' plus'
+        publish(dict(type='narration', text='Base plus'))
+        publish(dict(type='narration', text='Base plus again'))
+        raise ValueError('native failure')
+    native.record_say = False
+    native.get_extend_text = lambda text: 'Base' + text
+    wrapped = ns['_vnf_wrap_extend'](native)
+    assert wrapped.record_say is False
+    assert wrapped.get_extend_text(' plus') == 'Base plus'
+    with pytest.raises(ValueError, match='native failure'):
+        wrapped(' plus')
+    assert runtime.extend_scope is None
+    assert 'extends' not in pushed[1]
+    assert pushed[2]['extends'] == pushed[0]['story_id']
+    assert pushed[2]['append_text'] == ' plus'
+    assert 'extends' not in pushed[3]
+    publish(dict(type='narration', text='Base plus end'))
+    assert 'extends' not in pushed[-1]
+
+
+@pytest.mark.parametrize('field,value', [('story_id', 1), ('extends', []), ('append_text', False)])
+def test_malformed_extend_metadata_refused_before_storage(field, value):
+    row = events()[1]
+    row[field] = value
+    assert shim_payload_error(row)
+
+
+@pytest.mark.parametrize('defect', ['wrong_parent', 'other_speaker', 'wrong_text', 'wrong_delta'])
+def test_an_unproven_extension_never_removes_the_preceding_line(defect):
+    rows = events()[:2]
+    if defect == 'wrong_parent': rows[1]['extends'] = 'unrelated'
+    elif defect == 'other_speaker': rows[1]['character'] = 'Mia'
+    elif defect == 'wrong_text': rows[1].update(text='Different plus', append_text=' plus')
+    else: rows[1]['append_text'] = ' invented'
+    result = build_wait_data(rows)['story']
+    assert len(result) == 2 and result[0]['text'] == 'Base'
+    # A mismatched known parent cannot vouch for an incremental fragment.
+    if defect != 'wrong_parent':
+        assert result[1]['text'] == rows[1]['text']
+
+
+def test_continuation_uses_the_same_display_escaping_as_the_full_line():
+    row = dict(type='dialogue', character='Ada', text='Base 50%%', story_id='2',
+               extends='1', append_text=' 50%%')
+    assert build_wait_data([row])['story'][0]['text'] == ' 50%%'
+
+
+def test_story_metadata_failure_still_delivers_the_spoken_line():
+    pushed = []
+    ns = load_shim_functions('_vnf_publish_story_event', namespace={
+        '_vnf_runtime': NS(timeline_serial=1), '_vnf_client': NS(push_event=pushed.append)})
+    ns['_vnf_story_edit_metadata'] = lambda event: (_ for _ in ()).throw(ValueError('metadata'))
+    ns['_vnf_publish_story_event'](dict(type='narration', text='Still spoken'))
+    assert pushed == [dict(type='narration', text='Still spoken')]
+
+
+@pytest.mark.parametrize('prefix,suffix', [('', ''), ('“', '”'), ('<', '>')])
+def test_decorated_extension_proof_matches_shim_and_composed_output(prefix, suffix):
+    from vnflight.presentation import story_extension_delta
+    ns = load_shim_functions('_vnf_story_extension_delta')
+    old, new = prefix + 'Base' + suffix, prefix + 'Base plus' + suffix
+    for prove in (story_extension_delta, ns['_vnf_story_extension_delta']):
+        assert prove(old, new, prefix, suffix) == ' plus'
+        assert prove(old, prefix + 'Other plus' + suffix, prefix, suffix) is None
+    rows = events()[:2]
+    rows[0].update(text=old, text_prefix=prefix, text_suffix=suffix)
+    rows[1].update(text=new, text_prefix=prefix, text_suffix=suffix)
+    assert [row['text'] for row in build_wait_data(rows)['story']] == [new]
+
+
+def test_extension_percent_pair_split_across_statements_uses_full_display_text():
+    context = object()
+    scope = dict(parent=dict(text='Base %'), consumed=False, context=context, timeline=1)
+    ns = load_shim_functions('_vnf_extend_delta', namespace={
+        '_vnf_runtime': NS(extend_scope=scope, timeline_serial=1),
+        'renpy': NS(game=NS(context=lambda: context))})
+    assert ns['_vnf_extend_delta']('Base %%') == '%'
+    assert ns['_vnf_extend_delta']('Base %% plus') == '% plus'
+
+
+@pytest.mark.parametrize("base,added", [
+    ("The odds are", " 50% at best."),
+    ("Literal %", "% and another %%"),
+])
+def test_percent_extension_crosses_shim_wire_and_presentation_without_reescaping(base, added):
+    context, pushed = object(), []
+    runtime = NS(timeline_serial=1, extend_scope=None)
+    ns = load_shim_functions("_vnf_publish_story_event", namespace={
+        "_vnf_runtime": runtime,
+        "_vnf_client": NS(push_event=lambda row: pushed.append(dict(row))),
+        "renpy": NS(game=NS(context=lambda: context)),
+    })
+    ns["_vnf_publish_story_event"](dict(type="narration", text=base))
+    runtime.extend_scope = dict(context=context, timeline=1, parent=pushed[0], consumed=False)
+    ns["_vnf_publish_story_event"](dict(type="narration", text=base + added))
+    assert pushed[-1]["append_text"] == added
+    folded = build_wait_data(pushed)["story"]
+    assert len(folded) == 1 and folded[0]["text"] == base + added
+    assert build_wait_data(pushed[1:])["story"][0]["text"] == added
+
+
+@pytest.mark.parametrize('translated', [False, True, 'combined'])
+def test_nvl_decoration_intake_proves_trimmed_and_translated_literals(translated):
+    context = object()
+    runtime = NS(timeline_serial=1)
+    pushed = []
+    ns = load_shim_functions('_vnf_wrap_character_text', namespace={
+        '_vnf_runtime': runtime, 'vnf_player': NS(enabled=True),
+        '_vnf_client': NS(push_event=pushed.append), '_vnf_flush_nvl_entries': lambda reason: None,
+        'renpy': NS(game=NS(context=lambda: context),
+            translation=NS(translate_string=lambda text: ({' Left [[what] Right ': ' << [[what] >> '}
+                           if translated == 'combined' else {' Left ': ' << ', ' Right ': ' >> '}).get(text, text)
+                           if translated else text),
+            text=NS(extras=NS(filter_text_tags=lambda text, **kw: text)))})
+    def native(character, what):
+        prefix, suffix = ('<< ', ' >>') if translated else ('Left ', ' Right')
+        ns['_vnf_publish_story_event'](dict(type='dialogue', character='Nia', mode='nvl', text=prefix + what + suffix))
+    wrapped = ns['_vnf_wrap_character_text'](native)
+    character = NS(what_prefix=' Left ', what_suffix=' Right ')
+    wrapped(character, 'Base')
+    runtime.extend_scope = dict(parent=pushed[0], context=context, timeline=1, consumed=False)
+    wrapped(character, 'Base plus')
+    assert len(build_wait_data(pushed)['story']) == 1
+    assert pushed[-1]['append_text'] == ' plus'
+
+
+@pytest.mark.parametrize('translated', [False, True])
+def test_caption_redisplay_uses_the_native_say_successor(translated):
+    class Menu: pass
+    class Say: pass
+    class EndTranslate: pass
+    say = Say()
+    say.interact, say.next = False, Menu()
+    say.filename = say.next.filename = 'owned.rpy'
+    say.linenumber, say.next.linenumber = 11, 10
+    if translated:
+        boundary = EndTranslate()
+        boundary.next, say.next = say.next, boundary
+    ns = load_shim_functions('_vnf_menu_redisplay_statement', namespace={
+        '_vnf_executing_menu_statement': lambda: False,
+        'renpy': NS(ast=NS(Menu=Menu, Say=Say, EndTranslate=EndTranslate), game=NS(
+            context=lambda: NS(current='caption'), script=NS(lookup=lambda name: say)))})
+    assert ns['_vnf_menu_redisplay_statement']()
+    say.interact = True
+    assert not ns['_vnf_menu_redisplay_statement']()
+    say.interact, say.next = False, Say()
+    assert not ns['_vnf_menu_redisplay_statement']()

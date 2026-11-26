@@ -1,0 +1,116 @@
+{
+  "6.99.12": {
+    "run": {
+      "source": "def run(action, *args, **kwargs):\n    \"\"\"\n    :doc: run\n    :name: renpy.run\n    :args: (action)\n\n    Run an action or list of actions. A single action is called with no\n    arguments, a list of actions is run in order using this function, and\n    None is ignored.\n\n    Returns the result of the first action to return a value.\n    \"\"\"\n\n    if action is None:\n        return None\n\n    if isinstance(action, (list, tuple)):\n        rv = None\n\n        for i in action:\n            new_rv = run(i, *args, **kwargs)\n\n            if new_rv is not None:\n                rv = new_rv\n\n        return rv\n\n    return action(*args, **kwargs)\n",
+      "path": "renpy-6.99.12.4-sdk\\renpy\\display\\behavior.py",
+      "line": 279,
+      "file_sha256": "bb111010884dd2e79676ee98c5a349709d908037af0d82d92291fb397f122cbf",
+      "source_sha256": "544b85a38eb21cd37683418a2e2361fad4ab946736e8814fb13954957a33d5a3"
+    },
+    "focus": {
+      "source": "def focus(self, default=False):\n    super(Button, self).focus(default)\n\n    rv = None\n\n    if not default:\n        rv = run(self.hovered)\n\n    self.set_transform_event(self.role + \"hover\")\n\n    if self.child is not None:\n        self.child.set_transform_event(self.role + \"hover\")\n\n    return rv\n",
+      "path": "renpy-6.99.12.4-sdk\\renpy\\display\\behavior.py",
+      "line": 746,
+      "file_sha256": "bb111010884dd2e79676ee98c5a349709d908037af0d82d92291fb397f122cbf",
+      "source_sha256": "f31f55195b90139114c3dbd81b83bb733633a80263e03069a9fb15ccb1383724"
+    },
+    "license": "# Copyright 2004-2017 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This contains various Displayables that handle events.\n\n\n",
+    "end_interaction": {
+      "source": "def end_interaction(value):\n    \"\"\"\n    :doc: udd_utility\n\n    If `value` is not None, immediately ends the current interaction, causing\n    the interaction to return `value`. If `value` is None, does nothing.\n\n    This can be called from inside the render and event methods of a\n    creator-defined displayable.\n    \"\"\"\n\n    if value is None:\n        return\n\n    raise renpy.display.core.EndInteraction(value)\n",
+      "path": "renpy-6.99.12.4-sdk\\renpy\\exports.py",
+      "line": 2128,
+      "file_sha256": "7e36cd2a0e33042ecd5d11c8c6dc4027659d26f05111bff48e0a46d52eca7217",
+      "source_sha256": "e700344f1484f8662ed048c1f120162f0515aab145120e06626a8378e6dd13cc"
+    },
+    "run_unhovered": {
+      "source": "def run_unhovered(var):\n    \"\"\"\n    Calls the unhovered method on the variable, if it exists.\n    \"\"\"\n\n    if var is None:\n        return None\n\n    if isinstance(var, (list, tuple)):\n        for i in var:\n            run_unhovered(i)\n\n        return\n\n    f = getattr(var, \"unhovered\", None)\n    if f is not None:\n        f()",
+      "path": "renpy-6.99.12.4-sdk\\renpy\\display\\behavior.py",
+      "line": 309,
+      "file_sha256": "bb111010884dd2e79676ee98c5a349709d908037af0d82d92291fb397f122cbf",
+      "source_sha256": "ad51bf548b8e8b09ab4ad069a26b7a89bd2394921c97a806298c152e0ddecb95"
+    },
+    "unfocus": {
+      "source": "def unfocus(self, default=False):\n    super(Button, self).unfocus(default)\n\n    self.longpress_start = None\n\n    if not default:\n        run_unhovered(self.hovered)\n        run(self.unhovered)\n\n    self.set_transform_event(self.role + \"idle\")\n\n    if self.child is not None:\n        self.child.set_transform_event(self.role + \"idle\")\n",
+      "path": "renpy-6.99.12.4-sdk\\renpy\\display\\behavior.py",
+      "line": 761,
+      "file_sha256": "bb111010884dd2e79676ee98c5a349709d908037af0d82d92291fb397f122cbf",
+      "source_sha256": "15144b4e9c8beea4ae1e1441e09e465d0d6d4f18feb19f2a54f5f9719b4422de"
+    }
+  },
+  "7.5.2": {
+    "run": {
+      "source": "def run(action, *args, **kwargs):\n    \"\"\"\n    :doc: run\n    :name: renpy.run\n    :args: (action)\n\n    Run an action or list of actions. A single action is called with no\n    arguments, a list of actions is run in order using this function, and\n    None is ignored.\n\n    Returns the result of the last action to return a value.\n    \"\"\"\n\n    if action is None:\n        return None\n\n    if isinstance(action, (list, tuple)):\n        rv = None\n\n        for i in action:\n            new_rv = run(i, *args, **kwargs)\n\n            if new_rv is not None:\n                rv = new_rv\n\n        return rv\n\n    return action(*args, **kwargs)\n",
+      "path": "renpy-7.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 302,
+      "file_sha256": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9",
+      "source_sha256": "92a71298780abd497556f228b4562cc78239f5a1b99a5ee27f9f625863f6d51a"
+    },
+    "focus": {
+      "source": "def focus(self, default=False):\n    super(Button, self).focus(default)\n\n    rv = None\n\n    if not default:\n        rv = run(self.hovered)\n\n    self.set_transform_event(self.role + \"hover\")\n\n    if self.child is not None:\n        self.child.set_transform_event(self.role + \"hover\")\n\n    return rv\n",
+      "path": "renpy-7.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 921,
+      "file_sha256": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9",
+      "source_sha256": "f31f55195b90139114c3dbd81b83bb733633a80263e03069a9fb15ccb1383724"
+    },
+    "license": "# Copyright 2004-2022 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This contains various Displayables that handle events.\n\n",
+    "end_interaction": {
+      "source": "def end_interaction(value):\n    \"\"\"\n    :doc: udd_utility\n\n    If `value` is not None, immediately ends the current interaction, causing\n    the interaction to return `value`. If `value` is None, does nothing.\n\n    This can be called from inside the render and event methods of a\n    creator-defined displayable.\n    \"\"\"\n\n    if value is None:\n        return\n\n    raise renpy.display.core.EndInteraction(value)\n",
+      "path": "renpy-7.5.2-sdk\\renpy\\exports.py",
+      "line": 2673,
+      "file_sha256": "57e470629f272f968343a32bf0828c02610cffd7c5cbc42ca2d9584413de4051",
+      "source_sha256": "e700344f1484f8662ed048c1f120162f0515aab145120e06626a8378e6dd13cc"
+    },
+    "run_unhovered": {
+      "source": "def run_unhovered(var):\n    \"\"\"\n    Calls the unhovered method on the variable, if it exists.\n    \"\"\"\n\n    if var is None:\n        return None\n\n    if isinstance(var, (list, tuple)):\n        for i in var:\n            run_unhovered(i)\n\n        return\n\n    f = getattr(var, \"unhovered\", None)\n    if f is not None:\n        f()",
+      "path": "renpy-7.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 332,
+      "file_sha256": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9",
+      "source_sha256": "ad51bf548b8e8b09ab4ad069a26b7a89bd2394921c97a806298c152e0ddecb95"
+    },
+    "unfocus": {
+      "source": "def unfocus(self, default=False):\n    super(Button, self).unfocus(default)\n\n    self.longpress_start = None\n\n    if not default:\n        run_unhovered(self.hovered)\n        run(self.unhovered)\n\n    self.set_transform_event(self.role + \"idle\")\n\n    if self.child is not None:\n        self.child.set_transform_event(self.role + \"idle\")\n",
+      "path": "renpy-7.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 936,
+      "file_sha256": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9",
+      "source_sha256": "15144b4e9c8beea4ae1e1441e09e465d0d6d4f18feb19f2a54f5f9719b4422de"
+    }
+  },
+  "8.5.2": {
+    "run": {
+      "source": "def run(action, *args, **kwargs):\n    \"\"\"\n    :doc: run\n    :name: renpy.run\n    :args: (action)\n\n    Run an action or list of actions. A single action is called with no\n    arguments, a list of actions is run in order using this function, and\n    None is ignored.\n\n    Returns the result of the last action to return a value.\n    \"\"\"\n\n    if action is None:\n        return None\n\n    if isinstance(action, (list, tuple)):\n        rv = None\n\n        for i in action:\n            new_rv = run(i, *args, **kwargs)\n\n            if new_rv is not None:\n                rv = new_rv\n\n        return rv\n\n    return action(*args, **kwargs)\n",
+      "path": "renpy-8.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 384,
+      "file_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+      "source_sha256": "92a71298780abd497556f228b4562cc78239f5a1b99a5ee27f9f625863f6d51a"
+    },
+    "focus": {
+      "source": "def focus(self, default=False):\n    super(Button, self).focus(default)\n\n    rv = None\n\n    if not default:\n        rv = run(self.hovered)\n\n    self.set_transform_event(self.role + \"hover\")\n\n    if self.child is not None:\n        self.child.set_transform_event(self.role + \"hover\")\n\n    return rv\n",
+      "path": "renpy-8.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 1022,
+      "file_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+      "source_sha256": "f31f55195b90139114c3dbd81b83bb733633a80263e03069a9fb15ccb1383724"
+    },
+    "license": "# Copyright 2004-2026 Tom Rothamel <pytom@bishoujo.us>\n#\n# Permission is hereby granted, free of charge, to any person\n# obtaining a copy of this software and associated documentation files\n# (the \"Software\"), to deal in the Software without restriction,\n# including without limitation the rights to use, copy, modify, merge,\n# publish, distribute, sublicense, and/or sell copies of the Software,\n# and to permit persons to whom the Software is furnished to do so,\n# subject to the following conditions:\n#\n# The above copyright notice and this permission notice shall be\n# included in all copies or substantial portions of the Software.\n#\n# THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE\n# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION\n# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n\n# This contains various Displayables that handle events.\n\n",
+    "end_interaction": {
+      "source": "def end_interaction(value):\n    \"\"\"\n    :doc: udd_utility\n\n    If `value` is not None, immediately ends the current interaction, causing\n    the interaction to return `value`. If `value` is None, does nothing.\n\n    This can be called from inside the render and event methods of a\n    creator-defined displayable.\n    \"\"\"\n\n    if value is None:\n        return\n\n    raise renpy.display.core.EndInteraction(value)\n",
+      "path": "renpy-8.5.2-sdk\\renpy\\exports\\displayexports.py",
+      "line": 898,
+      "file_sha256": "f768b51f2d11e11400ecee382e745894c31c2aec3f0f64b9d82b2c2789c9c2c8",
+      "source_sha256": "e700344f1484f8662ed048c1f120162f0515aab145120e06626a8378e6dd13cc"
+    },
+    "run_unhovered": {
+      "source": "def run_unhovered(var):\n    \"\"\"\n    Calls the unhovered method on the variable, if it exists.\n    \"\"\"\n\n    if var is None:\n        return None\n\n    if isinstance(var, (list, tuple)):\n        for i in var:\n            run_unhovered(i)\n\n        return\n\n    f = getattr(var, \"unhovered\", None)\n    if f is not None:\n        f()",
+      "path": "renpy-8.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 414,
+      "file_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+      "source_sha256": "ad51bf548b8e8b09ab4ad069a26b7a89bd2394921c97a806298c152e0ddecb95"
+    },
+    "unfocus": {
+      "source": "def unfocus(self, default=False):\n    super(Button, self).unfocus(default)\n\n    self.longpress_start = None\n\n    if not default:\n        run_unhovered(self.hovered)\n        run(self.unhovered)\n\n    self.set_transform_event(self.role + \"idle\")\n\n    if self.child is not None:\n        self.child.set_transform_event(self.role + \"idle\")\n",
+      "path": "renpy-8.5.2-sdk\\renpy\\display\\behavior.py",
+      "line": 1037,
+      "file_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+      "source_sha256": "15144b4e9c8beea4ae1e1441e09e465d0d6d4f18feb19f2a54f5f9719b4422de"
+    }
+  }
+}

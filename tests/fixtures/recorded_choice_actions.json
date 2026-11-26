@@ -1,0 +1,16 @@
+[
+  {
+    "name": "nvl_autosave_action_list",
+    "source": "NVL menu evidence recorded from a commercial Ren'Py game: screen_content.interactions[0] of a shim reply",
+    "corroborated_by": "a separate native continue run: screen_content.interactions[0] of an observer event",
+    "screen": "nvl",
+    "renderer": "delegated_nvl_menu",
+    "visible_when": {"at": "force"},
+    "adapter_condition": "at == 'force'",
+    "native_disabled": true,
+    "parts": ["ChoiceReturn", "SetField"],
+    "set_field": "autosave_counter",
+    "set_value": 1,
+    "note": "Runtime action metadata only; labels and values replaced with owned fixture data."
+  }
+]

@@ -1,0 +1,32 @@
+{
+  "6.99.4": {
+    "source": "class OpenURL(Action, DictEquality):\n    \"\"\"\n    :doc: other_action\n\n    Causes `url` to be opened in a web browser.\n    \"\"\"\n\n    def __init__(self, url):\n        self.url = url\n\n    def __call__(self):\n        try:\n            import webbrowser\n            webbrowser.open_new(self.url)\n        except:\n            pass\n",
+    "path": "renpy/common/00action_other.rpy",
+    "sha256": "ec4cdc1a0443335285cd77db4dc7829a2792006d05317d849162646eed782396"
+  },
+  "7.4.11": {
+    "source": "class OpenURL(Action, DictEquality):\n    \"\"\"\n    :doc: other_action\n\n    Causes `url` to be opened in a web browser.\n    \"\"\"\n\n    def __init__(self, url):\n        self.url = url\n\n    def __call__(self):\n        try:\n            import webbrowser\n            webbrowser.open_new(self.url)\n        except:\n            pass\n",
+    "path": "renpy/common/00action_other.rpy",
+    "sha256": "e3e2000b9d65f093bb61e3ab8e4485a0216ef675893394a84656a26c48f7755c"
+  },
+  "7.5.2": {
+    "source": "class OpenURL(Action, DictEquality):\n    \"\"\"\n    :doc: other_action\n\n    Causes `url` to be opened in a web browser.\n    \"\"\"\n\n    def __init__(self, url):\n        self.url = url\n\n    def __call__(self):\n        try:\n            import webbrowser\n            webbrowser.open_new(self.url)\n        except Exception:\n            pass\n",
+    "path": "renpy/common/00action_other.rpy",
+    "sha256": "d780699713a1aa3900c1f8c24328a63bb089387d2307d9c1639afae7ef4dd5dd"
+  },
+  "8.0.3": {
+    "source": "class OpenURL(Action, DictEquality):\n    \"\"\"\n    :doc: other_action\n\n    Causes `url` to be opened in a web browser.\n    \"\"\"\n\n    def __init__(self, url):\n        self.url = url\n\n    def __call__(self):\n        try:\n            import webbrowser\n            webbrowser.open_new(self.url)\n        except Exception:\n            pass\n",
+    "path": "renpy/common/00action_other.rpy",
+    "sha256": "d780699713a1aa3900c1f8c24328a63bb089387d2307d9c1639afae7ef4dd5dd"
+  },
+  "8.2.3": {
+    "source": "class OpenURL(Action, DictEquality):\n    \"\"\"\n    :doc: other_action\n\n    Causes `url` to be opened in a web browser.\n    \"\"\"\n\n    def __init__(self, url):\n        self.url = url\n\n    def __call__(self):\n        try:\n            import webbrowser\n            webbrowser.open_new(self.url)\n        except Exception:\n            pass\n",
+    "path": "renpy/common/00action_other.rpy",
+    "sha256": "9a229bd4fa025ebe1f3ab4179e8e5369ce3bc3fa9553e64c7598f74a9c877da5"
+  },
+  "8.5.2": {
+    "source": "class OpenURL(Action, DictEquality):\n    \"\"\"\n    :doc: other_action\n\n    Causes `url` to be opened in a web browser.\n    \"\"\"\n\n    def __init__(self, url):\n        self.url = url\n\n    def __call__(self):\n        renpy.open_url(self.url)\n",
+    "path": "renpy/common/00action_other.rpy",
+    "sha256": "da4b35c5ae529936e83e5d3870476d3490d57aa2b158ba500eef4ca2df55ff70"
+  }
+}

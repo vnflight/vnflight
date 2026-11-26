@@ -1,0 +1,127 @@
+{
+  "autoskip_held_single_choice": {
+    "advance": "A held choice/menu request is active; use act().",
+    "auto": "held",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "call_screen_modal": {
+    "advance": "A modal screen is open; use act() on one of its controls.",
+    "auto": "held",
+    "back": "refused: Screen 'map' is a custom called screen; generic 'back' cannot safely choose its return value. Use act() on its visible Close or Release control, or call rewind() to roll back through it (rewind moves the story backward through the console; back never does)."
+  },
+  "call_screen_nonmodal": {
+    "advance": "A call_screen interaction is active; use act() on a visible control.",
+    "auto": "held",
+    "back": "refused: Screen 'map' is a custom called screen; generic 'back' cannot safely choose its return value. Use act() on its visible Close or Release control, or call rewind() to roll back through it (rewind moves the story backward through the console; back never does)."
+  },
+  "choice_request": {
+    "advance": "A choice request is active; use act().",
+    "auto": "held",
+    "back": "refused: Did not go back: a choice is on screen, and going back here would answer it rather than undo anything. Answer it with act(), or use rewind() to return to earlier story."
+  },
+  "ctc_fixed__ctc": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "ctc_pause_ctc_screen": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "custom_say_screen": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "exception_screen": {
+    "advance": "A game error screen is active; use act() on a visible control.",
+    "auto": "held",
+    "back": "refused: The game is showing an exception screen. Read state() and use act() on a visible recovery control, such as Ignore or Rollback. The back() command cannot dismiss this screen."
+  },
+  "game_menu_save": {
+    "advance": "Cannot advance while a game menu is active.",
+    "auto": "held",
+    "back": "queued Return(None) {'generic_menu': True}"
+  },
+  "confirm_over_game_menu": {
+    "advance": "Cannot advance while a game menu is active.",
+    "auto": "held",
+    "back": "refused: A confirmation prompt is active. Read state() and use act() on its visible answer or cancel control. Nothing was closed."
+  },
+  "game_menu_untagged": {
+    "advance": "Cannot advance while a game menu is active.",
+    "auto": "held",
+    "back": "queued Return(None) {'generic_menu': True}"
+  },
+  "input_request": {
+    "advance": "An input request is active; use input_text().",
+    "auto": "held",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "input_screen_no_request": {
+    "advance": "An input screen is active; use input_text().",
+    "auto": "held",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "main_menu": {
+    "advance": "Cannot advance while the main menu is active.",
+    "auto": "held",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "menu_pacing_window": {
+    "advance": "A choice/menu interaction is active; use act().",
+    "auto": "held",
+    "back": "refused: Did not go back: a choice is on screen, and going back here would answer it rather than undo anything. Answer it with act(), or use rewind() to return to earlier story."
+  },
+  "modal_overlay_panel": {
+    "advance": "A modal screen is open; use act() on one of its controls.",
+    "auto": "held",
+    "back": "queued Hide('evidence_screen') {'target': 'evidence_screen', 'layer': 'screens'}"
+  },
+  "multiple_dialogue": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "nonmodal_blocking_overlay": {
+    "advance": "An overlay screen is active; use act() or back().",
+    "auto": "held",
+    "back": "queued Hide('inventory') {'target': 'inventory', 'layer': 'screens'}"
+  },
+  "nvl_page": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "panel_over_call_screen": {
+    "advance": "A modal screen is open; use act() on one of its controls.",
+    "auto": "held",
+    "back": "queued Hide('evidence_screen') {'target': 'evidence_screen', 'layer': 'screens'}"
+  },
+  "passive_overlay": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "pause_no_say": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "plain_dialogue": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "speech_bubble": {
+    "advance": null,
+    "auto": "fired end_interaction(True)",
+    "back": "refused [nothing_to_close]: Nothing to close: no overlay or menu screen is showing."
+  },
+  "timed_menu": {
+    "advance": "A choice request is active; use act().",
+    "auto": "held",
+    "back": "refused: Did not go back: a choice is on screen, and going back here would answer it rather than undo anything. Answer it with act(), or use rewind() to return to earlier story."
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "6.99.4": {
+    "sha256": "97b8adcff077ea3e6aa93c475f5e80e777f31b1b28876fbc3662a7beb34838d8",
+    "event": "def event(self, ev, x, y, st):\n\n    for name, action in self.keymap.iteritems():\n        if map_event(ev, name):\n\n            if self.style.activate_sound:\n                renpy.audio.music.play(self.style.activate_sound, channel=\"sound\")\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            raise renpy.display.core.IgnoreEvent()\n"
+  },
+  "7.4.11": {
+    "sha256": "97eeec31b4b23b907f5d9f7b04b92007717b09038d73be1a5d49d69494790cfc",
+    "event": "def event(self, ev, x, y, st):\n\n    for name, action in self.keymap.items():\n\n        if map_event(ev, name):\n\n            renpy.exports.play(self.style.activate_sound)\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            raise renpy.display.core.IgnoreEvent()\n"
+  },
+  "7.5.2": {
+    "sha256": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9",
+    "event": "def event(self, ev, x, y, st):\n\n    for name, action in self.keymap.items():\n\n        if map_event(ev, name):\n\n            renpy.exports.play(self.style.activate_sound)\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            if self.capture:\n                raise renpy.display.core.IgnoreEvent()\n"
+  },
+  "8.0.3": {
+    "sha256": "eb58a153db55da392df9e96a7f9099aa36f924aec23179c19af5e1b50d654ad2",
+    "event": "def event(self, ev, x, y, st):\n\n    for name, action in self.keymap.items():\n\n        if map_event(ev, name):\n\n            renpy.exports.play(self.style.activate_sound)\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            if self.capture:\n                raise renpy.display.core.IgnoreEvent()\n"
+  },
+  "8.2.3": {
+    "sha256": "109e12c2edbef4c3aa3ded734561f18ab0bca2c9ebf18741b4e5af3494116f56",
+    "event": "def event(self, ev, x, y, st):\n\n    # This field is created by Button.\n    if getattr(ev, \"_suppressed\", False):\n        return\n\n    for name, action in self.keymap.items():\n\n        if map_event(ev, name):\n\n            renpy.exports.play(self.style.activate_sound)\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            if self.capture:\n                raise renpy.display.core.IgnoreEvent()\n"
+  },
+  "8.5.2": {
+    "sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+    "event": "def event(self, ev, x, y, st):\n    # This field is created by Button.\n    if getattr(ev, \"_suppressed\", False):\n        return\n\n    for name, action in self.keymap.items():\n        if map_event(ev, name):\n            renpy.exports.play(self.style.activate_sound)\n\n            rv = run(action)\n\n            if rv is not None:\n                return rv\n\n            if self.capture:\n                raise renpy.display.core.IgnoreEvent()\n"
+  }
+}

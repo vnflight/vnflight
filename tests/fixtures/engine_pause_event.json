@@ -1,0 +1,32 @@
+{
+  "6.99.4": {
+    "path": "renpy/display/behavior.py",
+    "source_sha256": "97b8adcff077ea3e6aa93c475f5e80e777f31b1b28876fbc3662a7beb34838d8",
+    "source": "def event(self, ev, x, y, st):\n\n    if st >= self.delay:\n\n        # If we have been drawn since the timeout, simply return\n        # true. Otherwise, force a redraw, and return true when\n        # it comes back.\n        if renpy.game.interface.drawn_since(st - self.delay):\n            return self.result\n        else:\n            renpy.game.interface.force_redraw = True\n\n\n    renpy.game.interface.timeout(max(self.delay - st, 0))\n"
+  },
+  "7.4.11": {
+    "path": "renpy/display/behavior.py",
+    "source_sha256": "97eeec31b4b23b907f5d9f7b04b92007717b09038d73be1a5d49d69494790cfc",
+    "source": "def event(self, ev, x, y, st):\n\n    if ev.type == renpy.display.core.TIMEEVENT and ev.modal:\n        return\n\n    if st >= self.delay:\n\n        if self.voice and renpy.config.nw_voice:\n            if (not renpy.config.afm_callback()) or renpy.display.tts.is_active():\n                renpy.game.interface.timeout(0.05)\n                return\n\n        # If we have been drawn since the timeout, simply return\n        # true. Otherwise, force a redraw, and return true when\n        # it comes back.\n        if renpy.game.interface.drawn_since(st - self.delay):\n            return self.result\n        else:\n            renpy.game.interface.force_redraw = True\n\n    renpy.game.interface.timeout(max(self.delay - st, 0))\n"
+  },
+  "7.5.2": {
+    "path": "renpy/display/behavior.py",
+    "source_sha256": "f9843ecf21d86369b65159d3f8c150dc716a30eae352650cfd5500f7058987a9",
+    "source": "def event(self, ev, x, y, st):\n\n    if ev.type == renpy.display.core.TIMEEVENT:\n        if ev.modal and renpy.config.modal_blocks_pause:\n            renpy.game.interface.timeout(max(self.delay - st, 0))\n            return\n\n        if st >= self.delay:\n\n            if self.voice and renpy.config.nw_voice:\n                if (not renpy.config.afm_callback()) or renpy.display.tts.is_active():\n                    renpy.game.interface.timeout(0.05)\n                    return\n\n            # If we have been drawn since the timeout, simply return\n            # true. Otherwise, force a redraw, and return true when\n            # it comes back.\n            if renpy.game.interface.drawn_since(st - self.delay):\n                return self.result\n            else:\n                renpy.game.interface.force_redraw = True\n\n    renpy.game.interface.timeout(max(self.delay - st, 0))\n"
+  },
+  "8.0.3": {
+    "path": "renpy/display/behavior.py",
+    "source_sha256": "eb58a153db55da392df9e96a7f9099aa36f924aec23179c19af5e1b50d654ad2",
+    "source": "def event(self, ev, x, y, st):\n\n    if ev.type == renpy.display.core.TIMEEVENT:\n\n        if ev.modal and self.modal:\n            renpy.game.interface.timeout(max(self.delay - st, 0))\n            return\n\n        if st >= self.delay:\n\n            if self.voice and renpy.config.nw_voice:\n                if (not renpy.config.afm_callback()) or renpy.display.tts.is_active():\n                    renpy.game.interface.timeout(0.05)\n                    return\n\n            # If we have been drawn since the timeout, simply return\n            # true. Otherwise, force a redraw, and return true when\n            # it comes back.\n            if renpy.game.interface.drawn_since(st - self.delay):\n                return self.result\n            else:\n                renpy.game.interface.force_redraw = True\n\n    renpy.game.interface.timeout(max(self.delay - st, 0))\n"
+  },
+  "8.2.3": {
+    "path": "renpy/display/behavior.py",
+    "source_sha256": "109e12c2edbef4c3aa3ded734561f18ab0bca2c9ebf18741b4e5af3494116f56",
+    "source": "def event(self, ev, x, y, st):\n\n    if ev.type == renpy.display.core.TIMEEVENT:\n\n        if ev.modal and self.modal:\n            renpy.game.interface.timeout(max(self.delay - st, 0))\n            return\n\n        if st >= self.delay:\n\n            if self.self_voicing and renpy.config.nw_voice:\n                if renpy.display.tts.is_active() or not renpy.config.afm_callback():\n                    renpy.game.interface.timeout(0.05)\n                    return\n\n            if self.voice and renpy.config.nw_voice:\n                if not renpy.config.afm_callback():\n                    renpy.game.interface.timeout(0.05)\n                    return\n\n            # If we have been drawn since the timeout, simply return\n            # true. Otherwise, force a redraw, and return true when\n            # it comes back.\n            if renpy.game.interface.drawn_since(st - self.delay):\n                return self.result\n            else:\n                renpy.game.interface.force_redraw = True\n\n    renpy.game.interface.timeout(max(self.delay - st, 0))\n"
+  },
+  "8.5.2": {
+    "path": "renpy/display/behavior.py",
+    "source_sha256": "a956e8efdb319aaafcf30629a99e38160eb971b630b765a8d6ec11cc8a8f5a8a",
+    "source": "def event(self, ev, x, y, st):\n    if ev.type == renpy.display.core.TIMEEVENT:\n        if ev.modal and self.modal:\n            renpy.game.interface.timeout(max(self.delay - st, 0))\n            return\n\n        if st >= self.delay:\n            if self.self_voicing and renpy.config.nw_voice:\n                if renpy.display.tts.is_active() or not renpy.config.afm_callback():\n                    renpy.game.interface.timeout(0.05)\n                    return\n\n            if self.voice and renpy.config.nw_voice:\n                if not renpy.config.afm_callback():\n                    renpy.game.interface.timeout(0.05)\n                    return\n\n            # If we have been drawn since the timeout, simply return\n            # true. Otherwise, force a redraw, and return true when\n            # it comes back.\n            if renpy.game.interface.drawn_since(st - self.delay):\n                return self.result\n            else:\n                renpy.game.interface.force_redraw = True\n\n    renpy.game.interface.timeout(max(self.delay - st, 0))\n"
+  }
+}
