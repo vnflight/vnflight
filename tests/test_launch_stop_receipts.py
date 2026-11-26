@@ -35,7 +35,6 @@ def installation(tmp_path, monkeypatch):
 def _earlier_session(tmp_path):
     data = tmp_path / 'data'
     path = data / 'sessions' / 'operator' / 'old.json'
-    path.parent.mkdir(parents=True)
     document = new_session(CredentialBinding('http://127.0.0.1:8385', 'old-bridge'))
     document['reservations']['old'] = dict(game_id='tq', slot_id=3, slot_token='synthetic', status='claimed')
     write_private_document(path, document)
@@ -114,7 +113,6 @@ def test_agent_and_private_sessions_never_see_another_session_file(installation,
     import secrets
     data = tmp_path / 'data'
     holder = agent_session_path(data, secrets.token_hex(24))
-    holder.parent.mkdir(parents=True)
     document = new_session(CredentialBinding('http://127.0.0.1:8385', 'bridge'), Principal.AGENT)
     document['reservations']['a'] = dict(game_id='tq', slot_id=1, slot_token='synthetic', status='claimed')
     write_private_document(holder, document)

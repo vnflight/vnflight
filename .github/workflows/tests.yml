@@ -8,14 +8,16 @@ on:
 
 jobs:
   tests:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
+    name: ${{ matrix.os }} / py${{ matrix.python }} / part ${{ matrix.shard }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.13"]
+        # The suite runs in four parts, each taking every fourth test file.
+        shard: [0, 1, 2, 3]
     env:
       PYTHONIOENCODING: utf-8
     steps:
@@ -28,4 +30,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       # tests/test_build.py rebuilds the entry point and runtime and compares
       # both files in dist/, so stale or mixed artifacts fail here too.
-      - run: python -m pytest tests -q -p no:cacheprovider
+      - shell: bash
+        run: |
+          files=$(ls tests/test_*.py | sort | awk -v n=4 -v part=${{ matrix.shard }} '(NR - 1) % n == part')
+          python -m pytest $files -q -p no:cacheprovider -rfE

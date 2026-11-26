@@ -374,7 +374,8 @@ def test_registry_path_io_does_not_multiply_with_requested_roots(installation, t
     old_path = tmp_path/'claims'/('b'*64+'.json')
     old_claim = dict(version=1, installation='another-install', exclusive=False,
                      storage_roots={str(i): str(p) for i, p in enumerate(sorted(recorded_roots))})
-    execution._write_claim(old_path, old_claim)
+    with execution._registry_lock():
+        execution._write_claim(old_path, old_claim)
     resolve = Path.resolve
     calls = {p: 0 for p in recorded_roots}
     def counted(path, *args, **kwargs):
@@ -396,8 +397,9 @@ def test_registry_re_resolves_paths_before_admitting_launch(installation, tmp_pa
     plan = installation('candidate')
     old_root = tmp_path/'retargetable-root'
     old_path = tmp_path/'claims'/('b'*64+'.json')
-    execution._write_claim(old_path, dict(version=1, installation='another-install',
-        exclusive=False, storage_roots={'saves': str(old_root)}))
+    with execution._registry_lock():
+        execution._write_claim(old_path, dict(version=1, installation='another-install',
+            exclusive=False, storage_roots={'saves': str(old_root)}))
     resolve, read_identity = Path.resolve, execution.read_owned_process
     retargeted = False
     def resolve_current(path, *args, **kwargs):

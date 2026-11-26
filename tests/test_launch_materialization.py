@@ -480,6 +480,17 @@ def test_a_read_only_source_file_does_not_block_later_refreshes(tmp_path):
 
 @pytest.mark.parametrize('change', ['moved-out', 'replaced'])
 def test_an_attempt_that_stopped_before_changing_the_project_replays_nothing(tmp_path, monkeypatch, change):
+    # Renaming a file back updates its POSIX inode-change time (st_ctime), so
+    # the restored source reads as changed there. This test is about the
+    # failed attempt's replay record, so it compares sources without ctime.
+    scan = isolation._source_manifest
+
+    def without_ctime(*args):
+        rows = scan(*args)
+        for row in rows.values():
+            row.pop('ctime', None)
+        return rows
+    monkeypatch.setattr(isolation, '_source_manifest', without_ctime)
     source, project = tmp_path/'source', tmp_path/'private'
     game = source/'game'
     game.mkdir(parents=True)

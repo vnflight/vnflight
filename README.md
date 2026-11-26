@@ -80,92 +80,15 @@ game's shipped executable.
 }
 ```
 
-Launches are **not isolated by default**. Without MCP `save_slot` or CLI
-`--save-slot`, the agent uses the player's existing save directory and persistent
-data, including seen text, endings, achievements and preferences. Request a save
-slot explicitly when you want separate agent progress.
+Launches use the player's own saves and persistent data (seen text, endings,
+achievements, preferences) unless you ask for isolation: CLI `--save-slot NAME`
+or MCP `save_slot` keeps agent progress in a private namespace. Isolated runs of
+commercial games need `isolated_launch` set to the game's own executable; see
+[Installing the shim](docs/USER.md#installing-the-shim) for what isolation does
+and does not protect.
 
-For isolated agent sessions, configure `isolated_launch` with the game's own
-shipped executable, quoting paths with spaces. These sessions support **one
-agent per installed commercial game**, enforced across every CLI and MCP launch.
-They run in place with private agent saves; they do not copy the game or sandbox
-its code. Game scripts can change files in that installation, and the engine
-can write logs, caches and compiled scripts there. **DDLC and other games that
-create or delete their own game files require a separate operator-managed
-installation for agent play.** Point `isolated_launch` at that installation's
-shipped executable; private saves alone do not protect those files.
-If startup could re-sign unsigned player saves inside the installation,
-vnflight refuses before launch and leaves those saves untouched. Owned SDK
-projects can use independent private test shells.
-
-`dist/vnflight.py` and `dist/_vnflight_runtime.py` are a generated build of `src/vnflight/`: to change them, edit the source and run `python build_vnflight.py`. To generate one standalone Python file instead, use `python build_vnflight.py --single-file --output release/vnflight.py` (see [docs/DEVELOPER.md](docs/DEVELOPER.md)).
-
-This release uses shim protocol 1 and adapter API 1. Upgrade the core/generated artifact and installed
-shim together; an integration that allowlists agent tools must also expose `adjust` and
-`drag`. After active runs finish, restart the affected operator-owned game, bridge,
-MCP and integration processes so they load the matching installation. Adapter manifests
-declare the minimum API they require; install the paired adapters with the shim.
-
-State and wait responses also expose `input_controls`: observed screen key bindings,
-bars and drag/drop widgets. A supported key binding also appears as a numbered
-`Key i` row: use `act 3` in the CLI or `act(target="3")` through MCP, using the
-number actually shown. Key rows follow the existing buttons and choices.
-
-The key subset supports unmodified ASCII lowercase letters (`i` or `K_i`),
-digits (`7` or `K_7`), semicolon (`;` or `K_SEMICOLON`), named keys such as
-`K_RETURN`, `K_SPACE`, `K_ESCAPE`, arrows and function keys, and keymap names
-such as `dismiss` or `game_menu` (through the first plain key the game's keymap
-binds to them) when the rendered engine event tree proves the winning screen
-binding. Engine keys below the screens (game menu, dismiss, rollback) do not
-hide a screen binding, as for a player; skipping keys, which the engine reads
-before any screen, do. It rechecks routing,
-sensitivity and the selected binding before running the action in its screen's
-scope. Supported actions are Return, Jump, Show, Hide, SetScreenVariable and
-ToggleScreenVariable, including bounded lists of these. It sends no raw key event,
-changes no focus, and cannot invoke engine-wide hotkeys through this path.
-Unrelated SDK quick-menu buttons can remain alongside a key when their native
-periodic callback is proven inert. This routing check never runs those buttons;
-custom periodic callbacks and modified SDK callbacks keep the key discovery only.
-Modifier chords, modifier keys, key releases, repeat bindings and other
-punctuation remain discovery only; a key row does not emulate a physically held keyboard key.
-
-Supported gameplay sliders appear after buttons and keys, with the operation
-`adjust <number> <position>` (MCP: `adjust(target="3", value=60)`). Their rows
-advertise `operations: ["adjust"]`; `act` cannot operate them. Positions run from
-zero to the reported range, not necessarily in the game's units. Integer ranges
-require whole-number positions. The engine applies clamping and step rounding;
-the receipt distinguishes application from rebuilt, observed readback.
-
-This limited slider path supports audited native store-field and screen-variable
-providers. Preference, persistent and volume destinations are protected; arbitrary
-object/dictionary targets and unknown providers remain read-only. Other keys,
-unsupported bars and drag shapes remain **discovery only**, with `operations: []` and no
-action numbers. Operable keys advertise `operations: ["act"]` and proven routing.
-Supported drag pairs appear after sliders under DRAGS. Use `drag <source> --to <target>`
-(MCP: `drag(source="4", target="5")`) only on rows advertising `drag_source`
-and `drop_target`. Both controls must come from the same displayed state. Select
-by number, unique exact label or numbered row `id` (`controls[].id`), not the
-separate `control_id` or discovery `input_controls[].id`. A completed gesture
-reports native observations, not game acceptance: target or position readback may
-be unavailable, and callback observations may be truncated. Check their status
-fields. `target_matched: false` means the completed gesture did not reach the requested drop target. Same-context restarts retain a gesture only while its exact native ownership and geometry remain valid. Cancellation can leave partial movement. A `wait` timeout only limits
-observation; it does not cancel the gesture or prove that nothing happened.
-Continue with `wait`: the CLI retains the pending nonce, and MCP accepts the
-original `action_nonce`. Do not submit a new drag for an uncertain outcome.
-Unsupported shapes remain discovery-only. Actions address native controls, without
-coordinate addressing. Visual feedback moves the host pointer by default; set
-`"move_host_pointer": false` in the game configuration to disable that movement.
-
-The initial drag implementation is restricted to audited, unmodified Ren'Py
-6.99.12.4.2187, 7.5.2.22081402 and 8.5.2.26010301 engine code. Both endpoints must
-be live native `Drag` widgets in the same `DragGroup` and screen, with the default
-single-widget join behavior and a full-widget drag handle. The group is limited
-to 32 members. Audited passive Solid, Window, plain Text and Frame children are
-supported; transformed endpoints, custom displayable classes, custom join
-functions and off-screen dragging are not. The shim also checks surrounding
-event handlers before permitting a gesture. A row can therefore remain read-only
-even when its appearance resembles a supported control; its discovery reason
-explains which evidence is unavailable. Engine updates require a new audit.
+Besides buttons and choices, agents can press screen keys, move sliders and
+drag supported widgets; see [Keys, sliders and drags](docs/USER.md#keys-sliders-and-drags).
 
 ## MCP server
 

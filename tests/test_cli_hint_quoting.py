@@ -6,6 +6,16 @@ import shlex
 from vnflight import lib
 
 
+class _OsNamed:
+    """lib's view of ``os`` under another platform name; the real module stays untouched."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
 def test_hint_quotes_a_path_with_spaces(monkeypatch, tmp_path):
     artifact = (tmp_path / "My Games" / "vnflight.py")
     monkeypatch.setattr(lib, "_single_file_artifact", lambda: artifact)
@@ -22,14 +32,14 @@ def test_plain_path_stays_unquoted(monkeypatch, tmp_path):
 
 
 def test_windows_hint_quotes_shell_metacharacters(monkeypatch, tmp_path):
-    monkeypatch.setattr(lib.os, 'name', 'nt')
+    monkeypatch.setattr(lib, 'os', _OsNamed('nt'))
     monkeypatch.setattr(lib, '_single_file_artifact', lambda: tmp_path / 'R&D' / 'vnflight.py')
     monkeypatch.chdir(tmp_path)
     assert lib.cli_command_hint() == 'python "R&D/vnflight.py"'
 
 
 def test_windows_hint_uses_literal_quotes_for_powershell_expansions(monkeypatch, tmp_path):
-    monkeypatch.setattr(lib.os, 'name', 'nt')
+    monkeypatch.setattr(lib, 'os', _OsNamed('nt'))
     monkeypatch.chdir(tmp_path)
     for folder in ('pay$day', 'a`tb'):
         monkeypatch.setattr(lib, '_single_file_artifact', lambda folder=folder: tmp_path / folder / 'vnflight.py')

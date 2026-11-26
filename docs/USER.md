@@ -144,6 +144,12 @@ Storage is retained by default, including checkpoints. `claims --remove-storage 
 
 Reinstall after every update of `vnflight.rpy` or an adapter, then restart the game. `launch` refuses a game whose installed shim no longer matches the source, and says so. The installer refreshes the compiled shim and adapter files when their sources change. Keep the game's own `.rpyc` compiled scripts; existing saves can depend on their statement identities. The installer clears regenerable `.rpyb` bytecode and analysis caches so Ren'Py can rebuild them.
 
+This release uses shim protocol 1 and adapter API 1. Upgrade the core/generated artifact and installed
+shim together; an integration that allowlists agent tools must also expose `adjust` and
+`drag`. After active runs finish, restart the affected operator-owned game, bridge,
+MCP and integration processes so they load the matching installation. Adapter manifests
+declare the minimum API they require; install the paired adapters with the shim.
+
 ## CLI
 
 `python dist/vnflight.py <verb> [options]`. Global options go before the verb: `--json` for structured output (`--debug-json` for the full envelope), `--slot <slot-or-game_id>` when more than one game is running, `--bridge <url>` (default `http://127.0.0.1:8385`), `--quiet`, `--yes`.
@@ -824,6 +830,69 @@ not saved, and the exit code is 1: the action still happened; read `state`
 before the next input.
 After an uncertain act, observe its existing identity with
 `wait --action-nonce NONCE`; do not submit a new act to discover whether the first ran.
+
+## Keys, sliders and drags
+
+State and wait responses also expose `input_controls`: observed screen key bindings,
+bars and drag/drop widgets. A supported key binding also appears as a numbered
+`Key i` row: use `act 3` in the CLI or `act(target="3")` through MCP, using the
+number actually shown. Key rows follow the existing buttons and choices.
+
+The key subset supports unmodified ASCII lowercase letters (`i` or `K_i`),
+digits (`7` or `K_7`), semicolon (`;` or `K_SEMICOLON`), named keys such as
+`K_RETURN`, `K_SPACE`, `K_ESCAPE`, arrows and function keys, and keymap names
+such as `dismiss` or `game_menu` (through the first plain key the game's keymap
+binds to them) when the rendered engine event tree proves the winning screen
+binding. Engine keys below the screens (game menu, dismiss, rollback) do not
+hide a screen binding, as for a player; skipping keys, which the engine reads
+before any screen, do. It rechecks routing,
+sensitivity and the selected binding before running the action in its screen's
+scope. Supported actions are Return, Jump, Show, Hide, SetScreenVariable and
+ToggleScreenVariable, including bounded lists of these. It sends no raw key event,
+changes no focus, and cannot invoke engine-wide hotkeys through this path.
+Unrelated SDK quick-menu buttons can remain alongside a key when their native
+periodic callback is proven inert. This routing check never runs those buttons;
+custom periodic callbacks and modified SDK callbacks keep the key discovery only.
+Modifier chords, modifier keys, key releases, repeat bindings and other
+punctuation remain discovery only; a key row does not emulate a physically held keyboard key.
+
+Supported gameplay sliders appear after buttons and keys, with the operation
+`adjust <number> <position>` (MCP: `adjust(target="3", value=60)`). Their rows
+advertise `operations: ["adjust"]`; `act` cannot operate them. Positions run from
+zero to the reported range, not necessarily in the game's units. Integer ranges
+require whole-number positions. The engine applies clamping and step rounding;
+the receipt distinguishes application from rebuilt, observed readback.
+
+This limited slider path supports audited native store-field and screen-variable
+providers. Preference, persistent and volume destinations are protected; arbitrary
+object/dictionary targets and unknown providers remain read-only. Other keys,
+unsupported bars and drag shapes remain **discovery only**, with `operations: []` and no
+action numbers. Operable keys advertise `operations: ["act"]` and proven routing.
+Supported drag pairs appear after sliders under DRAGS. Use `drag <source> --to <target>`
+(MCP: `drag(source="4", target="5")`) only on rows advertising `drag_source`
+and `drop_target`. Both controls must come from the same displayed state. Select
+by number, unique exact label or numbered row `id` (`controls[].id`), not the
+separate `control_id` or discovery `input_controls[].id`. A completed gesture
+reports native observations, not game acceptance: target or position readback may
+be unavailable, and callback observations may be truncated. Check their status
+fields. `target_matched: false` means the completed gesture did not reach the requested drop target. Same-context restarts retain a gesture only while its exact native ownership and geometry remain valid. Cancellation can leave partial movement. A `wait` timeout only limits
+observation; it does not cancel the gesture or prove that nothing happened.
+Continue with `wait`: the CLI retains the pending nonce, and MCP accepts the
+original `action_nonce`. Do not submit a new drag for an uncertain outcome.
+Unsupported shapes remain discovery-only. Actions address native controls, without
+coordinate addressing. Visual feedback moves the host pointer by default; set
+`"move_host_pointer": false` in the game configuration to disable that movement.
+
+The initial drag implementation is restricted to audited, unmodified Ren'Py
+6.99.12.4.2187, 7.5.2.22081402 and 8.5.2.26010301 engine code. Both endpoints must
+be live native `Drag` widgets in the same `DragGroup` and screen, with the default
+single-widget join behavior and a full-widget drag handle. The group is limited
+to 32 members. Audited passive Solid, Window, plain Text and Frame children are
+supported; transformed endpoints, custom displayable classes, custom join
+functions and off-screen dragging are not. The shim also checks surrounding
+event handlers before permitting a gesture. A row can therefore remain read-only
+even when its appearance resembles a supported control; its discovery reason
+explains which evidence is unavailable. Engine updates require a new audit.
 
 ## Experimental automatic visuals (experiment/visual-timeline)
 
