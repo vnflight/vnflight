@@ -776,16 +776,6 @@ that adapter and its compiled copy, or reinstall the matching pair.
 - **"Multiple games in this session."** Add `--slot <game_id>` (or `--slot latest:<game_id>`) before the verb, or stop the extra game explicitly.
 - **Credential refusal on `stop` or `slots`.** Use the session that owns the reservation, or the operator session for administrative inventory. vnflight does not resolve operator credentials for a delegated agent; this is not protection against a same-user shell reading files directly. After a bridge restart, pass the old owning `--session-file` for cleanup; uncertain process identities remain untouched.
 - **`GAME ERROR` in `state`.** The game raised an exception. `act Ignore` continues past it in most cases; `act Reload` restarts the script; save first if the game allows it.
-- **NixOS: the game dies the moment `launch` returns.** `steam-run` wraps the SDK in bubblewrap with `--die-with-parent`, so the game ends with the CLI process that started it. Launch through a script whose parent outlives the CLI and forwards signals, and point `launch` at that script:
-
-  ```sh
-  #!/bin/sh
-  steam-run "$SDK/renpy.sh" "$@" & child=$!
-  trap 'kill "$child"' TERM INT
-  wait "$child"
-  ```
-
-  A distribution that runs `renpy.sh` directly is unaffected.
 - **Story text seems to repeat or skip.** CLI invocations persist their reading cursors in `.vnflight_state.json` in the per-user vnflight data directory (`%LOCALAPPDATA%\vnflight` on Windows, `~/Library/Application Support/vnflight` on macOS, or `$XDG_DATA_HOME/vnflight`, defaulting to `~/.local/share/vnflight`, on Linux). `VNFLIGHT_DATA_DIR` overrides this directory; `reset` clears the selected bridge's client state. If the directory cannot be created, the CLI falls back to storing state beside the package. MCP sessions keep their own cursor in memory.
 - **MCP tools answer `no_game_bound`.** No game is connected to the session: launch one from the CLI first, or give the server `--capabilities play,lifecycle` and call `launch`.
 - **Nothing happens after `act` on a button.** Some buttons open a panel instead of advancing the story; run `state` to see it, then `back` or `back_all`.
@@ -810,6 +800,45 @@ times out, the result is unconfirmed: the game may already have stopped, and the
 session binding remains available for inspection and cleanup.
 
 Automatic advancement pauses while a registered blocking overlay or game menu is open. Close the panel with its visible control or `back` to resume; passive overlays do not pause dialogue.
+
+### NixOS
+
+The repository is a Nix flake. Its `vnflight` command runs vnflight (with the `mcp` package for MCP mode) inside an FHS environment that carries the libraries Ren'Py's bundled runtime loads (OpenGL, X11, Wayland, audio). Games started by vnflight run in the same environment, so a Ren'Py SDK or a built game's own `.sh` launcher starts without a wrapper:
+
+```sh
+nix run github:vnflight/vnflight -- --version      # one-off
+nix profile install github:vnflight/vnflight       # puts vnflight on PATH
+```
+
+The installed code is read-only, so keep `vnflight.json` in a folder of your own and select it with `--games-dir` on every command (relative paths in the config resolve against that folder; game logs go to its `bridge/logs`):
+
+```sh
+mkdir -p ~/vnflight
+install -m 644 "$(nix build --no-link --print-out-paths github:vnflight/vnflight)/share/vnflight/vnflight.default.json" ~/vnflight/vnflight.json
+vnflight --games-dir ~/vnflight games
+```
+
+The flake's command sets `VNFLIGHT_COMMAND=vnflight`, so hints in vnflight's replies say `vnflight ...` instead of naming the script. Any other launcher can set this variable the same way.
+
+A game entry uses the plain launch line, with no `handoff`:
+
+```json
+"mystic_cafe": { "name": "Mystic Cafe", "launch": "/home/me/renpy-8.5.2-sdk/renpy.sh /home/me/mystic_cafe" }
+```
+
+If the game reports that no OpenGL renderer could start, the flake's nixpkgs is older than your system's graphics drivers; run it with your own nixpkgs, for example `nix run --override-input nixpkgs nixpkgs github:vnflight/vnflight -- ...`.
+
+Without the flake, run `dist/vnflight.py` with a Python from `nix shell nixpkgs#python3` and start the SDK through `steam-run`. `steam-run` wraps the SDK in bubblewrap with `--die-with-parent`, so launch through a script whose process outlives the CLI and forwards signals:
+
+```sh
+#!/bin/sh
+steam-run "$SDK/renpy.sh" "$@" & child=$!
+trap 'kill "$child"' TERM INT
+wait "$child"
+```
+
+Point `launch` at that script (`"launch": "/home/me/run-renpy.sh /home/me/mystic_cafe"`) and add `"handoff": "environment"` to the game entry, since the script is not the game's own executable.
+
 ## CLI outcomes and input confirmation
 
 `input Arthur` waits for the game to confirm the input and runs the adapter's

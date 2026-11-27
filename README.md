@@ -26,6 +26,7 @@ Get vnflight in one of two layouts:
 Requirements:
 
 - Python 3.10 or newer.
+- On NixOS, the repository's Nix flake provides a `vnflight` command that also runs SDK games directly; see [NixOS](docs/USER.md#nixos) in the user guide.
 - A locally installed Ren'Py game and a command that starts it. A built game (Steam, GOG, itch) starts from its own executable.
 - For a game distributed as a Ren'Py project, such as the two sample games ([Mystic Cafe](https://github.com/vnflight/mystic_cafe), [Echoes of Tomorrow](https://github.com/vnflight/echoes_of_tomorrow)), a Ren'Py SDK from [renpy.org](https://www.renpy.org/latest.html); the game then starts as `<sdk>/renpy.exe <project dir>` (`renpy.sh` on Linux and macOS).
 - For MCP mode only, the `mcp` package, 1.x (`python -m pip install "mcp>=1.26,<2"`, or `pip install -r requirements.txt` in a clone; tested with mcp 1.26 to 1.30). The CLI and the bridge need no third-party packages.

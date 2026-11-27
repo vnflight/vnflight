@@ -573,7 +573,8 @@ def drain_stale_pending_request(
     narration/dialogue events so the next wait() still formats them.
     """
     old_id = pending.get("id") if isinstance(pending, dict) else None
-    deadline = time.monotonic() + max(0.0, timeout)
+    budget = max(0.0, timeout)
+    deadline = time.monotonic() + budget
     latest = pending
     buffered_events: list[dict] = []
     restored_events = False
@@ -587,7 +588,8 @@ def drain_stale_pending_request(
 
     try:
         while time.monotonic() < deadline and not cancellation_requested():
-            remaining = max(0.0, deadline - time.monotonic())
+            # (start + budget) - now can round above budget; never exceed it.
+            remaining = min(budget, max(0.0, deadline - time.monotonic()))
             events = client.poll(timeout=min(poll_interval, remaining))
             for index, event in enumerate(events or []):
                 if event.get("type") != "choice_request":

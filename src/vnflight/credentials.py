@@ -69,6 +69,18 @@ def _credential_text(value, name):
     return value
 
 
+def is_loopback_address(address) -> bool:
+    """Loopback by one rule on every Python: an IPv4-mapped IPv6 address
+    (``::ffff:127.0.0.1``) is loopback exactly when its IPv4 address is.
+
+    ``ipaddress`` unwraps mapped addresses only from Python 3.13 and in later
+    security releases of older branches; the shim's literal check has always
+    accepted them.
+    """
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped if mapped is not None else address).is_loopback
+
+
 def credential_bridge_url(value: str) -> str:
     """Canonical literal loopback HTTP target, without DNS or network side effects.
 
@@ -85,7 +97,7 @@ def credential_bridge_url(value: str) -> str:
         if host == "localhost":
             host = "127.0.0.1"
         address = ipaddress.ip_address(host)
-        if not address.is_loopback or "%" in host:
+        if not is_loopback_address(address) or "%" in host:
             raise ValueError()
         port = parsed.port if parsed.port is not None else 80
         if port < 1:

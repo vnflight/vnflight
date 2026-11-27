@@ -71,6 +71,8 @@ def test_browser_origin_must_be_loopback_or_allowed():
     assert BridgeHandler._origin_is_local("127.0.0.1", set())
     assert BridgeHandler._origin_is_local("localhost", set())
     assert BridgeHandler._origin_is_local("[::1]", set())
+    assert BridgeHandler._origin_is_local("[::ffff:127.0.0.1]", set())
+    assert not BridgeHandler._origin_is_local("[::ffff:128.0.0.1]", set())
     assert not BridgeHandler._origin_is_local("203.0.113.5", set())
     assert not BridgeHandler._origin_is_local("192.168.1.9", set())
     assert BridgeHandler._origin_is_local("deck.lan", {"deck.lan"})

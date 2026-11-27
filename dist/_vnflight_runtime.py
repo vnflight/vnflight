@@ -336,6 +336,18 @@ def _credential_text(value, name):
     return value
 
 
+def is_loopback_address(address) -> bool:
+    """Loopback by one rule on every Python: an IPv4-mapped IPv6 address
+    (``::ffff:127.0.0.1``) is loopback exactly when its IPv4 address is.
+
+    ``ipaddress`` unwraps mapped addresses only from Python 3.13 and in later
+    security releases of older branches; the shim's literal check has always
+    accepted them.
+    """
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped if mapped is not None else address).is_loopback
+
+
 def credential_bridge_url(value: str) -> str:
     """Canonical literal loopback HTTP target, without DNS or network side effects.
 
@@ -352,7 +364,7 @@ def credential_bridge_url(value: str) -> str:
         if host == "localhost":
             host = "127.0.0.1"
         address = ipaddress.ip_address(host)
-        if not address.is_loopback or "%" in host:
+        if not is_loopback_address(address) or "%" in host:
             raise ValueError()
         port = parsed.port if parsed.port is not None else 80
         if port < 1:
@@ -2286,7 +2298,14 @@ def read_owned_process(pid):
             fields = Path("/proc/{}/stat".format(pid)).read_text(errors="replace").rsplit(")", 1)[1].split()
             if fields[0] == "Z":
                 raise ProcessLookupError(pid)
-            executable = os.readlink("/proc/{}/exe".format(pid))
+            try:
+                executable = os.readlink("/proc/{}/exe".format(pid))
+            except PermissionError:
+                # Another user namespace (bubblewrap, an FHS environment)
+                # denies the exe link even to the same user. Boot id and
+                # start ticks remain the identity; the path is unavailable,
+                # and nothing that needs it may treat this record as a match.
+                executable = None
         except FileNotFoundError:
             raise ProcessLookupError(pid) from None
         # Missing boot metadata is unavailable identity, not a dead process.
@@ -2387,13 +2406,16 @@ def _valid_owned_record(record, *, persisted=False):
         if set(record) - {'pid', 'created_at', 'executable', 'linux_start_ticks', 'linux_boot_id', 'linux_uid'}:
             return False
         executable = record.get('executable')
-        if (not isinstance(executable, str) or executable != executable.strip()
+        if executable is None:
+            if 'linux_start_ticks' not in record:
+                return False
+        elif (not isinstance(executable, str) or executable != executable.strip()
                 or any(ord(c) < 32 or ord(c) == 127 for c in executable)
                 or not (PurePosixPath(executable).is_absolute() or PureWindowsPath(executable).is_absolute())):
             return False
         # Records can be read on another host, but their own platform facts
         # must agree. A Linux identity cannot name a Windows executable.
-        if any(key.startswith('linux_') for key in record) and not PurePosixPath(executable).is_absolute():
+        elif any(key.startswith('linux_') for key in record) and not PurePosixPath(executable).is_absolute():
             return False
     if type(record.get("pid")) is not int or not 0 < record["pid"] <= 0xffffffff:
         return False
@@ -2405,7 +2427,11 @@ def _valid_owned_record(record, *, persisted=False):
             return False
     except OverflowError:
         return False  # Corrupt integer timestamps cannot prove process ownership.
-    if not isinstance(record.get("executable"), str) or not record["executable"]:
+    if record.get("executable") is None:
+        # Only a Linux boot/start-ticks identity stands without its path.
+        if "linux_start_ticks" not in record:
+            return False
+    elif not isinstance(record["executable"], str) or not record["executable"]:
         return False
     if 'linux_uid' in record and (type(record['linux_uid']) is not int or record['linux_uid'] < 0):
         return False
@@ -3188,6 +3214,10 @@ def registered_plan_process(runtime, identity, status):
     # Compare captured boot/start identity rather than whole record equality.
     if not any(_owned_identity_state(previous, process) == 'alive' for previous in captured):
         roots = (claim or {}).get('adoption_roots', [])
+        if process.get('executable') is None:
+            # A process that is not the captured launcher is adopted only by
+            # its executable; an unreadable one proves nothing.
+            raise CredentialError('Registered executable is unavailable; no process adopted')
         exe = Path(os.path.realpath(process['executable']))
         if not any(exe.is_relative_to(Path(os.path.realpath(root))) for root in roots):
             raise CredentialError('Registered executable is outside the launch runtime; no process adopted')
@@ -8324,6 +8354,7 @@ RESET_FIELDS = {
         _event_ingest_lock _shim_delivery_lock _last_shim_command_poll_at anomaly_flag
         _generation_fence _generation_fence_lock auto_advance auto_advance_delay
         infer_endings _staged_closure _closure_published _log_write_lock _published_inventory
+        _last_lease_stamp
     """.split()),
 }
 
@@ -15494,7 +15525,8 @@ def drain_stale_pending_request(
     narration/dialogue events so the next wait() still formats them.
     """
     old_id = pending.get("id") if isinstance(pending, dict) else None
-    deadline = time.monotonic() + max(0.0, timeout)
+    budget = max(0.0, timeout)
+    deadline = time.monotonic() + budget
     latest = pending
     buffered_events: list[dict] = []
     restored_events = False
@@ -15508,7 +15540,8 @@ def drain_stale_pending_request(
 
     try:
         while time.monotonic() < deadline and not cancellation_requested():
-            remaining = max(0.0, deadline - time.monotonic())
+            # (start + budget) - now can round above budget; never exceed it.
+            remaining = min(budget, max(0.0, deadline - time.monotonic()))
             events = client.poll(timeout=min(poll_interval, remaining))
             for index, event in enumerate(events or []):
                 if event.get("type") != "choice_request":
@@ -21067,8 +21100,12 @@ def cli_command_hint() -> str:
     Flat release folder: ``python vnflight.py``.  Clone: the artifact lives
     in dist/, so ``python dist/vnflight.py`` from the repo root.  When the
     running script is the artifact itself, say its path relative to the
-    current directory.
+    current directory. A package that installs its own launcher names it in
+    VNFLIGHT_COMMAND; hints then use that text as given.
     """
+    command = os.environ.get("VNFLIGHT_COMMAND", "").strip()
+    if command:
+        return command
     artifact = _single_file_artifact()
     if artifact is not None:
         try:
@@ -50270,6 +50307,8 @@ class GameState:
         self._target_occurrence_serial = 0
         self._target_occurrences = {}
         self._back_dispatch_serial = 0
+        # Lease stamps identify one serve of a command; see _lease_stamp_locked.
+        self._last_lease_stamp = float('-inf')
         # A nonce-bearing non-act result may be replayed after the shim loses
         # the original HTTP acknowledgement. Keep the first delivered receipt
         # authoritative so retrying delivery cannot duplicate transcript rows.
@@ -56724,7 +56763,7 @@ class GameState:
                 nonce = command.get("nonce")
                 if command.get("name") == "act" and nonce in self._act_transactions:
                     record = self._act_transactions[nonce]
-                    now = time.monotonic()
+                    now = self._lease_stamp_locked()
                     if record.get("dispatched"):
                         # reserved_at tracks the last actual SERVE (the
                         # re-serve delay); dispatched_at tracks the lease TTL.
@@ -56754,7 +56793,7 @@ class GameState:
                     if accepted is None:
                         command = self.pending_commands.pop(0)
                     else:
-                        now = time.monotonic()
+                        now = self._lease_stamp_locked()
                         reserved = accepted.get("reserved_at")
                         if reserved is not None and now - reserved < self._ACTION_LEASE_RESERVE_DELAY:
                             command = None
@@ -56787,6 +56826,18 @@ class GameState:
                                                   proved_not_delivered=True)
                 return None
         return command
+
+    def _lease_stamp_locked(self):
+        """Monotonic time that is unique per serve.
+
+        ``reserved_at`` doubles as the lease identity checked by
+        finalize/release. A coarse clock (about 16 ms on some Windows
+        Pythons) can repeat a value for two serves, letting a stale release
+        drop the newer lease, so each stamp is strictly above the last one.
+        """
+        stamp = max(time.monotonic(), self._last_lease_stamp + 1e-6)
+        self._last_lease_stamp = stamp
+        return stamp
 
     def finalize_act_dispatch(self, nonce, reserved_at):
         """Hand output to a prepared act only when its command can be served.
@@ -59245,7 +59296,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if hostname in cls._LOCAL_HOSTNAMES or hostname in extra:
             return True
         try:
-            return ipaddress.ip_address(hostname).is_loopback
+            return is_loopback_address(ipaddress.ip_address(hostname))
         except ValueError:
             return False
 

@@ -53,3 +53,12 @@ def test_absolute_hint_uses_forward_slashes(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path / 'work')
     hint = lib.cli_command_hint()
     assert '\\' not in hint and elsewhere.as_posix() in hint
+
+
+def test_a_named_launcher_replaces_the_script_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(lib, '_single_file_artifact', lambda: tmp_path / 'vnflight.py')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('VNFLIGHT_COMMAND', 'vnflight')
+    assert lib.cli_command_hint() == 'vnflight'
+    monkeypatch.setenv('VNFLIGHT_COMMAND', '  ')
+    assert lib.cli_command_hint() == 'python vnflight.py'

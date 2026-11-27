@@ -411,7 +411,14 @@ def read_owned_process(pid):
             fields = Path("/proc/{}/stat".format(pid)).read_text(errors="replace").rsplit(")", 1)[1].split()
             if fields[0] == "Z":
                 raise ProcessLookupError(pid)
-            executable = os.readlink("/proc/{}/exe".format(pid))
+            try:
+                executable = os.readlink("/proc/{}/exe".format(pid))
+            except PermissionError:
+                # Another user namespace (bubblewrap, an FHS environment)
+                # denies the exe link even to the same user. Boot id and
+                # start ticks remain the identity; the path is unavailable,
+                # and nothing that needs it may treat this record as a match.
+                executable = None
         except FileNotFoundError:
             raise ProcessLookupError(pid) from None
         # Missing boot metadata is unavailable identity, not a dead process.
@@ -512,13 +519,16 @@ def _valid_owned_record(record, *, persisted=False):
         if set(record) - {'pid', 'created_at', 'executable', 'linux_start_ticks', 'linux_boot_id', 'linux_uid'}:
             return False
         executable = record.get('executable')
-        if (not isinstance(executable, str) or executable != executable.strip()
+        if executable is None:
+            if 'linux_start_ticks' not in record:
+                return False
+        elif (not isinstance(executable, str) or executable != executable.strip()
                 or any(ord(c) < 32 or ord(c) == 127 for c in executable)
                 or not (PurePosixPath(executable).is_absolute() or PureWindowsPath(executable).is_absolute())):
             return False
         # Records can be read on another host, but their own platform facts
         # must agree. A Linux identity cannot name a Windows executable.
-        if any(key.startswith('linux_') for key in record) and not PurePosixPath(executable).is_absolute():
+        elif any(key.startswith('linux_') for key in record) and not PurePosixPath(executable).is_absolute():
             return False
     if type(record.get("pid")) is not int or not 0 < record["pid"] <= 0xffffffff:
         return False
@@ -530,7 +540,11 @@ def _valid_owned_record(record, *, persisted=False):
             return False
     except OverflowError:
         return False  # Corrupt integer timestamps cannot prove process ownership.
-    if not isinstance(record.get("executable"), str) or not record["executable"]:
+    if record.get("executable") is None:
+        # Only a Linux boot/start-ticks identity stands without its path.
+        if "linux_start_ticks" not in record:
+            return False
+    elif not isinstance(record["executable"], str) or not record["executable"]:
         return False
     if 'linux_uid' in record and (type(record['linux_uid']) is not int or record['linux_uid'] < 0):
         return False

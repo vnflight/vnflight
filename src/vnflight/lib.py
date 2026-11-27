@@ -285,8 +285,12 @@ def cli_command_hint() -> str:
     Flat release folder: ``python vnflight.py``.  Clone: the artifact lives
     in dist/, so ``python dist/vnflight.py`` from the repo root.  When the
     running script is the artifact itself, say its path relative to the
-    current directory.
+    current directory. A package that installs its own launcher names it in
+    VNFLIGHT_COMMAND; hints then use that text as given.
     """
+    command = os.environ.get("VNFLIGHT_COMMAND", "").strip()
+    if command:
+        return command
     artifact = _single_file_artifact()
     if artifact is not None:
         try:

@@ -655,6 +655,10 @@ def registered_plan_process(runtime, identity, status):
     # Compare captured boot/start identity rather than whole record equality.
     if not any(_owned_identity_state(previous, process) == 'alive' for previous in captured):
         roots = (claim or {}).get('adoption_roots', [])
+        if process.get('executable') is None:
+            # A process that is not the captured launcher is adopted only by
+            # its executable; an unreadable one proves nothing.
+            raise CredentialError('Registered executable is unavailable; no process adopted')
         exe = Path(os.path.realpath(process['executable']))
         if not any(exe.is_relative_to(Path(os.path.realpath(root))) for root in roots):
             raise CredentialError('Registered executable is outside the launch runtime; no process adopted')

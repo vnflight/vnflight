@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from vnflight.credentials import is_loopback_address
+
 
 def facade():
     source = (Path(__file__).parents[1] / "vnflight.rpy").read_text(encoding="utf-8")
@@ -35,7 +37,7 @@ def facade():
 def test_proxy_choice_matches_literal_loopback_semantics(host):
     bridge, calls = facade()
     try:
-        expected = host == "localhost" or ("%" not in host and ipaddress.ip_address(host).is_loopback)
+        expected = host == "localhost" or ("%" not in host and is_loopback_address(ipaddress.ip_address(host)))
     except ValueError:
         expected = False
     authority = "[" + host + "]" if ":" in host else host

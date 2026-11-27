@@ -43,6 +43,7 @@ RESET_FIELDS = {
         _event_ingest_lock _shim_delivery_lock _last_shim_command_poll_at anomaly_flag
         _generation_fence _generation_fence_lock auto_advance auto_advance_delay
         infer_endings _staged_closure _closure_published _log_write_lock _published_inventory
+        _last_lease_stamp
     """.split()),
 }
 

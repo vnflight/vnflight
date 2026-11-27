@@ -746,16 +746,24 @@ def test_inventory_baseline_retains_game_objects_only_in_runtime():
 def test_exception_dispatch_matches_engine_without_retry(arity, kind):
     from functools import partial
     calls = []
+    # The engine dispatches with inspect.signature on its own interpreter.
+    # Python 3.10's inspect drops the first parameter of a staticmethod
+    # __call__, so the instance double uses an ordinary method, whose
+    # signature reads the same on every Python 3.
     if arity == 1:
         def native(te):
             calls.append((te,))
             return 'handled'
+        class Handler(object):
+            def __call__(self, te):
+                return native(te)
     else:
         def native(short, full, filename):
             calls.append((short, full, filename))
             return 'handled'
-    class Handler(object):
-        __call__ = staticmethod(native)
+        class Handler(object):
+            def __call__(self, short, full, filename):
+                return native(short, full, filename)
     target = {'function': native, 'instance': Handler(), 'partial': partial(native)}[kind]
     ns = load_shim_functions('_vnf_call_exception_handler', namespace={})
     te = ('short', 'full', 'traceback.txt')

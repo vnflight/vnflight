@@ -54,7 +54,7 @@ from .action_outcome import TERMINAL_UNKNOWN_COMMAND_REASONS
 from .shim_schema import ADJUSTMENT_RESULT_FIELDS, DRAG_RESULT_FIELDS, DRAG_READBACK_FIELDS, DRAG_PHASES, drag_result_error, transport_health, TRANSPORT_HEALTH, bridge_error_payload
 from . import __version__
 from .reservations import ReservationAuthority, ReservationError, BoundedLock, Busy
-from .credentials import credential_bridge_url
+from .credentials import credential_bridge_url, is_loopback_address
 from .log_retention import note_owned_log, prune_owned_logs
 from .passive_storage import PassiveSnapshotStore
 from .visual_history import VisualHistory
@@ -342,6 +342,8 @@ class GameState:
         self._target_occurrence_serial = 0
         self._target_occurrences = {}
         self._back_dispatch_serial = 0
+        # Lease stamps identify one serve of a command; see _lease_stamp_locked.
+        self._last_lease_stamp = float('-inf')
         # A nonce-bearing non-act result may be replayed after the shim loses
         # the original HTTP acknowledgement. Keep the first delivered receipt
         # authoritative so retrying delivery cannot duplicate transcript rows.
@@ -6793,7 +6795,7 @@ class GameState:
                 nonce = command.get("nonce")
                 if command.get("name") == "act" and nonce in self._act_transactions:
                     record = self._act_transactions[nonce]
-                    now = time.monotonic()
+                    now = self._lease_stamp_locked()
                     if record.get("dispatched"):
                         # reserved_at tracks the last actual SERVE (the
                         # re-serve delay); dispatched_at tracks the lease TTL.
@@ -6823,7 +6825,7 @@ class GameState:
                     if accepted is None:
                         command = self.pending_commands.pop(0)
                     else:
-                        now = time.monotonic()
+                        now = self._lease_stamp_locked()
                         reserved = accepted.get("reserved_at")
                         if reserved is not None and now - reserved < self._ACTION_LEASE_RESERVE_DELAY:
                             command = None
@@ -6856,6 +6858,18 @@ class GameState:
                                                   proved_not_delivered=True)
                 return None
         return command
+
+    def _lease_stamp_locked(self):
+        """Monotonic time that is unique per serve.
+
+        ``reserved_at`` doubles as the lease identity checked by
+        finalize/release. A coarse clock (about 16 ms on some Windows
+        Pythons) can repeat a value for two serves, letting a stale release
+        drop the newer lease, so each stamp is strictly above the last one.
+        """
+        stamp = max(time.monotonic(), self._last_lease_stamp + 1e-6)
+        self._last_lease_stamp = stamp
+        return stamp
 
     def finalize_act_dispatch(self, nonce, reserved_at):
         """Hand output to a prepared act only when its command can be served.
@@ -9312,7 +9326,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if hostname in cls._LOCAL_HOSTNAMES or hostname in extra:
             return True
         try:
-            return ipaddress.ip_address(hostname).is_loopback
+            return is_loopback_address(ipaddress.ip_address(hostname))
         except ValueError:
             return False
 
