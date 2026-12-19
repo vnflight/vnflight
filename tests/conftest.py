@@ -52,8 +52,32 @@ def _simulated_game_peers(request, monkeypatch):
     from vnflight.bridge import SlotManager
     real = SlotManager.connection_owned_by
     def owned(pid, client, server):
-        return real(pid, client, server) or real(os.getpid(), client, server)
+        # A simulated PID may not exist in /proc. Check the real test peer
+        # first so an absent stand-in cannot abort the connection check.
+        return real(os.getpid(), client, server) or real(pid, client, server)
     monkeypatch.setattr(SlotManager, 'connection_owned_by', staticmethod(owned))
+
+
+@pytest.fixture
+def fixture_census_pids(monkeypatch):
+    """Keep /proc reads native, limiting the census to this fixture's processes.
+
+    Unrelated services may start during a test and deny access to their
+    executables. The separate inaccessible-service case exercises that policy.
+    """
+    from pathlib import Path
+    pids = {os.getpid()}
+    if sys.platform == 'linux':
+        iterdir = Path.iterdir
+
+        def entries(directory):
+            paths = iterdir(directory)
+            if directory == Path('/proc'):
+                return (p for p in paths if p.name.isdigit() and int(p.name) in pids)
+            return paths
+
+        monkeypatch.setattr(Path, 'iterdir', entries)
+    return pids
 
 
 @pytest.fixture(autouse=True)

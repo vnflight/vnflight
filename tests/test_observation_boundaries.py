@@ -646,7 +646,6 @@ def test_switching_session_file_checks_and_retires_a_private_bridge(
     doc1 = new_session(binding, "agent")
     doc1["launcher_token"] = minted["launcher_token"]
     session1 = tmp_path / "s1" / "agent.session.json"
-    session1.parent.mkdir(parents=True, exist_ok=True)
     write_private_document(session1, doc1)
     captured = {}
     spawned_private = []

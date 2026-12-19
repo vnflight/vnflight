@@ -21,7 +21,7 @@ The project was developed mostly with the help of local and frontier AI models.
 Get vnflight in one of two layouts:
 
 - Clone this repository. The commands below use `dist/vnflight.py`.
-- Download `vnflight.rpy` and `vnflight.default.json` from the [latest release](https://github.com/vnflight/vnflight/releases/latest), plus one of the two builds: the standalone `vnflight.py` (a single file), or `vnflight-split.zip` (a faster-starting `vnflight.py` with its matching `_vnflight_runtime.py`; unzip both files, they only work together). Keep everything in one folder and run `python vnflight.py` wherever the commands below say `python dist/vnflight.py`.
+- Download `vnflight.rpy` and `vnflight.default.json` from the [latest release](https://github.com/vnflight/vnflight/releases/latest), plus one of the two builds: the standalone `vnflight.py` (a single file), or `vnflight-split.zip` (a faster-starting `vnflight.py` with its matching `_vnflight_runtime.py`; unzip both files, they only work together). Keep everything in one folder. For this layout, omit `dist/` or `dist\` from the commands below.
 
 Requirements:
 
@@ -31,14 +31,28 @@ Requirements:
 - For a game distributed as a Ren'Py project, such as the two sample games ([Mystic Cafe](https://github.com/vnflight/mystic_cafe), [Echoes of Tomorrow](https://github.com/vnflight/echoes_of_tomorrow)), a Ren'Py SDK from [renpy.org](https://www.renpy.org/latest.html); the game then starts as `<sdk>/renpy.exe <project dir>` (`renpy.sh` on Linux and macOS).
 - For MCP mode only, the `mcp` package, 1.x (`python -m pip install "mcp>=1.26,<2"`, or `pip install -r requirements.txt` in a clone; tested with mcp 1.26 to 1.30). The CLI and the bridge need no third-party packages.
 
-```bash
-cp vnflight.default.json vnflight.json      # then add your game under "games"
-python dist/vnflight.py games                     # confirms the config is readable
-python dist/vnflight.py fetch-mods --output mods  # optional: the tested adapter snapshot; then set "mods_manifest": "mods/manifest.json"
-python dist/vnflight.py install-shim my_game      # after configuring adapters; copies vnflight.rpy (+ adapters) into <game>/game/
+Open a terminal in the vnflight folder. If you already have `vnflight.json`, keep it and skip the copy.
+
+**Windows (Command Prompt)**
+
+Check that `py -3 --version` reports Python 3.10 or newer. Use `py -3` in
+the commands below if `python` opens the [Microsoft Store](https://learn.microsoft.com/en-us/windows/dev-environment/python).
+If the `py` launcher is missing but `python --version` reports a supported
+version, use `python` instead.
+
+```bat
+py -3 --version
+if not exist vnflight.json copy vnflight.default.json vnflight.json
 ```
 
-The examples below are entries for the `games` object of your copied `vnflight.json`, not whole files. A minimal entry:
+**Linux**
+
+```bash
+cp -n vnflight.default.json vnflight.json
+```
+
+Add your game under `games` in `vnflight.json`. Keep the other settings in the
+file. For [Steam or GOG](#steam-and-gog), skip the SDK example below.
 
 ```json
 { "games": 
@@ -59,34 +73,75 @@ vnflight does not guess where one path ends and the next begins.
 "launch": "\"C:/Program Files/renpy-sdk/renpy.exe\" \"C:/Games/My Game\""
 ```
 
-A game you own on Steam or GOG can be launched through its store URL. Launcher-started games need the always-on shim, because the launcher never passes vnflight's environment to the game:
+## Steam and GOG
 
-Use a single complete URL for a store handoff. Launcher command lines such as
-`steam -applaunch` or `xdg-open steam://…` are refused; use the URL itself or the
-game's shipped executable.
+Use the store URL by itself for `launch`. Commands such as `steam -applaunch` and
+`xdg-open steam://…` are refused. Set `always_on` for the first install so the
+shim can register when the store starts the game.
+
+The Steam app ID is the number after `/app/` in the store page URL, for
+example `698780` for [Doki Doki Literature Club](https://store.steampowered.com/app/698780/).
+You can also look in your library's `steamapps/` folder for the
+`appmanifest_<id>.acf` file whose `installdir` matches the game folder under `common/`.
+Use that number in `steam://rungameid/<id>`.
 
 ```json
-{ "games": 
-  { "slay_the_princess": 
-    { "name": "Slay the Princess",
-      "launch": "steam://rungameid/1989270",
-      "always_on": true
+{
+  "games": {
+    "ddlc": {
+      "name": "Doki Doki Literature Club",
+      "launch": "steam://rungameid/698780",
+      "game_dir": "C:/Program Files (x86)/Steam/steamapps/common/Doki Doki Literature Club",
+      "always_on": true,
+      "handoff": "launch_file",
+      "isolated_launch": "\"C:/Program Files (x86)/Steam/steamapps/common/Doki Doki Literature Club/DDLC.exe\""
     },
-    "roadwarden": 
-    { "name": "Roadwarden",
+    "roadwarden": {
+      "name": "Roadwarden",
       "launch": "goggalaxy://launchGame/1763268053",
       "always_on": true
-    } 
+    }
   }
 }
 ```
 
-Launches use the player's own saves and persistent data (seen text, endings,
-achievements, preferences) unless you ask for isolation: CLI `--save-slot NAME`
-or MCP `save_slot` keeps agent progress in a private namespace. Isolated runs of
-commercial games need `isolated_launch` set to the game's own executable; see
-[Installing the shim](docs/USER.md#installing-the-shim) for what isolation does
-and does not protect.
+Adjust both Windows paths for your library. `game_dir` points to the folder
+**containing** `game/` and overrides automatic discovery. `isolated_launch`
+is a command, so the path to the game's own executable needs the extra quotes
+shown above if it contains spaces.
+
+**Saves are shared by default.** For private Ren'Py saves and preferences with a
+store URL, set `isolated_launch` to a working direct command and request
+`--save-slot NAME` (MCP `save_slot`). Without that command, the slot only
+identifies who owns saves in the shared folder. See [Installing the shim](docs/USER.md#installing-the-shim)
+for the limits of isolation.
+
+## Install the shim
+
+Close the game. If you want [adapters](docs/USER.md#adapters-mods), first run
+`py -3 dist\vnflight.py fetch-mods --output mods` on Windows or
+`python dist/vnflight.py fetch-mods --output mods` on Linux, then set
+`"mods_manifest": "mods/manifest.json"` at the top level of `vnflight.json`.
+
+Check that `games` lists your game. Use its key in place of `ddlc` or `my_game`
+and check the target folder before confirming the install.
+
+**Windows (Command Prompt)**
+
+```bat
+py -3 dist\vnflight.py games
+py -3 dist\vnflight.py install-shim ddlc
+```
+
+**Linux**
+
+```bash
+python dist/vnflight.py games
+python dist/vnflight.py install-shim my_game
+```
+
+If Steam opens but the game never registers, check for a prompt in Steam.
+See [Troubleshooting](docs/USER.md#troubleshooting) before trying another launch.
 
 Besides buttons and choices, agents can press screen keys, move sliders and
 drag supported widgets; see [Keys, sliders and drags](docs/USER.md#keys-sliders-and-drags).

@@ -150,6 +150,10 @@ def test_windows_table_ignores_a_closed_connection_listed_with_pid_zero(monkeypa
 
     if sys.byteorder != 'little':
         pytest.skip('fixture table is little-endian')
+    # The fixture packs Windows DWORDs. On 64-bit Unix wintypes.DWORD
+    # follows the host long width and would misread the count and row stride.
+    from ctypes import wintypes
+    monkeypatch.setattr(wintypes, "DWORD", ctypes.c_uint32)
     library = SimpleNamespace(GetExtendedTcpTable=get_table)
     fake = SimpleNamespace(**{name: getattr(ctypes, name) for name in dir(ctypes) if not name.startswith('__')})
     fake.WinDLL, fake.byref = (lambda name: library), (lambda value: value)

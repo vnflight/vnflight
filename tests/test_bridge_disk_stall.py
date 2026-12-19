@@ -184,12 +184,16 @@ def test_diagnostic_shutdown_accounts_for_held_and_dropped_lines(monkeypatch):
     from vnflight import diagnostics
     entered, release = threading.Event(), threading.Event()
     written = []
+    write_line = diagnostics.write_line
     def held(message):
+        # A previous HTTP access log may still be draining.
+        if threading.current_thread() is not logger.thread:
+            return write_line(message)
         entered.set()
         assert release.wait(5)
         written.append(message)
-    monkeypatch.setattr(diagnostics, 'write_line', held)
     logger = diagnostics.DiagnosticLog(capacity=2)
+    monkeypatch.setattr(diagnostics, 'write_line', held)
     try:
         logger.log('held')
         assert entered.wait(1)

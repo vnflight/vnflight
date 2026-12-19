@@ -1,6 +1,7 @@
 """Explicit reservation/session provisioning for gameplay regression fixtures."""
 import os
 import secrets
+import time
 import hashlib
 import http.client
 import json
@@ -25,6 +26,19 @@ def shim_request(client, method, url, data=None, timeout=5.0):
         return response.status, json.loads(response.read())
     finally:
         conn.close()
+
+
+def post_shim_row(peer, url, wire):
+    """Retry a busy storage lane with the identical source position, as the shim does."""
+    deadline = time.monotonic() + 15
+    delay = 0.25
+    while True:
+        code, reply = shim_request(peer, 'POST', url, wire)
+        if code != 503 or reply.get('error_class') != 'retry' or time.monotonic() >= deadline:
+            assert code == 200, (url, reply)
+            return
+        time.sleep(delay)
+        delay = min(1.0, delay * 2)
 
 
 def scripted_credential(url, slot=1):

@@ -5795,8 +5795,10 @@ class TestHandleAct:
         assert "warning" not in result
         assert result["transaction"]["successor_actionable"] is True
 
-    def test_slow_preflight_read_spends_only_the_shared_act_budget(self, ctx):
-        import time
+    def test_slow_preflight_read_spends_only_the_shared_act_budget(self, ctx, simulated_story_time):
+        # Keep the exact 30 ms budget independent of host uptime and clock resolution.
+        time = simulated_story_time
+        time.now = 0.0
         from vnflight.handlers import handle_act
 
         state_calls = []
@@ -11299,7 +11301,9 @@ class TestHandleAct:
         assert "I go to the main square" in result["pending"]
         assert "western signpost" not in result["pending"]
 
-    def test_button_overlay_pending_drains_followup_wait_when_state_stays_stale(self, ctx):
+    def test_button_overlay_pending_drains_followup_wait_when_state_stays_stale(
+        self, ctx, simulated_story_time
+    ):
         from vnflight.handlers import handle_act
         ctx.client._act_result = {
             "ok": True,
@@ -11349,20 +11353,15 @@ class TestHandleAct:
 
         def delayed_wait(timeout=60, **kw):
             ctx.client.calls.append(("wait", {"timeout": timeout, **kw}))
-            return wait_results.pop(0)
+            reply = wait_results.pop(0)
+            if reply.pending is new_pending:
+                _script_button_states(ctx.client, new_state)
+            return reply
 
-        states = [
-            map_state,
-            map_state,
-            stale_state,
-            stale_state,
-            stale_state,
-            stale_state,
-            new_state,
-        ]
-
+        # The second wait delivers the destination. Polling state, however
+        # often, can only see the stale menu until then.
         ctx.client.wait = delayed_wait
-        _script_button_states(ctx.client, *states)
+        _script_button_states(ctx.client, map_state, map_state, stale_state)
 
         result = handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 

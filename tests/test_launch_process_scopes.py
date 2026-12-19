@@ -154,17 +154,15 @@ def test_scopes_are_persisted_in_claim_and_recovery_sidecar(tmp_path, monkeypatc
     assert claim['census_scopes'][1]['project'] == str(script)
 
 
-def test_live_unregistered_python_blocks_then_crashed_claim_reclaims(tmp_path, monkeypatch):
+def test_live_unregistered_python_blocks_then_crashed_claim_reclaims(tmp_path, monkeypatch, fixture_census_pids):
     monkeypatch.setattr(execution, '_install_claim_directory', lambda: tmp_path/'claims')
+    # Exercise the native census for the real fixture processes. An unrelated
+    # process can vanish or deny access mid-scan, correctly yielding unknown.
     if os.name == 'nt':
         from vnflight import process_ownership as ownership
         native_rows = ownership._windows_process_rows
-        fixture_pids = {os.getpid()}
-        # Keep both native APIs real, but only our interpreter and owned child
-        # are stable fixture members. Ambient processes may exit or deny CIM
-        # between scans; a separate test requires retaining such an unknown.
         monkeypatch.setattr(ownership, '_windows_process_rows',
-            lambda: (row for row in native_rows() if row['pid'] in fixture_pids))
+            lambda: (row for row in native_rows() if row['pid'] in fixture_census_pids))
     sdk = tmp_path/'sdk'
     (sdk/'game').mkdir(parents=True)
     script = sdk/'owned.py'
@@ -175,8 +173,7 @@ def test_live_unregistered_python_blocks_then_crashed_claim_reclaims(tmp_path, m
     session = LaunchSession(tmp_path/'session.json', 'crashed')
     path = execution._acquire_install_claim(plan, session, 'crashed')
     child = subprocess.Popen(plan['parts'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    if os.name == 'nt':
-        fixture_pids.add(child.pid)
+    fixture_census_pids.add(child.pid)
     try:
         ready = queue.Queue()
         reader = threading.Thread(target=lambda: ready.put(child.stdout.readline()), daemon=True)

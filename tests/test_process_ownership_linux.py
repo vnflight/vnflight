@@ -26,9 +26,24 @@ def test_project_scoped_census_recovers_after_child_exit(tmp_path):
 
 
 @pytest.mark.skipif(os.name == 'nt' or not Path('/proc').is_dir(), reason='Linux procfs identity')
-def test_unscoped_claim_census_ignores_inaccessible_services_older_than_creator(tmp_path):
+def test_unscoped_claim_census_ignores_inaccessible_services_older_than_creator(
+    tmp_path, monkeypatch, fixture_census_pids
+):
+    # Model an unreadable service using our real /proc row. No ambient service
+    # or concurrent process is needed to exercise the start-tick comparison.
     creator = read_owned_process(os.getpid())
-    assert runtime_process_state([tmp_path], creator=creator) == 'dead'
+    service = Path('/proc') / str(os.getpid())
+    readlink = os.readlink
+
+    def inaccessible(path, *args, **kwargs):
+        if path == service / 'exe':
+            raise PermissionError
+        return readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'readlink', inaccessible)
+    assert runtime_process_state([tmp_path], creator=creator) == 'unknown'
+    later = dict(creator, linux_start_ticks=creator['linux_start_ticks'] + 1)
+    assert runtime_process_state([tmp_path], creator=later) == 'dead'
 
 
 def _linux_identity(pid, ticks):

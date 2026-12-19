@@ -616,7 +616,7 @@ class TestAssignAndReserve:
     # Model 1 moves allocation/conflict/capacity to /reservations and makes ended
     # bindings terminal. These HTTP scenarios exercise those replacement paths.
     @staticmethod
-    def pending(fx, game="testgame", token=SLOT_TOKEN, pid=4321):
+    def pending(fx, game="testgame", token=SLOT_TOKEN, pid=None):
         client = provision(fx.server, game, token=token, game_pid=pid, claim=False)
         fx.clients[client.credential.binding.slot_id] = client
         return client
@@ -666,7 +666,7 @@ class TestAssignAndReserve:
         assert code == 200
         record = payload["registration_rejection"]
         assert record["reason"] == "shim_protocol_mismatch"
-        assert record["game_id"] == "old-shim" and record["game_pid"] == 4321
+        assert record["game_id"] == "old-shim" and record["game_pid"] == os.getpid()
         assert record["expected_protocol"] == SHIM_PROTOCOL_VERSION and record["received_protocol"] is None
         assert client.token not in json.dumps(payload)
         assert self.rejection(provisioned_bridge, client, token="foreign")[0] == 403
@@ -683,9 +683,10 @@ class TestAssignAndReserve:
 
     def test_success_preserves_unrelated_process_rejection(self, provisioned_bridge):
         client = self.pending(provisioned_bridge)
-        assert self.claim(provisioned_bridge, client, shim_protocol_version=None, game_pid=101)[0] == 409
-        assert self.claim(provisioned_bridge, client, game_pid=202)[0] == 200
-        assert self.rejection(provisioned_bridge, client)[1]["registration_rejection"]["game_pid"] == 101
+        unrelated = os.getpid() + 1
+        assert self.claim(provisioned_bridge, client, shim_protocol_version=None, game_pid=unrelated)[0] == 409
+        assert self.claim(provisioned_bridge, client)[0] == 200
+        assert self.rejection(provisioned_bridge, client)[1]["registration_rejection"]["game_pid"] == unrelated
 
     def test_success_clears_exact_registration_attempt(self, provisioned_bridge):
         client = self.pending(provisioned_bridge)
@@ -748,9 +749,9 @@ class TestAssignAndReserve:
     def test_new_process_cannot_reclaim_running_reservation(self, provisioned_bridge):
         client = self.pending(provisioned_bridge)
         assert self.claim(provisioned_bridge, client)[0] == 200
-        code, response, _ = self.claim(provisioned_bridge, client, game_pid=4322)
+        code, response, _ = self.claim(provisioned_bridge, client, game_pid=os.getpid() + 1)
         assert code == 409 and response["error"] == "process_identity_conflict"
-        assert provisioned_bridge.manager.get(client.credential.binding.slot_id).game_pid == 4321
+        assert provisioned_bridge.manager.get(client.credential.binding.slot_id).game_pid == os.getpid()
 
     def test_rejected_shim_cannot_use_sole_slot_fallback(self, provisioned_bridge):
         slot = _assign_slot(provisioned_bridge)
@@ -773,7 +774,7 @@ class TestAssignAndReserve:
 
     def test_foreign_token_cannot_claim_precreated_reservation(self, provisioned_bridge):
         client = self.pending(provisioned_bridge)
-        payload = dict(game_id=client.fixture_game_id, game_pid=4321,
+        payload = dict(game_id=client.fixture_game_id, game_pid=client.fixture_game_pid,
                        launch_id=client.credential.binding.game_launch_id,
                        shim_protocol_version=SHIM_PROTOCOL_VERSION)
         assert provisioned_bridge.post("/slots/assign", payload, token="foreign")[0] == 403

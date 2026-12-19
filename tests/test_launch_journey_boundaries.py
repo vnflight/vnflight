@@ -171,7 +171,7 @@ _ENGINE_LAUNCHER = (
     "sys.stdin.readline()\n")
 
 
-def test_the_engine_a_launcher_started_is_stopped_with_it(launch_fixture, monkeypatch):
+def test_the_engine_a_launcher_started_is_stopped_with_it(launch_fixture, monkeypatch, fixture_census_pids):
     """A Ren'Py 6.99 renpy.exe starts the engine and exits. A game that never
     registers runs on as that child: stop must end it, and launch work again."""
     import subprocess
@@ -186,14 +186,18 @@ def test_the_engine_a_launcher_started_is_stopped_with_it(launch_fixture, monkey
     bystander = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    fixture_census_pids.add(bystander.pid)
+
     def launcher(parts, **kwargs):
         process = subprocess.Popen([sys.executable, '-c', _ENGINE_LAUNCHER], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                    start_new_session=True)  # As _launch_subprocess starts it on POSIX.
         kwargs.setdefault('retain', []).append(process)  # The launch holds the spawn handle, as for a real spawn.
+        fixture_census_pids.add(process.pid)
         identity = capture_spawned_process(process)
         kwargs['on_spawn'](identity)
         spawned['engine'] = read_owned_process(int(process.stdout.readline()))
+        fixture_census_pids.add(spawned['engine']['pid'])
         process.stdin.write('exit\n')
         process.stdin.flush()
         deadline = time.monotonic() + 10

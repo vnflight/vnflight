@@ -169,7 +169,11 @@ def test_corrupt_index_row_refuses_startup_without_losing_valid_rows(tmp_path, b
     assert recovered.assign('new-game') > sid
 
 
-def test_corrupt_index_does_not_crash_free_or_get_overwritten(tmp_path, monkeypatch, capsys):
+def test_corrupt_index_does_not_crash_free_or_get_overwritten(tmp_path, monkeypatch):
+    # The diagnostic sink runs on a separate thread. Observe the warning at
+    # submission, before stderr or its capture can close.
+    messages = []
+    monkeypatch.setattr(bridge, "diagnostic", lambda message, **kwargs: messages.append(message))
     manager = bridge.SlotManager(storage_dir=str(tmp_path))
     index = tmp_path / "transaction_archives.jsonl"
     # Corruption arrives during this live session. Already corrupt storage is
@@ -181,7 +185,7 @@ def test_corrupt_index_does_not_crash_free_or_get_overwritten(tmp_path, monkeypa
     assert manager.get(sid) is None
     assert journal.exists()
     assert index.read_bytes().startswith(b"\x80\n")
-    assert "compaction refused" in capsys.readouterr().err
+    assert any("compaction refused" in message for message in messages)
 
 
 def test_server_claims_endpoint_before_storage(tmp_path, monkeypatch):

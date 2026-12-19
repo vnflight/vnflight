@@ -53,10 +53,10 @@ def test_mcp_raw_load(bridge, tmp_path, fmt):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 await session.call_tool("set_format", {"format": fmt})
-                async with asyncio.TaskGroup() as group:
-                    group.create_task(asyncio.to_thread(complete_load, peer, frame()))
-                    task = group.create_task(session.call_tool("command", {"name":"load","args":{"slot":"checkpoint"}}))
-                reply = task.result()
+                _, reply = await asyncio.gather(
+                    asyncio.to_thread(complete_load, peer, frame()),
+                    session.call_tool("command", {"name": "load", "args": {"slot": "checkpoint"}}),
+                )
                 assert not reply.isError, reply
                 text = "\n".join(part.text for part in reply.content)
                 assert "Alpha" not in text and "LIST" in text, text

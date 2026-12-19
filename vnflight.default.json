@@ -105,27 +105,23 @@
       "launch": "path/to/renpy-sdk/renpy.exe path/to/echoes_of_tomorrow",
       "briefing": "path/to/echoes_of_tomorrow/game_briefing.md",
       "default_profile": "hybrid_text",
-      "multi_instance": true,
       "handoff": "environment"
     },
     "_example_steam_game": {
-      "_comment": "A commercial game you own on Steam, launched via its store URL. 'game_dir' tells vnflight where the installed game lives so install-shim can patch it; launcher-mediated launches are handled automatically via the launch-file handshake. Compatibility adapters live in the separate mods repo; point mods_manifest at its manifest.json (see docs/USER.md, Mods).",
+      "_comment": "Copy this entry as 'ddlc'. Adjust both paths for your Steam library. Ordinary launches use Steam. For private saves, isolated_launch must start the game directly.",
       "name": "Doki Doki Literature Club",
       "launch": "steam://rungameid/698780",
-      "install_shim_flags": [
-        "--always-on"
-      ],
-      "game_dir": "C:/path/to/Steam/steamapps/common/Doki Doki Literature Club",
-      "handoff": "launch_file"
+      "game_dir": "C:/Program Files (x86)/Steam/steamapps/common/Doki Doki Literature Club",
+      "always_on": true,
+      "handoff": "launch_file",
+      "isolated_launch": "\"C:/Program Files (x86)/Steam/steamapps/common/Doki Doki Literature Club/DDLC.exe\""
     },
     "_example_gog_game": {
       "_comment": "A commercial game you own on GOG, launched via GOG Galaxy. See the mods repo README before enabling a commercial-game adapter.",
       "name": "Roadwarden",
       "launch": "goggalaxy://launchGame/1763268053",
       "default_profile": "turbo",
-      "install_shim_flags": [
-        "--always-on"
-      ],
+      "always_on": true,
       "mods": [
         {
           "source": "path/to/mods/roadwarden/roadwarden.rpy",

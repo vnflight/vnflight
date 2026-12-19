@@ -1,4 +1,5 @@
 """A rewind's reply reads its own landing, also when the landing frame comes late."""
+import threading
 import time
 
 import pytest
@@ -272,7 +273,9 @@ def test_without_a_kept_landing_the_reply_points_to_state(running_bridge, monkey
         game.close()
 
 
-def test_the_landing_read_passes_only_the_remaining_budget(running_bridge, monkeypatch):  # noqa: F811
+def test_the_landing_read_passes_only_the_remaining_budget(
+    running_bridge, monkeypatch, simulated_story_time
+):
     game = rewinding_game(running_bridge, monkeypatch, landing_delay=0.1)
     observed = []
 
@@ -282,7 +285,8 @@ def test_the_landing_read_passes_only_the_remaining_budget(running_bridge, monke
 
     monkeypatch.setattr(game.client, "_post", receipt_read)
     try:
-        assert handlers._kept_rewind_landing(game.ctx, "some-nonce", time.monotonic() + 0.1) is None
+        simulated_story_time.now = 0.0
+        assert handlers._kept_rewind_landing(game.ctx, "some-nonce", 0.1) is None
         assert len(observed) == 1 and 0 < observed[0] <= 0.1, observed
     finally:
         game.close()
@@ -350,8 +354,14 @@ def test_a_restored_menu_is_acted_on_by_the_number_the_rewind_printed(running_br
 
 def test_a_long_landing_comes_back_whole_with_its_menu(running_bridge, monkeypatch):  # noqa: F811
     game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    clicked = threading.Event()
+
+    def acknowledge(peer, command):
+        peer.ack_choice(command, "Second gate")
+        clicked.set()
+
     game.script["rewind"] = lambda peer, command: _menu_landing(peer, command, 68)
-    game.script["act"] = lambda peer, command: peer.ack_choice(command, "Second gate")
+    game.script["act"] = acknowledge
     game.script["release_rewind_hold"] = lambda peer, command: peer.ev(
         "command_result", command="release_rewind_hold", nonce=command["nonce"], success=True, released=True)
     try:
@@ -360,7 +370,9 @@ def test_a_long_landing_comes_back_whole_with_its_menu(running_bridge, monkeypat
         assert text.index("Landing story row 067.") < text.index("2: Second gate"), text[-600:]
         # No hold-releasing wait was needed: the printed number clicks. The
         # act ends the hold only once it ran.
-        _act(game, "2")
+        result = _act(game, "2")
+        # A real worker polls the command queue independently of the reply.
+        assert clicked.wait(5), (handlers.render_tool_result_text(result), game.log)
         names = [command["name"] for command in game.log]
         assert names.count("act") == 1, names
         assert "release_rewind_hold" not in names[:names.index("act")], names

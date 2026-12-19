@@ -68,7 +68,7 @@ and per-game `overlay`, `default_hints`, `hint_sets`, `journal`, `journal_scope`
 - `"launch"`\
   One of: a Ren'Py SDK plus a project directory (`renpy.exe path/to/game`; `renpy.sh` on Linux and macOS), a game executable, `steam://rungameid/<appid>`, or `goggalaxy://launchGame/<id>`. Relative paths are relative to `vnflight.json`; for the two store forms the id in the URL is how vnflight finds the installed game and its process.
 - `"game_dir": "path/to/installed/game"`\
-  Where a launcher-started game is installed, so `install-shim` knows which `game/` folder to patch when `launch` is a store URL.
+  Overrides automatic store discovery. Point to the installed folder containing `game/`. See the [Windows Steam example](../README.md#steam-and-gog) for both paths.
 - `"always_on": true`\
   Default to an always-on shim on first installation; needed for Steam, GOG Galaxy and other launcher-started games, which never see vnflight's environment. Once installed, the receipt preserves that installation's activation choice. Change it with `install-shim --always-on` or `--no-always-on`; editing the config alone does not change an existing installation. The older `"install_shim_flags": ["--always-on"]` still works.
   Launch and install booleans use JSON `true` or `false`, without quotes. Invalid types are refused with the configuration path and field name before installation or launch. `install_shim_flags` accepts only `--always-on` and `--no-mods`; pass other installer options on the command line.
@@ -128,6 +128,8 @@ When a game configuration is resolved, obsolete adapters are moved out of the
 it. Status checks report obsolete adapters as stale. Keep unrelated game scripts
 outside this reserved filename prefix.
 
+On Windows, try a normal terminal first. The installer needs write access to this game's `game/` folder.
+
 The installed shim is inert during normal play. It activates only when the game is started with `VNFLIGHT_ENABLED=1` in its environment, which `vnflight.py launch` sets for games it starts directly, or when it was installed with `--always-on`, which patches the copy to be active unconditionally. Use `--always-on` for games that Steam, GOG Galaxy or another launcher starts, since those never see the launcher's environment.
 
 Reinstalling preserves the installed activation choice unless specified explicitly. `install-shim my_game --no-always-on` restores environment-controlled activation, overriding an `always_on` config default for that installation.
@@ -139,13 +141,21 @@ Direct executable and SDK launches can retain environment-controlled activation.
 
 Direct executable and SDK launches receive their identity through the environment and write no handshake file. Ordinary store launches use `game/vnflight_launch.json` for the bridge address, configured game id and separate shim credential; the store opener receives no `VNFLIGHT_*` variables. The bridge must already hold the matching reservation: starting an always-on game directly from its executable or store cannot register it. With no session credential, the shim disables itself without contacting the bridge. Start it through vnflight; live adoption is not supported. An explicit environment identity takes precedence over a different launch file. Unclaimed files expire after 15 minutes; a claim remains bound to its captured process identity. `stop` removes the launch file it owns.
 
-Launches are **not isolated by default**. Omitting CLI `--save-slot` or MCP
-`save_slot` uses the player's own saves and persistent data: seen text, endings,
-achievements and preferences. Isolation is enabled only when explicitly requested.
+**Shared saves are the default.** Without CLI `--save-slot` or MCP `save_slot`,
+the game uses the player's saves and persistent data, including seen text,
+endings, achievements and preferences. Ren'Py may also write copies to
+`game/saves/` inside the installation. Where enabled, [Steam Cloud](https://help.steampowered.com/en/faqs/view/68D2-35AB-09A9-7678)
+can sync game data across devices.
 
-`launch --save-slot NAME` isolates both saves and persistent data, including preferences, in that namespace. The game's Load screen and QuickLoad see only that namespace's saves. A save location the game adds itself (a store build's own cloud folder, for example) is left out of the run: the game's Save and Load screens, Quick Save, autosave and vnflight's tools then use only the private folder, also when the game adds its location later, changes its save directory or installs a save store of its own, and the first read names each location left out. Saves written in an isolated run still record their vnflight slot, so one that ever reaches a shared folder is never taken for the player's. A fresh namespace starts with default preferences, including window mode and volume. Relaunch cleans up only an owned reservation recorded in the selected session. A delegated session cannot force-replace another session's process. The shared cursor file is never proof of process ownership.
+For a Steam or GOG URL, set `isolated_launch` to a command that starts the
+game's own executable directly, for example `"\"C:/Games/Example/Example.exe\""`.
+Ordinary launches still use the store. A store client cannot reliably pass the
+isolation settings to the game. Without `isolated_launch`, **saves stay shared**.
+The slot name only identifies which saves belong to that vnflight slot.
 
-Isolated launches also set `RENPY_MULTIPERSISTENT` before the engine starts. For a game whose normal `launch` is a Steam/GOG URL, configure `isolated_launch` with its shipped executable, for example `"\"C:/Games/Example/Example.exe\""`. Store clients cannot reliably forward the isolation environment. Ordinary launches retain the store URL; `--save-slot` and other isolated launches use the direct command. Without `isolated_launch`, a store-URL launch cannot be isolated: `--save-slot NAME` then keeps the shared save folder and names the vnflight slot that owns the launch's saves there. This does not change engine versions or rename existing saves. New isolated slots keep saves, persistent and MultiPersistent under a private container outside the player's Ren'Py folder. Owned SDK projects use private project copies, excluding player saves. Commercial games run in place with one agent per install, a private primary savedir and shim slot isolation. The unsigned-save guard runs before launch. Game scripts can still write to their installation; use a separate install for games that change their own files. Packaged isolation requires a verified current shim. Ordinary launches keep their original storage; existing saves are never moved. An older checkpoint without recorded storage roots is refused rather than redirected.
+With a direct launch, `--save-slot NAME` isolates both saves and persistent data, including preferences, in that namespace. The game's Load screen and QuickLoad see only that namespace's saves. A save location the game adds itself (a store build's own cloud folder, for example) is left out of the run: the game's Save and Load screens, Quick Save, autosave and vnflight's tools then use only the private folder, also when the game adds its location later, changes its save directory or installs a save store of its own, and the first read names each location left out. Saves written in an isolated run still record their vnflight slot, so one that ever reaches a shared folder is never taken for the player's. A fresh namespace starts with default preferences, including window mode and volume. Relaunch cleans up only an owned reservation recorded in the selected session. A delegated session cannot force-replace another session's process. The shared cursor file is never proof of process ownership.
+
+Isolated launches also set `RENPY_MULTIPERSISTENT` before the engine starts. This does not change engine versions or rename existing saves. New isolated slots keep saves, persistent and MultiPersistent under a private container outside the player's Ren'Py folder. Owned SDK projects use private project copies, excluding player saves. Commercial games run in place with one agent per install, a private primary savedir and shim slot isolation. The unsigned-save guard runs before launch. Game scripts can still write to their installation; use a separate install for games that change their own files. Packaged isolation requires a verified current shim. Ordinary launches keep their original storage; existing saves are never moved. An older checkpoint without recorded storage roots is refused rather than redirected.
 
 All vnflight launchers, including checkpoint restore, share an installation claim for packaged games. A second launch is refused until the owner stops it. SDK project copies may run concurrently with separate writable namespaces and receive credentials through their environment without writing a shared handshake. Sessions and checkpoints record the actual storage roots for inspection and retention. The claim store coordinates launchers running as the same OS user; it is not exclusion against other OS users or manual launches. The old `multi_instance` configuration flag does not override the plan's isolation decision.
 
@@ -826,12 +836,32 @@ The MCP `save_scan` tool returns an incomplete result after 20 seconds. If an op
 
 ## Removing the shim and adapters
 
-Stop the game and back up its saves first. Use `save-scan` above to check for likely shim dependencies before removal.
+Stop the game and cancel any pending store launch. Back up your saves, including
+`game/saves/` if present. Run `save-scan` above to check for dependencies before
+removal. Keep saves and persistent data. Steam's [Verify integrity](https://help.steampowered.com/en/faqs/view/0C48-FCBD-DA71-93EB)
+checks the game's own files and can leave added files in place.
 
-1. Remove the installed `game/vnflight.rpy` and its compiled `game/vnflight.rpyc`, if present.
-2. Remove each adapter file installed by vnflight (the `target` names in your configuration or manifest), along with its corresponding `.rpyc`. Remove only the files you installed for vnflight.
-3. Clear the generated `.rpyb` files in `game/cache/` so Ren'Py rebuilds its bytecode cache on the next launch.
-4. Remove `game/.vnflight-install.json`, `game/vnflight_launch.json`, its `.lock`, and `game/vnflight_registration_*.json` receipts. Diagnostic logs normally live in the **installation root**, one folder above `game/`: `vnflight_anomalies.log`, `vnflight_debug_current.log`, `vnflight_refusals.log` (snapshots written when an action is refused or its outcome is uncertain, even with debug off), and their `.1` backups. Each family retains at most two 1 MiB files across launches. Older `vnflight_debug_*.log` files are left untouched. Private launches put all three logs in the recorded `debug_logs` directory. Refusals that vnflight decides before the game sees an action are recorded separately, in `diagnostics/core-refusals-*.log` under the session data directory (`VNFLIGHT_DATA_DIR`), bounded to two 1 MiB files. Remove those diagnostics if no longer needed, then launch normally through the executable or store launcher.
+Check the following paths under the installation and remove only files you
+recognize from your vnflight installation.
+
+1. Remove `game/vnflight.rpy` and `game/vnflight.rpyc`.
+2. Remove each installed adapter's `game/vnf_*.rpy` and corresponding `.rpyc`.
+   Check the individual `target` names in your configuration or manifest.
+3. Remove the installation receipt `game/.vnflight-install.json` and, if you
+   created it, the debug marker `game/vnflight_debug.enabled`.
+4. Remove any remaining `game/vnflight_launch.json`, `game/vnflight_launch.json.lock`
+   and `game/vnflight_registration_*.json` files.
+5. Clear generated `game/cache/*.rpyb` files so Ren'Py rebuilds its bytecode
+   cache on the next launch.
+
+An interrupted launch can leave temporary files in `game/` matching
+`vnflight_launch.json.tmp-*`, `vnflight_launch.json.claim-*` or
+`vnflight_registration_*.json.registration-*`. Remove these only after the
+launch has stopped. If installation was interrupted, keep `game/.vnflight-install-*`
+and any `.vnflight-adapter-backup-*` folder alongside `game/` until you have
+checked whether you need the backups.
+
+Diagnostic logs normally live in the **installation root**, one folder above `game/`: `vnflight_anomalies.log`, `vnflight_debug_current.log`, `vnflight_refusals.log` (snapshots written when an action is refused or its outcome is uncertain, even with debug off), and their `.1` backups. Each family retains at most two 1 MiB files across launches. Older `vnflight_debug_*.log` files are left untouched. Private launches put all three logs in the recorded `debug_logs` directory. Refusals that vnflight decides before the game sees an action are recorded separately, in `diagnostics/core-refusals-*.log` under the session data directory (`VNFLIGHT_DATA_DIR`), bounded to two 1 MiB files. Remove those diagnostics if no longer needed, then launch normally through the executable or store launcher.
 
 Changing the adapter configuration takes effect on the next ordinary reinstall, which moves obsolete managed adapters out of the game folder. `install-shim --no-mods` skips those changes and leaves previously copied adapters in place. Keep the backup and restore the same shim/adapters if a save depends on them.
 
@@ -842,6 +872,18 @@ that adapter and its compiled copy, or reinstall the matching pair.
 
 ## Troubleshooting
 
+- **Steam opened but vnflight says “The game has not registered”.** Bring Steam to the
+  foreground. A prompt about another device, a launcher dialog or a cloud
+  conflict can block startup. Check which saves you want to keep before
+  resolving a conflict. If the game starts, run `wait` in the same session.
+  If Steam keeps reporting play on another device and the game is already set
+  up for offline play, try [Steam Offline Mode](https://help.steampowered.com/en/faqs/view/0E18-319B-E34B-B2C8)
+  on the next launch.
+- **The game never started and `stop` says the exit is unconfirmed.**
+  The slot can be released while vnflight still holds a cleanup record.
+  Cancel any pending launch in Steam and confirm the game is closed.
+  Repeat `stop ddlc` in the same session (substitute your game ID), then
+  check `slots` before launching again.
 - **`launch` refuses: installed shim is stale.** Run `install-shim` again (with `--always-on` if the game needs it) and restart the game. The installer refreshes its own compiled files.
 - **"Multiple games in this session."** Add `--slot <game_id>` (or `--slot latest:<game_id>`) before the verb, or stop the extra game explicitly.
 - **Credential refusal on `stop` or `slots`.** Use the session that owns the reservation, or the operator session for administrative inventory. vnflight does not resolve operator credentials for a delegated agent; this is not protection against a same-user shell reading files directly. After a bridge restart, pass the old owning `--session-file` for cleanup; uncertain process identities remain untouched.

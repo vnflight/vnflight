@@ -266,9 +266,9 @@ def test_private_slots_never_use_store_handoff(tmp_path, url, quote):
 
 
 def test_launch_entries_have_independent_handoffs_and_resolved_program(tmp_path):
-    exe = tmp_path/'custom.app/Contents/MacOS/game'
+    exe = tmp_path/'custom.app/Contents/MacOS/launcher'
     exe.parent.mkdir(parents=True)
-    shutil.copyfile(sys.executable, exe)
+    shutil.copy(sys.executable, exe)
     with pytest.raises(CredentialError, match='handoff'):
         plan_launch('ignored', configured=str(exe.relative_to(tmp_path)), handoff='environment',
                     save_slot='owned', multipersistent_directory=tmp_path/'mp', project_root=tmp_path)
@@ -327,7 +327,7 @@ def test_private_launch_refuses_protocol_arguments_even_when_declared(tmp_path, 
 
 def test_declared_custom_private_launch_preserves_non_url_arguments(tmp_path):
     runtime = tmp_path/'custom.runtime'
-    shutil.copyfile(sys.executable, runtime)
+    shutil.copy(sys.executable, runtime)
     plan = plan_launch('"' + str(runtime) + '" lang:en file:data',
                        handoff='environment', save_slot='owned', project_root=tmp_path,
                        multipersistent_directory=tmp_path/'mp')
@@ -559,12 +559,12 @@ def test_posix_asks_the_file_for_execute_permission_unless_an_interpreter_runs_i
 
 def test_a_real_program_image_passes_under_any_name(tmp_path):
     # This host's own Python, renamed as a game executable and as a .com:
-    # on Windows the real image check admits it, elsewhere no check applies.
+    # Windows checks the image and POSIX requires execute permission.
     from vnflight.launch_isolation import classify_launch, _windows_program_image
     assert _windows_program_image(sys.executable) == (os.name == 'nt')
     for name in ('Game.exe', 'Game.com', 'Game.bin'):
         target = tmp_path / name
-        shutil.copyfile(sys.executable, target)
+        shutil.copy(sys.executable, target)
         assert classify_launch(str(target), handoff='environment', project_root=tmp_path)['program'] is None
 
 

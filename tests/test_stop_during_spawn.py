@@ -94,7 +94,7 @@ def test_a_stop_while_preparing_keeps_the_claim_until_the_launch_stands_down(ins
     assert not list((tmp_path / 'claims').glob('*.json'))
 
 
-def test_a_stop_after_admission_keeps_the_claim_until_the_spawn_returns(installation, tmp_path):
+def test_a_stop_after_admission_keeps_the_claim_until_the_spawn_returns(installation, tmp_path, fixture_census_pids):
     plan = installation('slot1')
     session = LaunchSession(tmp_path / 'cli.json', 'one')
     seen = {}

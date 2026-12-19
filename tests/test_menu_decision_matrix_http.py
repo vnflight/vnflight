@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 
-from credential_helpers import agent_environment, provision, shim_request
+from credential_helpers import agent_environment, post_shim_row, provision, shim_request
 from test_modal_reachability import engine
 from test_session_runtime import running_bridge  # noqa: F401
 from test_shim_static import exec_shim_nodes, shim_nodes
@@ -133,13 +133,7 @@ def run_decision(peer, directory, menu, scrape, selector, source, monkeypatch):
         wire = json.loads(json.dumps(event))
         wire.update(_shim_instance=peer.fixture_shim_instance, _source_lane='story',
                     _source_id=peer.fixture_shim_instance, _source_seq=sequence)
-        # Like the shim, retry a retryable 503 (slow disk) with the same identity.
-        for _attempt in range(5):
-            code, reply = shim_request(peer, 'POST', base + path, wire)
-            if code != 503 or reply.get('error_class') != 'retry':
-                break
-            time.sleep(0.2)
-        assert code == 200, (path, reply)
+        post_shim_row(peer, base + path, wire)
 
     def push(event, return_item=False):
         if event.get('type') == 'command_result' and executing is not None:
