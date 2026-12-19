@@ -276,3 +276,15 @@ def test_powershell_file_caller_owns_process_exit_propagation(tmp_path, monkeypa
     # Merely preserving LASTEXITCODE does not determine powershell.exe -File's
     # process code. The script must explicitly propagate it when that is wanted.
     assert proc.returncode == (exit_code if explicit_exit else 0), proc.stderr
+
+
+@pytest.mark.parametrize('command', ['save', 'load'])
+@pytest.mark.parametrize('raw', ['2024', 'true', 'null', '1.5'])
+def test_save_and_load_names_stay_text(monkeypatch, command, raw):
+    assert cli._parse_cmd_args(['name=' + raw], command=command) == {'name': raw}
+    # A dedicated load by that name gets the same-nonce retry command.
+    monkeypatch.setattr(sys, 'argv', [cli.__file__])
+    args = args_for(command)
+    result = cli._cli_command_retry_guidance(args, NS(session_runtime=NS(path=args.session_file)),
+        UNKNOWN, command, {'name': raw})
+    assert 'retry_command' in result, result.get('retry_guidance')

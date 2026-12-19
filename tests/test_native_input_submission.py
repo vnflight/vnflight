@@ -12,7 +12,7 @@ from native_input_submission_helpers import (
 VERSIONS = ('6.99.4', '7.5.2', '8.5.2')
 
 def scenario(version='8.5.2', kind='plain', result='validated-result', layer=False,
-             shim=True, exercise=None, masked=False, screen_properties=None, default=None):
+             shim=True, exercise=None, masked=False, screen_properties=None, default=None, prepare=None):
     p = make_model(version)
     p.calls, p.changed, p.widgets, p.deliveries = [], [], {}, []
     def submit():
@@ -70,6 +70,8 @@ def scenario(version='8.5.2', kind='plain', result='validated-result', layer=Fal
     def interact(**kwargs):
         widget = p.widgets['owned']
         if shim:
+            if prepare:
+                prepare(p)
             p.answer()
             if exercise:
                 return exercise(p)
@@ -281,33 +283,37 @@ def test_game_control_exception_identity_is_preserved_without_second_submission(
 
 
 def test_changed_callback_losing_owner_cannot_submit_or_end_replacement_interaction():
-    def exercise(p):
+    def prepare(p):
         def changed(value):
             p.changed.append(value)
             p.current.current = object()
         p.widgets['owned'].changed = changed
+
+    def exercise(p):
         p.ns['_vnf_execute_observation']()
         assert p.calls == [] and p.changed == ['abc123']
         assert not p.deliveries[0].get('submitted')
         return 'user-finished'
-    p = scenario(kind='action', exercise=exercise)
+    p = scenario(kind='action', prepare=prepare, exercise=exercise)
     assert p.run() == 'user-finished'
     assert p.client.events[-1]['success'] is False
 
 
 def test_reentrant_game_submit_does_not_repeat_callback():
-    def exercise(p):
+    def prepare(p):
         def action():
             p.calls.append('submit')
             p.ns['_vnf_execute_observation']()
             p.ns['_vnf_finish_observation']()
             return 'game-ended'
         p.widgets['owned'].action = action
+
+    def exercise(p):
         with pytest.raises(EndInteraction) as ended:
             p.ns['_vnf_execute_observation']()
         assert p.calls == ['submit']
         return ended.value.value
-    p = scenario(kind='action', exercise=exercise)
+    p = scenario(kind='action', prepare=prepare, exercise=exercise)
     assert p.run() == 'game-ended'
 
 
@@ -448,7 +454,7 @@ def test_modal_blocks_typing_callback_and_resumes_same_accepted_answer(version, 
 @pytest.mark.parametrize('version', VERSIONS)
 @pytest.mark.parametrize('change', ['constraint', 'callback'])
 def test_still_open_input_receipt_reports_effective_widget_text(version, change):
-    def exercise(p):
+    def prepare(p):
         widget = p.widgets['owned']
         if change == 'constraint':
             widget.length = 3
@@ -456,12 +462,15 @@ def test_still_open_input_receipt_reports_effective_widget_text(version, change)
             def changed(value):
                 widget.content = value.upper()
             widget.changed = changed
+
+    def exercise(p):
+        widget = p.widgets['owned']
         p.ns['_vnf_execute_observation']()
         outcomes = [row for row in p.client.events if row.get('type') == 'input_resolved']
         assert len(outcomes) == 1 and outcomes[0]['screen_open'] is True
         assert outcomes[0]['success'] is True
         assert outcomes[0]['value'] == widget.content == ('abc' if change == 'constraint' else 'ABC123')
-    p = scenario(version, kind='changed', exercise=exercise)
+    p = scenario(version, kind='changed', prepare=prepare, exercise=exercise)
     p.run()
 
 
@@ -470,7 +479,7 @@ def test_a_modal_opened_by_typing_blocks_enter_like_one_opened_before(version):
     # The field's changed callback opened a covering modal during delivery;
     # Enter then submitted the covered field. It is checked again after typing.
     changes, submissions = [], []
-    def exercise(p):
+    def prepare(p):
         widget = p.widgets['owned']
         def changed(text):
             changes.append(text)
@@ -487,12 +496,14 @@ def test_a_modal_opened_by_typing_blocks_enter_like_one_opened_before(version):
             widget.action = submit
         else:
             widget.value = N(enter=submit)
+
+    def exercise(p):
         try:
             p.ns['_vnf_execute_observation']()
         except EndInteraction as end:
             return end.value
         return 'still open'
-    p = scenario(version, exercise=exercise)
+    p = scenario(version, prepare=prepare, exercise=exercise)
     assert p.run() == 'still open'
     assert changes and not submissions  # Typed, never submitted.
     resolved, = [e for e in p.client.events if e['type'] == 'input_resolved']
@@ -505,7 +516,7 @@ def test_a_field_that_cannot_be_confirmed_after_typing_names_no_modal(version):
     # Modal discovery that fails after typing (a changed callback hiding the
     # input screen, say) returns a placeholder, which is not a screen name.
     submissions = []
-    def exercise(p):
+    def prepare(p):
         widget = p.widgets['owned']
         def changed(text):
             p.ns['_vnf_has_modal_overlay'] = lambda *args, **kwargs: '<input screen unavailable>'
@@ -514,14 +525,536 @@ def test_a_field_that_cannot_be_confirmed_after_typing_names_no_modal(version):
             widget.action = lambda: submissions.append(True) or 'confirmed'
         else:
             widget.value = N(enter=lambda: submissions.append(True) or 'confirmed')
+
+    def exercise(p):
         try:
             p.ns['_vnf_execute_observation']()
         except EndInteraction as end:
             return end.value
         return 'still open'
-    p = scenario(version, exercise=exercise)
+    p = scenario(version, prepare=prepare, exercise=exercise)
     assert p.run() == 'still open' and not submissions
     resolved, = [e for e in p.client.events if e['type'] == 'input_resolved']
     assert resolved['success'] is False and 'nothing was submitted' in resolved['reason']
     assert 'could no longer be confirmed as the active control' in resolved['reason']
     assert 'modal' not in resolved['reason'] and '<' not in resolved['reason']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('change', ('modal', 'allow', 'exclude', 'length', 'editable'))
+def test_fallback_typing_rechecks_field_after_each_edit(version, change):
+    changes = []
+
+    def prepare(p):
+        widget = p.widgets['owned']
+        widget.pixel_width = 3
+        widget.size = lambda: (len(widget.rendered_text[1]) + len(widget.rendered_text[4]), 1)
+
+        def changed(text):
+            changes.append(text)
+            if change == 'modal':
+                modal = ScreenDisplayable()
+                modal.tag, modal.layer, modal.modal, modal.screen = 'cover', 'overlay', True, N()
+                modal.child = Container()
+                modal.child.children = []
+                p.current.scene_lists.screens['overlay', 'cover'] = modal
+            else:
+                setattr(widget, change, dict(allow='a', exclude='bcdef', length=1, editable=False)[change])
+
+        widget.changed = changed
+
+    def exercise(p):
+        p.ns['_vnf_execute_observation']()
+        return 'still open'
+
+    p = scenario(version, prepare=prepare, exercise=exercise)
+    answer = p.answer
+    p.answer = lambda: answer('abcdef')
+    p.run()
+    assert changes == ['a']
+    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    if change in ('modal', 'editable'):
+        assert not receipt['success'] and 'Enter was not pressed' in str(receipt)
+    else:
+        assert receipt['success'] and receipt['value'] == 'a'
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('change', ('resume', 'mask', 'disable', 'relax'))
+def test_callbacks_cannot_restart_a_partial_answer_or_submit_after_a_privacy_change(version, change):
+    def prepare(p):
+        widget = p.widgets['owned']
+        if change != 'mask':
+            widget.pixel_width = 3
+            widget.size = lambda: (len(widget.rendered_text[1]) + len(widget.rendered_text[4]), 1)
+        if change == 'relax':
+            widget.exclude = 'b'
+
+        def changed(text):
+            p.changed.append(text)
+            if change == 'mask':
+                widget.mask = '*'
+            elif change == 'disable':
+                widget.editable = False
+            elif change == 'relax':
+                widget.exclude = ''
+            else:
+                widget.content = text.upper()
+                if text == 'a':
+                    modal = ScreenDisplayable()
+                    modal.tag, modal.layer, modal.modal, modal.screen = 'cover', 'overlay', True, N()
+                    modal.child = Container()
+                    modal.child.children = []
+                    p.current.scene_lists.screens['overlay', 'cover'] = modal
+
+        widget.changed = changed
+
+    def exercise(p):
+        start = p.ns['_vnf_request'].obs_start
+        p.ns['_vnf_elapsed_time'] = lambda: start + 10
+        try:
+            p.ns['_vnf_execute_observation']()
+            if change == 'resume':
+                assert p.changed == ['a']
+                del p.current.scene_lists.screens['overlay', 'cover']
+                p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+        return 'still open'
+
+    p = scenario(version, kind='value', prepare=prepare, exercise=exercise)
+    answer = p.answer
+    p.answer = lambda: answer('abcdef')
+    p.ns['vnf_player'].allow_user_override = change != 'mask'
+    p.run()
+    event, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    if change in ('mask', 'disable'):
+        assert not p.calls and not event['success']
+    else:
+        assert p.calls == ['submit'] and event['success']
+        assert p.changed == (['a', 'Ab', 'ABc'] if change == 'resume' else ['a', 'ab', 'abc'])
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('target', ['Xabc', 'aXbc', 'abc'])
+def test_filtered_prefix_survives_width_fallback(version, target):
+    def prepare(p):
+        widget = p.widgets['owned']
+        widget.exclude = 'X'
+        widget.pixel_width = 2
+        widget.size = lambda: (len(widget.rendered_text[1]) + len(widget.rendered_text[4]), 1)
+
+        def changed(text):
+            p.changed.append(text)
+            if not text:
+                widget.editable = False
+
+        widget.changed = changed
+
+    def exercise(p):
+        try:
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+
+    p = scenario(version, kind='value', default='a', prepare=prepare, exercise=exercise)
+    answer = p.answer
+    p.answer = lambda: answer(target)
+    assert p.run() == 'validated-result'
+    assert p.changed == ['ab'] and p.calls == ['submit']
+
+
+@pytest.mark.parametrize('version,change', [
+    ('7.5.2', 'writer'), ('8.5.2', 'writer'), ('8.5.2', 'enter'),
+    ('8.5.2', 'enter-in-place'), ('8.5.2', 'enter-list')])
+def test_retained_input_cannot_redirect_an_edit_or_enter(version, change):
+    def prepare(p):
+        widget = p.widgets['owned']
+        if change == 'writer':
+            widget.pixel_width = 3
+            widget.size = lambda: (len(widget.rendered_text[1]) + len(widget.rendered_text[4]), 1)
+        if change == 'enter-in-place':
+            from sdk_action_bindings import install
+            widget.action = install(p.ns, version).Return('first')
+        elif change == 'enter-list':
+            widget.action = [widget.action]
+
+        def changed(text):
+            p.changed.append(text)
+            if change == 'writer':
+                widget.changed = p.calls.append
+            elif change == 'enter':
+                widget.action = lambda: p.calls.append('other submit')
+            elif change == 'enter-list':
+                widget.action[0] = lambda: p.calls.append('other submit')
+            else:
+                widget.action.value = 'other'
+
+        widget.changed = changed
+
+    def exercise(p):
+        p.ns['_vnf_execute_observation']()
+        return 'still open'
+
+    p = scenario(version, kind='changed' if change == 'writer' else 'action', prepare=prepare, exercise=exercise)
+    p.run()
+    assert p.changed == ['a' if change == 'writer' else 'abc123'] and not p.calls
+    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved' and e.get('input_nonce') == 'once']
+    assert not receipt['success'] and 'Enter was not pressed' in receipt['reason']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize("key", ["same", None])
+def test_proven_rebuild_keeps_the_same_value_methods(version, key):
+    p = make_model(version)
+    delivery = {}
+    check = p.ns['_vnf_input_callbacks_current']
+
+    class Value:
+        def enter(self):
+            pytest.fail('Enter ran during inspection')
+
+        def set_text(self, text):
+            pytest.fail('An edit ran during inspection')
+
+    owner = {}
+    # Only the SDK's captured class proves the complete destination.
+    p.runtime.input_discovery_types = {id(Value): (Value, "DictInputValue")}
+    for value in (Value(), Value()):
+        value.dict, value.key = owner, key
+        assert check(N(value=value, changed=value.set_text, action=None), delivery)
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize("extra_target", [False, True])
+def test_native_masked_input_rejects_rebuilt_opaque_writer(version, extra_target):
+    from test_input_reuse_and_animation import screen_value_sdk
+    first, replacement, shared = [], [], {}
+
+    def install(p, bucket):
+        w = p.widgets['owned']
+        w.value = CustomValue(bucket)
+        w.changed = w.value.set_text
+
+    def exercise(p):
+        install(p, replacement)
+        p.ns['_vnf_input_after_draw']()
+        p.ns['_vnf_execute_observation']()
+        return 'stopped'
+
+    p = scenario(version, prepare=lambda p: install(p, first), exercise=exercise, masked=True)
+    sdk = screen_value_sdk(p)
+
+    class CustomValue(sdk['InputValue']):
+        def __init__(self, bucket):
+            self.bucket = bucket
+            if extra_target:
+                self.dict, self.key = shared, "same"
+
+        def get_text(self):
+            return self.bucket[-1] if self.bucket else ''
+
+        def set_text(self, text):
+            if extra_target:
+                self.dict[self.key] = text
+            self.bucket.append(text)
+
+        def enter(self):
+            return self.get_text()
+
+    p.run()
+    assert first == replacement == []
+    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    assert receipt['success'] is False
+    assert 'abc123' not in repr(receipt)
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('storage', ['dict', 'namespace', 'slot', 'class', 'property'])
+def test_retained_input_value_binds_enter_without_reading_game_descriptors(version, storage):
+    class Value:
+        def enter(self):
+            return 'first'
+
+    class Slotted:
+        __slots__ = ('enter',)
+
+    def prepare(p):
+        widget = p.widgets['owned']
+        if storage == 'slot':
+            widget.value = Slotted()
+            widget.value.enter = lambda: 'first'
+        elif storage == 'dict':
+            widget.value = Value()
+            widget.value.enter = lambda: 'first'
+        elif storage == 'class':
+            widget.value = Value()
+        elif storage == 'property':
+            def read_enter(value):
+                p.calls.append('getter')
+                return lambda: 'first'
+            Value.enter = property(read_enter)
+            widget.value = Value()
+
+        def changed(text):
+            p.changed.append(text)
+            if storage == 'class':
+                Value.enter = lambda self: p.calls.append('other submit')
+            elif storage != 'property':
+                widget.value.enter = lambda: p.calls.append('other submit')
+
+        widget.changed = changed
+
+    def exercise(p):
+        try:
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+        return 'still open'
+
+    p = scenario(version, kind='value', prepare=prepare, exercise=exercise)
+    result = p.run()
+    assert p.changed == ['abc123']
+    if storage == 'property':
+        assert p.calls == ['getter'] and result == 'first'
+    else:
+        assert not p.calls and result == 'still open'
+        receipt, = [e for e in p.client.events if e['type'] == 'input_resolved' and e.get('input_nonce') == 'once']
+        assert not receipt['success'] and 'Enter was not pressed' in receipt['reason']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+def test_filtered_default_does_not_clear_and_retype_the_same_answer(version):
+    def prepare(p):
+        widget = p.widgets['owned']
+        widget.exclude = 'X'
+        widget.changed = p.changed.append
+
+    def exercise(p):
+        try:
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+
+    p = scenario(version, kind='value', default='abc', prepare=prepare, exercise=exercise)
+    answer = p.answer
+    p.answer = lambda: answer('aXbc')
+    assert p.run() == 'validated-result'
+    assert not p.changed
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+def test_discarded_newline_in_single_line_input_is_not_a_callback_boundary(version):
+    def prepare(p):
+        widget = p.widgets['owned']
+
+        def changed(text):
+            p.changed.append(text)
+            if text == 'a':
+                widget.editable = False
+
+        widget.changed = changed
+
+    def exercise(p):
+        try:
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+
+    p = scenario(version, kind='value', prepare=prepare, exercise=exercise)
+    answer = p.answer
+    p.answer = lambda: answer('a\nb')
+    assert p.run() == 'validated-result'
+    assert p.changed == ['ab']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('redraw', ('same_value', 'new_value', 'edited', 'rebound'))
+def test_interrupted_typing_on_redraw_never_replays_an_edit(version, redraw):
+    from copy import copy
+
+    def prepare(p):
+        widget = p.widgets['owned']
+        widget.pixel_width = 3
+        widget.size = lambda: (len(widget.rendered_text[1]) + len(widget.rendered_text[4]), 1)
+
+        def changed(text):
+            p.changed.append(text)
+            p.widgets['owned'].content = text.upper()
+            if len(p.changed) == 1:
+                widget.allow = '12345'
+                modal = ScreenDisplayable()
+                modal.tag, modal.layer, modal.modal, modal.screen = 'cover', 'overlay', True, N()
+                modal.child = Container()
+                modal.child.children = []
+                p.current.scene_lists.screens['overlay', 'cover'] = modal
+
+        widget.changed = widget.value.set_text = changed
+
+    def exercise(p):
+        widget = p.widgets['owned']
+        start = p.ns['_vnf_request'].obs_start
+        p.ns['_vnf_elapsed_time'] = lambda: start + 10
+        try:
+            p.ns['_vnf_execute_observation']()
+            assert p.changed == ['a']
+            del p.current.scene_lists.screens['overlay', 'cover']
+            root = p.current.scene_lists.screens['screens', 'custom_input']
+            new = widget if redraw == 'rebound' else copy(widget)
+            if redraw in ('new_value', 'rebound'):
+                new.value = copy(widget.value)
+            if redraw == 'edited':
+                new.content = 'Z'
+            root.widgets['input'] = p.widgets['owned'] = root.child.children[1] = new
+            new.size = lambda: (len(new.rendered_text[1]) + len(new.rendered_text[4]), 1)
+            p.ns['_vnf_input_after_draw']()
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+        return 'still open'
+
+    p = scenario(version, kind='value', prepare=prepare, exercise=exercise)
+    answer = p.answer
+    p.answer = lambda: answer('a12345')
+    p.ns['vnf_player'].allow_user_override = True
+    p.run()
+    event, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    if redraw == 'same_value':
+        assert event['success'] and p.calls == ['submit']
+        assert p.changed == ['a', 'A1', 'A12'] and p.widgets['owned'].content == 'A12'
+    else:
+        assert not p.calls and p.changed == ['a'] and not event['success']
+        assert 'Enter was not pressed' in event['reason']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('chunk', (False, True))
+@pytest.mark.parametrize('replace', ('value', 'widget', 'widget_over_default'))
+def test_input_rebound_inside_callback_receives_no_later_keys_or_enter(version, chunk, replace):
+    from copy import copy
+
+    def prepare(p):
+        widget = p.widgets['owned']
+        if not chunk:
+            widget.pixel_width = 3
+            widget.size = lambda: (len(widget.rendered_text[1]) + len(widget.rendered_text[4]), 1)
+
+        def changed(text):
+            p.changed.append(text)
+            other = widget
+            if replace != 'value':
+                root = p.current.scene_lists.screens['screens', 'custom_input']
+                other = copy(widget)
+                other.content = 'new'
+                root.widgets['input'] = p.widgets['owned'] = root.child.children[1] = other
+            other.value = N(enter=lambda: p.calls.append('other submit'), set_text=p.calls.append)
+            other.changed = other.value.set_text
+
+        widget.changed = changed
+
+    def exercise(p):
+        start = p.ns['_vnf_request'].obs_start
+        p.ns['_vnf_elapsed_time'] = lambda: start + 10
+        try:
+            p.ns['_vnf_execute_observation']()
+            p.ns['_vnf_input_after_draw']()
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+        return 'still open'
+
+    p = scenario(version, kind='value', prepare=prepare, exercise=exercise, default='old' if replace == 'widget_over_default' else '')
+    answer = p.answer
+    p.answer = lambda: answer('abcdef')
+    p.ns['vnf_player'].allow_user_override = True
+    p.run()
+    # A rejected over-width replacement clears the old default first.
+    first_key = '' if replace == 'widget_over_default' else 'a'
+    assert p.changed == ['abcdef' if chunk else first_key] and not p.calls
+    # A cancellation may already have reoffered the field under a new request.
+    event, = [e for e in p.client.events if e['type'] == 'input_resolved' and e.get('input_nonce') == 'once']
+    assert not event['success'] and 'Typing started' in event['reason']
+    assert 'Enter was not pressed' in event['reason']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('phase', ['truth', 'descriptor'])
+def test_masked_enter_rechecks_binding_after_game_lookup(version, phase):
+    invoked = []
+
+    def prepare(p):
+        widget = p.widgets['owned']
+
+        def redirect():
+            widget.value = N(enter=lambda: invoked.append(widget.content))
+
+        class Value:
+            def __bool__(self):
+                if phase == 'truth':
+                    redirect()
+                return True
+
+            @property
+            def enter(self):
+                if phase == 'descriptor':
+                    redirect()
+                return lambda: invoked.append(widget.content)
+        widget.value = Value()
+
+    p = scenario(version, prepare=prepare, masked=True)
+    p.run()
+    assert not invoked
+    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    assert not receipt['success'] and 'abc123' not in repr(receipt)
+
+
+def test_unresolved_dotted_destination_never_compares_equal():
+    p = make_model("8.5.2")
+    check = p.ns['_vnf_input_callbacks_current']
+
+    class Model:
+        @property
+        def active(self):
+            pytest.fail("No game getter should run while binding")
+
+    class Field:
+        def set_text(self, text):
+            pytest.fail("No write should run while binding")
+
+    p.runtime.input_discovery_types = {id(Field): (Field, "FieldInputValue")}
+    value = Field()
+    value.object, value.field = Model(), "active.answer"
+    widget = N(value=value, changed=value.set_text, action=None)
+    delivery = {}
+    assert check(widget, delivery)
+    assert not check(widget, delivery)
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+def test_open_multiword_screen_reoffers_the_same_native_prompt(version):
+    def prepare(p):
+        screens = p.current.scene_lists.screens
+        root = screens.pop(("screens", "hero name"))
+        root.screen_name = ("hero", "name")
+        root.tag = "hero"
+        screens["screens", "hero"] = root
+
+    def exercise(p):
+        p.ns["_vnf_execute_observation"]()
+        assert p.calls == ["submit"] and p.client.events[-1]["screen_open"]
+        p.ns["_vnf_input_after_draw"]()
+        first, second = p.client.requests
+        assert second["id"] != first["id"] and second["logical_request_id"] == first["id"]
+        return "confirmed"
+
+    p = scenario(version, "value", None, prepare=prepare, exercise=exercise)
+    p.ns["_vnf_input_wrapper"]("Name?", screen="hero name")
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+def test_native_masked_truncation_has_a_value_free_receipt(version):
+    p = scenario(version, masked=True, prepare=lambda p: setattr(p.widgets["owned"], "length", 3))
+    p.run()
+    event, = [e for e in p.client.events if e["type"] == "input_resolved"]
+    assert event["success"] and event["masked"] and event.get("text_altered"), event
+    assert "value" not in event and "text" not in event

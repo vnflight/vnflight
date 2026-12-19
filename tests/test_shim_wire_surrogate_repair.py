@@ -56,4 +56,10 @@ def test_control_text_is_repaired_before_identity():
                                "aliases": ["x\ud83d"], "id": "inventory:Gro\udcdfe"})
     assert row["label"] == "Gro\ufffde" and row["id"] == "inventory:Gro\ufffde"
     assert row["aliases"] == ["x\ufffd"]
-    assert ns["_vnf_text"]("\U0001f600 \ud83d\ude00") == "\U0001f600 \ud83d\ude00"
+    assert ns["_vnf_text"]("\U0001f600 \ud83d\ude00") == "\U0001f600 \U0001f600"
+
+
+def test_wide_unicode_validator_rejects_literal_surrogates(shim):
+    with pytest.raises(ValueError):
+        shim["_vnf_validate_json_strings"]("\ud83d\ude00")
+    assert shim["_vnf_text"]("\ud83d\ude00").encode() == "\U0001f600".encode()

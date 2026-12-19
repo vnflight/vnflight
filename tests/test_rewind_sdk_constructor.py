@@ -5,35 +5,16 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from python_runtime_helpers import sdk_directory, sdk_python, python_script_command
+from engine_inventory import sdk_fact
+from python_runtime_helpers import sdk_python, python_script_command
 from test_shim_static import function_node, parse_shim_python
 
 
-def class_source(path, name):
-    lines = path.read_text(encoding='utf-8-sig').splitlines()
-    for index, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith(('class ' + name + '(', 'class ' + name + ':')):
-            indent = len(line) - len(stripped)
-            selected = [stripped]
-            for following in lines[index + 1:]:
-                if following.strip() and len(following) - len(following.lstrip()) <= indent:
-                    break
-                selected.append(following[indent:])
-            return '\n'.join(selected)
-    raise AssertionError('Missing SDK class: ' + name)
-
-
 def sdk_sources(version):
-    root = sdk_directory(version) / 'renpy'
-    if not root.is_dir():
-        import os
-        if os.environ.get('VNFLIGHT_SDK_ROOT'):
-            pytest.fail('Configured SDK is missing: ' + str(root))
-        pytest.skip('SDK integration fixture is not installed: ' + str(root))
-    return [class_source(root / path, name) for path, name in (
-        ('object.py', 'Object'), ('ui.py', 'Action'),
-        ('common/00library.rpy', 'DictEquality'), ('common/00action_other.rpy', 'Rollback'))]
+    """The SDK's own Object, Action, DictEquality and Rollback classes (pinned excerpts)."""
+    return [sdk_fact(version, key) for key in (
+        'object.py:Object', 'ui.py:Action',
+        'common/00library.rpy:DictEquality', 'common/00action_other.rpy:Rollback')]
 
 
 @pytest.mark.parametrize('version', ['6.99.4', '7.4.11', '7.5.2', '8.0.3', '8.2.3', '8.5.2'])
@@ -96,27 +77,19 @@ print('SDK6 rewind queued')
     assert 'SDK6 rewind queued' in result.stdout
 
 
-@pytest.mark.parametrize('version', ['6.99.4', '6.99.12.4.2187'])
+@pytest.mark.parametrize('version', ['6.99.4', '6.99.12.4'])
 @pytest.mark.parametrize('disabled', ['store', 'context', 'config'])
 def test_sdk6_rewind_rechecks_permissions_when_the_queued_action_executes(version, disabled):
     from test_shim_static import load_shim_functions
-    if version == '6.99.4':
-        root = sdk_directory(version)
-    else:
-        root = sdk_directory('6.99.4').parent / '.vnflight/runtime-engines' / ('renpy-' + version)
-    source = root / 'renpy/exports.py'
-    if not source.is_file():
-        pytest.skip('SDK engine source not installed: ' + str(source))
-    text = source.read_text(encoding='utf-8-sig')
-    start = text.index('def rollback(')
-    end = text.index('\ndef ', start + 1)
+    # The SDK's own renpy.rollback (pinned excerpt of exports.py).
+    rollback = sdk_fact(version, 'exports.py:rollback')
     calls = []
     context = NS(rollback=True)
     engine = NS(store=NS(_rollback=True), config=NS(rollback_enabled=True, skipping=None),
         game=NS(contexts=[context], context=lambda: context,
                 log=NS(complete=lambda: None, rollback=lambda *a, **kw: calls.append((a, kw)))))
     engine_ns = {'renpy': engine}
-    exec(text[start:end], engine_ns)
+    exec(rollback, engine_ns)
     engine.rollback = engine_ns['rollback']
     queued = []
     ns = load_shim_functions('_vnf_rewind_without_force', '_vnf_cmd_rewind', namespace={
@@ -136,3 +109,22 @@ def test_sdk6_rewind_rechecks_permissions_when_the_queued_action_executes(versio
     setattr(owner, field, True)
     queued[0]()
     assert len(calls) == 1 and calls[0][1]['force'] is False
+
+
+def test_the_queued_rewind_carries_no_position():
+    # Whether a rewind came back is decided from what the rollback removed
+    # (_vnf_rollback_came_back), not from where the game stood at admission.
+    runtime = NS()
+
+    def queue(name, args, action, kind=None):
+        runtime.native_command_pending = dict(name=name, nonce=args.get('nonce'), kind=kind)
+    ns = dict(renpy=NS(game=NS(context=lambda: NS(current=('a.rpy', 1, 2)), log=NS(log=[1, 2, 3], current=None)),
+                       store=NS(_history_list=[])),
+              _vnf_is_renpy6=True, _vnf_rewind_refusal_reason=lambda: None, _vnf_queue_native_command=queue,
+              _vnf_client=NS(push_event=lambda row: None), _vnf_receipt=lambda **kw: kw, _vnf_text=str,
+              _vnf_runtime=runtime, _vnf_rewind_without_force=object(), _VNF_NATIVE_DICT_TYPE=dict,
+              _VNF_NATIVE_LIST_TYPE=list)
+    for name in ('_vnf_cmd_rewind', '_vnf_command_phase'):
+        exec(ast.unparse(function_node(parse_shim_python(), name)), ns)
+    ns['_vnf_cmd_rewind']('rewind', {'nonce': 'once'})
+    assert runtime.native_command_pending == dict(name='rewind', nonce='once', kind='rollback')

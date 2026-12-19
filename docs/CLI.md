@@ -47,7 +47,7 @@ an action; when there is nothing to retry (healthy, automatic retry, or a state
 that needs a restart or relaunch) it is refused, says nothing was retried and
 exits 1. A definitively rejected story gap stops retrying and leaves a visible
 transcript-loss count, including after delivery returns to `healthy`.
-An integration that allowlists agent tools must also include `adjust` and `drag`.
+An integration that allowlists agent tools must also include `adjust`, `drag`, `sections` and `info`.
 After active runs finish, restart the affected operator-owned
 game, bridge, MCP and integration processes to load the new installation. The current
 shim provides adapter API 1; each adapter manifest declares its minimum required
@@ -55,14 +55,14 @@ API. Install paired adapters and the matching shim together.
 
 - `games`\
   List the games in `vnflight.json` and where each one's adapters come from. On an untouched template it exits 0 with a hint to add a game.
-- `info <game>`\
+- `briefing <game>`\
   Show the game's spoiler-free briefing.
 - `install-shim <game> [--always-on] [--no-mods] [--create-game-dir]`\
   Copy `vnflight.rpy` and the game's adapters into `<game>/game/`. `--always-on` patches the shim for launcher-started games (also set by `"always_on": true` in the config), `--no-mods` installs the core shim only, and a target without a `game/` folder is refused unless `--create-game-dir` is given. Any adapter problem refuses the whole install.
 - `fetch-mods [url --sha256 DIGEST] --output DIR`\
   Download a hash-verified adapter snapshot into a new directory. With no URL and no digest it uses the snapshot pinned under `mods_snapshot` in `vnflight.json`, prints it and asks first (`--yes` skips the question); a URL must be HTTPS and come with its trusted manifest digest.
 - `launch <game> [--wait] [--timeout S] [--no-auto] [--fast-forward] [--save-slot NAME] [--debug | --no-debug]`\
-  Start the bridge and the game, with auto-advance on as for an MCP launch. `--no-auto` leaves auto-advance to the game's profile, for line-by-line play with `advance` (`--auto`, the old opt-in, is still accepted). `--wait` returns once the first menu or choice is up, `--save-slot` isolates the game's saves under a name, `--debug`/`--no-debug` override the game's shim-log setting for this launch. A game whose installed shim no longer matches the source is refused with the fix spelled out.
+  Start the bridge and the game, with auto-advance on as for an MCP launch. `--no-auto` leaves auto-advance to the game's profile, for line-by-line play with `advance` (`--auto`, the old opt-in, is still accepted). `--wait` returns once the first menu or choice is up, `--save-slot` isolates the game's saves under a name (a Steam/GOG launch without `isolated_launch` keeps the shared save folder and the name owns its saves there), `--debug`/`--no-debug` override the game's shim-log setting for this launch. A game whose installed shim no longer matches the source is refused with the fix spelled out.
 - `stop <game>` or `stop --slot SLOT`\
   Quit a reservation from the selected session. A refusal from a matching live bridge blocks local force. Offline or ended-reservation cleanup requires that session's verified owned process record; it never uses shared PID state. Bare stop refuses. `stop --bridge-only` stops only an owned, confirmed-empty bridge. After a restart, use the old `--session-file` for old-process cleanup.
 - `delegate <game-or-slot> --out-session-file PATH`\
@@ -87,28 +87,32 @@ Supported drag sources and drop targets follow sliders under DRAGS. Inputs liste
 
 - `wait [--timeout S] [--verbose] [--action-nonce NONCE]`\
   Read the story until something needs an answer: a choice, a text prompt, a screen with real controls, the end of the game, or the timeout. The quick menu alone never ends a wait. With no timeout, quiet periods do not end the command. `--verbose` includes scene and metadata events. JSON emits successive shared-handler objects with `story`, `pending`, and screen fields; use `poll` for raw events, or add `--diag` for diagnostic events alongside the rendered response.
-  `--action-nonce` reconciles that existing action. A retained uncertain submission may be retried under the same nonce while its decision is valid; it never creates a new action identity. If the transaction can no longer be resolved, read `state` before deciding what to do next. An unconfirmed outcome exits 3; invalid CLI usage exits 2. Without `--timeout`, a nonce wait lasts at most 60 seconds.
+  `--action-nonce` reconciles that existing action. A retained uncertain submission may be retried under the same nonce while its decision is valid; it never creates a new action identity. If the transaction can no longer be resolved, read `state` before deciding what to do next. An unconfirmed outcome exits 3; invalid CLI usage exits 2. A nonce wait follows the shared story limits of 20 seconds of silence and 240 seconds total unless an earlier deadline applies. As over MCP, a `--timeout` (on any command) that is not a finite nonnegative number is refused with `invalid_timeout` before anything runs.
   An MCP `act` or `adjust` retry with the same nonce and original selector reads its retained transaction before resolving the current screen. Keep the original selector and adjustment value unchanged. A changed selector is refused; use `wait(action_nonce=...)` to observe an old action without supplying its target.
 - `act <N|label> [--by auto|number|label] [--no-wait] [--timeout S] [--action-nonce N]`\
-  Pick a number actually returned by `state`, `wait`, `choices`, or a previous action, or a visible button by label, then read on to the next decision unless `--no-wait`. `--by number` reads the target only as a displayed number and `--by label` only as a label (for controls whose labels are numbers). The default action lifecycle timeout is the call budget less 10 seconds (290 unless `VNFLIGHT_CALL_SECONDS` changes it), the same for `adjust`; without `--timeout`, the story after the click is read for at most 40 seconds before the act hands back (then `wait`); `drag` waits only for its own receipt and defaults to 60 seconds. A target that is not on screen, or an act while a result is still settling, is refused with exit 1 and the reason; nothing is clicked blindly. After a `reservation_busy` refusal, retry with the same target and `--action-nonce`.
+  Pick a number actually returned by `state`, `wait`, `choices`, or a previous action, or a visible button by label, then read on to the next decision unless `--no-wait`. `--by number` reads the target only as a displayed number and `--by label` only as a label (for controls whose labels are numbers). The action and its story read share a 240-second cap. Each new line restarts the 20-second idle timer. Shorter caller deadlines apply to the entire action. Use `wait` to continue after a hand-back; `drag` waits only for its own receipt and defaults to 60 seconds. A target that is not on screen, or an act while a result is still settling, is refused with exit 1 and the reason; nothing is clicked blindly. After a `reservation_busy` refusal, retry with the same target and `--action-nonce`. A section marked `(closed)` is folded to its header and an item count with its selection (see `sections`). A number in a closed section is refused until `sections show` or `sections open` shows it; exact labels still work.
 - `drag <SOURCE> --to <TARGET> [--by auto|number|label] [--no-wait] [--timeout S] [--action-nonce N]`\
   Drag a listed `drag_source` onto a listed `drop_target` from the same displayed state. Select both by shared number, unique exact label or numbered row `id` (`controls[].id`), not `control_id` or discovery `input_controls[].id`. Target-only rows cannot be clicked with `act`. The receipt distinguishes input delivery, partial movement, native release, computed target and final observed position. It does not claim game acceptance. `target_matched` separately reports whether the engine chose the requested target; a false value warns that the gesture landed elsewhere or on no target. Target/position readback may be unavailable and callback observations may be truncated; check their status fields. A `wait` timeout does not cancel a gesture or prove no effect. A cancelled gesture may leave movement; read state before a new action and use `wait` for an uncertain outcome (the CLI retains the pending nonce; MCP `wait` accepts the original `action_nonce`). Do not submit a new drag while its outcome is uncertain. An exact same-nonce retry keeps both original endpoints and never reinterprets their numbers. No coordinates or arbitrary movement path are accepted. MCP: `drag(source="4", target="5")`.
 - `adjust <N|label> <position> [--no-wait] [--timeout S]`\
   Adjust a supported gameplay slider from the latest numbered surface. Use its reported adjustment position and range, not a percentage or an assumed game value. Integer ranges accept whole numbers only; the engine clamps and rounds according to the bar's native rules. The result reports application separately from the observed position after the screen rebuilds. Preference, persistent, volume and unknown targets are read-only. `act` refuses adjustment-only rows. MCP exposes the same operation as `adjust(target="3", value=60)`.
 - `input <text> [--wait] [--timeout S]`\
   Answer a text prompt. The command waits for the game's own input result and reports the value the game received (`action_outcome: applied`), after the game's allowed characters and length limit. A screen whose input stays open until its own confirm button reports `screen_open: true`; act on that button next. `--wait` also reads the story that follows.
-- `state [--verbose] [--no-stats]`\
-  The current footer, stats, inventory and visible buttons; `--verbose` adds screens and actions.
+- `state`\
+  The current screen and its choices: screen text, the choice menu, buttons and controls, and the game's one-line status when its adapter provides one. While a choice menu owns the turn, state lists the menu as `wait` does; the screen's other buttons are shown with `sections show NAME`. Stats and inventory are read with `info`.
+- `info [NODE]`\
+  The game's read-only information outside the current screen: its status line, stats, inventory and any blocks the game's adapter adds. `info` lists every block (a large one folded to its header and one summary line); `info STATS` or `info STATS/Skills` prints one block in full. A block is named only as its header reads (a game that labels its inventory "EVIDENCE LOG" has `info "EVIDENCE LOG"`, not `INVENTORY`), with or without a trailing parenthetical, or by its path; a block with nothing to show is left out; a name used by more than one block is refused with their full names. Refused at the title screen and while unread story waits (run `wait` first). Clicks nothing and changes nothing. MCP: `info(node="STATS")`.
+- `sections show|open|close NAME...`\
+  Act, wait and state replies may fold a long screen section into `--- NAME (closed) ---` and an item count with its selection. `sections show NAME` prints the section's rows and numbers without clicking anything; those numbers work on the next `act`. `sections open NAME` makes later replies show it in full (and prints its rows), `sections close NAME` makes them fold it; the choice is kept in the session file. A section is named by its `--- HEADER ---`, with or without a trailing parenthetical hint. A section that changed since you last saw it is shown in full even when closed. Some sections, such as travel, cannot be closed. MCP: `sections(show="LIST")`.
 - `choices`\
   Show the current choices again. `--json` returns the decision subset of state:
   `pending`, `buttons`, the exact numbered `controls` table, and applicable guidance.
   State/wait/act JSON uses the same table; numeric acts accept only its displayed numbers.
 - `saves [--offset N] [--limit N]`\
-  List the current game's physical save slots and display names without loading. The default page has 50 slots; the maximum is 100. Use the returned slot for `load`, including compact hashed slots.
+  List the current game's physical save slots and display names without loading. The default page has 50 slots; the maximum is 100. Use the returned slot for `load`, including compact hashed slots. Without `--save-slot` isolation the game's save folder is shared, so the list has three groups: your saves, other vnflight slots' saves and the player's saves.
 - `save [slot] [--name NAME] [--overwrite]`\
-  Save the game. With no slot and no `--name` it is the game's quick save: it writes `quick-1` and moves older quick saves down (the game's `config.quicksave_slots` are kept, the oldest is deleted), so a quick save does not stay in its slot; use `--name` or a slot for one that does. Other existing saves, including same-name saves, are preserved unless `--overwrite` is explicitly supplied. The save folder stays unchanged; launch with `--save-slot` for isolation. Refused at the main menu or during a replay. Names beginning with `auto-` or `quick-` are reserved for the engine.
-- `load [slot] [--name NAME] [--wait] [--timeout S]`\
-  Load a save by its returned slot or by the name used with `save --name`. Use either slot or `--name`, not both. With neither, load the newest quick save, like the game's Quick Load (it refuses when there is none). A load that does not complete keeps the unread story for the next `wait` instead of discarding it.
+  Save the game. With no slot and no `--name` it is the game's quick save: it writes `quick-1` and moves older quick saves down (the game's `config.quicksave_slots` are kept, the oldest is deleted), so a quick save does not stay in its slot; use `--name` or a slot for one that does. Other existing saves, including same-name saves, are preserved unless `--overwrite` is explicitly supplied. The save folder stays unchanged; launch with `--save-slot` for isolation. In a shared save folder a `--name` save's slot starts with your vnflight slot's tag, `1-vnf<tag>_`; replacing a save that is not yours needs `--overwrite --other`, and a quick save that would delete a quick save that is not yours refuses unless `--other` is given. Refused at the main menu or during a replay. Names beginning with `auto-` or `quick-` are reserved for the engine.
+- `load [slot] [--name NAME] [--other] [--wait] [--timeout S]`\
+  Load a save by its returned slot or by the name used with `save --name`. Use either slot or `--name`, not both. With neither, load the newest quick save, like the game's Quick Load (it refuses when there is none). In a shared save folder a save that is not yours (the player's or another vnflight slot's) loads only with `--other`. A load that does not complete keeps the unread story for the next `wait` instead of discarding it.
 
 ## Navigation and extras
 
@@ -118,12 +122,17 @@ Supported drag sources and drop targets follow sliders under DRAGS. Inputs liste
   Close overlays one after another until the story screen is back; bounded. With nothing open it is a no-op that succeeds ("Closed 0 overlays", exit 0).
 - `advance [--wait]`\
   One dialogue step without auto-forward; refused while a menu is active.
-- `rewind [--wait]`\
+- `rewind [--to-choice [N]] [--wait]`\
   One step back through Ren'Py rollback; refused on games that disable rollback.
-  The restored interaction stays held until you use `advance`, `replay`, answer
-  its menu/input, dismiss it in the game, or explicitly enable auto-advance.
-  `wait` and `state` leave it held, so reading the restored line cannot undo
-  the rewind. The configured auto-advance setting itself stays unchanged.
+  With `--to-choice`, back to the last choice you made, or `N` choices back: a
+  menu or called-screen pick among at least two choices, or a click an adapter
+  declares a decision. Refused when no remembered choice is within the game's
+  rollback reach. The reply shows where it landed.
+  The restored interaction stays held, so you can read it or rewind again, until
+  you use `advance`, `replay` or `wait`, answer its menu/input, dismiss it in the
+  game, or explicitly enable auto-advance. `state` leaves it held; `wait` lets
+  the game's pacing resume. `--wait` reads the landing itself and no further wait
+  follows. The configured auto-advance setting itself stays unchanged.
   A restored called screen or pause releases the hold when its interaction
   finishes; an unrelated HUD click leaves it held. Native roll-forward resumes
   forward play without creating another rewind hold.
@@ -132,13 +141,13 @@ Supported drag sources and drop targets follow sliders under DRAGS. Inputs liste
 - `autoplay [--timeout S]`\
   Turn auto-advance on and watch the story unfold.
 - `cmd <name> [key=value ...] [--wait] [--command-nonce ID]`\
-  Send a raw game command: `next`, `rollback`, `auto_advance_on`, `auto_advance_off`, `skip_toggle`, `save`, `load`, `start`, `quit`, or a command an adapter registers.
+  Send a raw game command: `next`, `rollback`, `auto_advance_on`, `auto_advance_off`, `skip_toggle`, `save`, `load`, `start`, `quit`, or a command an adapter registers. `save`, `load` and `rewind` answer as their named commands, and `--wait` follows a raw command exactly as it follows its named twin (none after `cmd rewind`, whose reply reads the landing); `cmd rewind --command-nonce ID` (the retry a rewind with an unknown outcome prints) shows the landing kept for that rewind, and says when that record holds only the start of a long landing.
 - `set [key] [value] [--profile NAME]`\
   Read or set a runtime config key such as `auto_skip_single_choice`; `--profile` applies a timing profile from `vnflight.json`; `--profile default` restores the shim's built-in values for the settings profiles use, keeping launch policy and visual settings.
 - `history [--last N | --first N | --all] [--verbose]`\
   Show the recent transcript.
-- `screenshot [--output FILE]`\
-  Capture the game window to a PNG (default `screenshot.png`).
+- `screenshot [--output FILE] [--no-marks]`\
+  Capture the game window to a PNG (default `screenshot.png`). Use `--no-marks` to omit the control outlines and numbers.
 - `progress [--graph]`\
   Story progress from the game's progress adapter; `--graph` marks visited and unvisited nodes.
 
@@ -149,9 +158,9 @@ Supported drag sources and drop targets follow sliders under DRAGS. Inputs liste
 - `slots [--reap-stale]`\
   List the running games on the bridge; `--reap-stale` frees ended slots and slots whose game process is gone.
 - `claims [--release CLAIM_ID] [--abandon-unverified] [--prune-project PRIVATE_ROOT] [--remove-storage PRIVATE_ROOT]`\
-  Operator-only inspection and cleanup of launch ownership. `--release` reclaims a proven-dead owner; `--abandon-unverified` asserts that an unidentifiable old launch has stopped and never overrides a known-live owner. `--prune-project` removes generated project inputs while retaining saves. `--remove-storage` permanently deletes a recorded, unclaimed private container, including its checkpoints.
+  Operator-only inspection and cleanup of launch ownership. `--release` reclaims a proven-dead owner; `--abandon-unverified` asserts that an unidentifiable old launch has stopped and never overrides a known-live owner. `--prune-project` removes generated project inputs while retaining saves and Ren'Py's save backup folders (`saves`, `saves_backup`, `game/saves`, `game/saves_backup`). `--remove-storage` permanently deletes a recorded, unclaimed private container, including its checkpoints.
 - `poll [--wait S] [--all] [--verbose]`\
-  Raw bridge events since the last cursor; `--all` shows the whole retained history instead, followed by anything that arrived after it (`--wait` applies when the history is empty), while the cursor advances as for a plain poll.
+  Raw bridge events since the last cursor; `--all` shows the whole retained history instead, followed by anything that arrived after it (`--wait` applies when the history is empty), while the cursor advances as for a plain poll. History larger than one state read is read in full from the retained transcript; only rows the bridge no longer retains show as a gap. If that second read fails or meets a game change, `poll --all` refuses with `history_read_incomplete`; retry it. When the game restarts during the read and the new game's history cannot be read, it shows the rows it did receive, says that only those are shown, and exits 1 with `history_read_incomplete`.
 - `reset [--bridge]`\
   Reset the CLI's saved cursor and slot state; `--bridge` also resets the bridge.
 - `resync`\

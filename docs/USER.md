@@ -2,6 +2,10 @@
 
 Everything runs from `vnflight.py`: `dist/vnflight.py` in a clone of the repository, or `vnflight.py` in a flat release folder. The faster split build requires `_vnflight_runtime.py` beside it, from the same build; the standalone build needs no runtime companion. Both also ship `vnflight.rpy` and `vnflight.default.json`. It reads `vnflight.json` from the project root (the clone root, or the flat folder) to find games and timing profiles, and it starts the bridge for you when you launch a game. This guide covers the config file, installing the shim, the CLI essentials (the full verb list is in [CLI.md](CLI.md)), the MCP server, profiles, adapters, save compatibility, removal, and troubleshooting.
 
+## Engine requirements
+
+The shim requires Ren'Py 6.99 or later with Python 2.7 or later **in the game**. Check the version near the top of the game's `log.txt`. Installing a newer Python on your computer does not change the interpreter the game uses.
+
 ## The config file
 
 Copy `vnflight.default.json` to `vnflight.json`. A game needs a name and the command that starts it; that is enough to play:
@@ -53,6 +57,13 @@ and per-game `overlay`, `default_hints`, `hint_sets`, `journal`, `journal_scope`
   recognizable forms; it does not inspect scripts or prove custom commands safe.
   Relative executables resolve against
   the configuration directory; game arguments do not select the handoff.
+  The executable must exist before anything starts or stops: a path must name a
+  file, and a bare program name with an `environment` handoff must be on `PATH`.
+  The launch then runs the file found there. A Python script runs only when
+  named by its path, never when found on `PATH` (as `PATHEXT` can do on Windows).
+  On Windows the file must be a `.bat` or `.cmd` file, a named Python script, or
+  a program Windows can start (a 32- or 64-bit executable, whatever its suffix);
+  anything else, such as a `.vbs` script or a file merely named `.exe`, is refused.
 
 - `"launch"`\
   One of: a Ren'Py SDK plus a project directory (`renpy.exe path/to/game`; `renpy.sh` on Linux and macOS), a game executable, `steam://rungameid/<appid>`, or `goggalaxy://launchGame/<id>`. Relative paths are relative to `vnflight.json`; for the two store forms the id in the URL is how vnflight finds the installed game and its process.
@@ -68,9 +79,13 @@ and per-game `overlay`, `default_hints`, `hint_sets`, `journal`, `journal_scope`
 - `"move_host_pointer": false`\
   Disable host-pointer movement used for action feedback and highlighting. The default is true. Actions still address native game controls when pointer movement is disabled. For launches without this setting, the operator may also set `VNFLIGHT_MOVE_HOST_POINTER=0`.
 - `"briefing": "path/to/briefing.md"` or `"briefing_text": "..."`\
-  Spoiler-free text shown by `info <game>` and included in `prompt <game>`.
+  Spoiler-free text shown by `briefing <game>` and included in `prompt <game>`.
+  A briefing file must be UTF-8; one that cannot be read is reported on its own game
+  (`games`, `briefing`) and does not affect other games.
 - `"external_links": "return" | "open"`\
-  Operator launch policy, default `"return"`. Agent actions return external URLs without opening them. A native action list containing `OpenURL` or `Function(webbrowser.open, url)` (including `open_new` and `open_new_tab`) returns the URLs before running any of its actions. Set `"open"` explicitly in the game's configuration (or its launch profile) to allow native URL opening. Agents cannot change this policy through playback settings. Player clicks retain the game's behavior. If a custom callback reaches the URL opener after earlier effects, vnflight reports the URL and that those effects may have run, even if the callback catches the refusal. Its later return or game error is preserved.
+  Operator launch policy, default `"return"`. Agent actions return external URLs without opening them. A native action list containing `OpenURL` or `Function(webbrowser.open, url)` (including `open_new` and `open_new_tab`) returns the URLs before running any of its actions. Set `"open"` explicitly in the game's configuration (or its launch profile) to allow native URL opening. Agents cannot change this policy through playback settings. Player clicks retain the game's behavior. If a custom callback reaches the URL opener after earlier effects, vnflight reports the URL and that those effects may have run, even if the callback catches the refusal. The same policy covers agent drag, hover cleanup, and input callbacks. A blocked Enter action can leave text in the field. Read state before answering again.
+
+  Masked fields can supply text to nearby controls. While a masked form is visible, button descriptions omit action arguments. On the masked form itself, vnflight also skips tooltips and accessibility descriptions that could disclose field values. Text the game displays openly remains visible. Blocked links from masked input and form buttons appear as `[masked]`. A masked button's error message can also be withheld. If a click also releases a previous private hover, all URLs in the combined receipt stay hidden.
 - `"mods": [ { "source": "path/to/adapter.rpy", "target": "vnf_name.rpy" } ]`\
   An explicit adapter list, which wins over the manifest; an empty list means no adapters. Leave the key out to take the adapters from the manifest entry for the game id (`"adapters": "<other id>"` reuses another entry's).
 - `"debug": true` / `"debug_logs": "logs/my_game"`\
@@ -128,25 +143,33 @@ Launches are **not isolated by default**. Omitting CLI `--save-slot` or MCP
 `save_slot` uses the player's own saves and persistent data: seen text, endings,
 achievements and preferences. Isolation is enabled only when explicitly requested.
 
-`launch --save-slot NAME` isolates both saves and persistent data, including preferences, in that namespace. The game's Load screen and QuickLoad see only that namespace's saves. A fresh namespace starts with default preferences, including window mode and volume. Relaunch cleans up only an owned reservation recorded in the selected session. A delegated session cannot force-replace another session's process. The shared cursor file is never proof of process ownership.
+`launch --save-slot NAME` isolates both saves and persistent data, including preferences, in that namespace. The game's Load screen and QuickLoad see only that namespace's saves. A save location the game adds itself (a store build's own cloud folder, for example) is left out of the run: the game's Save and Load screens, Quick Save, autosave and vnflight's tools then use only the private folder, also when the game adds its location later, changes its save directory or installs a save store of its own, and the first read names each location left out. Saves written in an isolated run still record their vnflight slot, so one that ever reaches a shared folder is never taken for the player's. A fresh namespace starts with default preferences, including window mode and volume. Relaunch cleans up only an owned reservation recorded in the selected session. A delegated session cannot force-replace another session's process. The shared cursor file is never proof of process ownership.
 
-Isolated launches also set `RENPY_MULTIPERSISTENT` before the engine starts. For a game whose normal `launch` is a Steam/GOG URL, configure `isolated_launch` with its shipped executable, for example `"\"C:/Games/Example/Example.exe\""`. Store clients cannot reliably forward the isolation environment. Ordinary launches retain the store URL; `--save-slot` and other isolated launches use the direct command. This does not change engine versions or rename existing saves. New isolated slots keep saves, persistent and MultiPersistent under a private container outside the player's Ren'Py folder. Owned SDK projects use private project copies, excluding player saves. Commercial games run in place with one agent per install, a private primary savedir and shim slot isolation. The unsigned-save guard runs before launch. Game scripts can still write to their installation; use a separate install for games that change their own files. Packaged isolation requires a verified current shim. Ordinary launches keep their original storage; existing saves are never moved. An older checkpoint without recorded storage roots is refused rather than redirected.
+Isolated launches also set `RENPY_MULTIPERSISTENT` before the engine starts. For a game whose normal `launch` is a Steam/GOG URL, configure `isolated_launch` with its shipped executable, for example `"\"C:/Games/Example/Example.exe\""`. Store clients cannot reliably forward the isolation environment. Ordinary launches retain the store URL; `--save-slot` and other isolated launches use the direct command. Without `isolated_launch`, a store-URL launch cannot be isolated: `--save-slot NAME` then keeps the shared save folder and names the vnflight slot that owns the launch's saves there. This does not change engine versions or rename existing saves. New isolated slots keep saves, persistent and MultiPersistent under a private container outside the player's Ren'Py folder. Owned SDK projects use private project copies, excluding player saves. Commercial games run in place with one agent per install, a private primary savedir and shim slot isolation. The unsigned-save guard runs before launch. Game scripts can still write to their installation; use a separate install for games that change their own files. Packaged isolation requires a verified current shim. Ordinary launches keep their original storage; existing saves are never moved. An older checkpoint without recorded storage roots is refused rather than redirected.
 
 All vnflight launchers, including checkpoint restore, share an installation claim for packaged games. A second launch is refused until the owner stops it. SDK project copies may run concurrently with separate writable namespaces and receive credentials through their environment without writing a shared handshake. Sessions and checkpoints record the actual storage roots for inspection and retention. The claim store coordinates launchers running as the same OS user; it is not exclusion against other OS users or manual launches. The old `multi_instance` configuration flag does not override the plan's isolation decision.
 
 Operators can inspect claims without a live bridge using `claims`, and release a proven-dead owner with `claims --release CLAIM_ID`. Prepared claims record the creator's process identity; spawning claims also check for an unregistered native child. A previous-boot claim is reclaimable. `--abandon-unverified` is an explicit operator assertion that an unidentifiable older launch has stopped; known-live owners still refuse.
 
-Python launches record their interpreter adoption roots separately from recovery scopes. Recovery checks the launched project or script argument, so an unrelated CLI using the same Python does not hold the installation. Older claims without these scopes remain unverified; inspect the stopped launch before using `--abandon-unverified`.
+vnflight adopts the game process that registers, not a process found by its folder. Each launch hands the game its own launch ID and shim secret (through the environment, or the launch file for a store launch). The bridge accepts a registration only with that launch's secret, and only when the operating system reports that the process ID the shim names is the process holding the registering connection; it then records that process's identity. A game started through a wrapper anywhere on disk (a shell script, a batch file) is therefore adopted, and parallel launches each adopt their own game. A direct or SDK launch keeps its secret in the game's environment, so a copy started by hand cannot register. A store launch adopts whichever process of that install claims the launch file first, normally the game the store starts. Later stops compare the recorded process start time, so a reused PID is never signalled.
+
+The connection check is supported on Windows and Linux. When the bridge cannot determine the connection's owner, or the owner is not the process the shim names, registration is refused with `registration_process_unverified` and its reason. A compatibility layer or sandbox whose game reports a process ID other than its host process ID (Wine or Proton under Linux, a separate PID namespace) is refused in this way. A refusal saying the bridge did not verify the registered process means the bridge is older than the launcher: restart it with the same vnflight version.
+
+Recovery scopes only answer whether a crashed launch left a game running. Recovery checks the launched project or script argument, so an unrelated CLI using the same Python does not hold the installation. Older claims without these scopes remain unverified; inspect the stopped launch before using `--abandon-unverified`.
+
+On Linux, stopping an unregistered launch pauses the verified launcher before listing its children when the kernel supports process file descriptors. This can add about two seconds to a forced stop. If the launcher has already exited or cannot be paused, a new engine can escape that check. If cleanup is unconfirmed, check whether the game is still running, close it if necessary and retry `stop`. Use `--abandon-unverified` only after verifying the game has stopped.
+
+macOS is unsupported. vnflight cannot track a launcher’s child processes there, so closing the launcher may leave a game running.
 
 On Linux, an inaccessible process owned by the launch's user and started after its creator keeps an unregistered claim's liveness `unknown`. Non-dumpable services such as a newly started `ssh-agent` can cause this conservative refusal. Inspect the claim before using the operator's abandon option; an unknown process is never treated as dead automatically.
 
 Storage is retained by default, including checkpoints. `claims --remove-storage PRIVATE_ROOT` permanently removes an explicitly named, recorded private container after verifying that it is unclaimed. It never accepts an ordinary player save directory. The store uses one persistent registry lock; lock inodes are not deleted while other processes may be waiting on them.
 
-Reinstall after every update of `vnflight.rpy` or an adapter, then restart the game. `launch` refuses a game whose installed shim no longer matches the source, and says so. The installer refreshes the compiled shim and adapter files when their sources change. Keep the game's own `.rpyc` compiled scripts; existing saves can depend on their statement identities. The installer clears regenerable `.rpyb` bytecode and analysis caches so Ren'Py can rebuild them.
+Reinstall after every update of `vnflight.rpy` or an adapter, then restart the game. `launch` refuses a game whose installed shim no longer matches the source, and says so. The installer refreshes the compiled shim and adapter files when their sources change. Keep the game's own `.rpyc` compiled scripts; existing saves can depend on their statement identities. The installer clears regenerable `.rpyb` bytecode and analysis caches so Ren'Py can rebuild them. It clears these compiled files before replacing anything: if one cannot be removed (on Windows, usually because the game is still running), nothing is installed; close the game and run `install-shim` again.
 
 This release uses shim protocol 1 and adapter API 1. Upgrade the core/generated artifact and installed
-shim together; an integration that allowlists agent tools must also expose `adjust` and
-`drag`. After active runs finish, restart the affected operator-owned game, bridge,
+shim together; an integration that allowlists agent tools must also expose `adjust`,
+`drag`, `sections` and `info`. After active runs finish, restart the affected operator-owned game, bridge,
 MCP and integration processes so they load the matching installation. Adapter manifests
 declare the minimum API they require; install the paired adapters with the shim.
 
@@ -162,8 +185,9 @@ The verbs you need to play a game:
 | `wait` | Read the story until a choice or text input is needed |
 | `act <target>` | Pick a choice or a screen button by number, label or id; waits for the next interaction |
 | `input <text>` | Answer a text prompt |
-| `state` | Footer, stats, inventory and visible buttons |
-| `screenshot` | Capture the game window |
+| `state` | The current screen, its choices and the game's one-line status |
+| `info [NODE]` | The game's stats, inventory and other information blocks; one block with NODE |
+| `screenshot` | Capture the game window with controls marked, or use `screenshot(marks=false)` for a clean image |
 | `save [slot]` / `load [slot]` | Save and load; `save` with no slot and no `--name` is the game's quick save (`quick-1`, older quick saves move down as with the game's Quick Save), and `load` with no slot loads the newest quick save (autosaves need their slot; named saves can use `load --name NAME`) |
 | `stop <game or slot>` | Stop one game you launched; `stop --bridge-only` closes an empty bridge |
 
@@ -177,13 +201,21 @@ Text output removes terminal escape sequences from game text, keeps control labe
 
 Buttons may also show the game's accessibility description and tooltip, for example `empty slot — Save slot 3: empty slot`. The visible label and number stay the same. You can use a unique description as an `act` target; ambiguous descriptions refuse. The shim reads tooltip metadata without hovering or running hover actions. An unlabelled icon uses author text when available. JSON controls preserve `description`, `tooltip`, and an enclosing `group_description` separately.
 
-Without visible or author-supplied text, a control uses a neutral label such as
-`[unlabelled]`; select it by its displayed number. To opt into labels guessed
+Without visible or author-supplied text, a bar or drag takes the label a player
+reads next to it in its own row, column or box: `Music` for a bar beside or under
+the text `Music`, each skill name in a grid of skill/bar pairs. A header above
+several controls, text after or on both sides of a control, a text placed freely
+on the screen, text with a digit (it reads out a value) or a paragraph names
+nothing. Buttons and hotspots are never named from text beside them: that text is
+as often a heading (a panel title next to its close icon) as the icon's name, so a
+game adapter names a game's icons. An unnamed control keeps a neutral label such
+as `[unlabelled]` (an unnamed bar is left out of the bar values line); select it
+by its displayed number. To opt into labels guessed
 from action values, Jump targets or image filenames, use
 `set infer_control_labels true` or add `"infer_control_labels": true` to a
 profile. It defaults to `false`. Guessed names may expose internal identifiers
-and need not describe the control accurately. Adapters can still supply explicit
-labels. After changing this setting, read `state` again before selecting a control.
+and need not describe the control accurately; a label from the layout takes
+precedence over them. Adapters can still supply explicit labels. After changing this setting, read `state` again before selecting a control.
 
 When a button has a right-click action, it appears as a separate numbered control, such as `Item (right click)`. Select that row with `act` to run the alternate action. The ordinary `Item` row still performs a left-click. Both routes are checked against the current widget and any covering modal before execution.
 
@@ -296,19 +328,29 @@ handlers do not gain this control; `advance` keeps its dialogue/pause rules.
 
 MCP `launch` accepts `save_slot` for the same isolation as CLI `launch --save-slot`. Display-name saves use ASCII aliases; lossy changes to spelling or length include a hash of the full NFC-normalized name. Load a named checkpoint with `load(name="...")` (CLI: `load --name "..."`) using the same name supplied to save, or use the returned physical slot. Do not pass both slot and name. Existing save files are never renamed; older aliases remain accessible by explicit slot. Overwriting any existing slot still requires `overwrite=true`. A different spelling that resolves to the same existing file is refused using the active save filesystem's identity rules. Saving disabled by the game, or a load declined by the engine, reports failure.
 
+Without isolation the game's save folder is shared: the player's own saves and other vnflight slots' saves sit beside yours, as they would for a person playing. Saves belong to the vnflight slot that launched the game, not to one launch: a relaunch, a crash or a restart of the same slot keeps its saves, and its runs share them with no protection from each other. The launcher names the slot: CLI and MCP `launch` take it from `--save-slot` / `save_slot` on a store-URL launch, and a launch that names none uses one default slot for all its launches. Every save the game writes while vnflight runs it records the slot's tag in its metadata, including autosaves, the game's own Save screen and Quick Save, and a name-only save's slot starts with `1-vnf<tag>_`, so two slots saving the same name never collide. `saves()` lists three groups: your saves, other vnflight slots' saves, and the player's saves. Loading a save that is not yours needs `load(slot=..., other=true)` (CLI: `load SLOT --other`); replacing one needs `overwrite=true` and `other=true` (CLI: `--overwrite --other`), while your own saves need only `overwrite=true`. A bare `save()` refuses when its quick save rotation would delete a quick save that is not yours; save with a name instead, or pass `other=true`. These checks cover every copy the save would replace: when the game keeps saves in more than one folder, an older copy of the slot in another folder counts too, even when the game shows the newer one. `saves()` notes such a slot among your saves, the refusal names the older copy, and a save with `other=true` says which older copies it replaced. The `other` choice covers vnflight's tools only: the game's own Save and Load screens, its Quick Save and its autosave behave as the game makes them. An isolated launch's saves are all its own, so none of this applies there.
+
+Older shared saves with six-digit ownership tags stay in place. Two slots can have the same short tag, so use the exact slot and `--other` (MCP `other=true`) to load one. Check its contents before authorizing an overwrite. New tags use 32 hexadecimal digits. The unnamed owner and the explicit slot `vnflight` now have distinct tags. Saves bearing their former shared tag also require the exact slot and `--other`.
+
+When writing or rotating shared saves, vnflight checks each native file against the version it approved. It may temporarily move a file within its folder while checking it. If a sync changes the file, check the affected slots and any reported recovery files before retrying. On Linux, replacing existing shared saves requires a folder that supports hard links.
+
+Shared play also leaves the rest of the game's player data on the player's account, as a person playing would: seen text, unlocks such as galleries and endings, preferences, achievements and playtime. The `1-vnf…` saves sync through the store's cloud like any other save and may not appear in the game's own Load screen; vnflight has no tool to delete them. Running the same install twice at once (for example, playing it yourself while a vnflight slot runs it) is unsupported: both copies write the same save folder and the results are undefined.
+
 Numbered save slots use the game's own Save screen naming: `3` means page 1, slot 3; `2-3` means page 2, slot 3. A listed physical slot always loads as written; only an unlisted numeric slot is translated.
 
 Disabling a game's save/load menu does not by itself disable these tools. Ren'Py's `config.show_menu_enable` and `_game_menu_screen` control menu navigation; its direct file actions, including quick saves and loads, use separate rules. vnflight refuses saving during startup, at the main menu, in a replay, or with `config.save` disabled. Loading is refused in a replay and still goes through the engine's load checks and any save-trust prompt.
 
-Command saves verify the native archive before replacing a file. Existing files are kept until every native file location finishes; a failed write restores them where possible. If restoration itself fails, the result names retained recovery files and reports an unconfirmed outcome. Keep those files and inspect the affected slot before retrying. Custom save backends that cannot provide this verification are refused before writing. This protects against ordinary write errors; it is not a transaction across disks after power loss. A failed load that has already replaced game state is also reported as unconfirmed and is left to the engine's error screen.
+Command saves verify the native archive before replacing a file. Existing files are kept until every native file location finishes; a failed write restores them where possible. If restoration itself fails, the result names retained recovery files and reports an unconfirmed outcome. Keep those files and inspect the affected slot before retrying. A save store with no native file location cannot provide this verification and is refused before writing. In a shared store, quick-save rotation requires explicit permission to replace other saves (`other=true` or `--other`) if the game adds a location of its own. A sync could put a player save there between checking the slot and moving the file. Use a named save to avoid rotation. When a game adds save locations of its own beside the native file locations (a cloud sync, for example), the engine writes those as usual and vnflight checks its write in the native file locations only; the JSON receipt counts the others as `unchecked_game_locations`. If a save fails, vnflight leaves the game's copies in place. A sync may have replaced one during the write. Check any location reported as unresolved before retrying. An isolated launch leaves the game's own save locations out of the run (see above), so they never receive its saves; a store that is not the engine's usual multi-location store, with any location other than the private native one, refuses the save. This protects against ordinary write errors; it is not a transaction across disks after power loss. A failed load that has already replaced game state is also reported as unconfirmed and is left to the engine's error screen.
 
 New private launches use a short storage folder derived from the game and save-slot names, reducing Windows path length. Existing private save directories stay at their current paths, including after an interrupted launch. The save-slot name used by the CLI and MCP stays the same.
 
 Private namespace names use 1–128 ASCII letters, digits, `_` or `-`, stored in lowercase; Windows device names are refused on every host. Pre-release folders using mixed-case or non-ASCII names are not migrated automatically. Retain those folders, then explicitly migrate their saves to a chosen valid namespace or prune an unneeded owned slot. Do not rename or overwrite player saves as part of an upgrade.
 
-Commands that await a shim receipt report what the shim actually did. Refused or failed commands exit 1; unconfirmed outcomes exit 3, and invalid CLI usage exits 2. A pending submission that the bridge accepted exits 0 without claiming native completion. CLI text `input` waits for the native input result and the adapter's confirmation hook by default; `--wait` also reads the story that follows. If input is still pending, repeat the same text with `--wait` to resume the saved request; it will not apply the text to a newer prompt. In MCP, `input_text` waits by default, while `wait=false` returns after submission. A pending or acceptance-unknown response includes a `request_id`: retry that ID with identical text. Cancellation, supersession, or a user completing the prompt is reported explicitly rather than as successful application of the submitted text. If an action's transaction can no longer be resolved, read `state`; a new nonce does not prove the earlier input failed. With `--json`, output consists of JSON objects; verbs with a follow-up wait can emit more than one object.
+Commands that await a shim receipt report what the shim actually did. Refused or failed commands exit 1; unconfirmed outcomes exit 3, and invalid CLI usage exits 2. A pending submission that the bridge accepted exits 0 without claiming native completion. CLI text `input` waits for the native input result and the adapter's confirmation hook by default; `--wait` also reads the story that follows. If input is still pending, repeat the same text with `--wait` to resume the saved request; it will not apply the text to a newer prompt. New text goes only to the prompt that was shown: if the game replaces that prompt before the text is sent, nothing is typed and the reply says to read the new prompt with `wait`. In MCP, `input_text` waits by default, while `wait=false` returns after submission. A pending or acceptance-unknown response includes a `request_id`: retry that ID with identical text. Cancellation, supersession, or a user completing the prompt is reported explicitly rather than as successful application of the submitted text. If an action's transaction can no longer be resolved, read `state`; a new nonce does not prove the earlier input failed. With `--json`, output consists of JSON objects; verbs with a follow-up wait can emit more than one object.
 
 For an uncertain generic command, repeat the same tool with its `command_nonce` (CLI: `--command-nonce`) and identical arguments, or omit the arguments to use its saved payload. The client preserves the original envelope before its first send. If the bridge proves it never received that nonce within the original replay window, recovery resends that exact envelope under the same nonce. If the window has expired, or a new client has no saved envelope, recovery only observes retained evidence and may remain unconfirmed. Read `state` in that case; do not replace an uncertain command with a fresh nonce. CLI `poll` exits nonzero when its state read fails; transient failures are retryable.
+
+A game may rebuild an input while the agent is typing. If vnflight cannot verify that the replacement writes to the same destination, it stops the attempt. This includes a replacement custom input value in a native prompt and a dotted field whose owner can only be discovered by running a game property. Read the current prompt before answering again.
 
 For masked input, the saved continuation contains a random attempt ID, with no text or password verifier. Resuming it observes the original submission; retry text is neither compared with an accepted secret nor sent again. The response reports `previous_input_confirmed` separately and says the supplied text was not submitted; it never confirms that new value. After an interrupted `reset --bridge`, the next invocation reconciles that reset. If it had already completed, the CLI says “previous reset already applied; no fresh reset performed”; invoke it again to reset the current state.
 
@@ -392,10 +434,21 @@ For a stdio MCP client, use:
 
 Tools by capability:
 
-- **play**: `wait` (read until a decision), `act`, `adjust` (set a slider), `drag` (drag a source onto a target), `input_text`, `state`, `transcript`, `screenshot`, `back`, `back_all`, `advance`, `rewind`, `replay`, `saves` (list saves), `save`, `load`, `set_profile`, `auto_skip` (skip single-choice menus, on by default), `set_format` (output format for every tool's result, and whether crash anomalies are reported), `recover_transport` (inspect or retry suspended receipt delivery).
+- **play**: `wait` (read until a decision), `act`, `adjust` (set a slider), `drag` (drag a source onto a target), `input_text`, `state`, `info` (the game's status, stats, inventory and adapter blocks), `sections` (show a folded screen section, or set which sections replies fold), `transcript`, `screenshot`, `back`, `back_all`, `advance`, `rewind`, `replay`, `saves` (list saves), `save`, `load`, `set_profile`, `auto_skip` (skip single-choice menus, on by default), `set_format` (output format for every tool's result, and whether crash anomalies are reported), `recover_transport` (inspect or retry suspended receipt delivery).
 - **lifecycle**: `launch` (with a `debug` option like the CLI flag), `stop`, `games`, `bridge_connect`.
 - **diagnostic**: `inspect`, `progress`, `save_scan`.
 - **admin**: `command` (raw game commands).
+
+A manual screenshot outlines the visible buttons and choices from the last decision you received.
+Numbers match that reply, including when navigation sits between numbered controls. Compact controls
+use short labels when they fit. Hidden, stale or unlocatable controls get no mark. The marks cost no
+extra call or image pixels. Automatic images stay clean so later controls never annotate an earlier scene.
+
+An unnamed image button with a known position gets a name such as `[image button, top left, x92 y51]`.
+The coordinates are its center on the game's virtual screen. Use its number, unique exact name or id.
+Buttons with the same center can share a name. Use the current numbers to distinguish them.
+If several buttons cover the full screen, the screenshot badges identify their shared area.
+Removing a neighbor may change the number but leaves a stationary button's name alone.
 
 Output format: Every MCP tool returns text when the format is text or quiet, friendly JSON when it is json, and the unchanged JSON envelope when it is debug; screenshot returns an image in all formats; listed exceptions: none. Text and the CLI share one wording per tool. The JSON fields per tool are in PROTOCOL.md.
 
@@ -403,14 +456,12 @@ The MCP tools and CLI share gameplay handlers for waiting, state, actions, input
 
 MCP arguments follow their advertised JSON types: use `false`, not `"false"`, and omit optional fields instead of sending `null`. `wait` and `input_text` accept a fractional `timeout` in seconds. Action tools (`act`, `adjust`, `drag`) use `result_timeout`; CLI action commands retain their `--timeout` flag. All MCP waits are bounded by the remaining call budget: 5 minutes by default, `VNFLIGHT_CALL_SECONDS` (60-600) to change it.
 
-`wait()` and `act()` return at once on a decision or an ending. Otherwise they
-keep reading flowing story until the budget is nearly spent
-(`VNFLIGHT_STORY_WINDOW_SECONDS` to shorten that) and then say more story may
-follow. After a click, `act()` reads the story that follows for at most 40
-seconds before handing back with "No choice yet"; call `wait()` to read on.
-A plain `wait()` also returns after `VNFLIGHT_WAIT_IDLE_SECONDS`
-(default 60) without new output. The CLI `wait` command is different on
-purpose: it streams in its own loop until a decision or its `--timeout`,
+By default `act()` and `wait()` read until a decision, an ending, 20 seconds
+without new story or 240 seconds total, including up to three seconds for
+preparing the reply. To read shorter chunks, set
+`VNFLIGHT_STORY_WINDOW_SECONDS` or call `set_format(story_window=45)`.
+`VNFLIGHT_WAIT_IDLE_SECONDS` can shorten the idle limit to 10–20 seconds.
+The CLI `wait` command streams in its own loop until a decision or its `--timeout`,
 printing as it goes, so it has no idle exit.
 
 To use the full budget, the MCP host must allow at least the call budget per
@@ -439,7 +490,10 @@ Endings and lifecycle changes arrive as lines in the story, in order, with no
 separate flag: `[Ending reached: ...]` (from a game adapter),
 `[Ending reached (inferred: the game returned to its title after play).]` (a
 generic guess for games without an adapter), `[Returned to the title.]`, and
-`[Game loaded: ...]` / `[Game rolled back: ...]`. After an ending the game is
+`[Game loaded: ...]` / `[Game rolled back: ...]`. Both name the line the game
+landed on when there is one: a load's notice ends with `It opens on the line: ...`
+(the saved line, or a menu's spoken question, which the game shows again but
+which is not repeated as new story). After an ending the game is
 still running: `wait` shows the title's buttons or a title-side prompt as usual.
 Whether to stop is the caller's choice; `vnflight wait` stops on a fresh ending
 unless `--continue-after-ending` is given. JSON results list the endings and
@@ -571,6 +625,14 @@ requests. See the transport limitation in [PROTOCOL.md](PROTOCOL.md).
 
 ## Timing profiles
 
+With `auto_skip_single_choice` enabled, a stable game screen with one
+operable story exit can also continue automatically. This can commit the
+only story choice before you see it. Turn the setting off to choose it
+yourself. Navigation and info rows do not count as alternatives. Timed
+decisions, visible disabled alternatives, input, overlays, title and
+ending screens, rewind holds and adapter vetoes keep control with you.
+The reader reports the automatic selection after the click runs.
+
 Profile-controlled text speed, transitions and auto-forward preferences are temporary.
 Turbo and fast-forward take precedence over the profile's text speed; disabling one
 reveals any remaining feature's setting. Releasing the last owner restores the player's
@@ -585,7 +647,10 @@ the game's preferences survives routine refreshes of active features. Enabling
 a new feature or changing an active feature's claimed value applies the winning
 claim again, but keeps your edited value as
 the restoration target when all claims are released, including after a killed
-session. With `allow_user_override=false` (external), edits do not replace the
+session. The latest deliberate setting wins, yours or the agent's: when a feature
+applied over your edit ends (a rewind hold, fast-forward, turbo), your edit comes
+back rather than an older feature's value, unless the agent explicitly changed that
+setting after you did. With `allow_user_override=false` (external), edits do not replace the
 saved restoration value: refreshes reapply the claim, and release or crash recovery
 restores the saved value. Switching into external mode retains edits already
 accepted in interactive mode, but ignores subsequent edits while external.
@@ -734,7 +799,10 @@ physical save slots and display names without loading them. This includes compac
 `n-…` slots generated for long names. Pass the returned slot to `load`, not its
 display name. Results are paginated: use `offset` and `limit` (CLI `--offset` and
 `--limit`) to read later pages. The listing uses the game's current save directory,
-including the private directory when isolation is active.
+including the private directory when isolation is active. In a shared save
+directory it lists your saves, then other vnflight slots' saves, then the
+player's; each JSON row carries `owner` (`own`, `slot` or `player`), and the reply
+`own_total` and, for the newest quick save, `quick_load_owner`.
 
 On Ren'Py versions that check save signatures, loading a save from another device
 can pause at an engine permission prompt. `load` reports `load_permission_required`;
@@ -751,6 +819,8 @@ python dist/vnflight.py save-scan path/to/save-or-directory --recursive
 The scan searches save-file bytes for likely shim-related references, including `vnflight`, `vnf_`, and legacy names. It reports matches without loading the save into Ren'Py or modifying it. Matches can help identify saves that may depend on the shim; no matches does not guarantee that a save will load after removal.
 
 `save_scan` reads the supplied path with the MCP server user's filesystem permissions and can return matching byte snippets. Its path is not restricted to the active game's save folder. The default `play` capability excludes this tool; enabling `diagnostic` grants this local save-file access unless `--tools` excludes `save_scan`.
+
+For each ZIP save, the scanner examines up to 256 entries and reads up to 64 MiB of decompressed content, with a 16 MiB limit per entry. A skipped entry or an early stop makes the result incomplete. Matches already found remain in the report.
 
 The MCP `save_scan` tool returns an incomplete result after 20 seconds. If an operating-system read remains blocked, later scans report busy until that read finishes; they do not start additional workers. The CLI scan above can be used for a longer scan.
 
@@ -860,6 +930,75 @@ before the next input.
 After an uncertain act, observe its existing identity with
 `wait --action-nonce NONCE`; do not submit a new act to discover whether the first ran.
 
+## Folded sections in replies
+
+Every act, wait and state reply ends with the current screen, grouped under
+`--- HEADER ---` sections. A section can be closed in those replies:
+
+```text
+--- MORNING CATEGORIES (closed) ---
+13 items, selected: Weapons
+```
+
+The second line is the game's information (item count and selection). How
+to see and change folded sections is described once, in the `sections` tool's
+description (MCP) and `sections --help` (CLI), not in each reply.
+
+Every section starts open unless the game's adapter starts it closed.
+`sections(show="MORNING CATEGORIES")` (CLI `sections show "MORNING CATEGORIES"`)
+shows its rows and numbers without clicking anything; the section stays
+closed, and those numbers work on the next act. `sections(open=...)` and
+`sections(close=...)` (CLI `sections open`, `sections close`) set which
+sections later replies fold; `open` also shows the rows. The header's name
+is enough, without its parenthetical hint. The choice lasts for the session.
+`act` never reads sections: `act(target="LIST")` clicks a control labelled
+"List". A closed section that changed since you last saw it is shown in full,
+marked `(closed; changed)`. Numbers are counted as if every section were open,
+so the visible numbers can skip. A number in a closed section is refused with a
+pointer to `sections`; an exact label works directly. Act, wait and state
+replies fold alike; story and choice menus never fold, and some sections, such
+as travel, are never closed.
+
+## Game information: the info tool
+
+`state` shows the current screen and its choices, with the game's one-line
+status when its adapter provides one (the line act and wait replies end
+with). While a choice menu owns the turn, state lists the menu as `wait`
+does; the screen's other buttons are shown with `sections(show=...)`. Everything else the game
+shows outside the current screen, its stats, inventory and any blocks the
+game's adapter adds, is read with `info` (MCP `info()`, CLI `info`):
+
+```text
+--- STATUS ---
+Day 3 | Location: Mossy Hamlet | 1h before dusk | Scholar, HP 3/4
+--- STATS ---
+Items held: 12
+--- STATS/Character ---
+HP: 3 (good - reasonably healthy)
+Coins: 12
+--- STATS/Skills (closed) ---
+24 entries
+--- INVENTORY (12) ---
+• Rope
+• Rations x3
+```
+
+`info()` lists every block; a block the adapter starts closed shows its
+header and one count line; a block with nothing to show is left out.
+`info(node="STATS")` (CLI `info STATS`) returns one block in full, with the
+blocks inside it. A block is named only as its header reads, with or
+without a trailing parenthetical, or by its path (`STATS/Skills`); a bare
+child name works when no other block uses it. A game that labels its
+inventory "EVIDENCE LOG" has `info(node="EVIDENCE LOG")`, not INVENTORY.
+Case and spacing do not matter. An unknown name is refused with the list of
+blocks, a shared one with their full paths.
+
+`info` only reads: it clicks nothing, numbers nothing and changes no fold
+preference. It is refused at the title screen and while story you have not
+read is waiting (`wait()` first), so the stats never run ahead of the story
+that changed them. The INFO button section in replies (character sheet or
+journal openers) is a group of screen buttons, not this tool.
+
 ## Keys, sliders and drags
 
 State and wait responses also expose `input_controls`: observed screen key bindings,
@@ -923,7 +1062,7 @@ event handlers before permitting a gesture. A row can therefore remain read-only
 even when its appearance resembles a supported control; its discovery reason
 explains which evidence is unavailable. Engine updates require a new audit.
 
-## Experimental automatic visuals (experiment/visual-timeline)
+## Experimental automatic visuals
 
 `see_visuals` is a boolean setting, **false by default**. Put `"see_visuals": true`
 in the timing profile applied to a game to opt in. For a running session, the
@@ -1045,7 +1184,9 @@ advance either checkpoint. Reading checkpoints contain buffered output and deliv
 records, not credentials or commands to replay. Like image delivery, this records
 reply assembly rather than acknowledgement by the agent. An unreadable reading
 checkpoint reports a warning and uses a fresh current-state attach; it does not
-replay the entire retained transcript.
+replay the entire retained transcript. The agent's next read starts with one note
+that its reading position could not be restored and earlier unread lines may have
+been skipped (`transcript()` shows them).
 
 Automatic image delivery starts with an initial rendered view, then captures show,
 scene and hide operations (including background and character changes). Ordinary
@@ -1117,7 +1258,7 @@ does not establish that the last image stayed visible during the pause.
 
 The bridge's internal history cursor is independent of story delivery. A future
 public history interface can support image inclusion and image-only filtering;
-this prototype does not expose history parameters on the screenshot tool.
+the screenshot tool does not expose history parameters yet.
 
 Animation sampling is a later layer. It should add clip identity, sampled frames,
 observed start/end times and evidence of repetition to this timeline. Playback
@@ -1128,7 +1269,7 @@ A future client could deliver incremental text/image observations between agent
 turns. Interrupting that observation stream must not imply cancellation of a
 previously accepted game action.
 
-The prototype has synthetic buffer/render/transport/delivery tests and short live
+Automatic visuals have synthetic buffer/render/transport/delivery tests and short live
 MCP checks on Mystic Cafe and Echoes (Ren'Py 8.5.2). The narrowed scene-change rule
 was checked on Mystic Cafe. These are smoke checks, not a cross-engine gate or a
 long multi-agent run; animation coverage and context cost still need broader measurement.

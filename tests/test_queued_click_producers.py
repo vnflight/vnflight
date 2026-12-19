@@ -30,7 +30,7 @@ def producer_trace(cached, pacing, interaction, nonce, elapsed_origin=10.0, wall
         '_vnf_already_selected_menu': lambda action: False,
         '_vnf_normalize_quotes': lambda value: value,
         '_vnf_get_showing_screens': lambda *args: [('panel', screen)],
-        '_vnf_button_label': lambda *args:'Control',
+        '_vnf_button_label': lambda *args, **kwargs:'Control',
         '_vnf_collect_button_actions': lambda screen, buttons, tag, **kwargs: buttons.append(raw),
         '_vnf_move_mouse': lambda *args: None, '_vnf_unblock_mouse': lambda: None,
         '_vnf_focus_snapshot_is_current': lambda: False,
@@ -81,7 +81,7 @@ def producer_trace(cached, pacing, interaction, nonce, elapsed_origin=10.0, wall
     assert locator[:4] == ('panel', screen, (0,), widget)
     expected_nav = nonce if interaction.get('type') == 'nav' and not (
         interaction.get('wait_after_action') or interaction.get('story_entry')) else None
-    assert metadata == dict(label='Control', screen='panel', nonce=nonce,
+    assert metadata == dict(label='Control', screen='panel', nonce=nonce, masked_form=False,
                             navigation_nonce=expected_nav, interaction_owner=ns['_vnf_context_token']())
     # The queued action executes only after the fixture's next draw. Keep the
     # production pointer guard active instead of bypassing stale-frame proof.

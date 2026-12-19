@@ -52,7 +52,7 @@ def test_no_drain_without_unread_story(monkeypatch):
 
 def test_unpromoted_tail_keeps_the_story_it_consumed(monkeypatch):
     # The read advanced the event cursor; dropping it would lose these lines.
-    story = "[Tulia] The road is long."
+    story = "[Maren] The queue is long."
     result, _ = run(monkeypatch, {"unread_story": True, "text": story,
                                   "_data": {"story": [{"type": "dialogue", "text": story, "_seq": 7}]}})
     assert story in handlers.render_tool_result_text(result)
@@ -104,3 +104,15 @@ def test_no_drain_when_the_deadline_is_nearly_spent(monkeypatch):
     handlers._drain_trailing_story_before_decision(
         SimpleNamespace(output_format="text"), result, {"_result_deadline": time.monotonic() + 0.8})
     assert calls == [] and result["unread_story"] is True
+
+
+def test_story_handback_does_not_spend_another_grace_period_on_a_late_menu(monkeypatch):
+    result = act_result()
+    handlers._mark_act_story_continues(result)
+    calls = []
+    monkeypatch.setattr(handlers, "handle_wait",
+                        lambda ctx, params: calls.append(params) or {"pending": "1: Late choice"})
+    handlers._drain_trailing_story_before_decision(
+        SimpleNamespace(output_format="text"), result, {"_result_deadline": time.monotonic() + 10})
+    assert not calls
+    assert result["unread_story"] and result["story_continues"] and not result.get("pending")

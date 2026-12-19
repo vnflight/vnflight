@@ -94,7 +94,8 @@ init -990 python:
                 # narrow text) become U+FFFD here, before control identities
                 # are derived, so ids match the repaired wire copy.
                 result = re.sub(u"[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]",
-                    lambda match: match.group() if len(match.group()) == 2 else u"�", result)
+                    lambda match: (u"�" if len(match.group()) == 1 else match.group()
+                        if str is bytes else match.group().encode("utf-16-le", "surrogatepass").decode("utf-16-le")), result)
         return result
 
     def _vnf_native_str(value):
@@ -216,6 +217,35 @@ init -990 python:
     except ImportError:
         import __builtin__ as _vnf_native_builtins
     _VNF_NATIVE_SET_TYPE = _vnf_native_builtins.set
+    def _vnf_is_plain_value(value):
+        """Built-in values whose equality never runs game code.
+
+        Exact types only: a game subclass may define its own __eq__. The
+        large literal is Python 2's long (Python 3's int).
+        """
+        kind = _vnf_bi_type(value)
+        if kind is _vnf_bi_type(()):
+            return _vnf_bi_all(_vnf_is_plain_value(part) for part in value)
+        return _vnf_bi_any(kind is cls for cls in (
+            _vnf_bi_type(None), _vnf_bi_type(True), _vnf_bi_type(0), _vnf_bi_type(0x10000000000000000),
+            _vnf_bi_type(0.0), _vnf_bi_type(u""), _vnf_bi_type(b"")))
+
+    def _vnf_same_return_value(value, returned):
+        """Whether a choice's return value is the returned one, without game code.
+
+        The same object always matches; built-in scalars (and tuples of them)
+        compare by value. Any other value matches only itself: comparing it
+        would run a game-defined __eq__ on a row nobody selected.
+        """
+        if value is returned:
+            return True
+        if not (_vnf_is_plain_value(value) and _vnf_is_plain_value(returned)):
+            return False
+        try:
+            return bool(value == returned)
+        except Exception:
+            return False  # Python 2 text/bytes comparisons can raise.
+
     if not hasattr(renpy.exports, "is_sensitive") and hasattr(renpy.ui, "is_sensitive"):
         renpy.exports.is_sensitive = renpy.ui.is_sensitive
 
@@ -326,13 +356,16 @@ init -990 python:
         alone is insufficient. Scan keys as well as values without chasing cycles.
         """
         import re
-        pending, visited = [value], set()
+        import sys
+        pending, visited = _VNF_NATIVE_LIST_TYPE((value,)), set()
         while pending:
             item = pending.pop()
             if isinstance(item, (basestring, bytes)):
                 text = item if isinstance(item, _vnf_bi_type(u"")) else item.decode("utf-8", "strict")
                 high = None
                 for match in re.finditer(u"[\ud800-\udfff]", text):
+                    if sys.maxunicode != 0xffff:
+                        raise ValueError("Unpaired Unicode surrogate")
                     point, position = _vnf_bi_ord(match.group()), match.start()
                     if point <= 0xdbff:
                         if high is not None:
@@ -388,7 +421,7 @@ init -990 python:
         error screens. Escape pairs are consumed exactly as the validator does.
         """
         import re
-        out, state = [], dict(last=0, high=None)
+        out, state = _VNF_NATIVE_LIST_TYPE(), _VNF_NATIVE_DICT_TYPE(last=0, high=None)
         def replace(match):
             out.append(text[state["last"]:match.start()] + "\\ufffd")
             state["last"] = match.end()
@@ -465,9 +498,11 @@ init -990 python:
                         raise ValueError("Wire key normalization would merge entries")
                     seen.add(key)
                 return _VNF_NATIVE_DICT_TYPE(items)
+            _vnf_validate_wire_json(repaired)
             _vnf_json_module.loads(repaired, object_pairs_hook=unique_pairs)
             text = repaired
-        _vnf_validate_wire_json(text)
+        else:
+            _vnf_validate_wire_json(text)
         return text.encode("utf-8")
 
     # ------------------------------------------------------------------
@@ -488,7 +523,7 @@ init -990 python:
         for _vnf_callback_kind in ("label_callbacks", "interact_callbacks", "start_interact_callbacks",
                                    "periodic_callbacks", "start_callbacks",
                                    "all_character_callbacks", "all_nvl_callbacks", "after_load_callbacks",
-                                   "quit_callbacks", "overlay_functions"):
+                                   "save_json_callbacks", "quit_callbacks", "overlay_functions"):
             _vnf_callbacks = getattr(renpy.config, _vnf_callback_kind, None)
             if _vnf_callbacks is not None:
                 _vnf_callbacks[:] = [_vnf_cb for _vnf_cb in _vnf_callbacks
@@ -598,7 +633,8 @@ init -990 python:
     def _vnf_parse_renpy_version(value):
         """Parse Ren'Py versions with build suffixes (e.g. 8.5.0+custom)."""
         parts = []
-        for raw in _vnf_text(value).split()[-1].split('.'):
+        words = _vnf_text(value).split()
+        for raw in (words[-1] if words else "").split('.'):
             digits = ""
             for ch in raw:
                 if ch.isdigit():
@@ -661,7 +697,7 @@ init -990 python:
             if cls_name in ("Quit", "Save", "Load", "QuickSave", "QuickLoad"):
                 return _vnf_labelize_action_identifier(cls_name)
         return ""
-    _vnf_is_legacy = _vnf_renpy_version < (8, 0)   # 6.x + 7.x (Python 2, urllib2)
+    _vnf_is_legacy = _vnf_sys_mod.version_info[0] == 2   # transport follows Python, even on custom builds
     _vnf_is_renpy6 = _vnf_renpy_version < (7, 0)   # 6.x only (DDLC era: no overlay_screens, interact_callbacks polling)
 
     # Ren'Py 6.x compat: filter_text_tags doesn't exist before ~7.0.
@@ -1084,10 +1120,14 @@ init -990 python:
         # Engine APIs (notably display_say) pass their own callback= keyword.
         # Python 2 has no positional-only parameters: take the observer from
         # *args so every native keyword reaches it unchanged.
+        # A persistent SDK hook can run while a failed reload has cleared
+        # the store, including the exception types used by this observer.
+        # In-flight scope cleanup must still run after the store clears.
         callback, args = call_args[0], call_args[1:]
+        control = globals().get("_VNF_CONTROL_EXCEPTIONS", ())
         try:
             return callback(*args, **kwargs)
-        except _VNF_CONTROL_EXCEPTIONS:
+        except control:
             raise
         except Exception as error:
             if getattr(error, "_vnf_load_state_changed", False):
@@ -1124,7 +1164,7 @@ init -990 python:
                     logged[identity] = now
                     log = globals().get("_vnf_log")
                     if callable(log):
-                        log(u"Engine observer {} failed: {}".format(name, _vnf_text(error)))
+                        log(u"Engine observer {} failed: {}".format(name, entry["last_error"]))
             except Exception:
                 pass  # A broken diagnostic must not replace the game's outcome.
             return None
@@ -1188,6 +1228,8 @@ init -990 python:
         """Guard observations around a native call, preserving its exceptions."""
         entry = _vnf_engine_entry
         def wrapped(*args, **kwargs):
+            if globals().get("_vnf_runtime") is None:
+                return original(*args, **kwargs)
             # Scope observers fill this before doing work that can fail. Cleanup
             # must see partial progress even when the observer never returns.
             state = _VNF_NATIVE_DICT_TYPE() if scoped else None
@@ -1546,7 +1588,9 @@ init -990 python:
             raw = _vnf_json_module.dumps(payload)
             if not isinstance(raw, bytes):
                 raw = raw.encode("utf-8")
-            f = _vnf_os_module.fdopen(_vnf_os_module.open(tmp, _vnf_os_module.O_WRONLY | _vnf_os_module.O_CREAT | _vnf_os_module.O_EXCL, 0o600), "wb")
+            # O_BINARY: Windows otherwise opens the descriptor in text mode.
+            f = _vnf_os_module.fdopen(_vnf_os_module.open(tmp, _vnf_os_module.O_WRONLY | _vnf_os_module.O_CREAT
+                | _vnf_os_module.O_EXCL | getattr(_vnf_os_module, "O_BINARY", 0), 0o600), "wb")
             try:
                 _vnf_restrict_launch_file(tmp)
                 f.write(raw)
@@ -2071,6 +2115,13 @@ init -990 python:
             if self._launch_file is not None:
                 _lf_slot = self._launch_file.get("save_slot")
                 self.save_slot = _vnf_text(_lf_slot) if _lf_slot else ""
+            # The launcher's slot that owns this launch's saves in a shared
+            # save folder; it lasts across relaunches of that slot. Empty is
+            # the launcher's default slot.
+            self.save_owner = _vnf_os_module.environ.get("VNFLIGHT_SAVE_OWNER", "")
+            if self._launch_file is not None:
+                _lf_owner = self._launch_file.get("save_owner")
+                self.save_owner = _vnf_text(_lf_owner) if isinstance(_lf_owner, basestring) else ""
 
         def __repr__(self):
             attrs = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
@@ -2383,7 +2434,7 @@ init -990 python:
         if node.get("game_terminal"):
             _vnf_client.push_event(_VNF_NATIVE_DICT_TYPE(
                 type="ending", basis="adapter", node=name,
-                label=node.get("label", name), timestamp=_vnf_time.time()))
+                label=node.get("label", name), timestamp=_vnf_time_module.time()))
 
     @_vnf_adapter_registration
     def _vnf_set_progress_interpreter(fn):
@@ -2400,7 +2451,7 @@ init -990 python:
             "terminal": node.get("terminal", False),
             "game_terminal": node.get("game_terminal", False),
             "thread": node.get("thread", "main"), "phase": node.get("phase"),
-            "timestamp": _vnf_time.time(),
+            "timestamp": _vnf_time_module.time(),
         })
 
     def _vnf_publish_resume_progress():
@@ -2431,7 +2482,7 @@ init -990 python:
             return
         # Filter internal/system labels.
         if label_name and not label_name.startswith("_"):
-            now = _vnf_time.time()
+            now = _vnf_time_module.time()
             _vnf_label_history = (tuple(globals().get("_vnf_label_history", ())) + ((label_name, now),))[-_VNF_MAX_LABEL_HISTORY:]
             visited = tuple(globals().get("_vnf_visited_progress_nodes", ()))
             if (label_name in _vnf_progress_graph and label_name not in visited
@@ -2441,8 +2492,8 @@ init -990 python:
             # Emit progress_change event on graph node transitions. A
             # gallery replay revisits labels outside the playthrough.
             if (
-                    not _vnf_in_replay()
-                    and label_name in _vnf_progress_graph
+                    label_name in _vnf_progress_graph
+                    and (not globals().get("_vnf_in_replay") or not _vnf_in_replay())
                     and _vnf_progress_graph[label_name].get(
                         "label_trigger", True)
                     and label_name != _vnf_current_progress_node):
@@ -2736,7 +2787,7 @@ init -990 python:
             VNFLIGHT_SHIM_TOKEN env var. Py2/Py3 compatible (plain dict
             passed to urllib2.Request / urllib.request.Request).
             """
-            headers = {}
+            headers = _VNF_NATIVE_DICT_TYPE()
             if with_content_type:
                 headers["Content-Type"] = "application/json"
             headers["X-VNFlight-Shim-Protocol"] = str(
@@ -2855,6 +2906,12 @@ init -990 python:
                         if disable_on_failure:
                             self._cfg.enabled = False
                         return False
+                    for condition in (self._outbox_condition, self._screenshot_outbox_condition):
+                        with condition:
+                            if hasattr(condition, "notify_all"):
+                                condition.notify_all()
+                            else:
+                                condition.notifyAll()
                     _record_registration(
                         _launch_file, "assigned", slot_id=self.slot_id)
                     _vnf_log("Assigned slot %s for game '%s'" % (
@@ -3259,6 +3316,13 @@ init -990 python:
             while not getattr(self, "_closed", False):
                 item = None
                 try:
+                    # Init callbacks and an utter restart can enqueue before assignment.
+                    if self.slot_id is None:
+                        with self._outbox_condition:
+                            while self.slot_id is None and not self._closed:
+                                self._outbox_condition.wait()
+                            if self._closed:
+                                return
                     self._publish_delivery_health()
                     with self._outbox_condition:
                         if not self._outbox and not getattr(self, "_closed", False):
@@ -3543,7 +3607,7 @@ init -990 python:
             """Send screenshots independently; only the latest queued frame matters."""
             while not getattr(self, "_closed", False):
                 with self._screenshot_outbox_condition:
-                    while not self._screenshot_outbox and not getattr(self, "_closed", False):
+                    while (self.slot_id is None or not self._screenshot_outbox) and not self._closed:
                         self._screenshot_outbox_condition.wait()
                     if getattr(self, "_closed", False):
                         return
@@ -3666,7 +3730,11 @@ init -990 python:
                 # second reset after a successful but unacknowledged write.
                 critical_key = ("reset", _vnf_text(_vnf_uuid_module.uuid4()))
             policy_name = ("story" if critical_key is not None and critical_key[0] == "story"
-                           else "lifecycle" if critical_key is not None else "observation")
+                           else "lifecycle" if critical_key is not None
+                           # A gap note reports loss: never itself dropped by
+                           # the observation budget (the sender's policy too).
+                           else "diagnostic" if path == "/event" and payload.get("type") == "delivery_gap"
+                           else "observation")
             story_overflow = False
             lifecycle_overflow = False
             sent_receipt = None
@@ -3677,9 +3745,16 @@ init -990 python:
                         and payload.get("type") != "progress_change")):
                     # The fast-skip run ended here: its gap goes first.
                     count, self._fast_skipped_lines = self._fast_skipped_lines, 0
-                    self._queue_post("/event", _VNF_NATIVE_DICT_TYPE(
-                        type="delivery_gap", reason="fast_skip", count=count,
-                        timeline_serial=_vnf_runtime.timeline_serial))
+                    tail = self._outbox[-1] if self._outbox else None
+                    if (tail is not None and not tail["started"] and tail["data"].get("type") == "delivery_gap"
+                            and tail["data"].get("reason") == "fast_skip"
+                            and tail["data"].get("timeline_serial") == _vnf_runtime.timeline_serial):
+                        # Nothing was queued since the last skip note: one note.
+                        tail["data"]["count"] += count
+                    else:
+                        self._queue_post("/event", _VNF_NATIVE_DICT_TYPE(
+                            type="delivery_gap", reason="fast_skip", count=count,
+                            timeline_serial=_vnf_runtime.timeline_serial))
                 deadline = _vnf_clock() + _vnf_bi_max(0.0, timeout)
                 latest_type = self._latest_value_type(payload)
                 if payload.get("type") == "progress_change" and policy_name == "story":
@@ -3717,9 +3792,15 @@ init -990 python:
                     # Reserve one bounded diagnostic outside the story budget.
                     # Mutate it only while queued, never after its first send.
                     _vnf_log("Story outbox full; recording a transcript gap.")
-                    if (self._story_gap_item is not None and self._outbox
-                            and self._outbox[-1] is self._story_gap_item):
-                        self._story_gap_item["data"]["count"] += 1
+                    if self._story_gap_item is not None and not self._story_gap_item["started"]:
+                        # A replaceable request or sample between lost rows
+                        # cannot consume another reserve. Report the first
+                        # loss before that request, never move it beyond it.
+                        summary = self._story_gap_item["data"]
+                        summary["count"] += 1
+                        for field in ("action_id", "timeline_serial", "startup"):
+                            if summary.get(field) != payload.get(field):
+                                summary.pop(field, None)
                         return None
                     story_overflow = True
                     payload = self._story_gap_payload(payload, "queue_full")
@@ -3831,9 +3912,13 @@ init -990 python:
                     self._outbox.append(item)
                     if critical_key is not None:
                         retained[critical_key] = item
+                        if path != "/request":
+                            # A retained row (in particular a reset) starts a
+                            # new segment. Both retained budgets are bounded.
+                            self._story_gap_item = None
                     if lifecycle_overflow:
                         self._lifecycle_gap_item = item
-                    elif policy_name == "diagnostic":
+                    elif story_overflow:
                         self._story_gap_item = item
                     notify = getattr(self._outbox_condition, "notify_all", None)
                     (notify or self._outbox_condition.notifyAll)()
@@ -3964,6 +4049,10 @@ init -990 python:
             with condition:
                 # This runtime's own positions must not collide with handed rows.
                 self._source_event_serial = int(getattr(previous, "_source_event_serial", 0) or 0)
+                # A fast-skip run still unreported continues in this runtime.
+                self._fast_skipped_lines = (int(getattr(self, "_fast_skipped_lines", 0) or 0)
+                                            + int(getattr(previous, "_fast_skipped_lines", 0) or 0))
+                previous._fast_skipped_lines = 0
                 items, seen = _VNF_NATIVE_LIST_TYPE(), _VNF_NATIVE_SET_TYPE()
                 inflight = getattr(previous, "_outbox_inflight", None)
                 for item in (_VNF_NATIVE_LIST_TYPE([inflight] if inflight is not None else [])
@@ -4120,6 +4209,9 @@ init -990 python:
             All other events pass through unchanged.
             """
             etype = event.get("type", "")
+            # Label callbacks can run before the late-init event pipeline.
+            if "_vnf_stamp_startup_event" not in globals():
+                return event
             event = _vnf_stamp_startup_event(event)
             event = _vnf_restore_event(event)
 
@@ -4229,7 +4321,8 @@ init -990 python:
                     event["main_menu_context"] = bool(getattr(renpy.store, "main_menu", False))
                 except Exception:
                     pass  # Advisory; the bridge falls back to its context sample.
-            event = self._dedup_event(event)
+            with self._outbox_condition:
+                event = self._dedup_event(event)
             remember = globals().get("_vnf_remember_command_result")
             if callable(remember):
                 remember(event.get("nonce"), event)
@@ -4252,8 +4345,12 @@ init -990 python:
                     return None
             else:
                 self._post_async("/event", event)
-            if _vnf_event_hooks:
-                _vnf_fire_event_hooks(event)
+            note = globals().get("_vnf_note_story_mark")  # Rewind landings.
+            if _vnf_threading_module.current_thread() is self._engine_thread:
+                if note is not None:
+                    note(event)
+                if _vnf_event_hooks:
+                    _vnf_fire_event_hooks(event)
             return item
 
         def _wait_for_delivery(self, exiting=False):
@@ -4270,8 +4367,12 @@ init -990 python:
                 return
             event = self._prepare_event(event)
             self._queue_post("/event", event, wait=self._wait_for_delivery())
-            if _vnf_event_hooks:
-                _vnf_fire_event_hooks(event)
+            note = globals().get("_vnf_note_story_mark")  # Rewind landings.
+            if _vnf_threading_module.current_thread() is self._engine_thread:
+                if note is not None:
+                    note(event)
+                if _vnf_event_hooks:
+                    _vnf_fire_event_hooks(event)
 
         def push_request(self, req_type, req_id=None, **kwargs):
             """Push an interaction request. Returns the request ID.
@@ -4314,6 +4415,9 @@ init -990 python:
             event = _vnf_stamp_startup_event(event)
             _vnf_note_gameplay_event(event)
             _vnf_restore_request(event)
+            note = globals().get("_vnf_note_story_mark")  # A decision, for rewind landings.
+            if note is not None and _vnf_threading_module.current_thread() is self._engine_thread:
+                note(event, request=True)
             # Requests share the event outbox so every preceding narration or
             # state sample reaches the bridge before the decision boundary.
             self._queue_post("/request", event, wait=self._wait_for_delivery())
@@ -4395,6 +4499,8 @@ init -990 python:
         """Replace Unicode smart quotes/dashes with ASCII equivalents
         and collapse whitespace (newlines, tabs, multiple spaces) to
         single spaces so multi-line button labels match."""
+        if _vnf_bi_type(s) is _vnf_bi_type(b""):
+            s = _vnf_text(s)
         for cp, repl in _VNF_QUOTE_MAP.items():
             c = unichr(cp) if str is bytes else _vnf_bi_chr(cp)
             if c in s:
@@ -4567,7 +4673,9 @@ init -990 python:
                 (getattr(renpy.display, "dragdrop", None), ("Drag",)),
                 (getattr(renpy.display, "viewport", None) or getattr(renpy.display, "layout", None),
                     ("Viewport", "VPGrid")),
-                (renpy.store, ("FieldValue", "VariableValue", "ScreenVariableValue",
+                (renpy.store, ("VariableInputValue", "FieldInputValue", "DictInputValue",
+                    "LocalVariableInputValue", "ScreenVariableInputValue",
+                    "FieldValue", "VariableValue", "ScreenVariableValue",
                     "LocalVariableValue", "DictValue", "StaticValue", "AnimatedValue",
                     "MixerValue", "_CharacterVolumeValue", "XScrollValue", "YScrollValue"))):
             for name in names:
@@ -4596,7 +4704,6 @@ init -990 python:
         """Observe rendered SDK storage only. Never ask a provider for a value."""
         def _vnf_mark_scroll_bar(row):
             row["destination"] = "scroll"
-            # The label came from the screen's last text, not from the bar.
             row["label"] = "Scroll bar"
 
         kind = _vnf_input_type(widget)
@@ -4618,6 +4725,38 @@ init -990 python:
                     _vnf_mark_scroll_bar(row)
             return
         if kind not in ("Bar", "Keymap", "Drag"):
+            # Never auto-click past a creator's event handler. Inspect class
+            # storage only, without invoking descriptors or testing a game
+            # object's truth. Native layout.event just dispatches to children.
+            if data.get("_other_interactive"):
+                return
+            cls = _vnf_bi_type(widget)
+            if (data.get("_tag") in ("quick_menu", "hud")
+                    and cls is getattr(renpy.display.behavior, "MouseArea", None)):
+                # Only inert chrome is safe to ignore. Entering or leaving
+                # a MouseArea can itself return a choice.
+                fields = _vnf_binding_instance_dict(widget)
+                if fields is not None and _vnf_bi_all(fields.get(name) is None
+                        for name in ("event", "clicked", "action", "alternate", "hovered", "unhovered")):
+                    return
+            name_type = _vnf_bi_type(_vnf_bi_type.__name__)
+            for base in _vnf_bi_type.__getattribute__(cls, name_type("__mro__")):
+                raw = _vnf_bi_type.__getattribute__(base, name_type("__dict__"))
+                known = getattr(_vnf_runtime, "input_discovery_types", {}).get(_vnf_bi_id(base))
+                if (known and known[0] is base and known[1] in ("Bar", "Drag", "Keymap")):
+                    data["_other_interactive"] = True
+                    return
+                if "event" in raw:
+                    module = raw.get("__module__")
+                    if not (isinstance(module, basestring) and module.startswith("renpy.")):
+                        data["_other_interactive"] = True
+                        return
+                    break
+            if not (_vnf_is_action_widget(widget) or _vnf_is_displayable(widget, "Input")):
+                fields = _vnf_binding_instance_dict(widget) or {}
+                focus = fields.get("focusable", _vnf_key_class_attr(cls, "focusable"))
+                if (focus is not None and focus is not False) or _vnf_is_displayable(widget, "MouseArea"):
+                    data["_other_interactive"] = True
             return
         fields = _vnf_binding_instance_dict(widget)
         if fields is None:
@@ -4637,6 +4776,8 @@ init -990 python:
         elif kind == "Drag":
             name = _vnf_input_scalar(fields.get("drag_name"))
             row = dict(base, kind="drag", label=name if isinstance(name, basestring) else "Drag control")
+            if not isinstance(name, basestring):
+                row["_unnamed"] = True  # Named later from its own or nearby text.
             for field in ("draggable", "droppable"):
                 value = fields.get(field)
                 if _vnf_bi_type(value) is _vnf_bi_type(True):
@@ -4665,10 +4806,24 @@ init -990 python:
                     category = "preference"
                 elif owner is getattr(renpy.store, "persistent", None) and owner is not None:
                     category = "persistent"
-            labels = data.get("texts") or []
-            label = _vnf_input_scalar(labels[-1]) if labels else None
-            row = dict(base, kind="bar", label=label or "Bar", destination=category,
-                       units="adjustment_position")
+            # A bar draws no text of its own: its name comes from the author's
+            # alt or from the layout around it (_vnf_apply_layout_names).
+            row = dict(base, kind="bar", label="Bar", destination=category,
+                       units="adjustment_position", _unnamed=True)
+            source = _VNF_NATIVE_DICT_TYPE(type=provider_kind) if provider_kind else None
+            raw = _vnf_binding_instance_dict(provider) if provider_kind else None
+            for name in ("field", "variable", "key"):
+                value = _vnf_input_scalar((raw or {}).get(name))
+                if value is not None and not isinstance(value, bool):
+                    source[name] = value
+            if provider_kind == "FieldValue" and raw is not None:
+                owner = raw.get("object")
+                for public, candidate in (("preferences", "_preferences"), ("persistent", "persistent")):
+                    if owner is not None and owner is getattr(renpy.store, candidate, None):
+                        source["owner"] = public
+                if owner is not None and owner is renpy.store:
+                    source["owner"] = "store"
+            row["_value_source"] = source
             adjustment = fields.get("adjustment")
             if _vnf_input_type(adjustment) == "Adjustment":
                 raw = _vnf_binding_instance_dict(adjustment) or {}
@@ -4744,11 +4899,20 @@ init -990 python:
     _vnf_runtime.key_event_frame = None
     _vnf_runtime.key_actions = None
 
+    def _vnf_key_event_prelude():
+        """The native module whose event() filters each input event first.
+
+        Ren'Py 6.99.4 has no renpy.display.controller: its event loop calls
+        renpy.display.joystick.event, which passes key events through.
+        """
+        controller = getattr(renpy.display, "controller", None)
+        return controller if controller is not None else getattr(renpy.display, "joystick", None)
+
     def _vnf_key_controller_baseline():
         # Script reload may encounter our previous inert drag wrapper. Preserve
         # the native baseline; execution separately proves the current hook.
         return _vnf_sys_mod._vnf_patch_originals.get(
-            "drag.controller", getattr(getattr(renpy.display, "controller", None), "event", None))
+            "drag.controller", getattr(_vnf_key_event_prelude(), "event", None))
 
     _vnf_runtime.key_route_prelude = (
         renpy.display.emulator.null_emulator, _vnf_key_controller_baseline(),
@@ -4785,11 +4949,11 @@ init -990 python:
     _vnf_runtime.key_route_functions = _VNF_NATIVE_LIST_TYPE(
         (_vnf_namespace, _vnf_name, _vnf_key_function(
             _vnf_key_controller_baseline()
-            if _vnf_namespace is getattr(renpy.display, "controller", None) and _vnf_name == "event"
+            if _vnf_namespace is _vnf_key_event_prelude() and _vnf_name == "event"
             else getattr(_vnf_namespace, _vnf_name, None)))
         for _vnf_namespace, _vnf_name in (
             (renpy.display.behavior, "map_event"), (renpy.display.behavior, "compile_event"),
-            (renpy.display.behavior, "skipping"), (getattr(renpy.display, "controller", None), "event"),
+            (renpy.display.behavior, "skipping"), (_vnf_key_event_prelude(), "event"),
             (renpy.display.focus, "mouse_handler"), (renpy.display.emulator, "null_emulator"),
             (renpy.display.layout.Container, "event")))
     _vnf_runtime.key_action_contracts = _VNF_NATIVE_DICT_TYPE()
@@ -5197,10 +5361,12 @@ init -990 python:
         if scan["config"] is None:
             return "unknown_key_configuration"
         prelude = _vnf_runtime.key_route_prelude
-        controller = getattr(getattr(renpy.display, "controller", None), "event", None)
+        controller = getattr(_vnf_key_event_prelude(), "event", None)
         if controller is None:
             return "unknown_key_prelude"
-        if controller is globals().get("_vnf_drag_controller"):
+        if controller is globals().get("_vnf_drag_controller") or _vnf_bi_any(
+                controller is hook for key, _, _, hook in getattr(_vnf_runtime, "drag_hooks", ())
+                if key == "controller"):
             # Drag's persistent ingress wrapper is inert for keyboard events.
             # Substitute only its proved native original, never an arbitrary
             # wrapper or an altered installed/original function.
@@ -5208,7 +5374,7 @@ init -990 python:
                 return "unknown_key_prelude"
             controller = _vnf_runtime.drag_originals["controller"]
         if _vnf_bi_any(not _vnf_key_same_function(
-                controller if namespace is renpy.display.controller and name == "event"
+                controller if namespace is _vnf_key_event_prelude() and name == "event"
                 else getattr(namespace, name), original)
                 for namespace, name, original in _vnf_runtime.key_route_functions):
             return "unknown_key_prelude"
@@ -5324,6 +5490,10 @@ init -990 python:
         except (OverflowError, ValueError):
             return False
 
+    def _vnf_wire_number(value):
+        """A number the bridge schema accepts: larger magnitudes are not published."""
+        return _vnf_slider_number(value) and -1e300 < float(value) < 1e300
+
     def _vnf_slider_has_released(widget):
         contract = _vnf_runtime.slider_methods.get(_vnf_bi_id(_vnf_bi_type(widget)))
         return bool(contract and contract[0] is _vnf_bi_type(widget) and contract[3])
@@ -5385,8 +5555,8 @@ init -990 python:
             elif not _vnf_slider_number(value):
                 return None, "unsupported_value_configuration"
             config.append(value)
-        if (not _vnf_slider_number(adjustment.range) or adjustment.range <= 0
-                or not _vnf_slider_number(adjustment.value) or not _vnf_slider_number(adjustment.step)
+        if (not _vnf_wire_number(adjustment.range) or adjustment.range <= 0
+                or not _vnf_wire_number(adjustment.value) or not _vnf_wire_number(adjustment.step)
                 or adjustment.step < 0 or adjustment.range != config[0]
                 or adjustment.step != config[3]
                 or getattr(adjustment, "force_step", False) != config[4]
@@ -5532,13 +5702,16 @@ init -990 python:
                 and current is globals().get("_vnf_button_unfocus")
                 and _vnf_key_same_function(current, getattr(_vnf_runtime, "drag_button_unfocus_function", (None, None)))
                 and _vnf_key_same_function(globals().get("_vnf_original_button_unfocus"), original_function))
-            owned_wrapper = ((cls is renpy.display.dragdrop.Drag and name == "event"
-                              and current is _vnf_drag_native_event)
-                or (cls is renpy.display.dragdrop.DragGroup and name == "get_best_drop"
-                    and current is _vnf_drag_get_best_drop)
-                or (cls is renpy.display.dragdrop.DragGroup and name == "get_drop_at"
-                    and current is _vnf_drag_get_drop_at)
-                or button_unfocus_wrapper)
+            owned_wrapper = button_unfocus_wrapper
+            if current is not original and not owned_wrapper:
+                # The installed object is the reload delegate. Match this
+                # exact class, method, delegate and captured native function.
+                for i, (key, target, attr, hook) in enumerate(getattr(_vnf_runtime, "drag_hooks", ())):
+                    if cls is target and name == attr:
+                        owned_wrapper = (current is hook
+                            and _vnf_key_same_function(hook, _vnf_runtime.drag_hook_fingerprints[i])
+                            and _vnf_key_same_function(_vnf_runtime.drag_originals[key], original_function))
+                        break
             if name in raw or (current is not original and not owned_wrapper):
                 return False
             if not owned_wrapper and original_function[0] is not None and not _vnf_key_same_function(current, original_function):
@@ -5720,10 +5893,12 @@ init -990 python:
             callbacks.append(snapshot)
         result = _VNF_NATIVE_DICT_TYPE(source_control_id=operation["source_control_id"],
             target_control_id=operation["target_control_id"], coordinate_space="draggroup_local",
-            initial_position=list(operation["initial_position"]),
             computed_target_status=operation.get("computed_target_status", "unavailable"),
             callback_observations=callbacks,
             callback_observation_status=callback_status, readback_status="unavailable")
+        # Positions the bridge schema cannot carry are left out, not sent.
+        if _vnf_bi_all(_vnf_wire_number(v) for v in operation["initial_position"]):
+            result["initial_position"] = list(operation["initial_position"])
         if operation.get("computed_target_control_id") is not None:
             result["computed_target_control_id"] = operation["computed_target_control_id"]
         for key, widget in (("target_label", operation.get("target")),
@@ -5752,7 +5927,7 @@ init -990 python:
             if snapping:
                 # The schema's readback statuses are observed/unavailable.
                 result.update(readback_status="unavailable", readback_reason="drag_snap_in_progress")
-            elif _vnf_bi_all(_vnf_slider_number(v) for v in position):
+            elif _vnf_bi_all(_vnf_wire_number(v) for v in position):
                 result.update(readback_status="observed", final_position=list(position))
         if result["readback_status"] == "unavailable" and "readback_reason" not in result:
             result["readback_reason"] = "drag_owner_unavailable"
@@ -5802,7 +5977,8 @@ init -990 python:
                 if grab is operation["source"]:
                     renpy.display.focus.set_grab(None)
                 if retained and _vnf_drag_owner_scope_current(operation):
-                    status = _vnf_drag_cleanup_widgets(operation)
+                    status = _vnf_agent_callback(lambda: _vnf_drag_cleanup_widgets(operation),
+                        operation.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE()))
         except Exception:
             status = "unconfirmed"
         finally:
@@ -5870,7 +6046,8 @@ init -990 python:
             status = "unconfirmed"
             try:
                 if renpy.display.focus.get_grab() is None:
-                    status = _vnf_drag_cleanup_widgets(operation)
+                    status = _vnf_agent_callback(lambda: _vnf_drag_cleanup_widgets(operation),
+                        operation.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE()))
             except Exception:
                 pass
             if status != "retained":
@@ -5936,6 +6113,8 @@ init -990 python:
                        if reason == "drag_control_flow" and operation["released"] else
                        "The drag stopped after native input. Read state before another action; do not retry blindly."
                        if applied else "The drag was refused before native input. Read state again."))
+        if operation.get("external_urls"):
+            receipt.update(_vnf_observed_external_result(operation["external_urls"], error=receipt.get("error")))
         if completed:
             operation["render_floor"] = _vnf_runtime.drag_frame_serial
             operation["readback"] = readback
@@ -6123,7 +6302,7 @@ init -990 python:
 
     def _vnf_drag_get(*args, **kwargs):
         ledger = _vnf_runtime.drag_ledger
-        caller = _vnf_sys_mod._getframe(1)
+        caller = _vnf_sys_mod._getframe(2)  # past the reload delegate
         boundary = (_vnf_drag_ledger_scope(caller, ledger) and caller.f_lineno == 3149
             and args == (_vnf_runtime.drag_pygame.MOUSEMOTION,)
             and caller.f_locals.get("ev") is ledger["head"])
@@ -6155,7 +6334,7 @@ init -990 python:
         ledger = _vnf_runtime.drag_ledger
         if _vnf_drag_tagged(event) and not _vnf_drag_event_current(event, _vnf_runtime.drag_operation):
             if _vnf_runtime.drag_sdk8 and event.type == _vnf_runtime.drag_pygame.MOUSEMOTION:
-                proven = (_vnf_drag_ledger_scope(_vnf_sys_mod._getframe(1), ledger)
+                proven = (_vnf_drag_ledger_scope(_vnf_sys_mod._getframe(2), ledger)
                     and ledger["head"] is event and ledger["survivor"] is event
                     and ledger["coalesced"] and ledger["corrected"]
                     and tuple(event.rel) == ledger["carry"]
@@ -6172,8 +6351,9 @@ init -990 python:
     def _vnf_drag_return_value(value):
         if value is None: return _VNF_NATIVE_DICT_TYPE(type="none")
         if _vnf_bi_type(value) is bool: return _VNF_NATIVE_DICT_TYPE(type="bool", value=value)
-        if _vnf_bi_type(value) is int: return _VNF_NATIVE_DICT_TYPE(type="int", value=value)
-        if _vnf_bi_type(value) is float and _vnf_slider_number(value): return _VNF_NATIVE_DICT_TYPE(type="float", value=value)
+        if _vnf_bi_type(value) in (_vnf_bi_type(0), _vnf_bi_type(2 ** 80)) and _vnf_wire_number(value):
+            return _VNF_NATIVE_DICT_TYPE(type="int", value=value)
+        if _vnf_bi_type(value) is float and _vnf_wire_number(value): return _VNF_NATIVE_DICT_TYPE(type="float", value=value)
         if _vnf_bi_any(_vnf_bi_type(value) is cls for cls in (str, bytes, _vnf_bi_type(u""))):
             return _VNF_NATIVE_DICT_TYPE(type="str", value=_vnf_text(value)[:512])
         return _VNF_NATIVE_DICT_TYPE(type="opaque")
@@ -6206,6 +6386,16 @@ init -990 python:
             else:
                 operation["callback_status"] = "truncated"
         try:
+            if (operation is not None and operation.get("dispatching")
+                    and operation.get("external_urls") is not None
+                    and operation["external_urls"] is getattr(_vnf_runtime, "agent_action_urls", None)
+                    and getattr(_vnf_runtime, "agent_action_scope", None)
+                        is getattr(_vnf_runtime, "native_dismiss_scope", None)
+                    and getattr(vnf_player, "external_links", "return") != "open"):
+                urls = _vnf_external_action_urls(action)
+                if urls:
+                    operation["external_urls"].extend(urls)
+                    raise _VNFExternalLinkReturned(urls, uncertain=True)
             result = _vnf_runtime.drag_originals["run"](action, *args, **kwargs)
         except BaseException as error:
             if record is not None:
@@ -6240,14 +6430,20 @@ init -990 python:
         operation = _vnf_runtime.drag_operation
         owned = (operation is not None and widget is operation["source"]
                  and _vnf_drag_event_current(event, operation))
-        if owned:
-            operation["dispatching"] = True
+        native = _vnf_runtime.drag_originals["drag_event"]
+        if not owned:
+            return native(widget, event, x, y, st)
+        operation["dispatching"] = True
+        urls = operation.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE())
         failed = True
         active_error = None
         try:
-            result = _vnf_runtime.drag_originals["drag_event"](widget, event, x, y, st)
+            result = _vnf_agent_callback(lambda: native(widget, event, x, y, st), urls)
             failed = False
             return result
+        except _VNFExternalLinkReturned as error:
+            active_error = error
+            return None
         except BaseException as error:
             # Python 2 does not expose a propagating exception through
             # sys.exc_info() in finally. Keep this call's exception explicitly,
@@ -6255,34 +6451,44 @@ init -990 python:
             active_error = error
             raise
         finally:
-            if owned:
-                if isinstance(active_error, renpy.display.core.IgnoreEvent):
-                    failed = False
-                operation["dispatching"] = False
-                pg = _vnf_runtime.drag_pygame
-                pending = operation["pending"]
-                pending["acknowledged"] = True
-                if event.type == pg.MOUSEBUTTONDOWN:
-                    operation["pressed"] = renpy.display.focus.get_grab() is widget
-                elif event.type == pg.MOUSEMOTION and operation["pressed"]:
-                    operation["moved"] = operation["moved"] or (widget.x, widget.y) != operation["initial_position"]
-                elif event.type == pg.MOUSEBUTTONUP:
-                    operation["released"] = renpy.display.focus.get_grab() is not widget
-                    reason = ("drag_control_flow" if isinstance(active_error, _VNF_CONTROL_EXCEPTIONS)
-                              else "drag_callback_exception") if failed else None
-                    _vnf_drag_finish(operation, reason,
-                                     retained=not failed)
-                if failed and not operation["terminal"]:
-                    # IgnoreEvent is ordinary drag event consumption, not a
-                    # callback exception. A successful press/grab proves it.
-                    if not isinstance(active_error, renpy.display.core.IgnoreEvent):
-                        _vnf_drag_finish(operation, "drag_native_exception", retained=False)
+            if isinstance(active_error, renpy.display.core.IgnoreEvent):
+                failed = False
+            operation["dispatching"] = False
+            pg = _vnf_runtime.drag_pygame
+            pending = operation["pending"]
+            pending["acknowledged"] = True
+            if event.type == pg.MOUSEBUTTONDOWN:
+                operation["pressed"] = renpy.display.focus.get_grab() is widget
+            elif event.type == pg.MOUSEMOTION and operation["pressed"]:
+                operation["moved"] = operation["moved"] or (widget.x, widget.y) != operation["initial_position"]
+            elif event.type == pg.MOUSEBUTTONUP:
+                operation["released"] = renpy.display.focus.get_grab() is not widget
+            if isinstance(active_error, _VNFExternalLinkReturned):
+                _vnf_drag_finish(operation, "drag_external_link_returned", retained=True)
+            elif event.type == pg.MOUSEBUTTONUP:
+                reason = ("drag_control_flow" if isinstance(active_error, _VNF_CONTROL_EXCEPTIONS)
+                          else "drag_callback_exception") if failed else None
+                _vnf_drag_finish(operation, reason,
+                                 retained=not failed)
+            if failed and not operation["terminal"]:
+                # IgnoreEvent is ordinary drag event consumption, not a
+                # callback exception. A successful press/grab proves it.
+                if not isinstance(active_error, renpy.display.core.IgnoreEvent):
+                    _vnf_drag_finish(operation, "drag_native_exception", retained=False)
 
     def _vnf_drag_source_hash(source):
         import hashlib
         # Source pins describe Python text, independent of checkout newline
         # conversion. Other whitespace and every executable byte stay pinned.
         return hashlib.sha256(source.replace(b"\r\n", b"\n")).hexdigest()
+
+    def _vnf_reload_delegate(callback, original):
+        """Keep native entry points callable on the SDK's parse-error screen."""
+        def dispatch(*args, **kwargs):
+            if globals().get("_vnf_runtime") is None:
+                return original(*args, **kwargs)
+            return callback(*args, **kwargs)
+        return dispatch
 
     def _vnf_drag_initialize():
         if _vnf_runtime.drag_initialized:
@@ -6324,6 +6530,10 @@ init -990 python:
                 registry_key = ("drag.Drag.event" if key == "drag_event" else
                     "drag.DragGroup." + key if key in ("get_best_drop", "get_drop_at") else "drag." + key)
                 originals[key] = _vnf_save_original(registry_key, target, name)
+            # These patches can outlive the store on Shift+R. Keep the
+            # original in a closure, independent of both store and ledger.
+            bindings = tuple((key, target, name, _vnf_reload_delegate(wrapper, originals[key]))
+                             for key, target, name, wrapper in bindings)
             _vnf_runtime.drag_originals = originals
             _vnf_runtime.drag_hooks = bindings
             _vnf_runtime.drag_original_fingerprints = _VNF_NATIVE_DICT_TYPE(
@@ -6674,6 +6884,150 @@ init -990 python:
 
 
 
+    # =========================================================================
+    # Control locators and input-control transforms
+    # =========================================================================
+    #
+    # Adapters see where a control lives through a private ``_locator``
+    # mapping: on buttons in screen transforms and on rows passed to input
+    # control transforms. It is never published, so cryptic or spoiling
+    # variable names stay out of the agent's text and JSON:
+    #   screen, layer  - the showing screen's tag and layer
+    #   path           - child indices from the screen root, the path the
+    #                    native button locator and control ids also use
+    #   widget_id      - the screen language ``id``, when the widget has one
+    #   style          - the widget's style name (``skill_bar``)
+    #   value_source   - bars only: the value provider's type and, where the
+    #                    engine stores them, its field/variable/key name and
+    #                    owner (store, persistent or preferences)
+
+    def _vnf_screen_widget_ids(root):
+        """{id(widget): screen-language id} for one screen root."""
+        result = {}
+        widgets = getattr(root, "widgets", None)
+        if _vnf_is_mapping(widgets):
+            for key, widget in widgets.items():
+                if isinstance(key, basestring):
+                    result[_vnf_bi_id(widget)] = _vnf_text(key)
+        return result
+
+    def _vnf_style_name(widget):
+        """A widget's named style: its own name, else the style it derives from."""
+        style = getattr(widget, "style", None)
+        for attribute in ("name", "parent"):
+            name = getattr(style, attribute, None)
+            if isinstance(name, basestring):
+                return _vnf_text(name)
+            if (isinstance(name, tuple) and name
+                    and _vnf_bi_all(isinstance(part, basestring) for part in name)):
+                return u".".join(_vnf_text(part) for part in name)
+        return None
+
+    def _vnf_control_locator(root, path, screen, layer, widget_ids=None, value_source=None):
+        """The private ``_locator`` of the control at ``path`` under ``root``."""
+        locator = _VNF_NATIVE_DICT_TYPE(screen=screen, layer=layer, path=_VNF_NATIVE_LIST_TYPE(path))
+        widget = root
+        try:
+            for index in path:
+                widget = _vnf_displayable_children(widget)[index]
+        except (IndexError, TypeError):
+            widget = None
+        if widget is not None:
+            ids = widget_ids if widget_ids is not None else _vnf_screen_widget_ids(root)
+            if _vnf_bi_id(widget) in ids:
+                locator["widget_id"] = ids[_vnf_bi_id(widget)]
+            try:
+                style = _vnf_style_name(widget)
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception:
+                style = None
+            if style:
+                locator["style"] = style
+        if value_source:
+            locator["value_source"] = _VNF_NATIVE_DICT_TYPE(value_source)
+        return locator
+
+    _vnf_input_control_transforms = _VNF_NATIVE_LIST_TYPE()
+
+    @_vnf_adapter_registration
+    def _vnf_add_input_control_transform(fn, priority=50):
+        """Register a pass over one screen's input controls (bars, keys, drags).
+
+        Args:
+            fn: callable(rows) -> rows. Each row is a copy of a published
+                input control (``id``, ``kind``, ``label``, ``value``,
+                ``range``, ``destination``...) plus its private ``_locator``.
+                Return the rows to keep: change ``label``, ``description``,
+                ``tooltip`` or ``group_description``; set ``hidden`` to True
+                or leave a row out to hide it.
+            priority: int, lower runs first (default 50)
+        """
+        _vnf_validate_adapter_callback(fn, priority)
+        _vnf_input_control_transforms[:] = _vnf_bi_sorted(
+            _vnf_input_control_transforms + [(priority, fn)], key=lambda x: x[0])
+
+    def _vnf_apply_input_control_transforms(rows, root, owner):
+        """Run adapter passes on [(raw row, id)]; returns the rows still shown."""
+        if not _vnf_input_control_transforms or not rows:
+            return rows
+        try:
+            widget_ids = _vnf_screen_widget_ids(root)
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            widget_ids = {}  # The locator is an adapter aid; the controls stay.
+        views = []
+        for raw, control_id in rows:
+            view = dict((key, value) for key, value in raw.items() if not _vnf_text(key).startswith("_"))
+            view.update(id=control_id, screen=owner[1], layer=owner[0])
+            try:
+                view["_locator"] = _vnf_control_locator(root, raw["_path"], owner[1], owner[0],
+                                                        widget_ids, raw.get("_value_source"))
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception:
+                view["_locator"] = {}
+            views.append(view)
+        known = set(control_id for raw, control_id in rows)
+        for _prio, fn in _vnf_input_control_transforms:
+            try:
+                candidate = [dict(view, _locator=_VNF_NATIVE_DICT_TYPE(view["_locator"])) for view in views]
+                transformed = fn(candidate)
+                if (not _vnf_is_list(transformed)
+                        or not _vnf_bi_all(_vnf_is_mapping(view) and view.get("id") in known
+                                           for view in transformed)):
+                    raise ValueError("Input control transforms return the given rows")
+                for view in transformed:
+                    for field in ("label", "description", "tooltip", "group_description"):
+                        if field in view and not (isinstance(view[field], basestring)
+                                                  and (view[field].strip() or field != "label")):
+                            raise ValueError("Input control text must be a string")
+                    if "hidden" in view and not isinstance(view["hidden"], bool):
+                        raise ValueError("hidden must be True or False")
+                views = [dict(view) for view in transformed]
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                _vnf_note_adapter_failure("input_control_transform", fn, _vnf_bi_type(exc).__name__)
+                _vnf_log(u"Input control transform error in {}: {}".format(
+                    getattr(fn, "__name__", _vnf_bi_type(fn).__name__), _vnf_tb_module.format_exc()))
+        shown = dict((view["id"], view) for view in views if view.get("hidden") is not True)
+        result = []
+        for raw, control_id in rows:
+            view = shown.get(control_id)
+            if view is None:
+                continue
+            raw = dict(raw)
+            for field in ("label", "description", "tooltip", "group_description"):
+                text = view.get(field)
+                if isinstance(text, basestring) and text.strip():
+                    raw[field] = _vnf_text(text).strip()
+                elif field != "label":
+                    raw.pop(field, None)
+            result.append((raw, control_id))
+        return result
+
     def _vnf_publish_input_controls(data, root, snapshot, key_scan=None):
         """Publish discovery metadata and append only proven key candidates."""
         if _vnf_screen_root_blocker(root, snapshot, require_sensitive=False) is not None:
@@ -6683,17 +7037,20 @@ init -990 python:
             return []
         result = []
         ordinals = {}
+        rows = []
         for raw in data.get("_input_controls", []):
-            row = dict(raw)
-            row.pop("_player_usable", None)
-            row.pop("_adjustment_id", None)
-            path = row.pop("_path")
+            path = raw["_path"]
             ordinal = ordinals.get(path, 0)
             ordinals[path] = ordinal + 1
+            rows.append((raw, "input:" + _vnf_json_module.dumps(
+                [owner[0], owner[1], path, raw["kind"], ordinal], separators=(",", ":"))))
+        # Adapters rename or hide rows before any native action row is built.
+        for raw, control_id in _vnf_apply_input_control_transforms(rows, root, owner):
+            row = dict((key, value) for key, value in raw.items() if not _vnf_text(key).startswith("_"))
+            path = raw["_path"]
             row["screen"], row["layer"] = owner[1], owner[0]
             row["screen_sensitive"] = bool(owner[4])
-            row["id"] = "input:" + _vnf_json_module.dumps(
-                [owner[0], owner[1], path, row["kind"], ordinal], separators=(",", ":"))
+            row["id"] = control_id
             row["read_only_reason"] = "input_not_implemented"
             if row["kind"] == "key":
                 row["read_only_reason"] = "unknown_key_routing"
@@ -6713,7 +7070,9 @@ init -990 python:
                     if _vnf_key_action_supported(action):
                         row["read_only_reason"] = "insensitive_key_action"
                         if renpy.display.behavior.is_sensitive(action):
-                            label = "Key " + row["key"]
+                            # The published label, an adapter's rename included,
+                            # is what act matches.
+                            label = _vnf_text(row.get("label") or u"").strip() or u"Key " + row["key"]
                             identity = ("key", row["key"], owner[3], renpy.game.context(),
                                         _vnf_runtime.timeline_serial)
                             locator = (owner[1], root, path, widget, label,
@@ -6760,8 +7119,11 @@ init -990 python:
                     row["read_only_reason"] = "drag_unavailable"
                 try:
                     # Independent of the drag/drop facts: a click is its own act.
-                    click = _vnf_drag_click_row(root, path, widget, owner)
+                    click = _vnf_drag_click_row(root, path, widget, owner, row, data)
                     if click is not None:
+                        for field in ("description", "tooltip", "group_description"):
+                            if field in row:
+                                click[field] = row[field]
                         _vnf_runtime.drag_actions.append(click)
                 except _VNF_CONTROL_EXCEPTIONS:
                     raise
@@ -6773,6 +7135,11 @@ init -990 python:
                     for index in path:
                         widget = _vnf_displayable_children(widget)[index]
                     facts, reason = _vnf_slider_facts(widget, owner[3])
+                    # Preserve a specific native refusal (notably a field
+                    # owned by preferences), refine only unknown providers.
+                    if (reason == "unknown_value_owner"
+                            and row.get("destination") in ("preference", "persistent", "volume")):
+                        reason = "protected_destination"
                     if not owner[4]:
                         reason = "insensitive_screen"
                     if reason is None:
@@ -6802,12 +7169,7 @@ init -990 python:
                     raise
                 except Exception:
                     row["read_only_reason"] = "slider_unavailable"
-            elif row.get("destination") in ("preference", "persistent", "volume"):
-                row["read_only_reason"] = "protected_destination"
-            elif row.get("destination") == "unknown":
-                row["read_only_reason"] = "unknown_value_owner"
-            row["id"] = "input:" + _vnf_json_module.dumps(
-                [owner[0], owner[1], path, row["kind"], ordinal], separators=(",", ":"))
+            row["id"] = control_id
             result.append(row)
         return result
 
@@ -6841,7 +7203,7 @@ init -990 python:
             refusal.append(reason or "key_route_changed")
         return candidate
 
-    def _vnf_drag_click_row(root, path, widget, owner):
+    def _vnf_drag_click_row(root, path, widget, owner, row, data):
         """An act row for a native Drag's own clicked callback.
 
         Natively a click without movement runs `clicked`, also on a drag with
@@ -6851,11 +7213,20 @@ init -990 python:
         if (not owner[4] or _vnf_bi_type(widget) is not renpy.display.dragdrop.Drag
                 or not _vnf_drag_methods_native(widget)):
             return None
-        clicked = (_vnf_binding_instance_dict(widget) or {}).get("clicked")
+        fields = _vnf_binding_instance_dict(widget) or {}
+        clicked = fields.get("clicked")
         if clicked is None or _vnf_click_root_target(widget, owner[3]) is None:
             return None
-        name = _vnf_input_scalar(getattr(widget, "drag_name", None))
-        label = _vnf_extract_widget_label(widget) or (name if isinstance(name, basestring) else u"") or u"Drag control"
+        # A drag name identifies its drop route. Prefer visible text for
+        # the click unless the adapter supplied a separate public label.
+        label = row.get("label")
+        if not label or label == (_vnf_input_scalar(fields.get("drag_name")) or "Drag control"):
+            texts = data.get("texts") or ()
+            for index, text_path in enumerate(data.get("_text_paths") or ()):
+                if index < len(texts) and len(text_path) > len(path) and text_path[:len(path)] == path:
+                    label = texts[index]
+                    break
+        label = label or u"Drag control"
         identity = ("drag_click", owner[3], renpy.game.context(), _vnf_runtime.timeline_serial, clicked)
         locator = (owner[1], root, path, widget, label, ("DragClick",),
             _vnf_displayable_source_location(widget), (), None, False, owner[0], owner[1], (),
@@ -7122,20 +7493,24 @@ init -990 python:
             return ("unknown",)
         active.add(_vnf_bi_id(value))
         try:
+            # A timer can Return((large_state, route)). Keep the direct
+            # scalar fields of that result once, even if an earlier child
+            # exhausted recursive inspection. Descendants share the budget.
+            outer = mode == "timer_return"
             if kind == "tuple_subclass":
-                payload = tuple(capture(v) for v in tuple.__iter__(value))
+                payload = tuple(capture(v, atomic=outer) for v in tuple.__iter__(value))
                 fields = _vnf_binding_instance_dict(value)
                 return (kind, _vnf_bi_type(value), value, payload,
                         capture(fields, "mapping") if fields is not None else ("unknown",))
             if kind in ("tuple", "list"):
                 values = tuple.__iter__(value) if kind == "tuple" else _VNF_NATIVE_LIST_TYPE.__iter__(value)
-                return (kind, tuple(capture(v) for v in values))
+                return (kind, tuple(capture(v, atomic=outer) for v in values))
             if kind == "dict":
                 # Only scalar keys can be compared without calling game code.
                 pairs = tuple(_VNF_NATIVE_DICT_TYPE.items(value))
                 if not _vnf_bi_all(_vnf_bi_any(_vnf_bi_type(k) is cls for cls in scalar_types) for k, _ in pairs):
                     return ("unknown",)
-                return ("dict", tuple((capture(k), capture(v)) for k, v in pairs))
+                return ("dict", tuple((capture(k, atomic=outer), capture(v, atomic=outer)) for k, v in pairs))
             fields = _vnf_binding_instance_dict(value)
             if fields is not None:
                 return ("object", _vnf_bi_type(value), value, capture(fields, "mapping"))
@@ -7537,9 +7912,20 @@ init -990 python:
             return (_vnf_bi_type(value),)
         return atom(location), atom(shape), label
 
-    def _vnf_button_facts(widget, action):
+    def _vnf_button_facts(widget, action, private=False, roots=None):
         """Raw native identity facts; presentation placeholders never enter a locator."""
-        return (_vnf_button_label(widget, action, _vnf_bi_type(widget).__name__),
+        # For a one-off check try rendered text first. Only the fallback
+        # to an author/inferred label requires inspecting the entire form.
+        cls = _vnf_bi_type(widget).__name__
+        # A private ImageButton may still supply a filename. It cannot
+        # take precedence over a public author's alt text or tooltip.
+        if roots is not None and _vnf_is_displayable(widget, "ImageButton"):
+            private = private or _vnf_masked_form(roots)
+            roots = None
+        label = _vnf_button_label(widget, action, cls, private=private or roots is not None)
+        if not label and roots is not None and not private and not _vnf_masked_form(roots):
+            label = _vnf_button_label(widget, action, cls)
+        return (label,
                 _vnf_button_action_shape(action),
                 _vnf_displayable_source_location(widget))
 
@@ -7634,7 +8020,9 @@ init -990 python:
             return False
         for namespace, name, original in _vnf_runtime.key_route_functions:
             value = getattr(namespace, name, None)
-            if value is globals().get("_vnf_drag_controller") and value is not None:
+            if value is not None and (value is globals().get("_vnf_drag_controller") or _vnf_bi_any(
+                    value is hook for key, _, _, hook in getattr(_vnf_runtime, "drag_hooks", ())
+                    if key == "controller")):
                 if not _vnf_drag_hooks_current(): return False
                 value = _vnf_runtime.drag_originals["controller"]
             if not _vnf_key_same_function(value, original): return False
@@ -7773,7 +8161,7 @@ init -990 python:
             sides = (getattr(preferences, "mobile_rollback_side", "disable"),
                      getattr(preferences, "desktop_rollback_side", "disable"))
             margin = getattr(renpy.config, "rollback_side_size", 0)
-            if ("left" in sides and px < margin) or ("right" in sides and 1.0 - px < margin):
+            if ("left" in sides and x < width * margin) or ("right" in sides and width - x < width * margin):
                 continue
             return widget, scope, context, _vnf_runtime.timeline_serial, (x, y)
         return None
@@ -8196,7 +8584,11 @@ init -990 python:
                 if facts is None:
                     continue
                 cached = previous.get(key)
-                if cached is None or _vnf_hyperlink_current(cached[1], snapshot, False) is None:
+                # A game can change its callback's destination in place (a
+                # Partial keyword): that is a new control. The old ID keeps
+                # refusing at act time, since it holds the old binding.
+                if cached is None or _vnf_hyperlink_assessment(cached[1], _vnf_hyperlink_current(
+                        cached[1], snapshot, False)) == "changed":
                     cached = _vnf_hyperlink_binding(widget, index, owner, facts)
                 bindings[key] = cached
                 action, locator = cached
@@ -8260,6 +8652,67 @@ init -990 python:
             raise ValueError("Timer exemptions are limited to 512 characters")
         _vnf_timer_exempt_screens[screen_tag] = reason
 
+    # Text that follows its decision surface: a game that draws its controls
+    # in one interaction and their question a moment later. The longest hold
+    # an adapter may declare, in seconds; act and wait replies can come this
+    # much later on a declared surface, and nowhere else.
+    _VNF_TEXT_FOLLOWS_MAX_SECONDS = 5.0
+    _vnf_text_follows_rules = _VNF_NATIVE_LIST_TYPE()
+
+    @_vnf_adapter_registration
+    def _vnf_expect_text_after(target, seconds):
+        """Hold act and wait replies on a surface whose text comes a moment later.
+
+        target is a screen tag, matched against the screens of the published
+        decision rows, or a predicate called with copies of those rows that
+        returns True for the surface. seconds is the most a reply waits for
+        the text, at most _VNF_TEXT_FOLLOWS_MAX_SECONDS.
+        """
+        import math as _follows_math
+        if not callable(target):
+            _vnf_validate_adapter_name(target)
+            if len(target) > 512:
+                raise ValueError("Screen tags are limited to 512 characters")
+        if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                or _follows_math.isnan(seconds) or seconds <= 0
+                or seconds > _VNF_TEXT_FOLLOWS_MAX_SECONDS):
+            raise ValueError("The text hold must be a number of seconds above 0 and at most 5")
+        _vnf_text_follows_rules.append((target, float(seconds)))
+
+    def _vnf_text_follows_seconds(interactions, modal_texts):
+        """How long a reply may wait for this surface's text; None when not declared.
+
+        Only while the interaction shows no text of its own: no dialogue
+        line, no text drawn outside screens and no awaited screen's text.
+        """
+        if not _vnf_text_follows_rules or not interactions:
+            return None
+        if _vnf_bi_any(texts for texts in modal_texts.values()):
+            return None
+        if _vnf_presented_say() is not None:
+            return None
+        screens = _VNF_NATIVE_SET_TYPE(row.get("screen") for row in interactions)
+        hold = None
+        for target, seconds in list(_vnf_text_follows_rules):
+            if hold is not None and seconds <= hold:
+                continue
+            if not callable(target):
+                matched = target in screens
+            else:
+                try:
+                    # Deep copies: a predicate cannot change a published
+                    # row, nested lists such as action_strs included.
+                    matched = target(__import__("copy").deepcopy(
+                        [_VNF_NATIVE_DICT_TYPE(row) for row in interactions])) is True
+                except _VNF_CONTROL_EXCEPTIONS:
+                    raise
+                except Exception as exc:
+                    _vnf_note_adapter_failure("text_follows", target, _vnf_bi_type(exc).__name__)
+                    matched = False
+            if matched:
+                hold = seconds
+        return hold
+
     @_vnf_adapter_registration
     def _vnf_set_timer_description(target, description):
         """Name a native Jump/Call timer target without executing game code."""
@@ -8269,7 +8722,7 @@ init -990 python:
             raise ValueError("Timer descriptions are limited to 512 characters")
         _vnf_timer_descriptions[target] = description
 
-    def _vnf_timer_part_outcome(part):
+    def _vnf_timer_part_outcome(part, bind=False, writers=None):
         """What one captured SDK timer action does when it fires.
 
         The one timer classifier: the hold decision and the published outcome
@@ -8289,35 +8742,100 @@ init -990 python:
             # its Jump outcome.
             return _VNF_NATIVE_DICT_TYPE(kind="nonreturning")
         if facts["kind"] == "returning":
-            return _VNF_NATIVE_DICT_TYPE(kind="return")
+            result = _VNF_NATIVE_DICT_TYPE(kind="return")
+            if bind:
+                result["_payload"] = _vnf_capture_binding_value(facts["value"], "timer_return")
+            return result
         if facts["kind"] == "nonreturning":
+            if writers is not None and facts["native"] and facts["native"].startswith(("Set", "Toggle")):
+                writers.append(part)
             return _VNF_NATIVE_DICT_TYPE(kind="nonreturning")
         kind, label = _vnf_control_flow_end(part, facts["native"])
         if kind is None:
             return unknown
         result = _VNF_NATIVE_DICT_TYPE(kind=kind)
-        if isinstance(label, basestring) and label and len(label) <= 512:
+        strings = (_vnf_bi_type(""), _vnf_bi_type(u""), _vnf_bi_type(b""))
+        if label is None and facts["native"] in ("Curry", "Partial", "Function"):
+            keywords = getattr(part, "keywords" if facts["native"] == "Partial" else "kwargs", None)
+            if _vnf_binding_container_kind(keywords) == "dict":
+                # Bypass custom mapping hooks and never hash an opaque key.
+                for key, item in _VNF_NATIVE_DICT_TYPE.items(keywords):
+                    if _vnf_bi_any(_vnf_bi_type(key) is cls for cls in strings) and key == "label":
+                        label = item
+                        break
+        plain = _vnf_bi_any(_vnf_bi_type(label) is cls for cls in strings)
+        if bind:
+            # Local labels can be (filename, line). Read only exact scalar
+            # components by value. Opaque labels are bound by identity.
+            local = (_vnf_bi_type(label) is _vnf_bi_type(()) and len(label) <= 512
+                     and _vnf_bi_all(_vnf_bi_any(_vnf_bi_type(item) is cls
+                         for cls in strings + (_vnf_bi_type(0), _vnf_bi_type(1 << 64))) for item in label))
+            result["_payload"] = _vnf_capture_binding_value(label, "value" if plain or local else "identity")
+        if bind and kind == "call":
+            args = getattr(part, "args", ())
+            kwargs = getattr(part, "keywords" if facts["native"] == "Partial" else "kwargs", None)
+            # Bound nested values separately from the positional and keyword
+            # headers. A large argument must not hide a later scalar.
+            result["_payload"] = ("tuple", (
+                result["_payload"], _vnf_capture_binding_value(args, "items"),
+                _vnf_capture_binding_value(_VNF_NATIVE_DICT_TYPE() if kwargs is None else kwargs, "mapping")))
+        if plain and isinstance(label, basestring) and label and len(label) <= 512:
             result["target"] = _vnf_text(label)
             description = globals().get("_vnf_timer_descriptions", {}).get(label)
             if description is not None:
                 result["description"] = _vnf_text(description)
         return result
 
-    def _vnf_timer_outcome(action, depth=0):
+    def _vnf_timer_terminal_outcome(terminal, bind):
+        if len(terminal) == 1:
+            return terminal[0]
+        # An action list or alternate branches may have no single public
+        # outcome. Keep each known destination private for release checks.
+        result = _VNF_NATIVE_DICT_TYPE(kind="game_defined")
+        if bind and _vnf_bi_any("_payload" in row for row in terminal):
+            result["_payload"] = ("tuple", tuple(
+                ("tuple", (_vnf_capture_binding_value(row["kind"]), row.get("_payload", ("unknown",))))
+                for row in terminal))
+        return result
+
+    def _vnf_timer_outcome(action, depth=0, bind=False, writers=None, tick=None):
         """Describe only captured SDK actions; never run a callback to guess."""
         unknown = _VNF_NATIVE_DICT_TYPE(kind="game_defined")
         if _vnf_is_sequence(action):
             if depth >= 4 or len(action) > 256:
                 return unknown
-            outcomes = [_vnf_timer_outcome(part, depth + 1) for part in action]
+            if bind and not depth and writers is None:
+                writers = _VNF_NATIVE_LIST_TYPE()
+            outcomes = [_vnf_timer_outcome(part, depth + 1, bind, writers) for part in action]
             terminal = [row for row in outcomes if row["kind"] != "nonreturning"]
             if not terminal:
                 # [Hide("toast"), SetVariable(...)] ends nothing, like each part.
                 return _VNF_NATIVE_DICT_TYPE(kind="nonreturning")
-            return terminal[0] if len(terminal) == 1 else unknown
-        outcome = _vnf_timer_part_outcome(action)
-        if outcome["kind"] in ("jump", "call") and "target" not in outcome:
-            return unknown  # An unreadable target is not stringified or guessed.
+            result = _vnf_timer_terminal_outcome(terminal, bind)
+            if not depth and writers and _vnf_bi_any(part is not None for part in writers):
+                # The public ending omits side effects. Keep SDK writes in
+                # the private identity of the complete terminal action list:
+                # [SetVariable("route", ...), Return(True)] chooses a route
+                # even though its return value never changes. A countdown's
+                # pure tick above still has no terminal payload.
+                base = result.get("_payload", ("unknown",))
+                sequence = _vnf_capture_action_binding(writers)
+                result["_payload"] = ("tuple", (base, ("action", sequence)))
+                if sequence[0] == "sequence":
+                    # The wrapped If preserves the exact action objects outside
+                    # its branch. Only those writes also run on the chosen tick.
+                    common = None if tick is None else tuple(
+                        i for i, part in enumerate(writers) if part is not None
+                        and _vnf_bi_any(part is actual for actual in tick))
+                    result["_writes"] = (base, sequence[1], common)
+            return result
+        outcome = _vnf_timer_part_outcome(action, bind, writers)
+        if writers is not None and outcome["kind"] != "nonreturning":
+            # Retain each ending's position among the writers. Jump and
+            # Call may prevent all following actions from running.
+            writers.append(None)
+        if not bind and outcome["kind"] in ("jump", "call") and "target" not in outcome:
+            return unknown
         return outcome
 
     def _vnf_timer_can_end_decision(action, depth=0):
@@ -8428,7 +8946,7 @@ init -990 python:
         """
         def init(timer, *args, **kwargs):
             original(timer, *args, **kwargs)
-            if getattr(_vnf_runtime, "if_branches", None):
+            if getattr(globals().get("_vnf_runtime"), "if_branches", None):
                 try:
                     alternatives = _vnf_if_alternatives(timer.function)
                     if alternatives:
@@ -8478,19 +8996,43 @@ init -990 python:
         return (_vnf_timer_can_end_decision(timer.function)
                 or _vnf_bi_any(_vnf_timer_can_end_decision(branch) for branch in _vnf_timer_branches(timer)))
 
-    def _vnf_timer_branches_outcome(timer):
+    def _vnf_timer_target_changed(before, after):
+        # Reuse the bounded SDK value comparator for Return values and
+        # Call arguments. No game-defined equality or string conversion.
+        if before["kind"] != after["kind"] or before.get("target") != after.get("target"):
+            return True
+        if _vnf_compare_action_binding_records(
+                before.get("_tick_writes", ("none",)), after.get("_tick_writes", ("none",))) == "changed":
+            return True
+        if ("_payload" in before) != ("_payload" in after):
+            return True
+        if "_payload" in before:
+            return _vnf_binding_value_assessment(before["_payload"], after["_payload"]) == "changed"
+        return False
+
+    def _vnf_timer_branches_outcome(timer, bind=False):
         """The taken outcome, or for a cosmetic tick the one ending outcome of its alternatives."""
-        outcome = _vnf_timer_outcome(timer.function)
+        tick = _VNF_NATIVE_LIST_TYPE() if bind else None
+        outcome = _vnf_timer_outcome(timer.function, 0, bind, tick)
         branches = _vnf_timer_branches(timer)
         if not branches:
             return outcome
         terminal = []
-        for row in (_vnf_timer_outcome(branch) for branch in branches):
-            if row["kind"] != "nonreturning" and row not in terminal:
+        for row in (_vnf_timer_outcome(branch, 0, bind, tick=tick) for branch in branches):
+            if (row["kind"] != "nonreturning"
+                    and _vnf_bi_all(_vnf_timer_target_changed(prior, row) for prior in terminal)):
                 terminal.append(row)
         if not terminal:
             return outcome
-        return terminal[0] if len(terminal) == 1 else _VNF_NATIVE_DICT_TYPE(kind="game_defined")
+        result = _vnf_timer_terminal_outcome(terminal, bind)
+        # If(counting, [SetVariable("route", ...), decrement], Return(...))
+        # runs the chosen branch's writers before reaching the advertised
+        # ending. They are part of what the pending release authorizes too.
+        # An empty sequence still identifies a cosmetic branch. Dropping
+        # the last writer is different from reaching the actual ending.
+        if tick is not None:
+            result["_tick_writes"] = _vnf_capture_action_binding(tick)
+        return result
 
     def _vnf_timer_may_end(timer):
         """Whether this game timer may end what it is drawn over: the one rule
@@ -8652,13 +9194,17 @@ init -990 python:
         cached = getattr(_vnf_runtime, "timed_tree", None)
         if cached is not None and cached[0] is frame:
             return cached[1]
-        active, pending = set(), [(frame[0], 0)]
+        # A released tick can reveal a separate timeout timer on the next
+        # draw only. The parent ids distinguish siblings from other screens.
+        timed["drawn_tick"] = timed.pop("pending_tick", None)
+        active, pending = _VNF_NATIVE_DICT_TYPE(), [(frame[0], 0, None)]
         while pending:
-            node, depth = pending.pop()
-            if node is None or _vnf_bi_id(node) in active or depth > 32:
+            node, depth, parent = pending.pop()
+            key = _vnf_bi_id(node)
+            if node is None or key in active or depth > 32:
                 continue
-            active.add(_vnf_bi_id(node))
-            pending.extend((child, depth + 1) for child in _vnf_displayable_children(node))
+            active[key] = parent
+            pending.extend((child, depth + 1, key) for child in _vnf_displayable_children(node))
         _vnf_runtime.timed_tree = (frame, active)
         return active
 
@@ -8674,6 +9220,115 @@ init -990 python:
         if getattr(ev, "type", None) != renpy.display.core.TIMEEVENT:
             return None
         return bool(getattr(ev, "modal", False) and getattr(timer, "modal", True))
+
+    def _vnf_timer_writer_parts(record):
+        """Split a numeric tick value from the fixed binding of its SDK writer."""
+        if record[0] != "sdk":
+            return record, None
+        for index, (name, item) in enumerate(record[3]):
+            if name == "value" and item[0] == "value" and _vnf_bi_any(
+                    item[1] is cls for cls in (_vnf_bi_type(0), _vnf_bi_type(1 << 64), _vnf_bi_type(0.0))):
+                # Preserve the type and every other field, including the owner.
+                fields = record[3][:index] + ((name, ("value", item[1], 0)),) + record[3][index + 1:]
+                return record[:3] + (fields,) + record[4:], item[2]
+        return record, None
+
+    def _vnf_timer_tick_progress(before, after):
+        """One executed cosmetic tick may advance its own numeric setters."""
+        if (before is None or "_tick_writes" not in before
+                or before["kind"] not in ("jump", "call", "return")
+                or before["kind"] != after["kind"] or before.get("target") != after.get("target")):
+            return False
+
+        # On the last tick the ending itself becomes the chosen branch.
+        # While counting, keep the same writers in the same order.
+        if "_tick_writes" in after:
+            old_tick, new_tick = before["_tick_writes"], after["_tick_writes"]
+            if (old_tick[0] != "sequence" or new_tick[0] != "sequence"
+                    or len(old_tick[1]) != len(new_tick[1])):
+                return False
+            for left, right in _vnf_bi_zip(old_tick[1], new_tick[1]):
+                if _vnf_compare_action_binding_records(
+                        _vnf_timer_writer_parts(left)[0], _vnf_timer_writer_parts(right)[0]) != "matched":
+                    return False
+        if "_writes" not in before and "_writes" not in after:
+            return _vnf_binding_value_assessment(before["_payload"], after["_payload"]) == "matched"
+        if "_writes" not in before or "_writes" not in after:
+            return False
+        old_end, old, common = before["_writes"]
+        new_end, new, projected = after["_writes"]
+        if (len(old) != len(new) or common is None
+                or (projected is not None and projected != common)
+                or _vnf_binding_value_assessment(old_end, new_end) != "matched"):
+            return False
+        for index, (left, right) in enumerate(_vnf_bi_zip(old, new)):
+            if index in common:
+                left, right = _vnf_timer_writer_parts(left)[0], _vnf_timer_writer_parts(right)[0]
+            if _vnf_compare_action_binding_records(left, right) != "matched":
+                return False
+        return True
+
+    def _vnf_countdown_sibling(timed, state, destination):
+        """A separate one-shot timeout first drawn by a released numeric tick."""
+        tick = timed.get("drawn_tick")
+        published = timed["published"]
+        if (not tick or len(published) != 1 or "_writes" in destination
+                or destination["kind"] not in ("jump", "call", "return")):
+            return False
+        key, writer, value = tick
+        prior = published.get(key)
+        row = timed["rows"].get(key)
+        ending = timed["rows"].get(_vnf_bi_id(state))
+        if (prior is None or prior[1]["kind"] != "nonreturning"
+                or row is None or not row["repeat"] or row["destination"]["kind"] != "nonreturning"
+                or ending is None or ending["state"]() is not state):
+            return False
+        clock, timer, alarm = prior[0](), row["timer"](), ending["timer"]()
+        if (clock is None or timer is None or alarm is None or timer.state is not clock
+                or prior[2].get("ran") != (timed["id"], clock.next_event)):
+            return False
+        parents = _vnf_runtime.timed_tree[1]
+        parent = parents.get(_vnf_bi_id(timer))
+        if parent is None or parent != parents.get(_vnf_bi_id(alarm)):
+            return False
+        current, number = _vnf_timer_writer_parts(_vnf_capture_action_binding(timer.function))
+        if (number is None or not number < value
+                or _vnf_compare_action_binding_records(writer, current) != "matched"):
+            return False
+        # Bind the ending immediately. A different target or another timer
+        # cannot spend the same tick, even before the next metadata read.
+        published[_vnf_bi_id(state)] = (ending["state"], destination, ending["clock"])
+        timed.pop("drawn_tick", None)
+        return True
+
+    def _vnf_check_timer_identity(timed, state, destination, repeat):
+        # A screen can replace a decision inside one ui.interact. A
+        # redraw using the same TimerState retains its native clock.
+        published = timed.get("published")
+        if published is None or (state.started and state.next_event is None):
+            return  # A spent one-shot still receives events.
+        previous = published.get(_vnf_bi_id(state))
+        if previous is None and not repeat and _vnf_countdown_sibling(timed, state, destination):
+            return
+        # Native replacements may keep the clock but change the action.
+        if previous is not None and previous[0]() is state:
+            if not _vnf_timer_target_changed(previous[1], destination):
+                return
+            # A repeating If without an else can expose its first ending
+            # only after the released tick runs. Bind that ending now.
+            # A redraw alone or a change of an already known ending cannot
+            # borrow this authorization.
+            if repeat and previous[2].get("ran") == (timed["id"], state.next_event):
+                executed = previous[2].pop("tick", None)
+                if ((previous[1]["kind"] == "nonreturning"
+                        and destination["kind"] in ("jump", "call", "return"))
+                        or (executed is not None and not _vnf_timer_target_changed(previous[1], executed)
+                            and _vnf_timer_tick_progress(executed, destination))):
+                    previous[2].pop("ran", None)
+                    published[_vnf_bi_id(state)] = (previous[0], destination, previous[2])
+                    return
+        timed.update(id=_vnf_uuid_module.uuid4().hex, observed=False,
+                     released=False, finished=False, binding=None, published=None)
 
     def _vnf_timer_observe(timer, st, rendering=False, blocked=None):
         if _vnf_internal_timer(timer):
@@ -8703,9 +9358,11 @@ init -990 python:
         # held, never published as a countdown, and never worth a scope query.
         timed = (None if getattr(vnf_player, "timed_choices", "auto") == "auto"
                  and not _vnf_timer_may_end(timer) else _vnf_timed_scope())
+        # A render can precede its frame. Authorize only timers on the
+        # drawn tree, here before their event or below at publication.
+        tree = _vnf_timed_tree(timed) if timed is not None else None
         hold = _vnf_timed_held(timed)
         if timed is not None:
-            tree = _vnf_timed_tree(timed)
             if tree is not None and _vnf_bi_id(timer) not in tree:
                 if rendering:
                     # A render comes before its frame is published: a timer
@@ -8724,21 +9381,40 @@ init -990 python:
         outcome = None
         if timed is not None:
             try:
-                outcome = _vnf_timer_branches_outcome(timer)
+                outcome = _vnf_timer_branches_outcome(timer, True)
             except _VNF_CONTROL_EXCEPTIONS:
                 raise
             except Exception:
                 outcome = _VNF_NATIVE_DICT_TYPE(kind="game_defined")
+            destination = outcome
+            if outcome["kind"] in ("jump", "call") and "target" not in outcome:
+                # The clock still knows a terminal tick. No private target
+                # or unverifiable destination is sent to the reader.
+                outcome = _VNF_NATIVE_DICT_TYPE(kind="game_defined")
+            elif "_payload" in outcome or "_tick_writes" in outcome:
+                # The adapter's public description never contains action arguments.
+                outcome = _VNF_NATIVE_DICT_TYPE(outcome)
+                outcome.pop("_payload", None)
+                outcome.pop("_tick_writes", None)
+                outcome.pop("_writes", None)
+            if tree is not None and _vnf_bi_id(timer) in tree:
+                _vnf_check_timer_identity(timed, timer.state, destination, timer.repeat)
+                hold = _vnf_timed_held(timed)
         held = _vnf_timer_clock(timer.state, timer.delay, st, hold, clock)
-        if timed is not None and timer.state.next_event is not None:
+        # On SDK 6 a redraw can publish the frame before the first
+        # Timer.event initializes next_event. Include a replacement in
+        # the reachability check even during that short interval.
+        if timed is not None and (timer.state.next_event is not None or
+                (rendering and not timer.state.started and timed.get("published") is not None)):
             import time as _timer_time
             # A running timer gets its next event only when due: `at` lets
             # the published remaining time keep counting down until then.
             timed["rows"][_vnf_bi_id(timer.state)] = _VNF_NATIVE_DICT_TYPE(
                 state=_timer_weakref.ref(timer.state), timer=_timer_weakref.ref(timer), clock=clock,
                 delay=timer.delay, repeat=bool(timer.repeat), st=st,
-                outcome=outcome, at=_timer_time.time(), held=held,
-                remaining=_vnf_bi_max(0.0, timer.state.next_event - st))
+                outcome=outcome, destination=destination, at=_timer_time.time(), held=held,
+                remaining=(_vnf_bi_max(0.0, timer.state.next_event - st)
+                           if timer.state.next_event is not None else timer.delay))
         if held:
             # A held game timer must not starve native event delivery or our
             # command timer. Poll at a bounded rate while preserving its delay.
@@ -8756,11 +9432,16 @@ init -990 python:
             return None
         rows = timed["rows"]
         for key, row in list(rows.items()):
-            if (row["state"]() is None or row["state"]().next_event is None
-                    or row["timer"]() is None or _vnf_bi_id(row["timer"]()) not in active):
+            state, timer = row["state"](), row["timer"]()
+            if (state is None or (state.started and state.next_event is None)
+                    or timer is None or _vnf_bi_id(timer) not in active):
                 rows.pop(key, None)
+            else:
+                _vnf_check_timer_identity(timed, state, row["destination"], row["repeat"])
         if not rows:
             return None
+        timed["published"] = _VNF_NATIVE_DICT_TYPE(
+            (key, (row["state"], row["destination"], row["clock"])) for key, row in rows.items())
         countdown = _vnf_bi_any(row["repeat"] for row in rows.values())
         outcomes = []
         for row in rows.values():
@@ -8774,7 +9455,7 @@ init -990 python:
         if len(rows) == 1 and not countdown:
             row = _vnf_bi_next(_vnf_bi_iter(rows.values()))
             remaining = row["remaining"]
-            if not (held and row.get("held")):
+            if not held:
                 # Released or real-time: the native clock runs on, and its
                 # next event comes only when due. Publish the time left now
                 # and the wall-clock deadline the host renders from, since a
@@ -8807,6 +9488,8 @@ init -990 python:
 
     def _vnf_wrap_timer_event(original):
         def event(timer, ev, x, y, st):
+            if globals().get("_vnf_runtime") is None:
+                return original(timer, ev, x, y, st)
             if _vnf_engine_entry(_vnf_timer_observe, timer, st, False,
                                  _vnf_timer_event_blocked(timer, ev)):
                 return None
@@ -8815,6 +9498,16 @@ init -990 python:
                    and timer.state.next_event is not None and st >= timer.state.next_event)
             # Only a due game timer uses the scope; our pollers never ask.
             timed = _vnf_engine_entry(_vnf_timed_scope) if due else None
+            # A screen-language countdown can draw a separate one-shot Jump
+            # after its last setter runs. Freeze that setter before execution.
+            tick = None
+            if (timed is not None and timer.repeat and (timed["released"] or timed["observed"])
+                    and _vnf_bi_id(timer.state) in (timed.get("published") or {})
+                    and _vnf_binding_type_name(_vnf_bi_type(timer.function)) in (
+                        "SetField", "SetVariable", "SetDict", "SetLocalVariable", "SetScreenVariable")):
+                writer, value = _vnf_timer_writer_parts(_vnf_capture_action_binding(timer.function))
+                if value is not None:
+                    tick = (_vnf_bi_id(timer.state), writer, value)
             urls = []
             try:
                 if due and timed is not None and timed["released"]:
@@ -8837,7 +9530,7 @@ init -990 python:
             finally:
                 if urls:
                     _vnf_client.push_event(dict(type="notification", source="released_timer",
-                        timer_id=timed["id"], external_link_returned=True, urls=urls,
+                        timer_id=timed["id"] if timed is not None else None, external_link_returned=True, urls=urls,
                         opened=False, outcome_unconfirmed=True,
                         text="The released game timer requested an external URL; it was not opened: "
                             + ", ".join(urls) + ". Earlier timer action effects may have run."))
@@ -8846,6 +9539,14 @@ init -990 python:
                 # observation above: record its countdown now, not at its next
                 # event (gate run g: auto-skip took a timed menu's sole option).
                 _vnf_engine_entry(_vnf_timer_observe, timer, st)
+            if (due and timed is not None and timer.repeat and timer.state.next_event is not None
+                    and timer.state.next_event > st and (timed["released"] or timed["observed"])):
+                row = timed["rows"].get(_vnf_bi_id(timer.state))
+                if row is not None and row["state"]() is timer.state:
+                    row["clock"]["ran"] = (timed["id"], timer.state.next_event)
+                    row["clock"]["tick"] = row["destination"]
+                    if tick is not None and row["destination"]["kind"] == "nonreturning":
+                        timed["pending_tick"] = tick
             if due and result is not None:
                 _vnf_engine_entry(_vnf_timer_finished, timed)
             return result
@@ -8854,15 +9555,16 @@ init -990 python:
     def _vnf_wrap_timer_render(original):
         def render(timer, width, height, st, at):
             result = original(timer, width, height, st, at)
-            _vnf_engine_entry(_vnf_timer_observe, timer, st, rendering=True)
+            if globals().get("_vnf_runtime") is not None:
+                _vnf_engine_entry(_vnf_timer_observe, timer, st, rendering=True)
             return result
         return render
 
     def _vnf_timed_current(locator):
         timed = _vnf_timed_scope()
         if (timed is not None and locator[14][1] is timed
-                and timed["binding"] is not None and timed["binding"][1] is locator
-                and _vnf_timed_held(timed) and _vnf_timed_metadata() is not None):
+                and _vnf_timed_metadata() is not None and _vnf_timed_held(timed)
+                and timed["binding"] is not None and timed["binding"][1] is locator):
             return timed
         return None
 
@@ -8876,7 +9578,9 @@ init -990 python:
         renpy.game.interface.timeout(0)
 
     def _vnf_timed_rows():
-        metadata = _vnf_timed_metadata()
+        return _vnf_timed_controls(_vnf_timed_metadata())
+
+    def _vnf_timed_controls(metadata):
         if metadata is None or not metadata["held"] or metadata["mode"] not in ("auto", "hold"):
             return []
         timed = _vnf_timed_scope()
@@ -8898,7 +9602,7 @@ init -990 python:
         """A delivered response starts only its own, still-current countdown."""
         timed = _vnf_timed_scope()
         if (timed is None or timed["finished"] or not _vnf_is_mapping(cmd_args)
-                or cmd_args.get("timer_id") != timed["id"]
+                or _vnf_timed_metadata() is None or cmd_args.get("timer_id") != timed["id"]
                 or getattr(vnf_player, "timed_choices", "auto") != "real_time"
                 or getattr(vnf_player, "timer_start", "shown") != "observed"):
             return _vnf_refusal(reason="timed_decision_changed",
@@ -8925,6 +9629,8 @@ init -990 python:
         if _vnf_bi_id(root) in indexes:
             return indexes[_vnf_bi_id(root)]
         owner = _vnf_bi_next((row[3] for row in snapshot[0] if row[2] is root), None)
+        observed = _VNF_NATIVE_DICT_TYPE()
+        private = _vnf_masked_form((root,), observed)
         index = dict(paths={}, routes={}, peers={}, facts={}, widget_ids={})
         for key, widget in getattr(root, "widgets", {}).items():
             index["widget_ids"].setdefault(_vnf_bi_id(widget), key)
@@ -8939,11 +9645,13 @@ init -990 python:
                 if action is None:
                     action = getattr(node, "clicked", None)
                 if action:
-                    label, shape, location = _vnf_button_facts(node, action)
+                    label, shape, location = _vnf_button_facts(node, action, private)
                     index["facts"][_vnf_bi_id(node)] = (label, shape, location)
                     key = _vnf_locator_peer_key(location, shape, label)
                     index["peers"][key] = index["peers"].get(key, 0) + 1
-            children = _vnf_displayable_children(node)
+            children = observed.get(_vnf_bi_id(node))
+            if children is None:
+                children = _vnf_displayable_children(node)
             locations = [_vnf_displayable_source_location(child) for child in children]
             keys = [_vnf_locator_peer_key(source, _vnf_bi_type(child).__name__, u"")
                     for child, source in _vnf_bi_zip(children, locations)]
@@ -9230,6 +9938,9 @@ init -990 python:
         The one control-flow rule: the choice facts ("transferring") and the
         timer outcome both read it. `name` is the part's exact SDK class name.
         """
+        if name == "ChoiceJump":
+            # The SDK stores the button caption in label, the jump in value.
+            return "jump", part.value
         if name in ("Jump", "Call"):
             return name.lower(), getattr(part, "label", None)
         if name in ("Curry", "Partial", "Function"):
@@ -9317,14 +10028,14 @@ init -990 python:
                 return True
             if original is None:
                 parts = [part["part"] for part in _vnf_choice_action_facts(action)
-                         if part["native"] == "ChoiceReturn" and part["value"] == plan["value"]]
+                         if part["native"] == "ChoiceReturn" and _vnf_same_return_value(part["value"], plan["value"])]
                 original = parts[0] if len(parts) == 1 else None
             plan.update(widget=widget, owner=owner, verdict=verdict)
         native = getattr(_vnf_runtime, "action_binding_types", {}).get((False, _vnf_bi_id(_vnf_bi_type(original))))
         if native is None or native[0] is not _vnf_bi_type(original) or native[1] != "ChoiceReturn":
             plan.update(verdict="unavailable", error="Promoted choice has no owned native return action")
             return True
-        if original.value != plan["value"]:
+        if not _vnf_same_return_value(original.value, plan["value"]):
             plan.update(verdict="unavailable", error="The promoted choice's native return value changed")
             return True
         plan["native_action"] = original
@@ -9380,8 +10091,8 @@ init -990 python:
         if facts["binding"] is not None or not (plan["frame"] or {}).get("sdk_renderer"):
             return False
         actions = [action for action in facts["originals"]
-                   if getattr(action, "value", None) == plan["value"]
-                   and (facts["original"] is None or action is facts["original"])]
+                   if (facts["original"] is None or action is facts["original"])
+                   and _vnf_same_return_value(getattr(action, "value", None), plan["value"])]
         if not actions:
             return False
         if len(actions) > 1:
@@ -9459,10 +10170,10 @@ init -990 python:
                 if original is None and _vnf_is_sequence(entry) and len(entry) >= 2:
                     original = entry[1]
         snapshot = snapshot if snapshot is not None else _vnf_screen_input_snapshot()
-        rows = [row for row in _vnf_menu_pointer_targets(snapshot, native) if row[0] == plan["value"]]
-        if original is not None:
-            rows = [row for row in rows if _vnf_bi_any(part is original for part in _vnf_choice_action_parts(row[3]))]
-        elif (policy["source"] == "custom_menu"
+        rows = [row for row in _vnf_menu_pointer_targets(snapshot, native)
+                if (original is None or _vnf_bi_any(part is original for part in _vnf_choice_action_parts(row[3])))
+                and _vnf_same_return_value(row[0], plan["value"])]
+        if (original is None and policy["source"] == "custom_menu"
               and _vnf_bi_type(plan["value"]) in (_vnf_bi_type(0), _vnf_bi_type(1 << 64))):
             # Ren'Py 6.99 menu items are plain AST positions, so a game's own
             # renderer gives no object identity. An equal position alone is
@@ -9496,7 +10207,7 @@ init -990 python:
             if not rows:
                 plan["error"] = ("The game's own menu renderer gives no proof which control "
                                  "selects this choice")
-        elif (policy["source"] != "custom_menu"
+        elif (original is None and policy["source"] != "custom_menu"
               and selected.get("_native_choice_label") is not None):
             label = selected["_native_choice_label"]
             location = (plan["frame"] or {}).get("location")
@@ -9666,11 +10377,11 @@ init -990 python:
         if menu_input is not None or menu is None:
             menu = dict(native_input=menu_input, value_map={1: value})
         if index is None:
-            indices = [key for key, target in menu["value_map"].items() if target == value]
+            indices = [key for key, target in menu["value_map"].items() if _vnf_same_return_value(target, value)]
             if len(indices) != 1:
                 raise ValueError("Select a choice by its row, not an ambiguous return value")
             index = indices[0]
-        if index not in menu["value_map"] or menu["value_map"][index] != value:
+        if index not in menu["value_map"] or not _vnf_same_return_value(menu["value_map"][index], value):
             raise ValueError("The selected choice changed; read the menu again")
         plan = _vnf_plan_choice(menu, index)
         if plan["error"]:
@@ -9787,7 +10498,7 @@ init -990 python:
             return
         matches = []
         for index, candidate in menu["value_map"].items():
-            if candidate == value:
+            if _vnf_same_return_value(candidate, value):
                 plan = _vnf_plan_choice(menu, index)
                 if plan.get("action") is action:
                     matches.append(plan)
@@ -9859,11 +10570,16 @@ init -990 python:
         try:
             menu = _vnf_current_menu_context[0] or dict(value_map={1: value})
             if index is None:
-                indices = [key for key, target in menu["value_map"].items() if target == value]
+                indices = [key for key, target in menu["value_map"].items() if _vnf_same_return_value(target, value)]
                 if len(indices) != 1:
                     return "unavailable"
                 index = indices[0]
-            return _vnf_plan_choice(menu, index, snapshot)["verdict"]
+            plan = _vnf_plan_choice(menu, index, snapshot)
+            # Screenshots read the last completed frame, often mid-restart.
+            # Retain only the visual target. Clicks always make a fresh plan.
+            if plan.get("verdict") != "stale":
+                menu.setdefault("pictured", _VNF_NATIVE_DICT_TYPE())[index] = plan.get("widget")
+            return plan["verdict"]
         except _VNF_CONTROL_EXCEPTIONS:
             raise
         except Exception:
@@ -9994,7 +10710,8 @@ init -990 python:
         if index is not None:
             widget_id = index["widget_ids"].get(_vnf_bi_id(widget))
         facts = index["facts"].get(_vnf_bi_id(widget)) if index is not None else None
-        label, shape, location = facts if facts is not None else _vnf_button_facts(widget, action)
+        label, shape, location = facts if facts is not None else _vnf_button_facts(
+            widget, action, roots=(root, widget))
         if index is not None:
             ambiguous = index["peers"].get(_vnf_locator_peer_key(location, shape, label), 0) > 1
         else:
@@ -10234,7 +10951,7 @@ init -990 python:
                     if refusal is not None:
                         refusal.append(binding_error)
                     return None
-                if _vnf_button_facts(widget, candidate) != (label, shape, location):
+                if _vnf_button_facts(widget, candidate, roots=(current_root, widget)) != (label, shape, location):
                     return None
                 if not _vnf_pointer_target_reachable(widget, snapshot):
                     return None
@@ -10251,7 +10968,7 @@ init -990 python:
                     ambiguous = [a for w, a, text, tag in peers
                         if _vnf_displayable_source_location(w) == location
                         and _vnf_button_action_shape(a) == shape
-                        and _vnf_button_label(w, a, _vnf_bi_type(w).__name__) == label]
+                        and text == label]
                     if (was_ambiguous or len(ambiguous) > 1) and counts_changed:
                         # A changed loop cardinality cannot preserve the selected
                         # visible occurrence by position. With stable structure,
@@ -10385,7 +11102,7 @@ init -990 python:
                 label = _vnf_plain_text(row["_native_choice_label"] or u"", allow=set()).replace(u"[[", u"[")
             label = _vnf_normalize_focus_label(label)
             def matches(evidence):
-                return _vnf_bi_any(v == value and name == label
+                return _vnf_bi_any(_vnf_same_return_value(v, value) and name == label
                            for v, name in evidence)
             if matches(hidden) and not matches(visible):
                 result.add(index)
@@ -10433,7 +11150,7 @@ init -990 python:
             menu["visibility_hidden"] = signature
         return True
 
-    def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=None):
+    def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=None, private=False, observed=None):
         """Descend a button to collect its rendered text + inline tags.
 
         Checks both ``children`` and ``child``: on Ren'Py 6.x a Button's
@@ -10444,11 +11161,14 @@ init -990 python:
         the button boundary.
         """
         _bd = {"texts": [], "choices": [], "value_map": {}, "buttons": [],
-               "_discover_inputs": discover_inputs}
+               "_discover_inputs": discover_inputs, "_masked_form": private}
         if viewport_adjustments is not None:
             _bd["_viewport_adjustments"] = viewport_adjustments
-        for child_index, c in enumerate(_vnf_displayable_children(d)):
-            _vnf_walk_screen(c, _bd, depth + 1, _path=(child_index,))
+        children = observed.get(_vnf_bi_id(d)) if observed else None
+        if children is None:
+            children = _vnf_displayable_children(d)
+        for child_index, c in enumerate(children):
+            _vnf_walk_screen(c, _bd, depth + 1, _path=(child_index,), _observed=observed)
         return _bd
 
     def _vnf_button_idle_image(d):
@@ -10592,7 +11312,7 @@ init -990 python:
         except Exception:
             return None
 
-    def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=None):
+    def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=None, private=False):
         """Canonical button-label extraction.
 
         Shared by the scraper walker (_vnf_walk_screen, agent-facing
@@ -10602,13 +11322,17 @@ init -990 python:
         With infer_control_labels=True only, fall back to the last meaningful
         action value, action hint, then ImageButton idle image. Otherwise an
         empty label gets a neutral placeholder at publication, never in the
-        native locator. Pass ``subtree`` to reuse an already-
+        native locator. A name from the button's layout neighbours
+        (_vnf_apply_layout_names) is likewise set once on the published row
+        and precedes those guesses; act and the native locator keep this
+        widget-local label, as for an adapter rename. Pass ``subtree`` to reuse an already-
         walked _vnf_button_subtree result (avoids a second descent).
         If provided, ``provenance`` receives the label source so filters
         and adapters can distinguish generated filenames from authored text.
         """
-        texts = (subtree if subtree is not None
-                 else _vnf_button_subtree(d, depth))["texts"]
+        if subtree is None:
+            subtree = _vnf_button_subtree(d, depth, private=private)
+        texts = subtree["texts"]
         # u"".join with duck-typed conversion — str() on a unicode label
         # raises UnicodeEncodeError on plain-Py2 (Ren'Py 6.x) builds.
         _parts = []
@@ -10621,12 +11345,15 @@ init -990 python:
         source = "text" if label else "unlabelled"
         if not label and cls_name == "DismissBehavior":
             label, source = u"Dismiss popup", "dismiss"
-        if not label:
+        # Authored alt text and tooltips can interpolate store values
+        # that are not on screen. Keep the actual rendered caption.
+        private = private or subtree.get("_masked_form") or _vnf_visual_input_masked()
+        if not label and not private:
             authored = _vnf_author_text(d, action)
             label = authored.get("description") or authored.get("tooltip") or ""
             if label:
                 source = "author"
-        if not label:
+        if not label and not private:
             label = getattr(getattr(d, "style", None), "alt", None)
             if not label:
                 label = getattr(d, "alt", None)  # custom displayables
@@ -10634,7 +11361,7 @@ init -990 python:
                 label = _vnf_substitute(_vnf_text(label)).strip()
                 source = "alt" if label else "unlabelled"
         infer = getattr(vnf_player, "infer_control_labels", False) is True
-        if not label and infer and action is not None:
+        if not label and infer and not private and action is not None:
             _acts = _vnf_choice_action_parts(action)
             for _a in _vnf_bi_reversed(_acts):
                 try:
@@ -10653,7 +11380,9 @@ init -990 python:
                     _sub = _vnf_substitute(_vu).strip()
                     _flat = u" / ".join(
                         _p.strip() for _p in _sub.split("\n") if _p.strip())
-                    if _flat and (" " in _flat or "/" in _flat):
+                    if not _flat:
+                        continue
+                    if " " in _flat or "/" in _flat:
                         label = _flat
                     else:
                         label = u"[{}]".format(_flat)
@@ -10661,7 +11390,7 @@ init -990 python:
                     break
                 except Exception:
                     continue
-        if not label and infer:
+        if not label and infer and not private:
             label = _vnf_action_label_hint(action)
             source = "action_hint" if label else "unlabelled"
         if not label and infer and _vnf_is_displayable(d, "ImageButton"):
@@ -10676,7 +11405,7 @@ init -990 python:
             provenance["_label_source"] = source
         return label or u""
 
-    def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=False):
+    def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=False, private=None, observed=None):
         """
         Walk a displayable tree and collect (displayable, action, label, screen)
         tuples for every button that has an action.  Used by the shim act
@@ -10684,7 +11413,9 @@ init -990 python:
         """
         if d is None or depth > 32:
             return
-        cls_name = d.__class__.__name__
+        if private is None:
+            observed = _VNF_NATIVE_DICT_TYPE()
+            private = _vnf_masked_form((d,), observed)
 
         if _vnf_is_action_widget(d):
             action = getattr(d, "action", None)
@@ -10693,7 +11424,7 @@ init -990 python:
                 action = getattr(d, "clicked", None)
             # Canonical label — must match _vnf_walk_screen so the
             # executor finds the button the agent was shown.
-            label = _vnf_button_facts(d, action)[0]
+            label = _vnf_button_facts(d, action, private)[0]
 
             if action:
                 # Store the raw action (list or single) for renpy.run().
@@ -10701,8 +11432,11 @@ init -990 python:
 
         # Peer identity uses the same visible tree as the index, including
         # nested controls. Hidden ShowIf branches cannot create phantom peers.
-        for c in _vnf_displayable_children(d, include_hidden=include_hidden):
-            _vnf_collect_button_actions(c, result, screen_name, depth + 1, include_hidden)
+        children = observed.get(_vnf_bi_id(d)) if observed and not include_hidden else None
+        if children is None:
+            children = _vnf_displayable_children(d, include_hidden=include_hidden)
+        for c in children:
+            _vnf_collect_button_actions(c, result, screen_name, depth + 1, include_hidden, private, observed)
 
     def _vnf_button_is_selected(widget, selection_atl=None):
         """The engine's selected state, when the game draws it.
@@ -11056,6 +11790,74 @@ init -990 python:
 
     _vnf_action_metadata_log_after = _VNF_NATIVE_LIST_TYPE([0.0])
 
+    def _vnf_masked_form(roots, observed=None, bounded=False):
+        """Check form privacy before inferring labels or describing focus rows.
+
+        Focus entries can have no registered screen or omit the input itself.
+        Check both the owners and the widgets, once per batch.
+        """
+        if _vnf_visual_input_masked():
+            return True
+        # A long flat list is ordinary for history and inventory. Bound
+        # depth instead, like the visible walk, and visit shared nodes once.
+        pending, seen = [(root, 0) for root in roots], set()
+        try:
+            while pending:
+                node, depth = pending.pop()
+                if node is None or _vnf_bi_id(node) in seen:
+                    continue
+                seen.add(_vnf_bi_id(node))
+                # Latency-sensitive click checks can decline a huge form.
+                # Publication still examines the whole tree once for labels.
+                if depth > 64 or (bounded and len(seen) > 16384):
+                    return True
+                if ((_vnf_is_displayable(node, "Text") or _vnf_is_displayable(node, "Input"))
+                        and getattr(node, "mask", None) is not None):
+                    return True
+                # Unreadable children may conceal a masked field. Keep
+                # visible captions, but do not infer sibling descriptions.
+                children = _vnf_displayable_children(node)
+                if observed is not None:
+                    # Reuse this exact child sequence in the matching walk.
+                    # Reading .children twice can run game code twice.
+                    observed[_vnf_bi_id(node)] = children
+                pending.extend((child, depth + 1) for child in children)
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            return True
+        return False
+
+    def _vnf_action_descriptions(action, private, focus=False):
+        """Keep SDK arguments in the private binding on masked forms."""
+        result = []
+        for part in _vnf_choice_action_parts(action):
+            parts = [_vnf_bi_type(part).__name__]
+            if not private:
+                if focus:
+                    func = getattr(part, "func", None)
+                    args = getattr(part, "args", None)
+                    if getattr(func, "__name__", "") == "_returns" and args:
+                        parts.append(u"value={}".format(args[0]))
+                for attr in ("property", "field", "variable", "screen", "value", "label"):
+                    detail = _vnf_action_metadata_detail(part, attr)
+                    if detail is not None:
+                        parts.append(detail)
+            result.append(" ".join(parts))
+        return result
+
+    def _vnf_describe_screen_buttons(screens):
+        # Submit may precede the masked field or live on a sibling screen.
+        # Keep the action objects intact for native validation and revisions.
+        private = _vnf_bi_any(screen.get("_masked_form") for screen in screens)
+        for screen in screens:
+            for button in screen["buttons"]:
+                action = button.get("_action_obj")
+                if private:
+                    button["_masked_form"] = True
+                if action is not None:
+                    button["action_strs"] = _vnf_action_descriptions(action, private)
+
     def _vnf_action_metadata_detail(action, attribute):
         """Read optional descriptive metadata without discarding sibling UI."""
         try:
@@ -11075,7 +11877,222 @@ init -990 python:
                     _vnf_bi_type(action).__name__, attribute, _vnf_bi_type(exc).__name__))
         return None
 
-    def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(), _group_description=None):
+    # =========================================================================
+    # Layout-neighbour names
+    # =========================================================================
+    #
+    # A control without a name of its own (no text inside it, no author alt
+    # or tooltip) takes the name a player reads next to it, judged from the
+    # widget tree alone:
+    #
+    #   1. Walk up from the control. At each container, sort the children into
+    #      items: a label (short text and no control), an unnamed control
+    #      still looking for a name, a labelled group (text together with
+    #      controls, a paragraph, or a control already settled further down)
+    #      and decoration (images, named buttons, text with a digit, which
+    #      reads out a value and changes with it). Decoration is skipped.
+    #   2. A control alone with decoration moves up a level, never above the
+    #      walked screen. Otherwise it is decided at this container:
+    #      - Only boxes (hbox/vbox) and grids have a reading order; fixed and
+    #        other positional containers name nothing. A grid is read along
+    #        the control's row, or along its column when the row holds no
+    #        label.
+    #      - One unnamed control: a label directly before it names it, unless
+    #        a label also follows it (both sides: which one is unclear). A
+    #        control that already has a name sits between, not a label.
+    #      - Several unnamed controls: each must have its own label directly
+    #        before it (label, control, label, control...), else none is named.
+    #   3. Anything else is ambiguous and the control stays unnamed.
+    #
+    # Only bars and drags are named this way. Buttons never are: the text
+    # beside an icon is as often a heading (a panel's title over its close
+    # button) as the icon's name, and a wrong name is worse than none. An
+    # adapter names a game's icons.
+    #
+    # A label is one line of at most 60 characters without digits; of a label
+    # item's texts the one nearest the control is used. A name that two
+    # controls of the screen would share, or that another control already
+    # shows, names neither. The name is chosen once here and carried on the
+    # row: display, act and adjust all read that same label. Examples: hbox(text "Music",
+    # bar) and vbox(text "Music", bar) name the bar "Music"; a two-column
+    # grid of text/bar pairs names every bar; vbox(text "Skills", bar, bar)
+    # names neither bar; fixed(text "HP", bar) names nothing.
+
+    def _vnf_layout_text_kind(text):
+        """'label', 'number' (a value readout, ignored) or 'prose'."""
+        import re as _layout_re
+        value = _vnf_text(text).strip()
+        if not value or _layout_re.search(u"\\d", value, _layout_re.U):
+            return "number"
+        if u"\n" in value or len(value) > 60:
+            return "prose"
+        return "label"
+
+    def _vnf_layout_order(widget):
+        """('box',), ('grid', cols, rows, transpose) or None (no reading order)."""
+        layout = getattr(getattr(renpy, "display", None), "layout", None)
+        grid, box = getattr(layout, "Grid", None), getattr(layout, "MultiBox", None)
+        if isinstance(grid, _vnf_bi_type) and isinstance(widget, grid):
+            fields = _vnf_binding_instance_dict(widget) or {}
+            cols, rows = fields.get("cols"), fields.get("rows")
+            if (_vnf_bi_type(cols) is _vnf_bi_type(0) and _vnf_bi_type(rows) is _vnf_bi_type(0)
+                    and cols > 0 and rows > 0):
+                return ("grid", cols, rows, fields.get("transpose") is True)
+            return None
+        if isinstance(box, _vnf_bi_type) and isinstance(widget, box):
+            fields = _vnf_binding_instance_dict(widget) or {}
+            # MultiBox.render reads the style's box_layout before its own.
+            mode = getattr(getattr(widget, "style", None), "box_layout", None) or fields.get("default_layout")
+            if mode in ("horizontal", "vertical"):
+                return ("box",)
+        return None
+
+    def _vnf_layout_names(root, texts, controls):
+        """Names for unnamed controls by the layout rule above.
+
+        ``texts``: (path, text) pairs; ``controls``: (path, unnamed) pairs,
+        paths being child-index tuples from ``root``. Returns {control
+        index: name} for the unnamed controls the rule names.
+        """
+        entries = {}
+        def add(path, entry):
+            for size in range(len(path)):
+                entries.setdefault(path[:size], []).append(entry)
+        for path, text in texts:
+            kind = _vnf_layout_text_kind(text)
+            if kind != "number":
+                add(tuple(path), (kind, tuple(path), _vnf_text(text).strip()))
+        paths = []
+        for index, (path, unnamed) in enumerate(controls):
+            paths.append(tuple(path))
+            add(tuple(path), ("unnamed" if unnamed else "control", tuple(path), index))
+        widgets = {(): root}
+        def widget_at(prefix):
+            if prefix not in widgets:
+                parent = widget_at(prefix[:-1])
+                children = _vnf_displayable_children(parent) if parent is not None else ()
+                widgets[prefix] = children[prefix[-1]] if prefix[-1] < len(children) else None
+            return widgets[prefix]
+        memo = {}
+        def items(prefix):
+            # {child index: ("U", control) | ("T", [labels]) | ("C", None)
+            # named controls | ("G", None)}; decoration is left out.
+            if prefix not in memo:
+                groups = {}
+                for entry in entries.get(prefix, ()):
+                    groups.setdefault(entry[1][len(prefix)], []).append(entry)
+                found = {}
+                for child, group in groups.items():
+                    kinds = set(entry[0] for entry in group)
+                    climbing = [entry[2] for entry in group
+                                if entry[0] == "unnamed" and reaches(entry[2], prefix)]
+                    if climbing:
+                        found[child] = ("U", climbing[0])
+                    elif kinds == set(["label"]):
+                        found[child] = ("T", [entry[2] for entry in group])
+                    elif kinds == set(["control"]):
+                        # Named controls only: no group of their own (a bar
+                        # beside its Test button still reaches its label),
+                        # but in a line a label before one is its own.
+                        found[child] = ("C", None)
+                    elif kinds & set(["label", "prose", "unnamed"]):
+                        found[child] = ("G", None)
+                memo[prefix] = found
+            return memo[prefix]
+        def alone(index, prefix):
+            own = paths[index][len(prefix)]
+            found = items(prefix)
+            return _vnf_bi_all(child == own or found[child][0] == "C" for child in found)
+        def reaches(index, prefix):
+            path = paths[index]
+            for size in range(len(path) - 1, len(prefix), -1):
+                if not alone(index, path[:size]):
+                    return False
+            return True
+        def name_at(index, prefix):
+            found = items(prefix)
+            own = paths[index][len(prefix)]
+            order = _vnf_layout_order(widget_at(prefix))
+            if order is None or found.get(own, (None,))[0] != "U":
+                return None
+            line = _vnf_bi_sorted(found)
+            if order[0] == "grid":
+                cols, rows, transpose = order[1:]
+                def cell(child):
+                    return (child % rows, child // rows) if transpose else (child // cols, child % cols)
+                line = _vnf_bi_sorted((c for c in found if cell(c)[0] == cell(own)[0]),
+                                      key=lambda c: cell(c)[1])
+                if not _vnf_bi_any(found[c][0] == "T" for c in line):
+                    line = _vnf_bi_sorted((c for c in found if cell(c)[1] == cell(own)[1]),
+                                          key=lambda c: cell(c)[0])
+            sequence = [found[child] for child in line]
+            def label_before(position):
+                if position > 0 and sequence[position - 1][0] == "T":
+                    return sequence[position - 1][1][-1]
+                return None
+            position = line.index(own)
+            unnamed = [k for k, item in enumerate(sequence) if item[0] == "U"]
+            if len(unnamed) == 1:
+                after = position + 1 < len(sequence) and sequence[position + 1][0] == "T"
+                return None if after else label_before(position)
+            if _vnf_bi_all(label_before(k) for k in unnamed):
+                return label_before(position)
+            return None
+        result = {}
+        for index, (path, unnamed) in enumerate(controls):
+            if not unnamed:
+                continue
+            for size in range(len(paths[index]) - 1, -1, -1):
+                if not alone(index, paths[index][:size]):
+                    name = name_at(index, paths[index][:size])
+                    if name:
+                        result[index] = name
+                    break
+        return result
+
+    def _vnf_apply_layout_names(root, data):
+        """Name a walked screen's bars and drags that lack a name."""
+        texts = data.get("texts") or []
+        text_paths = data.get("_text_paths") or []
+        pairs = [(tuple(text_paths[i]), texts[i]) for i in range(_vnf_bi_min(len(texts), len(text_paths)))]
+        controls, owners = [], []
+        for row in data.get("_input_controls") or ():
+            if row.get("kind") not in ("bar", "drag"):
+                continue  # A key binding is not drawn anywhere.
+            path = tuple(row["_path"])
+            unnamed = bool(row.get("_unnamed")) and row.get("destination") != "scroll"
+            if unnamed and row["kind"] == "bar" and row.get("description"):
+                # The author's alt names the bar.
+                row["label"] = row.pop("description")
+                unnamed = False
+            if unnamed and row["kind"] == "drag":
+                inside = [text for text_path, text in pairs if text_path[:len(path)] == path
+                          and len(text_path) > len(path) and _vnf_layout_text_kind(text) == "label"]
+                if inside:
+                    row["label"], unnamed = _vnf_text(inside[0]).strip(), False
+            controls.append((path, unnamed))
+            owners.append(row)
+        for button in data.get("buttons") or ():
+            if button.get("_path") is not None:
+                # Buttons are never named from their neighbours: text beside
+                # an icon is as often a heading as its name. They still sit
+                # between a label and a bar. Adapters name icons per game.
+                controls.append((tuple(button["_path"]), False))
+                owners.append(button)
+        if not _vnf_bi_any(unnamed for path, unnamed in controls):
+            return
+        names = _vnf_layout_names(root, pairs, controls)
+        taken = set(_vnf_text(owners[index].get("label") or u"").strip().lower()
+                    for index, (path, unnamed) in enumerate(controls) if not unnamed)
+        counts = {}
+        for name in names.values():
+            counts[name.lower()] = counts.get(name.lower(), 0) + 1
+        for index, name in names.items():
+            if counts[name.lower()] == 1 and name.lower() not in taken:
+                # Shared names would make act and adjust ambiguous.
+                owners[index]["label"] = name
+
+    def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(), _group_description=None, _observed=None):
         """
         Recursively walk a displayable tree to extract text and return-actions.
         Useful for custom dialogue boxes used in games like Roadwarden.
@@ -11099,12 +12116,18 @@ init -990 python:
         """
         if d is None or depth > 32:
             return
-        _group_description = _vnf_author_group(d) or _group_description
+        if depth == 0 and "_masked_form" not in data:
+            # A description can read a field that follows its button.
+            _observed = _VNF_NATIVE_DICT_TYPE()
+            data["_masked_form"] = _vnf_masked_form((d,), _observed)
+        if not data.get("_masked_form"):
+            _group_description = _vnf_author_group(d) or _group_description
         if data.get("_discover_inputs"):
             _first_input = len(data.get("_input_controls", ()))
             _vnf_discover_input_widget(d, data, _path)
             for row in data.get("_input_controls", ())[_first_input:]:
-                row.update(_vnf_author_text(d, getattr(d, "action", None), row.get("label", "")))
+                if not data.get("_masked_form"):
+                    row.update(_vnf_author_text(d, getattr(d, "action", None), row.get("label", "")))
                 if _group_description:
                     row["group_description"] = _group_description
         # Always use __class__.__name__; __name__ is for functions/modules,
@@ -11127,7 +12150,12 @@ init -990 python:
             print(_dbg)
 
         # 1. Text Capture: Collect displayable strings for context
-        if _vnf_is_displayable(d, "Text") and not _vnf_is_displayable(d, "Input"):
+        is_text = _vnf_is_displayable(d, "Text")
+        is_input = _vnf_is_displayable(d, "Input")
+        masked = (is_text or is_input) and getattr(d, "mask", None) is not None
+        if masked:
+            data["_masked_form"] = True
+        if is_text and not is_input and not masked:
             try:
                 txt_list = getattr(d, "text", None)
                 _raw_text = txt_list is None
@@ -11191,7 +12219,10 @@ init -990 python:
             # text → alt → synthesized action value → hint → image.
             # Reuse the subtree walk so inline image tags stay available.
             btn_data = _vnf_button_subtree(d, depth, data.get("_discover_inputs", False),
-                                           data.setdefault("_viewport_adjustments", []))
+                                           data.setdefault("_viewport_adjustments", []),
+                                           data.get("_masked_form", False), _observed)
+            if btn_data.get("_other_interactive"):
+                data["_other_interactive"] = True
             for row in btn_data.get("_input_controls", []):
                 row["_path"] = _path + row["_path"]
                 data.setdefault("_input_controls", []).append(row)
@@ -11208,9 +12239,12 @@ init -990 python:
                 data.setdefault("_input_widgets", []).extend(
                     (_path + path, widget)
                     for path, widget in btn_data.get("_input_widgets", []))
+            if btn_data.get("_masked_form"):
+                data["_masked_form"] = True
             label_provenance = {}
             label = _vnf_button_label(d, action, cls_name, depth,
-                                      subtree=btn_data, provenance=label_provenance)
+                                      subtree=btn_data, provenance=label_provenance,
+                                      private=data.get("_masked_form", False))
 
             # Skip disabled / insensitive buttons — they are visible
             # but not interactive, so the agent should not see them as
@@ -11224,11 +12258,20 @@ init -990 python:
 
             action_names = []
             is_return = False
+            _choice_index = None
+            _return_seen = False
 
             if action:
                 for fact in _vnf_choice_action_facts(action):
                     a = fact["part"]
                     action_names.append(a.__class__.__name__)
+                    if _return_seen:
+                        # The engine runs every action in the list; list the
+                        # later ones too. The first return names the choice;
+                        # the engine returns the last return's value.
+                        if fact["kind"] == "returning" and _choice_index is not None:
+                            data["value_map"][_choice_index] = fact["value"]
+                        continue
                     # Detect Return actions that resolve a call_screen: the
                     # canonical classifier (exact SDK Return/ChoiceReturn or
                     # ui.returns), never a class name or str() substring.
@@ -11246,40 +12289,20 @@ init -990 python:
                             # value_map registration; fall through so the
                             # button record below keeps the widget
                             # visible with is_disabled True.
-                            break
-                        is_return = True
+                            _return_seen = True
+                            continue
+                        _return_seen = is_return = True
                         idx = len(data["choices"]) + 1
+                        _choice_index = idx
                         data["choices"].append(label or u"[Option {}]".format(idx))
                         data["value_map"][idx] = fact["value"]
                         if vnf_player.debug:
                             print(u"[LLM Scraper]   choice #{}: {!r}".format(idx, data["choices"][-1]))
-                        break  # Return is terminal; stop scanning actions.
 
             # Always record every labelled button so the LLM knows what
             # is on screen — even non-Return buttons like SetField,
             # SetVariable, Jump, Start, ShowMenu, etc.
             if label or action_names:
-                # Build action detail strings so downstream transforms
-                # can distinguish buttons with the same class name but
-                # different arguments (e.g. five SetField buttons
-                # setting different attitude values).  Extract
-                # well-known attributes (value, property/field,
-                # variable, screen, label) so game-specific transforms
-                # can match on them.  The "label" attr captures Jump
-                # targets, tooltip values, etc.
-                action_strs = []
-                if action:
-                    _acts = _vnf_choice_action_parts(action)
-                    for _a in _acts:
-                        _a_cls = _a.__class__.__name__
-                        _parts = [_a_cls]
-                        for _attr in ("property", "field", "variable",
-                                      "screen", "value", "label"):
-                            _detail = _vnf_action_metadata_detail(_a, _attr)
-                            if _detail is not None:
-                                _parts.append(_detail)
-                        action_strs.append(" ".join(_parts))
-
                 _is_selected = _vnf_button_is_selected(
                     d, selection_atl=data.get("_selection_atl_ids", {}).get(_vnf_bi_id(d)))
 
@@ -11290,14 +12313,17 @@ init -990 python:
                     "actions": action_names or ["none"],
                     "is_return": is_return,
                     "is_disabled": _btn_disabled,
-                    "action_strs": action_strs,
+                    "action_strs": [],
                     "is_selected": _is_selected,
                     "_displayable": d,
                     "_action_obj": action,
                     "_section": _current_section,
                     "_path": _path,
                 }
-                btn_info.update(_vnf_author_text(d, action, label))
+                if _choice_index is not None:
+                    btn_info["_choice_index"] = _choice_index
+                if not data.get("_masked_form"):
+                    btn_info.update(_vnf_author_text(d, action, label))
                 if _group_description:
                     btn_info["group_description"] = _group_description
                 # Check for inline images: both Image displayable
@@ -11313,7 +12339,8 @@ init -990 python:
                         _found_images.append(_fn or "unknown")
                         return
                     # Check for {image=...} text tags in Text displayables.
-                    if "Text" in _cn:
+                    if ("Text" in _cn and getattr(w, "mask", None) is None
+                            and not _vnf_is_displayable(w, "Input")):
                         _raw = getattr(w, "text", None)
                         if _raw:
                             try:
@@ -11359,7 +12386,7 @@ init -990 python:
         # Custom screens may use an Input widget directly (via `call screen`)
         # instead of `renpy.input()`.  Flag it so the scraper can create a
         # synthetic input_request.
-        elif _vnf_is_displayable(d, "Input"):
+        elif is_input:
             data["_has_input_widget"] = True
             data.setdefault("_input_widget", d)
             data.setdefault("_input_widgets", []).append((_path, d))
@@ -11370,7 +12397,9 @@ init -990 python:
             # it animates selection (`on selected_idle`), which no style shows.
             # An ATL transform sees only its direct child's state events, so
             # mark just the buttons it wraps directly.
-            _children = _vnf_displayable_children(d)
+            _children = _observed.get(_vnf_bi_id(d)) if _observed else None
+            if _children is None:
+                _children = _vnf_displayable_children(d)
             if getattr(d, "atl", None) is not None and _vnf_atl_reacts_to_selection(d):
                 _marked = data.setdefault("_selection_atl_ids", _VNF_NATIVE_DICT_TYPE())
                 _names = _vnf_atl_handler_maps(d)
@@ -11381,7 +12410,23 @@ init -990 python:
                 _section = (_ci if _section_depth is not None and depth == _section_depth
                             else _current_section)
                 _vnf_walk_screen(c, data, depth + 1,
-                                 _section_depth, _section, _path + (_ci,), _group_description)
+                                 _section_depth, _section, _path + (_ci,), _group_description, _observed)
+        if depth == 0:
+            if not data.pop("_defer_descriptions", False):
+                _vnf_describe_screen_buttons((data,))
+            try:
+                _vnf_apply_layout_names(d, data)
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                # Optional names; the controls stay as observed. Said once,
+                # or a naming bug would only show as unnamed controls.
+                if not getattr(_vnf_runtime, "layout_names_failed", False):
+                    _vnf_runtime.layout_names_failed = True
+                    try:
+                        _vnf_log(u"Layout names skipped: {}".format(_vnf_bi_type(exc).__name__))
+                    except Exception:
+                        pass  # Logging must not cost the screen either.
 
     # =========================================================================
     # Shared Pipeline State
@@ -11453,8 +12498,14 @@ init -990 python:
                         getattr(fn, "__name__", _vnf_bi_type(fn).__name__)))
                     continue
                 normalized = []
+                # A transform may rebuild each row from its public fields.
+                # Preserve native interaction evidence on retained screens.
+                interactive = _VNF_NATIVE_SET_TYPE(s.get("_tag") for s in per_screen
+                    if s.get("_other_interactive") and s.get("_tag") is not None)
                 for screen in transformed:
                     row = dict(screen)
+                    if row.get("_tag") in interactive:
+                        row["_other_interactive"] = True
                     for key in ("texts", "choices", "buttons"):
                         row.setdefault(key, [])
                     row.setdefault("value_map", {})
@@ -11488,7 +12539,8 @@ init -990 python:
     def _vnf_transform_drop_null_unlabelled(per_screen):
         """Drop buttons whose only actions are NullAction/None and
         that have no meaningful label.  These are decorative widgets
-        (e.g. status icons, empty hotspots) that an LLM cannot act on."""
+        (e.g. status icons, empty hotspots) that an LLM cannot act on.
+        A name taken from neighbouring text does not make one a control."""
         null_actions = {"NullAction", "None", "none"}
         for scr in per_screen:
             scr["buttons"] = [
@@ -11722,6 +12774,10 @@ init -990 python:
             return False
         for row in rows:
             if not _vnf_is_mapping(row) or row.get("source") not in ("choice", "button", "input"):
+                return False
+            # Rows are built and published by their text label.
+            if (not isinstance(row.get("label", u""), basestring)
+                    or not isinstance(row.get("display_label", u"") or u"", basestring)):
                 return False
             if row.get("source") == "input" and (not aliases or row.get("type") != "drag"):
                 return False
@@ -11975,7 +13031,7 @@ init -990 python:
     _vnf_button_categories = _VNF_NATIVE_DICT_TYPE()
 
     @_vnf_adapter_registration
-    def _vnf_register_button_category(name, header, compact=False):
+    def _vnf_register_button_category(name, header, compact=False, collapse="open"):
         """Register a button display category.
 
         Args:
@@ -11983,13 +13039,109 @@ init -990 python:
             header: Display header (e.g. "WAIT FOR...").
             compact: If True, render as pipe-separated inline list
                      (not numbered, not clickable by index).
+            collapse: How replies that show the screen (act, wait, state,
+                      load, ...) may fold the section: "open" (shown; the
+                      reader may close it), "closed" (starts closed; the
+                      reader may open it) or "never" (always shown).
         """
         _vnf_validate_adapter_name(name)
         _vnf_validate_adapter_name(header)
-        _vnf_button_categories[_vnf_text(name)] = _VNF_NATIVE_DICT_TYPE({
+        if collapse not in ("open", "closed", "never"):
+            raise ValueError("collapse must be open, closed or never")
+        entry = _VNF_NATIVE_DICT_TYPE({
             "header": _vnf_text(header),
             "compact": compact is True,
         })
+        if collapse != "open":
+            entry["collapse"] = _vnf_text(collapse)
+        _vnf_button_categories[_vnf_text(name)] = entry
+
+    # --- Info block registry ---
+    # Adapters group their stats into named blocks for the info tool:
+    # metadata only. The values still come from _vnf_get_inventory_stats();
+    # the stats stay flat, so change notices are unchanged. Published in
+    # game_state as info_blocks. Built-in blocks (STATUS, STATS, INVENTORY)
+    # may be re-registered by name to set their header and collapse.
+    _vnf_info_blocks = _VNF_NATIVE_DICT_TYPE()
+    _VNF_BUILTIN_INFO_BLOCKS = ("STATUS", "STATS", "INVENTORY")
+
+    @_vnf_adapter_registration
+    def _vnf_register_info_block(name, header, parent=None, keys=None, labels=None, collapse="open"):
+        """Register an info block: a named group of stats for the info tool.
+
+        Args:
+            name: Block key; another block's parent names it.
+            header: Display header (e.g. "Skills"); info(node=...) matches it.
+            parent: Name of the block this one sits in (e.g. "STATS"), or
+                    None for a top-level block.
+            keys: Stat keys the block shows, in order. A key no block lists
+                  stays in STATS. A key starting with "_" changes no notice
+                  and is shown only in a block that lists it.
+            labels: {stat key: display name} for this block's rows.
+            collapse: "open" (shown in full) or "closed" (info() shows the
+                      header and one summary line; info(node=...) shows it).
+        """
+        _vnf_validate_adapter_name(name)
+        _vnf_validate_adapter_name(header)
+        if parent is not None:
+            _vnf_validate_adapter_name(parent)
+        if collapse not in ("open", "closed"):
+            raise ValueError("collapse must be open or closed")
+        if name in _VNF_BUILTIN_INFO_BLOCKS and (parent is not None or keys is not None):
+            raise ValueError("A built-in info block takes only header, labels and collapse")
+        if parent is not None and _vnf_text(parent) == _vnf_text(name):
+            raise ValueError("An info block cannot be its own parent")
+        key_list = _VNF_NATIVE_LIST_TYPE()
+        if keys is not None:
+            if not _vnf_is_sequence(keys):
+                raise ValueError("keys must be a list of stat keys")
+            for key in keys:
+                _vnf_validate_adapter_name(key)
+                if _vnf_text(key) not in key_list:
+                    key_list.append(_vnf_text(key))
+        label_map = _VNF_NATIVE_DICT_TYPE()
+        if labels is not None:
+            if not _vnf_is_mapping(labels):
+                raise ValueError("labels must map stat keys to display names")
+            for key, label in labels.items():
+                _vnf_validate_adapter_name(key)
+                _vnf_validate_adapter_name(label)
+                label_map[_vnf_text(key)] = _vnf_text(label)
+        def names(text):
+            # The names the info tool matches a block by: its header, or the
+            # header without a trailing parenthetical, folded.
+            text = u" ".join(_vnf_text(text).split())
+            short = text.split(u" (", 1)[0].strip() if text.endswith(u")") and u" (" in text else u""
+            return _VNF_NATIVE_SET_TYPE(
+                part.casefold() if hasattr(part, "casefold") else part.lower()
+                for part in (text, short) if part)
+        own = names(header)
+        siblings = [(other, block["header"]) for other, block in _vnf_info_blocks.items()
+                    if block.get("parent") == (_vnf_text(parent) if parent is not None else None)]
+        if parent is None:
+            # Built-in blocks sit at the top level under their own name until
+            # an adapter gives them a header.
+            siblings.extend((other, other) for other in _VNF_BUILTIN_INFO_BLOCKS
+                            if other not in _vnf_info_blocks)
+        for other, other_header in siblings:
+            if other != _vnf_text(name) and own & names(other_header):
+                raise ValueError(u"Info block {} has the same displayed name as its sibling {}: "
+                                 u"give it a distinct header".format(_vnf_text(name), other))
+        previous = _vnf_info_blocks.get(_vnf_text(name))
+        entry = _VNF_NATIVE_DICT_TYPE({
+            "header": _vnf_text(header),
+            # Registration order: the published mapping is unordered on Python 2.
+            "order": previous["order"] if previous else len(_vnf_info_blocks),
+        })
+        if parent is not None:
+            entry["parent"] = _vnf_text(parent)
+        if key_list:
+            entry["keys"] = key_list
+        if label_map:
+            entry["labels"] = label_map
+        if collapse != "open":
+            entry["collapse"] = _vnf_text(collapse)
+        _vnf_info_blocks[_vnf_text(name)] = entry
 
     # --- Screen section depth registry ---
     # Mods register a section_depth per screen tag.  When the walker
@@ -12052,7 +13204,46 @@ init -990 python:
 
     _vnf_runtime._vnf_current_interactions = _VNF_NATIVE_LIST_TYPE()   # latest canonical list
     _vnf_runtime._vnf_interaction_aliases = _VNF_NATIVE_DICT_TYPE()    # alias_lower -> interaction ids
-    _vnf_runtime._vnf_interaction_raw_refs = _VNF_NATIVE_DICT_TYPE()   # interaction id -> (displayable, action_obj, label, screen)
+    _vnf_runtime._vnf_interaction_raw_refs = _VNF_NATIVE_DICT_TYPE()   # id -> (widget, action, label, screen, locator, masked_form)
+    _vnf_runtime._vnf_decision_point_ids = _VNF_NATIVE_DICT_TYPE()   # interaction id -> True (adapter-declared decisions)
+
+    # The published interaction surface: the rows and the tables keyed by
+    # their ids. Only these helpers replace them, so the tables never
+    # describe rows other than the published ones.
+    def _vnf_set_interaction_surface(interactions, aliases=None, raw_refs=None, decision_points=None):
+        _vnf_runtime._vnf_current_interactions = interactions
+        _vnf_runtime._vnf_interaction_aliases = _VNF_NATIVE_DICT_TYPE(aliases or {})
+        _vnf_runtime._vnf_interaction_raw_refs = _VNF_NATIVE_DICT_TYPE(raw_refs or {})
+        _vnf_runtime._vnf_decision_point_ids = _VNF_NATIVE_DICT_TYPE(decision_points or {})
+
+    def _vnf_retain_interaction_surface(interactions):
+        """Publish a filtered row list; the tables keep only its ids."""
+        retained = _VNF_NATIVE_SET_TYPE(row.get("id") for row in interactions)
+        aliases = _VNF_NATIVE_DICT_TYPE()
+        for alias, ids in (getattr(_vnf_runtime, "_vnf_interaction_aliases", None) or {}).items():
+            kept = _VNF_NATIVE_LIST_TYPE(iid for iid in ids if iid in retained)
+            if kept:
+                aliases[alias] = kept
+        _vnf_set_interaction_surface(interactions, aliases,
+            ((iid, ref) for iid, ref in (getattr(_vnf_runtime, "_vnf_interaction_raw_refs", None) or {}).items()
+             if iid in retained),
+            ((iid, True) for iid in (getattr(_vnf_runtime, "_vnf_decision_point_ids", None) or ())
+             if iid in retained))
+
+    def _vnf_interaction_surface_snapshot():
+        """What a nested menu displaces: rows, their tables and click bindings."""
+        return _VNF_NATIVE_DICT_TYPE(
+            interactions=getattr(_vnf_runtime, "_vnf_current_interactions", None) or _VNF_NATIVE_LIST_TYPE(),
+            aliases=_VNF_NATIVE_DICT_TYPE(getattr(_vnf_runtime, "_vnf_interaction_aliases", None) or {}),
+            raw_refs=_VNF_NATIVE_DICT_TYPE(getattr(_vnf_runtime, "_vnf_interaction_raw_refs", None) or {}),
+            decision_points=_VNF_NATIVE_DICT_TYPE(getattr(_vnf_runtime, "_vnf_decision_point_ids", None) or {}),
+            binding_rows=getattr(_vnf_runtime, "action_binding_rows", None))
+
+    def _vnf_restore_interaction_surface(snapshot):
+        _vnf_set_interaction_surface(snapshot["interactions"], snapshot["aliases"],
+                                     snapshot["raw_refs"], snapshot["decision_points"])
+        rows = snapshot["binding_rows"]
+        _vnf_runtime.action_binding_rows = _VNF_NATIVE_DICT_TYPE(rows) if rows is not None else None
 
     # Alias providers: mods register fn(interactions) -> interactions
     # to add game-specific aliases (e.g. Travel <-> Map).
@@ -12397,6 +13588,10 @@ init -990 python:
             # owns the whole opening", not "the UI rebuilds after this frame".
             if a.get("_story_entry") is not None:
                 interaction["story_entry"] = bool(a["_story_entry"])
+            # An adapter-declared decision (a chooser's confirm button): a
+            # rewind to a choice can return to it.
+            if a.get("_decision_point") is True:
+                interaction["_decision_point"] = True
             for field in ("operations", "control_id", "units", "value", "range", "step", "integer_range"):
                 if field in a:
                     interaction[field] = a[field]
@@ -12406,7 +13601,8 @@ init -990 python:
             if a["source"] == "button" and a.get("_displayable") is not None:
                 interaction["_raw_ref"] = (
                     a["_displayable"], a.get("_action_obj"),
-                    a.get("label", ""), a.get("screen", ""), a.get("_native_locator"))
+                    a.get("label", ""), a.get("screen", ""), a.get("_native_locator"),
+                    bool(a.get("_masked_form")))
 
             interactions.append(interaction)
             if not _is_disabled:
@@ -12452,6 +13648,7 @@ init -990 python:
         # Build lookup tables.
         alias_map = {}
         raw_refs = {}
+        decision_points = _VNF_NATIVE_DICT_TYPE()
         for itr in interactions:
             iid = itr["id"]
             # Retain every candidate so direct/legacy alias resolution can
@@ -12466,11 +13663,12 @@ init -990 python:
             # Pick up inline raw refs stashed during action iteration.
             if itr.get("_raw_ref") is not None:
                 raw_refs[iid] = itr.pop("_raw_ref")
+            # Shim-side only: the bridge's row schema has no such field.
+            if itr.pop("_decision_point", None) is True:
+                decision_points[iid] = True
 
         if set_global:
-            _vnf_runtime._vnf_current_interactions = interactions
-            _vnf_runtime._vnf_interaction_aliases = _VNF_NATIVE_DICT_TYPE(alias_map)
-            _vnf_runtime._vnf_interaction_raw_refs = _VNF_NATIVE_DICT_TYPE(raw_refs)
+            _vnf_set_interaction_surface(interactions, alias_map, raw_refs, decision_points)
 
         return interactions
 
@@ -12516,7 +13714,10 @@ init -990 python:
 
     @_vnf_adapter_registration
     def _vnf_add_event_hook(fn):
-        """Register fn(event_dict) called on every pushed event."""
+        """Register fn(event_dict) for main-thread pushes only.
+
+        Background posts skip callbacks to keep game code on the engine thread.
+        """
         _vnf_validate_adapter_callback(fn)
         _vnf_event_hooks.append(fn)
 
@@ -12578,7 +13779,7 @@ init -990 python:
         ("fast_forward_on", "changes"), ("fast_forward_off", "changes"),
         ("inventory_modify", "changes"), ("stats_modify", "changes"), ("set", "changes"),
         ("resync", "changes"), ("timed_observed", "changes"), ("set_save_slot", "changes"),
-        ("debug_crash", "changes"),
+        ("debug_crash", "changes"), ("release_rewind_hold", "changes"),
     ])
     _VNF_BUILTIN_COMMAND_NAMES = _vnf_bi_frozenset(_VNF_BUILTIN_COMMANDS)
     _vnf_reserved_commands = _VNF_BUILTIN_COMMAND_NAMES
@@ -12619,7 +13820,7 @@ init -990 python:
             code = getattr(fn, "__code__", getattr(fn, "func_code", None))
             source = getattr(code, "co_filename", "unknown adapter").replace("\\", "/").rsplit("/", 1)[-1]
             _vnf_note_adapter_failure("reserved_command", fn,
-                "reserved_name:{} at {}:{}".format(name, source, getattr(code, "co_firstlineno", 0)))
+                u"reserved_name:{} at {}:{}".format(_vnf_text(name), _vnf_text(source), getattr(code, "co_firstlineno", 0)))
             return False
         if not isinstance(causal_boundary, bool):
             raise ValueError("Command boundary must be boolean")
@@ -12713,6 +13914,8 @@ init -990 python:
                 _bact["_displayable"] = b["_displayable"]
                 _bact["_action_obj"] = b.get("_action_obj")
                 _bact["_native_locator"] = b.get("_native_locator")
+                if b.get("_masked_form"):
+                    _bact["_masked_form"] = True
             # Carry original label when screen transforms renamed the button.
             if b.get("original_label") is not None:
                 _bact["original_label"] = b["original_label"]
@@ -12726,6 +13929,8 @@ init -990 python:
                 _bact["_wait_after_action"] = bool(b["_wait_after_action"])
             if b.get("_story_entry") is not None:
                 _bact["_story_entry"] = bool(b["_story_entry"])
+            if b.get("_decision_point") is True:
+                _bact["_decision_point"] = True
             for _field in ("id", "_interaction_type", "annotation", "description", "tooltip", "group_description", "operations", "control_id",
                            "units", "value", "range", "step", "integer_range"):
                 if _field in b:
@@ -12871,6 +14076,143 @@ init -990 python:
             if "RollForward" not in action.get("actions", [])
         ]
 
+    def _vnf_focus_rectangles(last_draw=False):
+        """First visible focus per widget, in virtual screen coordinates."""
+        rects = {}
+        if last_draw or _vnf_focus_snapshot_is_current():
+            for f in renpy.display.focus.focus_list:
+                if f.widget is None or f.x is None:
+                    continue
+                x, y = _vnf_bi_max(0, int(f.x)), _vnf_bi_max(0, int(f.y))
+                right = _vnf_bi_min(renpy.config.screen_width, int(f.x + f.w))
+                bottom = _vnf_bi_min(renpy.config.screen_height, int(f.y + f.h))
+                if right > x and bottom > y:
+                    rects.setdefault(_vnf_bi_id(f.widget), (x, y, right, bottom))
+            full = (0, 0, renpy.config.screen_width, renpy.config.screen_height)
+            if full in rects.values():
+                try:
+                    _vnf_cropped_focus_rects(rects, full)
+                except _VNF_CONTROL_EXCEPTIONS:
+                    raise
+                except Exception:
+                    pass  # An unfamiliar renderer keeps its focus boxes.
+        return rects
+
+    def _vnf_cropped_focus_rects(rects, full):
+        """Refine full-screen hit areas from the engine's drawn mask, if known.
+
+        An image button can have a screen-sized transparent canvas. Ren'Py
+        blits its cropped texture at an offset inside that canvas. Follow only
+        simple translations. Never render again, sample pixels, invoke a
+        callable mask or expose an asset path.
+        """
+        render = renpy.display.render
+        todo = [render.screen_render]
+        seen = _VNF_NATIVE_SET_TYPE()
+        while todo and len(seen) < 4096:
+            node = todo.pop()
+            if _vnf_bi_type(node) is not render.Render or _vnf_bi_id(node) in seen:
+                continue
+            seen.add(_vnf_bi_id(node))
+            if node.forward is not None:
+                continue
+            for child in node.children:
+                if child[3]:
+                    todo.append(child[0])
+            for widget, arg, fx, fy, w, h, mx, my, mask in node.focuses or ():
+                key = _vnf_bi_id(widget)
+                if (rects.get(key) != full or (fx, fy, w, h) != full or mx != 0 or my != 0
+                        or _vnf_bi_type(mask) is not render.Render or mask.get_size() != (w, h)):
+                    continue
+                x, y = 0, 0
+                for depth in range(12):
+                    if mask.forward is not None or len(mask.children) != 1:
+                        break
+                    child, dx, dy = mask.children[0][:3]
+                    x, y = x + dx, y + dy
+                    if _vnf_bi_type(child) is render.Render:
+                        mask = child
+                        continue
+                    if _vnf_bi_type(child).__module__.startswith("renpy."):
+                        cw, ch = child.get_size()
+                        if 0 <= x < x + cw <= w and 0 <= y < y + ch <= h:
+                            rects[key] = (int(x), int(y), int(x + cw), int(y + ch))
+                    # Older engines retain the canvas. Only consult an
+                    # already cached native surface for this exact image.
+                    # Never ask an image to load, hash or compare itself.
+                    if rects[key] == full and x == y == 0:
+                        owners = mask.render_of or ()
+                        im = renpy.display.im
+                        if len(owners) == 1 and _vnf_bi_type(owners[0]) is im.Image:
+                            # Keep only geometry and a weak identity. Evicting a
+                            # texture must not change a still-visible row's id.
+                            import weakref
+                            cache = getattr(_vnf_cropped_focus_rects, "bounds", None)
+                            if cache is None:
+                                cache = _vnf_cropped_focus_rects.bounds = _VNF_NATIVE_DICT_TYPE()
+                            token = (_vnf_bi_id(owners[0]), w, h)
+                            prior = cache.get(token)
+                            if prior and prior[0]() is owners[0]:
+                                rects[key] = prior[1]
+                                break
+                            for entry in im.cache.cache.copy().values():
+                                if entry.what is owners[0] and entry.surf is not None:
+                                    surface = entry.surf
+                                    if surface.get_size() == (w, h):
+                                        l, t, cw, ch = surface.get_bounding_rect()
+                                        if cw > 0 and ch > 0:
+                                            rects[key] = (l, t, l + cw, t + ch)
+                                            try:
+                                                ref = weakref.ref(owners[0])
+                                            except TypeError:
+                                                break
+                                            if len(cache) >= 512:
+                                                cache.pop(_vnf_bi_next(_vnf_bi_iter(cache)))
+                                            cache[token] = (ref, rects[key])
+                                    break
+                    break
+
+    def _vnf_position_buttons(actions, context):
+        """Sort only anonymous button slots. Never renumber names by sibling count."""
+        slots, located = [], []
+        # An action's default speech can give every image in a menu the
+        # same name. Keep explicit descriptions, not that shared fallback.
+        repeated_rows = _VNF_NATIVE_SET_TYPE()
+        if "menu" in (context.get("modal_screens") or ()):
+            first = _VNF_NATIVE_DICT_TYPE()
+            for row in actions:
+                if (row.get("screen") == "menu" and row.get("_label_source") == "author"
+                        and not row.get("original_label") and not row.get("_masked_form")):
+                    key = _vnf_bi_id(row)
+                    other = first.setdefault(row["label"], key)
+                    if other != key:
+                        repeated_rows.update((key, other))
+        rects = None
+        for i, row in enumerate(actions):
+            repeated = _vnf_bi_id(row) in repeated_rows
+            if (row.get("source") != "button"
+                    or (not repeated and row.get("label") not in ("[unlabelled]", "[unlabelled] (right click)"))
+                    or row.get("_masked_form") or row.get("screen") == "quick_menu"
+                    or row.get("_interaction_type") or _vnf_control_label_is_hidden_chrome(row)):
+                continue
+            if rects is None:
+                rects = _vnf_focus_rectangles()
+            rect = rects.get(_vnf_bi_id(row.get("_displayable")))
+            if rect:
+                left, top, right, bottom = rect
+                x, y = (left + right) // 2, (top + bottom) // 2
+                col = ("left", "center", "right")[x * 3 // renpy.config.screen_width]
+                line = ("top", "middle", "bottom")[y * 3 // renpy.config.screen_height]
+                suffix = "" if repeated else row["label"][len("[unlabelled]"):]
+                row["label"] = u"[image button, {} {}, x{} y{}]{}".format(line, col, x, y, suffix)
+                row.setdefault("_category", "other")
+                slots.append(i)
+                located.append((y, x, i, row))
+        for slot, pos in _vnf_bi_zip(slots, _vnf_bi_sorted(located)):
+            actions[slot] = pos[3]
+        return actions
+
+    _vnf_add_action_transform(_vnf_position_buttons, priority=999)
     _vnf_add_action_transform(_vnf_action_transform_modal_filter, priority=10)
     _vnf_add_action_transform(_vnf_action_transform_dedup_choice_button, priority=20)
     _vnf_add_action_transform(
@@ -13044,6 +14386,7 @@ init -990 python:
             self.error_notified = False     # was _vnf_scrape_visible_screens._error_notified
             self.screen_seen = False
             self.screen_closed = False
+            self.masked_callback = False
 
         def reset(self):
             """Clear exception state."""
@@ -13053,6 +14396,9 @@ init -990 python:
             """Return current error state while consuming the handler edge."""
             detected = bool(visible_error or self.exception_flag)
             self.exception_flag = False
+            # A caught error never enters the SDK handler. Expire this
+            # protection at the next frame, after any wrapped error.
+            self.masked_callback = False
             self.screen_closed = bool(self.screen_seen and not detected)
             self.screen_seen = bool(visible_error or (self.screen_seen and detected))
             if not detected:
@@ -13125,9 +14471,11 @@ init -990 python:
         row = dict(button, source="button", screen=button.get("screen") or screen)
         return _vnf_categorize_action(row) not in ("nav", "info", "key")
 
-    def _vnf_autoskip_other_controls(screens, choice_values, menu_input):
-        """A lone story choice does not own other usable controls on screen."""
+    def _vnf_autoskip_other_controls(screens, choice_values, menu_input, taking_choice=True):
+        """Only automatic selection needs proof that no other interaction exists."""
         for screen in screens:
+            if taking_choice and screen.get("_other_interactive"):
+                return True
             for button in screen.get("buttons", ()):
                 if button.get("is_disabled") or button.get("hidden"):
                     continue
@@ -13154,7 +14502,8 @@ init -990 python:
         snapshot = _vnf_screen_input_snapshot()
         owned = set(_vnf_bi_id(widget) for value, verdict, widget, action, owner
                     in _vnf_menu_pointer_targets(snapshot, menu_input)
-                    if verdict in ("reachable", "clipped") and value in choice_values)
+                    if verdict in ("reachable", "clipped")
+                    and _vnf_bi_any(_vnf_same_return_value(value, target) for target in choice_values))
         return _vnf_bi_any(_vnf_bi_id(button.get("_displayable")) not in owned for button in buttons)
 
     # --- This frame's menu action rows ---
@@ -13166,6 +14515,26 @@ init -990 python:
     # failure means and the scrape's richer button surface (focus fallback,
     # key/slider/drag/hyperlink rows, menu-screen suppression, the implicit
     # game-menu modal). Nothing is kept across frames.
+
+    def _vnf_build_screen_early(root):
+        """Build a screen the engine has not built yet, for this scrape.
+
+        A screen that fails to build is the game's own error; the engine
+        reports it when it builds the screen itself. On Ren'Py 6.99 the
+        failed build left the ui stacks open, and the next interaction then
+        failed on those stacks instead. Put them back as they were.
+        """
+        ui = getattr(renpy, "ui", None)
+        stacks = [getattr(ui, name, None) for name in ("stack", "at_stack", "imagemap_stack")]
+        depths = [len(stack) if _vnf_is_sequence(stack) else None for stack in stacks]
+        try:
+            root.update()
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise  # A native jump from a lazy build.
+        except Exception:
+            for stack, depth in _vnf_bi_zip(stacks, depths):
+                if depth is not None and len(stack) > depth:
+                    del stack[depth:]
 
     def _vnf_walk_action_screens(showing, input_snapshot=None, discover_inputs=False,
                                  locate=False, decorate=None):
@@ -13189,29 +14558,54 @@ init -990 python:
                 input_snapshot = None  # Locators are then resolved lazily.
         per_screen = []
         complete = True
+        private = _vnf_visual_input_masked()
+        showing = list(showing)
+        # Screen metadata can describe a masked sibling even with label
+        # inference off. Build first and reuse the exact observed children.
         for tag, root in showing:
             try:
-                # Only force-build the tree if it hasn't been built yet.
-                # Calling update() on an already-built screen during an
-                # interact callback can disrupt layout state.
-                if root.child is None and hasattr(root, "update"):
-                    try:
-                        root.update()
-                    except _VNF_CONTROL_EXCEPTIONS:
-                        raise  # A native jump from a lazy build.
-                    except Exception:
-                        pass
+                if getattr(root, "child", None) is None and hasattr(root, "update"):
+                    _vnf_build_screen_early(root)
+                if getattr(root, "child", None) is None:
+                    private = True  # An unbuilt sibling cannot rule out a masked field.
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception:
+                private, complete = True, False
+        observed = _VNF_NATIVE_DICT_TYPE()
+        private = (private or _vnf_bi_any(tag in ("_exception", "_error_handling")
+                                          for tag, root in showing)
+                   or _vnf_masked_form((root for tag, root in showing), observed))
+        for tag, root in showing:
+            try:
                 native = (_vnf_bi_next((row for row in input_snapshot[0] if row[2] is root), None)
                           if input_snapshot is not None else None)
                 modal = native[5] if native is not None else getattr(root, "modal", False)
                 data = {"_tag": tag, "_layer": native[0] if native is not None else None,
                         "modal": bool(modal), "texts": [], "_text_sections": [], "_text_paths": [],
                         "choices": [], "value_map": {}, "buttons": []}
+                data["_masked_form"] = private
+                data["_defer_descriptions"] = True
                 if discover_inputs:
                     data["_discover_inputs"] = True
-                _vnf_walk_screen(root, data, _section_depth=_vnf_screen_section_depths.get(tag))
+                _vnf_walk_screen(root, data, _section_depth=_vnf_screen_section_depths.get(tag),
+                                 _observed=observed)
+                if tag in ("_exception", "_error_handling"):
+                    # Keep the SDK's recovery buttons, never its traceback.
+                    data["texts"], data["_text_sections"], data["_text_paths"] = [], [], []
+                widget_ids = None
                 for button in data["buttons"]:
                     button["screen"] = tag
+                    if button.get("_path") is not None:
+                        try:
+                            if widget_ids is None:
+                                widget_ids = _vnf_screen_widget_ids(root)
+                            button["_locator"] = _vnf_control_locator(
+                                root, button["_path"], tag, data["_layer"], widget_ids)
+                        except _VNF_CONTROL_EXCEPTIONS:
+                            raise
+                        except Exception:
+                            pass  # An adapter aid; never costs the screen its buttons.
                     if locate:
                         button["_native_locator"] = _vnf_button_locator(
                             button["_displayable"], tag, root, button.get("_path"), input_snapshot)
@@ -13222,6 +14616,7 @@ init -990 python:
                 raise
             except Exception:
                 complete = False
+        _vnf_describe_screen_buttons(per_screen)
         return per_screen, complete
 
     def _vnf_menu_screen_buttons(screens):
@@ -13559,6 +14954,9 @@ init -990 python:
                 return command
             return _VNF_CLI_VERBS.get(verb, verb) + u" the CLI " + command + u" command"
         pattern = u"<((?:(\\w+) )?(\\w+)\\(\\))>"
+        if _vnf_bi_type(template) is _vnf_bi_type(b""):
+            template = _vnf_text(template)
+        args = tuple(_vnf_text(arg) if _vnf_bi_type(arg) is _vnf_bi_type(b"") else arg for arg in args)
         text = _VNFGuidance(re.sub(pattern, lambda match: match.group(1), template).format(*args))
         text.cli = re.sub(pattern, cli, template).format(*args)
         return text
@@ -13726,16 +15124,22 @@ init -990 python:
             else:
                 event = _vnf_receipt(command="act", nonce=click["nonce"], execution_pending=False,
                     **_vnf_refusal(reason="timeline_superseded", error=error))
+            if hovered and stage.get("external_urls"):
+                event.update(_vnf_observed_external_result(stage["external_urls"], error=error,
+                    masked=_vnf_click_masked(click, stage)))
             _vnf_publish_command_result(click["nonce"], event, _vnf_client.push_event)
         pending = _vnf_runtime.native_command_pending
         if pending is not None and pending.get("phase") != "executing":
             error = "Queued command was cancelled by " + reason + "."
-            if pending.get("adapter_completion") is not None:
-                _vnf_finish_native_command(False, error, reason="timeline_superseded",
-                                           target_hovered=hovered, execution_applied=hovered)
-            elif hovered and pending.get("kind") == "located_click":
-                _vnf_finish_native_command(False, error, reason="timeline_superseded",
-                    target_hovered=True, execution_applied=True, mutation_may_have_applied=True)
+            if (pending.get("adapter_completion") is not None
+                    or (hovered and pending.get("kind") == "located_click")):
+                observed = (_vnf_observed_external_result(stage["external_urls"], error=error,
+                            masked=_vnf_click_masked(click, stage))
+                            if hovered and stage.get("external_urls") else {})
+                if hovered and pending.get("adapter_completion") is None:
+                    observed["mutation_may_have_applied"] = True
+                _vnf_finish_native_command(False, observed.pop("error", error), reason="timeline_superseded",
+                                           target_hovered=hovered, execution_applied=hovered, **observed)
             else:
                 # Queued rewind, replay, advance, skip or click: nothing ran.
                 _vnf_finish_native_command(**_vnf_refusal(reason="timeline_superseded", error=error))
@@ -14258,7 +15662,7 @@ init -990 python:
                 self.result.update(execution_applied=False, click_executed=False,
                     resolved_as="button", interaction_type="nav", wait_after_action=False,
                     story_entry=False)
-            Exception.__init__(self, "External URL returned without opening: " + ", ".join(urls))
+            Exception.__init__(self, "External URL returned without opening.")
 
     def _vnf_browser_is_opener(callback):
         import webbrowser
@@ -14292,7 +15696,9 @@ init -990 python:
         return urls
 
     def _vnf_guard_external_url(url):
-        if (vnf_player.enabled and getattr(_vnf_runtime, "agent_action_depth", 0)
+        # Disabling the shim can itself release an owned hover. Its cleanup
+        # is still agent code even after the enabled flag has been cleared.
+        if (getattr(_vnf_runtime, "agent_action_depth", 0)
                 and getattr(_vnf_runtime, "agent_action_scope", None)
                     is getattr(_vnf_runtime, "native_dismiss_scope", None)
                 and getattr(vnf_player, "external_links", "return") != "open"):
@@ -14302,9 +15708,15 @@ init -990 python:
                 observed.append(url)
             raise _VNFExternalLinkReturned([url], uncertain=True)
 
-    def _vnf_observed_external_result(urls, result=None, error=None):
+    def _vnf_observed_external_result(urls, result=None, error=None, masked=False):
         result = (_VNFExternalLinkReturned(urls, uncertain=True).result if urls
                   else _VNF_NATIVE_DICT_TYPE(result) if result is not None else None)
+        if result is not None and masked:
+            result["urls"] = ["[masked]"]
+        if result is not None and error and "[masked]" in result["urls"]:
+            # The game's exception may quote the same URL or submitted
+            # text, including when a prior private hover was released.
+            error = "The action on the masked form did not complete."
         if result is not None and error and error != result.get("error"):
             result["error"] = error + " " + result.get("error", "")
         return result
@@ -14350,8 +15762,8 @@ init -990 python:
     _vnf_runtime.agent_action_urls = None
     _vnf_runtime.agent_action_scope = None
 
-    def _vnf_run_agent_action(action, focus_plan=None, activate_widget=None, external_urls=None):
-        """Scope URL authority to agent execution, including opaque callbacks."""
+    def _vnf_agent_callback(callback, external_urls):
+        """Scope the installed URL guards without changing SDK calling conventions."""
         previous_depth = getattr(_vnf_runtime, "agent_action_depth", 0)
         previous_urls = getattr(_vnf_runtime, "agent_action_urls", None)
         previous_scope = getattr(_vnf_runtime, "agent_action_scope", None)
@@ -14367,6 +15779,18 @@ init -990 python:
         # human events have native authority; child agent actions scope anew.
         _vnf_runtime.agent_action_scope = scope
         try:
+            result = callback()
+            if local_observation and observed:
+                raise _VNFExternalLinkReturned(observed, uncertain=True)
+            return result
+        finally:
+            _vnf_runtime.agent_action_depth = previous_depth
+            _vnf_runtime.agent_action_urls = previous_urls
+            _vnf_runtime.agent_action_scope = previous_scope
+
+    def _vnf_run_agent_action(action, focus_plan=None, activate_widget=None, external_urls=None):
+        """Scope URL authority to agent execution, including opaque callbacks."""
+        def run():
             urls = _vnf_external_action_urls(action)
             if urls and getattr(vnf_player, "external_links", "return") != "open":
                 raise _VNFExternalLinkReturned(urls)
@@ -14377,17 +15801,12 @@ init -990 python:
                     or _vnf_input_type(activate_widget) == "Keymap")):
                 renpy.exports.play(activate_widget.style.activate_sound)
             if focus_plan is not None:
-                result = _vnf_run_focus_actions(action, focus_plan)
-            else:
-                result = (getattr(renpy, "run", None) or renpy.display.behavior.run)(action)
-            if local_observation and observed:
-                raise _VNFExternalLinkReturned(observed, uncertain=True)
-            return result
+                return _vnf_run_focus_actions(action, focus_plan)
+            return (getattr(renpy, "run", None) or renpy.display.behavior.run)(action)
+        try:
+            return _vnf_agent_callback(run, external_urls)
         finally:
-            _vnf_runtime.agent_action_depth = previous_depth
-            _vnf_runtime.agent_action_urls = previous_urls
-            _vnf_runtime.agent_action_scope = previous_scope
-            if not previous_depth:
+            if not getattr(_vnf_runtime, "agent_action_depth", 0):
                 _vnf_note_prompt_action()
 
     def _vnf_run_button_action(action, screen_owner, focus_plan=None, activate_widget=None, external_urls=None):
@@ -14511,11 +15930,35 @@ init -990 python:
             return False  # No safe owner proof, never run a stale callback.
         return _vnf_bi_any(row[3] is stage["owner"] for row in records)
 
-    def _vnf_release_target_hover(stage, preserve_error=False):
+    def _vnf_click_masked(click=None, stage=None, roots=()):
+        """Remember privacy observed at either end of a click or hover.
+
+        A callback can mask the form, and a later frame can remove it.
+        A retained hover may outlive the click that established privacy.
+        """
+        if click is None and stage is None:
+            return False
+        if not ((click and click.get("masked_form")) or (stage and stage.get("masked_form"))):
+            if not roots:
+                if stage is not None:
+                    roots = (stage.get("owner"), stage.get("widget"))
+                elif click.get("native_locator") is not None:
+                    locator = click["native_locator"]
+                    roots = (locator[1], locator[3])
+            if not _vnf_masked_form(roots, bounded=True):
+                return False
+        if click is not None:
+            click["masked_form"] = True
+        if stage is not None:
+            stage["masked_form"] = True
+        return True
+
+    def _vnf_release_target_hover(stage, preserve_error=False, external_urls=None, click=None):
         """Undo only our own hover, once, in the still-live original scope."""
         if stage is None or stage.get("released") or not stage.get("hover_owned"):
             return
         stage["released"] = True
+        cleanup_start = None
         try:
             if not _vnf_click_scope_current(stage):
                 return  # Never invoke old callbacks in a restored/replaced story.
@@ -14530,8 +15973,21 @@ init -990 python:
             run_unhovered = renpy.display.behavior.run_unhovered
             def leave():
                 run_unhovered(stage["hovered"])
-                return renpy.display.behavior.run(stage["unhovered"])
-            _vnf_run_button_action(leave, stage["owner"])
+                if not blocked:
+                    return renpy.display.behavior.run(stage["unhovered"])
+            if external_urls is None:
+                external_urls = stage.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE())
+            cleanup_start = len(external_urls)
+            _vnf_click_masked(stage=stage)
+            urls = _vnf_external_action_urls(stage["unhovered"])
+            blocked = urls and getattr(vnf_player, "external_links", "return") != "open"
+            if blocked:
+                external_urls.extend(urls)
+            _vnf_run_button_action(leave, stage["owner"], external_urls=external_urls)
+        except _VNFExternalLinkReturned:
+            # The opener has already recorded the URL. Cleanup cannot replace
+            # the original game result or leak our private signal to the SDK.
+            return
         except BaseException:
             stage["cleanup_failed"] = True
             if not preserve_error:
@@ -14542,6 +15998,18 @@ init -990 python:
                 _vnf_log("Target hover cleanup failed; its ownership was retired.")
             except Exception:
                 pass
+
+        finally:
+            # Release can run for another click. Transfer only safe evidence,
+            # even if the unhover callback masked the field and then raised.
+            if cleanup_start is not None and _vnf_click_masked(stage=stage):
+                linked = len(external_urls) > cleanup_start
+                if linked:
+                    external_urls[cleanup_start:] = ["[masked]"]
+                # The same unhover callback can run again while the next
+                # click settles. Protect its entire combined receipt.
+                if click is not None and (linked or stage.get("cleanup_failed")):
+                    click["masked_form"] = True
 
     def _vnf_retire_target_hover_claim():
         # Child interactions can be entered through actions, Esc, or arbitrary
@@ -14575,10 +16043,11 @@ init -990 python:
             else:
                 stage["released"] = True
 
-    def _vnf_leave_target_hover_claim(preserve_error=False):
+    def _vnf_leave_target_hover_claim(preserve_error=False, external_urls=None, click=None):
         stage = getattr(_vnf_runtime, "target_hover_claim", None)
         _vnf_runtime.target_hover_claim = None
-        _vnf_release_target_hover(stage, preserve_error=preserve_error)
+        _vnf_release_target_hover(stage, preserve_error=preserve_error,
+                                  external_urls=external_urls, click=click)
 
     def _vnf_native_unfocus_claim(widget):
         """Native unfocus owns its callbacks; retire our matching claim once."""
@@ -14616,6 +16085,7 @@ init -990 python:
                                    _vnf_original_button_unfocus)
     if (_vnf_bi_type(_vnf_unfocus_function) is _vnf_types.FunctionType
             and getattr(_vnf_unfocus_function, "__module__", None) == "renpy.display.behavior"):
+        _vnf_button_unfocus = _vnf_reload_delegate(_vnf_button_unfocus, _vnf_original_button_unfocus)
         _vnf_runtime.drag_button_unfocus_function = _vnf_key_function(_vnf_button_unfocus)
         renpy.display.behavior.Button.unfocus = _vnf_button_unfocus
 
@@ -14632,6 +16102,28 @@ init -990 python:
                 if fields.get("object") is preferences and fields.get("field") == "afm_enable":
                     return True
         return False
+
+    def _vnf_story_motion_state():
+        """(skipping, auto-forward): whether the engine moves the story by itself."""
+        preferences = (getattr(getattr(renpy, "store", None), "_preferences", None)
+                       or getattr(getattr(renpy, "game", None), "preferences", None))
+        return (bool(getattr(getattr(renpy, "config", None), "skipping", None)),
+                bool(getattr(preferences, "afm_enable", False)))
+
+    def _vnf_click_started_story_motion(stage):
+        """The action of this click set the story moving.
+
+        Skipping or auto-forward was off when the action began and is on when
+        it returned: the engine moves on because of this click, as with a skip
+        function a game defines itself, not only the SDK Skip. Story that a
+        timer or another callback adds is not this, and stays an unobserved
+        render.
+        """
+        before = stage.get("story_motion_before")
+        if before is None:
+            return False
+        after = _vnf_story_motion_state()
+        return (after[0] and not before[0]) or (after[1] and not before[1])
 
     def _vnf_click_story_moved_on(stage):
         """The same story and session, only past the clicked statement.
@@ -14667,8 +16159,8 @@ init -990 python:
             execution_applied=True, observation_unconfirmed=True, retry_safe=False,
             click_render_pending=False, reason="click_render_unconfirmed",
             observation_reason=stage["render_loss_reason"],
-            error="The click executed, but its rendered result could not be confirmed. "
-                  "Read the current state before acting again; do not repeat this click.")
+            error="The click ran, but its result was not observed directly. Do not repeat "
+                  "it; read the story that follows.")
         if stage.get("adjustment") is not None:
             receipt.update(stage["adjustment"])
             receipt["readback_status"] = "unavailable"
@@ -14995,6 +16487,13 @@ init -990 python:
                         # Already in the requested state; Skip() would invert it.
                         _vnf_finish_native_command(True)
                         return
+                    if not native_command["skip_target"] and _vnf_skip_stuck_on(act):
+                        # As the command path: a stop admitted on seen text
+                        # still stops once skipping reached an unseen menu.
+                        renpy.config.skipping = None
+                        renpy.exports.restart_interaction()
+                        _vnf_finish_native_command(True, stopped_skipping=True)
+                        return
                     refusal = _vnf_skip_refusal(act)
                     if refusal is not None:
                         _vnf_finish_native_command(sensitive=False, **refusal)
@@ -15044,6 +16543,11 @@ init -990 python:
                         event = _vnf_receipt(command="act", nonce=completed_click["nonce"],
                             execution_pending=False,
                             **_vnf_refusal(reason="replaced_before_execution", error=error))
+                    replaced = completed_click.get("_target_activation") or {}
+                    observed = replaced.get("external_urls")
+                    if observed:
+                        event.update(_vnf_observed_external_result(observed, error=error,
+                            masked=_vnf_click_masked(completed_click, replaced)))
                     _vnf_publish_command_result(completed_click["nonce"], event, _vnf_client.push_event)
                 completed_click = None
             _vnf_runtime._vnf_pending_click_action = None
@@ -15061,15 +16565,44 @@ init -990 python:
             execution_error = False
             external_result = None
             advance_outcome = None
-            external_urls = _VNF_NATIVE_LIST_TYPE()
+            external_urls = (activation.get("external_urls") if activation is not None else None)
+            if external_urls is None:
+                external_urls = _VNF_NATIVE_LIST_TYPE()
+
             def report_execution(success, error=None, reason=None, refused=False):
                 # refused: a literal refusal reason, nothing ran unless
                 # target activation already hovered or clicked the control.
                 if binding_reported[0]:
                     return
                 binding_reported[0] = True
-                link_result = _vnf_observed_external_result(external_urls, external_result, error)
-                preserve_error = execution_error
+                try:
+                    if activation is not None and not (success and retain_hover):
+                        _vnf_release_target_hover(activation, preserve_error=execution_error,
+                                                  external_urls=external_urls)
+                    if not success and getattr(_vnf_runtime, "target_hover_claim", None) is not None:
+                        _vnf_leave_target_hover_claim(preserve_error=execution_error, external_urls=external_urls)
+                finally:
+                    publish_execution(success, error, reason, refused)
+
+            def publish_execution(success, error, reason, refused):
+                if external_result and (target_hovered or external_urls):
+                    # A clean preflight at this stage cannot undo an earlier
+                    # hover or cleanup. Preserve all URLs and partial effects.
+                    for url in external_result["urls"]:
+                        if url not in external_urls:
+                            external_urls.append(url)
+                private = False
+                if external_result or external_urls or retain_hover or reason == "native_exception":
+                    private = _vnf_click_masked(completed_click, activation)
+                if reason == "native_exception":
+                    # Cleanup can still mask the form. Wait until it has
+                    # finished before deciding whether to format the error.
+                    if private:
+                        _vnf_exception.masked_callback = True
+                    error = ("The action on the masked form did not complete."
+                             if private else _vnf_text(error))
+                link_result = _vnf_observed_external_result(external_urls, external_result, error,
+                    masked=private)
                 if success and retain_hover and activation is not None:
                     _vnf_runtime.target_hover_claim = activation
                 assessment = click_binding[-1] if binding_dispatched[0] and click_binding else None
@@ -15080,6 +16613,19 @@ init -990 python:
                     success = False
                     reason = "target_hover_ended_interaction"
                     error = "The target's hover action ended the interaction before its click ran."
+                if (success and click_executed and execution_error and native_command is None
+                        and not is_back
+                        and completed_click is not None and completed_click.get("records_choice")):
+                    # The clicked row was one of a called screen's choices, or
+                    # an adapter-declared decision, when the act was accepted,
+                    # and it ended the interaction (a
+                    # returned value or a jump; an in-place update did not).
+                    # Also over an active menu (a chooser's Done over a hidden
+                    # menu): a menu pick it records itself names the same
+                    # statement, and recording is once per statement.
+                    record_rewind_point = globals().get("_vnf_record_choice_rollback_point")
+                    if record_rewind_point is not None:
+                        _vnf_engine_entry(record_rewind_point)
                 if (success and native_command is not None
                         and native_command.get("kind") in ("advance", "rollforward")):
                     _vnf_release_rewind_hold(rewind_hold)
@@ -15110,10 +16656,20 @@ init -990 python:
                         back_state["phase"] = "executed"
                     else:
                         _vnf_publish_back_result(False, error, reason=reason or "back_not_completed")
+                if completed_click and completed_click.get("screen_option") is not None:
+                    _vnf_runtime._vnf_last_visible_scrape_hash = None
+                    if success and click_executed and not link_result:
+                        label = completed_click["option_label"]
+                        _vnf_autoskip.just_skipped = True
+                        _vnf_autoskip.last_label = label
+                        _vnf_autoskip.last_text = _vnf_current_autoskip_text()
+                        _vnf_client.push_event(dict(type="auto_skipped", label=label, delay=0))
                 if completion_nonce:
                     receipt = _vnf_receipt(command="act",
                         nonce=completion_nonce, success=success, execution_pending=False,
-                        error=error)
+                        error=error, reason=reason)
+                    if reason is None:
+                        receipt.pop("reason", None)  # Keep the optional field absent on success.
                     timer_locator = completed_click.get("native_locator")
                     if (timer_locator is not None and len(timer_locator) == 15
                             and timer_locator[14] and timer_locator[14][0] == "timed_choice"
@@ -15126,8 +16682,6 @@ init -990 python:
                         if not click_render_pending:
                             receipt["readback_status"] = "unavailable"
                             receipt["readback_reason"] = "interaction_ended" if success else "execution_failed"
-                    if reason is not None:
-                        receipt["reason"] = reason
                     if refused and not success and not (click_executed or target_hovered):
                         receipt["execution_applied"] = False
                     if reason == "click_outcome_unconfirmed":
@@ -15151,10 +16705,6 @@ init -990 python:
                     if link_result is not None:
                         receipt.update(link_result)
                     _vnf_complete_click(menu_entry, receipt)
-                if activation is not None and not (success and retain_hover):
-                    _vnf_release_target_hover(activation, preserve_error=preserve_error)
-                if not success and getattr(_vnf_runtime, "target_hover_claim", None) is not None:
-                    _vnf_leave_target_hover_claim(preserve_error=preserve_error)
             # Clear pending_click too — native path succeeded, no need for fallback.
             _vnf_runtime._vnf_pending_click = None
             if activation_error == "hyperlink_frame_timeout":
@@ -15169,6 +16719,12 @@ init -990 python:
             click_screen_owner = _VNF_NATIVE_LIST_TYPE()
             click_widgets = _VNF_NATIVE_LIST_TYPE()
             if completed_click is not None:
+                option = completed_click.get("screen_option")
+                if option is not None and not _vnf_engine_entry(_vnf_scrape_visible_screens,
+                                                               force=True, verify_option=option):
+                    report_execution(False, "The sole screen option changed before it could run.",
+                                     reason="interaction_not_current", refused=True)
+                    return
                 if completed_click.get("interaction_owner") != _vnf_context_token():
                     report_execution(False, "The interaction changed before the click. Nothing was clicked; read state again.",
                                      reason="interaction_not_current", refused=True)
@@ -15196,6 +16752,7 @@ init -990 python:
                                      reason="target_activation_changed")
                     return
             if completed_click is not None:
+                _vnf_click_masked(completed_click, activation, (click_screen_owner[0], click_widgets[0]))
                 try:
                     urls = _vnf_external_action_urls(act)
                 except ValueError as exc:
@@ -15224,6 +16781,10 @@ init -990 python:
                 # replaced queue entry. RollbackLog.begin clears the engine's
                 # rolled_forward flag before our next interaction callback.
                 _vnf_runtime.rollforward_resume_pending = native_command.get("kind") == "rollforward"
+            if native_command is not None and native_command.get("kind") == "rollback":
+                # The rollback that runs now hands its command (which names
+                # the landing) to the landing.
+                _vnf_runtime.rewind_nonce = native_command.get("nonce")
             try:
                 if native_command is not None:
                     native_command["phase"] = "executing"
@@ -15247,7 +16808,7 @@ init -990 python:
                         hovered = None  # Native focus has already run this hover.
                     if (hovered is not None and activation is None
                             and getattr(_vnf_runtime, "target_hover_claim", None) is not None):
-                        _vnf_leave_target_hover_claim()
+                        _vnf_leave_target_hover_claim(external_urls=external_urls, click=completed_click)
                         # Unhover is game code: re-resolve every target fact,
                         # retaining the original locator's binding evidence.
                         _reasons = _VNF_NATIVE_LIST_TYPE()
@@ -15275,8 +16836,12 @@ init -990 python:
                                          reason="target_focus_unavailable")
                         return
                     if hovered is not None and activation is None:
+                        urls = _vnf_external_action_urls(hovered)
+                        if urls and getattr(vnf_player, "external_links", "return") != "open":
+                            raise _VNFExternalLinkReturned(urls)
                         activation = _vnf_click_scope(click_screen_owner[0], completion_nonce)
-                        activation.update(widget=widget, hovered=hovered,
+                        activation.update(widget=widget, hovered=hovered, external_urls=external_urls,
+                            masked_form=completed_click.get("masked_form"),
                             focus_name=getattr(widget, "full_focus_name", None),
                             unhovered=getattr(widget, "unhovered", None), hover_owned=False,
                             deadline=_vnf_time_monotonic() + 5.0)
@@ -15286,6 +16851,7 @@ init -990 python:
                         activation["hover_owned"] = True
                         hover_result = _vnf_run_button_action(hovered, click_screen_owner[0], focus_plan,
                                                             external_urls=external_urls)
+                        _vnf_click_masked(completed_click, activation)
                         if focus_plan is not None and focus_plan["error"] is not None:
                             # not refused: the hover ran.
                             report_execution(False, "Focus geometry became unavailable during target activation; hover effects may have run, click not executed.",
@@ -15326,6 +16892,8 @@ init -990 python:
                         rv = hover_result  # Native hover ended the interaction.
                     else:
                         execution_scope = _vnf_click_scope(click_screen_owner[0], completion_nonce)
+                        if execution_scope is not None:
+                            execution_scope["story_motion_before"] = _vnf_story_motion_state()
                         click_executed = True
                         menu_entry = _vnf_begin_native_menu_entry(act, completion_nonce)
                         binding_dispatched[0] = True
@@ -15396,10 +16964,11 @@ init -990 python:
                 # including nested in-game menus. The root cannot do so.
                 if getattr(renpy.store, "main_menu", False) or len(renpy.game.contexts) > 1:
                     execution_error = True
-                    _vnf_leave_target_hover_claim(preserve_error=True)
+                    _vnf_leave_target_hover_claim(preserve_error=True, external_urls=external_urls)
                     report_execution(True)
                     raise  # The owning nested context handles the transfer.
-                _label = _joe.args[0] if _joe.args else "?"
+                _label = ("[masked]" if _vnf_click_masked(completed_click, activation)
+                          else _joe.args[0] if _joe.args else "?")
                 _vnf_log(u"Suppressed JumpOutException({}) — not safe during gameplay".format(_label))
                 if is_back:
                     # not refused: the action ran and jumped.
@@ -15417,7 +16986,7 @@ init -990 python:
                     # These transfers have not replaced the native context yet.
                     # Pair a prior staged hover while its owner is still live;
                     # restored/replaced scopes remain guarded by the helper.
-                    _vnf_leave_target_hover_claim(preserve_error=True)
+                    _vnf_leave_target_hover_claim(preserve_error=True, external_urls=external_urls)
                 if not _vnf_native_exit_ran(exc):
                     # not refused: the action ran and was interrupted.
                     report_execution(False, _vnf_native_exit_reason(
@@ -15440,7 +17009,7 @@ init -990 python:
             except Exception as exc:
                 execution_error = True
                 # not refused: the action raised after it ran.
-                report_execution(False, _vnf_text(exc), reason="native_exception")
+                report_execution(False, exc, reason="native_exception")
                 raise
             except BaseException as exc:
                 execution_error = True
@@ -15500,7 +17069,7 @@ init -990 python:
                                   (completed_click or {}).get("label"))
                 try:
                     if getattr(_vnf_runtime, "target_hover_claim", None) is not None:
-                        _vnf_leave_target_hover_claim()
+                        _vnf_leave_target_hover_claim(external_urls=external_urls, click=completed_click)
                     renpy.end_interaction(rv)
                 except (_vnf_EndInteraction,) + _VNF_CONTROL_EXCEPTIONS:
                     execution_error = True
@@ -15509,7 +17078,7 @@ init -990 python:
                 except Exception as exc:
                     execution_error = True
                     # not refused: the action raised after it ran.
-                    report_execution(False, _vnf_text(exc), reason="native_exception")
+                    report_execution(False, exc, reason="native_exception")
                     raise
                 report_execution(True)
             elif (completed_click and completed_click.get("navigation_nonce")):
@@ -15521,6 +17090,7 @@ init -990 python:
                     _vnf_client.push_event(dict(type="navigation_completed",
                         nonce=completed_click["navigation_nonce"]))
             elif native_command is not None and native_command.get("kind") == "rollback":
+                _vnf_runtime.rewind_nonce = None
                 # A rollback that happens always leaves by an exception
                 # (RollbackException / RestartTopContext). Returning normally
                 # means the engine declined: on 6.99/7.x can_rollback() only
@@ -15536,7 +17106,8 @@ init -990 python:
                     stage = execution_scope
                     if stage is not None and _vnf_click_scope_current(stage):
                         stage["focus"] = renpy.display.focus.focus_list
-                        stage["moves_story"] = _vnf_action_moves_story(act)
+                        stage["moves_story"] = (_vnf_action_moves_story(act)
+                                                or _vnf_click_started_story_motion(stage))
                         if completed_click.get("adjustment") is not None:
                             stage["adjustment"] = completed_click["adjustment"]
                             stage["adjustment_locator"] = completed_click["native_locator"]
@@ -15550,7 +17121,7 @@ init -990 python:
 
     # State for button observation delay (Feature 2: click highlighting).
     _vnf_runtime._vnf_button_observation_start = None
-    _vnf_runtime._vnf_button_observation_target = None   # (displayable, action_obj, label, screen_name, navigation_nonce, nonce, native_locator, context_token)
+    _vnf_runtime._vnf_button_observation_target = None   # (widget, action, label, screen, navigation_nonce, nonce, locator, context, records_choice, masked_form)
     _vnf_runtime._vnf_button_observation_focus_applied = False
 
     # State for pre_resolve step sequences (Feature 3).
@@ -15790,7 +17361,7 @@ init -990 python:
                 renpy.config.line_log = _old_line_log
 
     if not _vnf_is_renpy6:
-        renpy.execution.run_context = _vnf_diag_run_context
+        renpy.execution.run_context = _vnf_reload_delegate(_vnf_diag_run_context, _vnf_orig_run_context)
 
     def _vnf_poll_binding(client):
         return (client.slot_id, client._cfg.bridge_url,
@@ -16486,15 +18057,23 @@ init -990 python:
         screen_api = renpy.display.screen
         previous = screen_api._current_screen if owner is not None else None
         pushed = pending_error = False
+        typing = not delivery.get("submit_started")
+        _vnf_capture_input_privacy(delivery, scope, widget, owner, typing)
         delivery["callback_in_flight"] = True
         delivery["callback_ran"] = True  # Evidence that outlives this tick.
         try:
             if owner is not None:
                 screen_api.push_current_screen(owner)
                 pushed = True
-            return callback(*args, **kwargs)
+            urls = delivery.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE())
+            return _vnf_agent_callback(lambda: callback(*args, **kwargs), urls)
         except _vnf_EndInteraction as exc:
             pending_error = True
+            # A changed callback can finish a shown screen on the final
+            # allowed keystroke. Its return object is not the field value.
+            if synthetic and widget is not None and not delivery.get("submit_started"):
+                delivery["entered_text"] = widget.content
+                delivery["ended_while_typing"] = True
             delivery["submitted"] = True
             delivery["submitted_value"] = exc.value
             raise
@@ -16505,7 +18084,13 @@ init -990 python:
             # Capture the original operation's widget even when game code
             # changes contexts, replaces the field, or ends the interaction.
             try:
-                _vnf_capture_input_privacy(delivery, scope, widget, owner)
+                # A sibling may have appeared and disappeared between scans.
+                # Withhold callback diagnostics on a large form, never the
+                # public field itself. Always recheck the selected widget.
+                if (typing and delivery.get("_large_input_form")
+                        and (pending_error or delivery.get("external_urls"))):
+                    delivery["private_callbacks"] = True
+                _vnf_capture_input_privacy(delivery, scope, widget, owner, typing)
             except BaseException:
                 if not pending_error:
                     raise
@@ -16522,7 +18107,7 @@ init -990 python:
                         # captured outside screen even on native control flow.
                         screen_api._current_screen = previous
 
-    def _vnf_capture_input_privacy(delivery, scope=None, widget=None, owner=None):
+    def _vnf_capture_input_privacy(delivery, scope=None, widget=None, owner=None, typing=False):
         """Observe cached native fields; privacy only increases per invocation."""
         masked = bool(delivery.get("masked") or getattr(scope, "input_masked", False))
         try:
@@ -16532,12 +18117,40 @@ init -990 python:
                                 getattr(scope, "bare_input_widget", None)))
                 if owner is None:
                     owner = getattr(scope, "input_screen_owner", None)
-                # Only renpy.input owns the conventional "input" id. A
-                # synthetic form can bind another field beside that widget.
-                fields = _vnf_binding_instance_dict(owner)
-                cached = fields.get("widgets") if fields is not None else None
-                if isinstance(cached, _VNF_NATIVE_DICT_TYPE):
+            fields = _vnf_binding_instance_dict(owner) if owner is not None else None
+            cached = fields.get("widgets") if fields is not None else None
+            if isinstance(cached, _VNF_NATIVE_DICT_TYPE):
+                # Only renpy.input owns the conventional "input" id.
+                if scope is not None:
                     widgets.append(_VNF_NATIVE_DICT_TYPE.get(cached, "input"))
+            # Scan a large form once, then again at submission instead of
+            # twice per keystroke. A size hint is never evidence of privacy.
+            if (owner is not None and not delivery.get("private_callbacks")
+                    and not (typing and delivery.get("_large_input_form"))):
+                # Anonymous siblings live only in the display tree. Inspect
+                # native storage without dispatching callbacks or properties.
+                pending = _VNF_NATIVE_LIST_TYPE((owner,))
+                if isinstance(cached, _VNF_NATIVE_DICT_TYPE):
+                    pending.extend(_VNF_NATIVE_DICT_TYPE.values(cached))
+                seen = _VNF_NATIVE_SET_TYPE()
+                while pending:
+                    sibling = pending.pop()
+                    if sibling is None or _vnf_bi_id(sibling) in seen:
+                        continue
+                    seen.add(_vnf_bi_id(sibling))
+                    raw = _vnf_binding_instance_dict(sibling) or {}
+                    if (raw.get("mask") is not None and
+                            (_vnf_is_displayable(sibling, "Input") or _vnf_is_displayable(sibling, "Text"))):
+                        delivery["private_callbacks"] = True
+                        break
+                    pending.append(raw.get("child"))
+                    children = raw.get("children")
+                    if isinstance(children, _VNF_NATIVE_LIST_TYPE):
+                        pending.extend(_VNF_NATIVE_LIST_TYPE.__iter__(children))
+                    elif _vnf_bi_type(children) is _vnf_bi_type(()):
+                        pending.extend(children)
+                if len(seen) > 256:
+                    delivery["_large_input_form"] = True
             for candidate in widgets:
                 if candidate is None:
                     continue
@@ -16665,7 +18278,7 @@ init -990 python:
         scope.input_default = "" if delivery.get("masked") else default
         scope.input_delivery = _VNF_NATIVE_DICT_TYPE(
             (key, delivery[key]) for key in
-            ("screen", "screenless", "screen_layer", "masked", "constraints")
+            ("screen", "screen_name", "screenless", "screen_layer", "masked", "constraints")
             if key in delivery)
         renpy.exports.restart_interaction()
 
@@ -16674,7 +18287,7 @@ init -990 python:
         delivery.setdefault("published_masked", bool(delivery.get("masked")))
         synthetic = _vnf_runtime._vnf_synthetic_input_req is not None
         scope = None if synthetic else getattr(_vnf_request, "poll_scope", None)
-        _vnf_capture_input_privacy(delivery, scope, widget)
+        _vnf_capture_input_privacy(delivery, scope, widget, None, True)
         fields = _vnf_binding_instance_dict(widget)
         if fields is not None and (not delivery.get("masked") or delivery["published_masked"]):
             return True
@@ -16714,6 +18327,17 @@ init -990 python:
             delivery.pop("blocked_modal", None)
         return modal
 
+    def _vnf_input_link_evidence(event, delivery):
+        # Mask after the callback's final privacy observation. The URL can
+        # contain an arbitrary transformation of the entered text.
+        urls = delivery.get("external_urls")
+        if urls:
+            event.update(external_link_returned=True, opened=False,
+                         urls=["[masked]"] if event.get("masked") or delivery.get("private_callbacks")
+                         else _VNF_NATIVE_LIST_TYPE(urls))
+            if not delivery.get("link_preflight"):
+                event["outcome_unconfirmed"] = True
+
     def _vnf_report_input_delivery(request_id, delivery, success, value=None,
                                    reason=None, screen_open=False, scope=None, masked_safe=False,
                                    enter_unconfirmed=False):
@@ -16736,20 +18360,29 @@ init -990 python:
         if scope is not None:
             event["logical_request_id"] = scope.logical_id
         if success:
+            value = delivery.get("entered_text", value)
             event.update(value=value, resolved_by="external")
+            if delivery.get("ended_while_typing"):
+                event["ended_while_typing"] = True
+            if delivery.get("masked") and "text" in delivery and value != delivery["text"]:
+                event["text_altered"] = True
             if screen_open:
                 event.update(screen_open=True, next_step=(
                     "The text is in the screen's input field, and the screen is "
                     "still open. Act on its confirm control to continue."))
         else:
-            event["reason"] = ("The masked input could not be submitted."
-                               if delivery.get("masked") and not (masked_safe and reason)
-                               else reason or "Input interaction was abandoned.")
+            if not (masked_safe and reason):
+                if delivery.get("masked"):
+                    reason = "The masked input could not be submitted."
+                elif delivery.get("private_callbacks"):
+                    reason = "The input could not be submitted."
+            event["reason"] = reason or "Input interaction was abandoned."
             if enter_unconfirmed:
                 event["outcome_unconfirmed"] = True
         if delivery.get("masked"):
             event["masked"] = True
             event.pop("value", None)
+        _vnf_input_link_evidence(event, delivery)
         delivery["outcome_reported"] = True
         _vnf_client.push_event_sync(event)
 
@@ -16814,7 +18447,164 @@ init -990 python:
                     continue
             kept.append(c)
             size += len(c)
-        return "".join(kept)
+        return u"".join(kept)
+
+    def _vnf_input_callbacks_current(widget, delivery):
+        """Bind the writer and Enter action through submission."""
+        value = getattr(widget, "value", None)
+        changed = getattr(widget, "changed", None)
+        action = getattr(widget, "action", None)
+        record = _vnf_capture_action_binding(action) if action is not None else None
+        # A retained SDK InputValue can change both its Enter callback and
+        # the destination of set_text. Read only instance storage and native
+        # slots. Neither a getter nor a custom descriptor should run here.
+        enter_class = enter_slot = destination = None
+        if value is not None:
+            cls = _vnf_bi_type(value)
+            def storage(owner):
+                fields = _vnf_binding_instance_dict(owner)
+                if fields is not None:
+                    return fields
+                # The SDK store installs a StoreDict subclass as __dict__.
+                # A native slot can also hold the instance dictionary.
+                kind = _vnf_bi_type(owner)
+                descriptor = _vnf_key_class_attr(kind, "__dict__")
+                if (_vnf_bi_type(descriptor) is _vnf_types.MemberDescriptorType
+                        or _vnf_bi_type(descriptor) is _vnf_types.GetSetDescriptorType):
+                    try:
+                        return descriptor.__get__(owner, kind)
+                    except AttributeError:
+                        pass
+                return None
+
+            value_fields = storage(value)
+
+            def stored(name, owner=value, missing=None):
+                kind = _vnf_bi_type(owner)
+                # The SDK traverses inherited data too. Look at the raw
+                # class entry without binding descriptors or running getters.
+                if kind is _vnf_bi_type:
+                    item = _vnf_key_class_attr(owner, name)
+                    return item if _vnf_key_class_attr(_vnf_bi_type(item), "__get__") is None else None
+                descriptor = _vnf_key_class_attr(kind, name)
+                if _vnf_bi_type(descriptor) is _vnf_types.MemberDescriptorType:
+                    try:
+                        return descriptor.__get__(owner, kind)
+                    except AttributeError:
+                        return None
+                fields = value_fields if owner is value else storage(owner)
+                if fields is not None:
+                    # A dict lookup may call equality on a colliding game key.
+                    items = getattr(_VNF_NATIVE_DICT_TYPE, "iteritems", _VNF_NATIVE_DICT_TYPE.items)
+                    try:
+                        pairs = items(fields)
+                    except TypeError:
+                        return missing  # A class exposes a mapping proxy.
+                    for key, item in pairs:
+                        if (_vnf_bi_type(key) is _vnf_bi_type(u"") or
+                                _vnf_bi_type(key) is _vnf_bi_type(b"")) and key == name:
+                            return item
+                if descriptor is not None and _vnf_key_class_attr(_vnf_bi_type(descriptor), "__get__") is None:
+                    return descriptor
+                return missing
+
+            if action is None:
+                enter_class = _vnf_key_class_attr(cls, "enter")
+                enter_slot = stored("enter")
+            # Dict/LocalVariable, Field/Variable, ScreenVariable, and the
+            # older VariableInputValue that writes globals()[variable].
+            owner, field, screen = stored("object"), stored("field"), stored("screen")
+            owners = _VNF_NATIVE_LIST_TYPE((stored("dict"), owner, screen))
+            if screen is not None:
+                owners.append(stored("scope", screen))
+            # The SDK resolves hero.name on every key. Bind only the
+            # intermediate owners, never the text the key itself changes.
+            if owner is not None and (_vnf_bi_type(field) is _vnf_bi_type(u"")
+                                      or _vnf_bi_type(field) is _vnf_bi_type(b"")):
+                separator = b"." if _vnf_bi_type(field) is _vnf_bi_type(b"") else u"."
+                for part in field.split(separator)[:-1]:
+                    owner = stored(part, owner)
+                    owners.append(owner)
+                    if owner is None:
+                        break
+            # A property or a missing component on a dotted field leaves
+            # the final owner unknown. Never evaluate it to manufacture proof.
+            unresolved = owners[1] is not None and owner is None
+            missing_key = _VNF_NATIVE_LIST_TYPE()
+            key = stored("key", missing=missing_key)
+            has_key = key is not missing_key  # None is itself a valid dictionary key.
+            names = (key if has_key else None, field, stored("variable"), stored("returnable"))
+            destination = (owners, names, has_key, unresolved)
+        prior = delivery.get("input_callbacks")
+        if prior is None:
+            delivery["input_callbacks"] = (value, changed, action, record, enter_class, enter_slot, destination)
+            return True
+
+        if _vnf_bi_type(value) is not _vnf_bi_type(prior[0]):
+            return False
+        if destination is not None:
+            old_owners, old_names, had_key, was_unresolved = prior[6]
+            if unresolved or was_unresolved or has_key != had_key:
+                return False
+            if value is not prior[0]:
+                # A new instance sharing its setter's implementation can
+                # write elsewhere. Require a destination to compare first.
+                # A native custom writer may use additional state even if
+                # it exposes SDK-like field names. Shown inputs already
+                # have their own per-field rebuild proof.
+                kind = _vnf_input_type(value)
+                if (getattr(_vnf_runtime, "_vnf_synthetic_input_req", None) is None
+                        and kind not in ("VariableInputValue", "FieldInputValue",
+                            "DictInputValue", "LocalVariableInputValue", "ScreenVariableInputValue")):
+                    return False
+                if not ((owners[0] is not None and has_key)
+                        or (owners[1] is not None and names[1] is not None)
+                        or (owners[2] is not None and names[2] is not None)
+                        or (names[2] is not None and kind == "VariableInputValue")):
+                    return False
+            if (len(old_owners) != len(owners) or not _vnf_bi_all(
+                    a is b for a, b in _vnf_bi_zip(old_owners, owners))):
+                return False
+            if not _vnf_bi_all(_vnf_bi_type(a) is _vnf_bi_type(b) and _vnf_same_return_value(a, b)
+                               for a, b in _vnf_bi_zip(old_names, names)):
+                return False
+
+        def same_callback(before, after, writer=False):
+            if before is after:
+                return True
+            kind = _vnf_bi_type(before)
+            if kind is not _vnf_bi_type(after):
+                return False
+            if kind is _vnf_types.MethodType:
+                # A proven InputValue rebuild can also rebuild its bound setter.
+                return (before.__func__ is after.__func__
+                        and (before.__self__ is after.__self__ or (
+                            writer and prior[0] is not None and before.__self__ is prior[0]
+                            and after.__self__ is value)))
+            if kind is _vnf_types.BuiltinMethodType:
+                return before.__self__ is after.__self__ and before.__name__ == after.__name__
+            return False
+
+        if (not same_callback(prior[1], changed, True)
+                or prior[4] is not enter_class or not same_callback(prior[5], enter_slot, True)):
+            return False
+        if action is None or prior[2] is None:
+            return action is prior[2]
+        assessment = _vnf_compare_action_binding_records(prior[3], record)
+        if assessment != "unverified":
+            return assessment == "matched"
+
+        def same_opaque(before, after):
+            # A retained action list can replace one plain callback in
+            # place. Compare its frozen members, not just the list owner.
+            if before[0] != after[0]:
+                return False
+            if before[0] == "sequence":
+                return (len(before[1]) == len(after[1]) and _vnf_bi_all(
+                    same_opaque(a, b) for a, b in _vnf_bi_zip(before[1], after[1])))
+            return before[0] != "opaque" or same_callback(before[1], after[1])
+
+        return same_callback(prior[2], action) and same_opaque(prior[3], record)
 
     def _vnf_show_input_text(text):
         """
@@ -16832,26 +18622,80 @@ init -990 python:
         delivery = _vnf_request.input_delivery
         if widget is None or delivery.get("callback_in_flight"):
             return False
+        # The field's length and character filters may run game code before
+        # update_text. Bind link handling to the entire edit, including redraws.
+        urls = delivery.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE())
+        try:
+            return _vnf_agent_callback(lambda: _vnf_type_input_text(
+                text, widget, delivery, getattr(_vnf_request, "obs_target", None)), urls)
+        except _VNFExternalLinkReturned:
+            if _vnf_request.input_delivery is delivery:
+                _vnf_retire_faulted_input(
+                    "Typing stopped at a blocked external link. The game may have received "
+                    "partial text. Enter was not pressed. Read state before answering again.")
+            return False
+
+    def _vnf_type_input_text(text, widget, delivery, target=None):
+        # A progressive prefix on narrow Python 2 can end halfway through
+        # a character. Do not mark the first half as an offered keystroke.
+        if (text and 0xD800 <= _vnf_bi_ord(text[-1]) <= 0xDBFF
+                and target and len(text) < len(target)
+                and 0xDC00 <= _vnf_bi_ord(target[len(text)]) <= 0xDFFF):
+            text = text[:-1]
         if not _vnf_input_mask_current(widget, delivery):
             return False
+
+        value = getattr(widget, "value", None)
 
         def still_current():
             # Checked before every write: a field switched to another row's
             # binding ends the request instead of receiving more text.
             if _vnf_input_widget_current(widget, delivery):
-                return True
+                if (getattr(widget, "value", None) is value
+                        and _vnf_input_callbacks_current(widget, delivery)):
+                    return True
+                delivery["written_uncertain"] = True
+                _vnf_retire_faulted_input(_vnf_partial_input_reason(
+                    delivery, u"The field changed during typing.") or
+                    u"The input field changed before typing. Nothing was entered. "
+                    u"Read state before answering again.")
+                return False
             if (_vnf_request.input_delivery is delivery and not delivery.get("outcome_reported")
                     and not _vnf_input_binding_owned(widget)):
                 _vnf_input_binding_lost(delivery)
             return False
 
+        def may_edit():
+            # A changed callback can open another screen or change the same
+            # widget's privacy/eligibility between synthetic key events.
+            if not still_current() or not _vnf_input_mask_current(widget, delivery):
+                return False
+            if not getattr(widget, "editable", True):
+                if delivery.get("callback_ran") and _vnf_request.obs_start is not None:
+                    _vnf_retire_faulted_input(_vnf_partial_input_reason(
+                        delivery, u"The field stopped accepting edits."))
+                return False
+            return not _vnf_input_covering_modal()
+
         if not still_current():
             return False
-        text = _vnf_constrain_input_text(text, widget, apply_length=False)
+        # A redraw may rebuild the widget during a modal pause. Carry
+        # the raw key offset only with the same input owner and contents,
+        # after the request, sibling and privacy checks above.
+        typed = delivery.get("typed")
+        if typed is not None:
+            original, owner, offered, content = typed
+            same_field = owner is value and (widget is original or owner is not None)
+            if not (same_field and text.startswith(offered) and widget.content == content):
+                if delivery.get("callback_ran"):
+                    _vnf_retire_faulted_input(_vnf_partial_input_reason(
+                        delivery, u"The field or its contents changed during typing."))
+                    return False
+                typed = None
         if _vnf_input_text_applied(widget, delivery, text):
             return True
         if not getattr(widget, "editable", True):
-            return _vnf_input_text_applied(widget, delivery, text)
+            return may_edit() and _vnf_input_text_applied(widget, delivery, text)
         if getattr(widget, "content", None) == text:
             delivery.update(applied_widget=widget, applied_target=text, applied_text=text)
             return True  # already showing the right text
@@ -16866,10 +18710,32 @@ init -990 python:
             # later tick (progressive typing) offers only new characters
             # instead of clearing and retyping accepted text that is no
             # longer a prefix of the target.
-            if not still_current():
+            if not may_edit():
                 return False
-            length = getattr(widget, "length", None)
+
+            def update(offered, check_size=True):
+                previous = widget.content
+                # A game-supplied filter may have rebound the destination
+                # while checking the characters for this very edit.
+                if not still_current() or not _vnf_input_mask_current(widget, delivery):
+                    return False
+                _vnf_input_callback(delivery, widget.update_text, offered, widget.editable,
+                                    check_size=check_size)
+                if not still_current():
+                    # Even the first edit replacing a default can rebuild the
+                    # widget, before a raw offset exists. Do not retry that
+                    # edit against a replacement on the next typing tick.
+                    if _vnf_request.input_delivery is delivery and not delivery.get("outcome_reported"):
+                        delivery["written_uncertain"] = True
+                        _vnf_retire_faulted_input(_vnf_partial_input_reason(
+                            delivery, u"The field changed during typing."))
+                    return False
+                _vnf_note_input_write(delivery, widget, offered, previous)
+                return True
+
             def type_event(chars):
+                chars = _vnf_constrain_input_text(chars, widget, apply_length=False)
+                length = getattr(widget, "length", None)
                 previous = widget.content
                 if length:
                     # A newline is its own native event (input_next_line):
@@ -16895,69 +18761,91 @@ init -990 python:
                 widget.caret_pos = len(candidate)
                 # Native input_next_line inserts a newline without the
                 # pixel-width check; typed text keeps it.
-                _vnf_input_callback(delivery, widget.update_text, candidate, widget.editable,
-                                    check_size=chars != "\n")
-                _vnf_note_input_write(delivery, widget, candidate, previous)
+                if not update(candidate, check_size=chars != "\n"):
+                    return None  # Ownership lost. A width refusal is False.
                 # A refused event leaves the content; a changed callback may
                 # rewrite an accepted one (e.g. upper-case it).
                 return widget.content != previous
-            typed = delivery.get("typed")
-            if (typed is not None and typed[0] is widget and text.startswith(typed[1])
-                    and widget.content == typed[2]):
-                offered = typed[1]
-            elif text.startswith(widget.content):
-                offered = widget.content  # A default prefix stays, as typed.
-            else:
+            def initial_prefix():
+                # Keep an existing default when it prefixes the filtered
+                # answer. Consume just those raw keys, so later filters can
+                # still change after a callback, even on a width refusal.
+                if not widget.content:
+                    return u""
+                offset = matched = 0
+                for char in _vnf_input_characters(text):
+                    offset += len(char)
+                    if not _vnf_constrain_input_text(char, widget, apply_length=False):
+                        continue
+                    if not widget.content.startswith(char, matched):
+                        break
+                    matched += len(char)
+                    if matched == len(widget.content):
+                        return text[:offset]
+                return None
+
+            offered = typed[2] if typed is not None else initial_prefix()
+            if offered is None:
                 # Replace other content: one event with the whole value, as
                 # before; a refused one clears the field once and types.
                 shown = _vnf_constrain_input_text(text, widget)
                 before = widget.content
                 widget.old_caret_pos = getattr(widget, "caret_pos", 0)
                 widget.caret_pos = len(shown)
-                _vnf_input_callback(delivery, widget.update_text, shown, widget.editable, check_size=True)
-                _vnf_note_input_write(delivery, widget, shown, before)
-                if not still_current():
+                if not update(shown):
                     return False
-                if widget.content != before:
-                    offered = text  # Accepted, perhaps rewritten by changed.
+                if widget.content != before or shown == before:
+                    offered = text  # Accepted or already equal after filtering.
                 else:
+                    if not may_edit():
+                        return False
                     widget.old_caret_pos = getattr(widget, "caret_pos", 0)
                     widget.caret_pos = 0
-                    cleared_from = widget.content
-                    _vnf_input_callback(delivery, widget.update_text, "", widget.editable, check_size=True)
-                    _vnf_note_input_write(delivery, widget, u"", cleared_from)
+                    if not update(u""):
+                        return False
                     offered = u""
             pending = text[len(offered):]
-            if pending and (not still_current()
-                            or not getattr(widget, "editable", True)):
-                return False
             # Text between newlines is one typing event (a refused one is
             # typed per character); each newline is its own event.
             runs = []
             for char in _vnf_input_characters(pending):
-                if char == "\n" or not runs or runs[-1] == "\n":
+                if not runs or (getattr(widget, "multiline", False)
+                                and (char == "\n" or runs[-1] == "\n")):
                     runs.append(char)
                 else:
                     runs[-1] += char
+            # Resume after a covering modal at the raw key offset, even
+            # when changed transformed the previously accepted prefix.
+            offset = len(offered)
+            def remember(position):
+                delivery["typed"] = (widget, value, text[:position], widget.content)
+            remember(offset)
             for run in runs:
-                if (not still_current()
-                        or not getattr(widget, "editable", True)):
+                if not may_edit():
                     return False
-                if type_event(run) or len(run) == 1:
+                accepted = type_event(run)
+                if accepted is None:
+                    return False
+                if accepted or len(run) == 1:
+                    offset += len(run)
+                    remember(offset)
                     continue
                 for char in _vnf_input_characters(run):
-                    if (not still_current()
-                            or not getattr(widget, "editable", True)):
+                    if not may_edit():
                         return False
-                    type_event(char)
-            delivery["typed"] = (widget, text, widget.content)
+                    if type_event(char) is None:
+                        return False
+                    offset += len(char)
+                    remember(offset)
         else:
             # No engine typing path: the whole value, within length.
             shown = _vnf_constrain_input_text(text, widget)
+            if not still_current() or not _vnf_input_mask_current(widget, delivery):
+                return False
             widget.old_caret_pos = getattr(widget, "caret_pos", 0)
             widget.caret_pos = len(shown)
             widget.content = shown
-        if not still_current():
+        if not still_current() or not _vnf_input_mask_current(widget, delivery):
             return False
         delivery.update(applied_widget=widget, applied_target=text, applied_text=widget.content)
         renpy.exports.restart_interaction()
@@ -17427,7 +19315,7 @@ init -990 python:
             if len(returns) != 1:
                 continue
             value = getattr(returns[0], "value", None)
-            if (_vnf_bi_type(value) is _vnf_bi_type(target) and value == target
+            if (_vnf_bi_type(value) is _vnf_bi_type(target) and _vnf_same_return_value(value, target)
                     and not _vnf_bi_any(old is widget for old in matches)):
                 matches.append(widget)
         if len(matches) != 1:
@@ -18309,6 +20197,13 @@ init -990 python:
                                else "choice_delay"),
                     ))
         except _vnf_EndInteraction:
+            if (input_delivery is not None and input_delivery.get("submitted")
+                    and "entered_text" in input_delivery and input_scope is None
+                    and _vnf_runtime._vnf_synthetic_input_req == input_request_id):
+                _vnf_report_input_delivery(input_request_id, input_delivery, True)
+                if _vnf_request.input_delivery is input_delivery:
+                    _vnf_retire_synthetic_input()
+                    _vnf_clear_active_request()
             if getattr(_vnf_request, "scroll_owner", None) is _scroll_owner:
                 _vnf_release_choice_scroll()
             raise  # MUST propagate — this is how the interaction is resolved
@@ -18318,8 +20213,11 @@ init -990 python:
             raise  # Re-raise all Ren'Py control-flow exceptions
         except Exception as exc:
             if input_delivery is not None:
+                private = input_delivery.get("masked") or input_delivery.get("private_callbacks")
+                if private and globals().get("_vnf_exception") is not None:
+                    _vnf_exception.masked_callback = True
                 _vnf_report_input_delivery(input_request_id, input_delivery, False,
-                    reason=_vnf_text(exc), scope=input_scope)
+                    reason=None if private else _vnf_text(exc), scope=input_scope)
                 raise
             return True
 
@@ -18373,7 +20271,9 @@ init -990 python:
                     navigation_nonce=_navigation_nonce,
                     nonce=_target[5] if len(_target) > 5 else None,
                     native_locator=_target[6] if len(_target) > 6 else None,
-                    interaction_owner=_target[7] if len(_target) > 7 else None)
+                    interaction_owner=_target[7] if len(_target) > 7 else None,
+                    masked_form=len(_target) > 9 and _target[9],
+                    **({"records_choice": True} if len(_target) > 8 and _target[8] else {}))
 
                 _obs_click_acts = action_obj if _vnf_is_sequence(action_obj) else [action_obj]
                 _obs_click_null = _vnf_bi_all(
@@ -18493,7 +20393,7 @@ init -990 python:
         # must not read as a clean refusal that invites a retry.
         choice_setup_ran = bool(
             (getattr(_vnf_request, "choice_attempt", None) or {}).get("setup_applied"))
-        setup_ran = setup_pending and (choice_setup_ran or bool(getattr(_vnf_preresolve, "delivered", False)))
+        setup_ran = choice_setup_ran or (setup_pending and bool(getattr(_vnf_preresolve, "delivered", False)))
         _vnf_preresolve.reset()
         _vnf_request.obs_start = None
         _vnf_request.obs_target = None
@@ -18794,7 +20694,8 @@ init -990 python:
                                   if binding is not None else None)
                     for layer, tag, root, screen, sensitive, modal in records:
                         scoped = []
-                        if (root is bound_root and binding.get("entered")
+                        if (bound_root is not None and (root is bound_root or screen is bound_root)
+                                and binding.get("entered")
                                 and screen is not binding.get("previous_screen")):
                             # SDK display_menu constructs raw-value actions in
                             # this renderer's actual scope. Match the complete
@@ -18805,7 +20706,8 @@ init -990 python:
                             if (len(scoped) != len(expected) or _vnf_bi_any(
                                     _vnf_bi_type(action).__name__ != "ChoiceReturn"
                                     or action.location != binding["location"]
-                                    or action.label != label or action.value != value
+                                    or action.label != label
+                                    or not _vnf_same_return_value(action.value, value)
                                     for action, (label, value) in _vnf_bi_zip(scoped, expected))):
                                 scoped = []
                         buttons = []
@@ -18951,7 +20853,7 @@ init -990 python:
         _vnf_autoskip.clear_resolve()
         _vnf_deferred_choice[0] = None
         _vnf_pending_vis_check[0] = None
-        _vnf_runtime._vnf_current_interactions = _VNF_NATIVE_LIST_TYPE()
+        _vnf_set_interaction_surface(_VNF_NATIVE_LIST_TYPE())
         _vnf_runtime._vnf_last_visible_scrape_hash = None
         return True
 
@@ -19003,6 +20905,16 @@ init -990 python:
                              ("load", "menu_screen"), ("preferences", "menu_screen")):
                 if renpy.exports.get_screen(tag) is not None:
                     owner[key] = True
+            # Classic and imagemap Yes/No prompts call ui.interact with
+            # mouse="gamemenu". They can leave other screens underneath.
+            # An anonymous misc interaction alone never proves that Return
+            # dismisses a screen. Recompute this veto at execution too.
+            if owner["game_menu"]:
+                scope = getattr(globals().get("_vnf_runtime"), "rewind_interact_scope", None) or {}
+                if (scope.get("legacy_menu") or
+                        (not owner["menu_screen"] and not _vnf_get_showing_screens())):
+                    owner["ambiguous_menu"] = not owner["confirmation_screen"]
+                    owner["confirmation_screen"] = True
             # Topmost first; back closes the top overlay (taking the last
             # match closed the bottom-most). A modal screen above
             # it blocks it, as for a player. Keep the layer:
@@ -19095,7 +21007,7 @@ init -990 python:
         if execute is not None:
             return execute()
 
-    def _vnf_retire_faulted_input():
+    def _vnf_retire_faulted_input(reason=None):
         """Close an accepted input that preparation cannot reach.
 
         Text the game may already hold (a callback is running or submit
@@ -19119,12 +21031,12 @@ init -990 python:
         _vnf_request.received_action = None
         _vnf_request.obs_start = _vnf_request.obs_target = None
         _vnf_request.state = _VNFRequestState.POLLING
-        _vnf_report_input_delivery(request_id, delivery, False, reason=(
+        _vnf_report_input_delivery(request_id, delivery, False, reason=reason or (
             "Repeated internal preparation failures after the text was at least partly typed: "
             "the field may show it, and the game may have reacted to it. It was not "
             "submitted. Read state before entering it again." if partial else
             "Repeated internal preparation failures; the input was not entered. "
-            "Read state before retrying."), scope=scope)
+            "Read state before retrying."), scope=scope, masked_safe=bool(reason))
         if scope is not None and getattr(scope, "request_id", None) == request_id:
             _vnf_reoffer_native_input(scope, delivery,
                 getattr(scope, "input_default", None) or "")
@@ -19338,10 +21250,10 @@ init -990 python:
                     _vnf_retire_synthetic_input()
                     _vnf_clear_active_request()
 
-            def fail_and_reoffer(reason):
+            def fail_and_reoffer(reason, masked_safe=False):
                 # The native renpy.input is still waiting for text. Without a
                 # fresh attempt the request was gone while the game blocked.
-                report_synthetic_input(False, reason)
+                report_synthetic_input(False, reason, masked_safe=masked_safe)
                 if not synthetic_input and input_scope is not None:
                     _vnf_reoffer_native_input(input_scope, input_delivery,
                         getattr(input_scope, "input_default", None) or "")
@@ -19357,8 +21269,6 @@ init -990 python:
                     # Game callbacks below still propagate.
                     try:
                         widget = _vnf_find_input_widget()
-                        if widget is not None and _vnf_input_mask_current(widget, input_delivery):
-                            target = _vnf_constrain_input_text(target, widget, apply_length=False)
                     except _VNF_CONTROL_EXCEPTIONS:
                         raise
                     except Exception as helper_error:
@@ -19372,7 +21282,11 @@ init -990 python:
                     if not _vnf_input_mask_current(widget, input_delivery):
                         return
                     if not _vnf_show_input_text(target):
-                        fail_and_reoffer("Could not type into the screen's input field")
+                        if input_delivery.get("outcome_reported"):
+                            return  # A binding or privacy change already retired the attempt.
+                        partial = _vnf_partial_input_reason(input_delivery, u"Input stopped.")
+                        fail_and_reoffer(partial or "Could not type into the screen's input field",
+                                         masked_safe=bool(partial))
                         return
                     if not _vnf_input_widget_current(widget, input_delivery):
                         if not _vnf_input_binding_owned(widget):
@@ -19397,20 +21311,56 @@ init -990 python:
                                 u"the field and covers it, so Enter was not pressed and nothing "
                                 u"was submitted. Dismiss it, then send the input again.".format(covering))
                         return
+                    if not _vnf_input_callbacks_current(widget, input_delivery):
+                        fail_and_reoffer(u"The field changed during typing. Enter was not pressed. "
+                                         u"Read state before answering again.", masked_safe=True)
+                        return
                     input_delivery["submit_started"] = True
-                    # SDK Enter ignores a disabled field, including one disabled
-                    # by changed above. Otherwise run action, then value.enter,
-                    # then bare text only when no changed callback owns the field.
-                    if not getattr(widget, "editable", True):
-                        entered = None  # SDK Enter ignores a field disabled by changed.
-                    elif getattr(widget, "action", None) is not None:
-                        entered = _vnf_input_callback(input_delivery, renpy.display.behavior.run, widget.action)
-                    elif getattr(widget, "value", None):
-                        entered = _vnf_input_callback(input_delivery, widget.value.enter)
-                    elif getattr(widget, "changed", None):
-                        entered = None
-                    else:
-                        entered = target
+                    # Descriptor access and truth tests during the SDK
+                    # dispatch can themselves run game code.
+                    def submit_field():
+                        # SDK Enter ignores a disabled field, including one disabled
+                        # by changed above. Otherwise run action, then value.enter,
+                        # then bare text only when no changed callback owns the field.
+                        if not getattr(widget, "editable", True):
+                            entered = None  # SDK Enter ignores a field disabled by changed.
+                        elif getattr(widget, "action", None) is not None:
+                            action = widget.action
+                            if getattr(vnf_player, "external_links", "return") != "open":
+                                urls = _vnf_external_action_urls(action)
+                                if urls:
+                                    observed = input_delivery.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE())
+                                    input_delivery["link_preflight"] = not observed
+                                    observed.extend(urls)
+                                    fail_and_reoffer("The text was typed. The Enter action list contained "
+                                        "an external link and did not run. Read state before answering again.",
+                                        masked_safe=True)
+                                    return False, None
+                            entered = _vnf_input_callback(input_delivery, renpy.display.behavior.run, action)
+                        else:
+                            value = getattr(widget, "value", None)
+                            use_value = bool(value)
+                            enter = value.enter if use_value else None
+                            # Truth tests and descriptors can replace the
+                            # destination. Never follow a second lookup.
+                            if (value is not getattr(widget, "value", None)
+                                    or not _vnf_input_callbacks_current(widget, input_delivery)
+                                    or not _vnf_input_widget_current(widget, input_delivery)):
+                                fail_and_reoffer("The input field changed before Enter. "
+                                    "Read state before answering again.", masked_safe=True)
+                                return False, None
+                            if use_value:
+                                entered = _vnf_input_callback(input_delivery, enter)
+                            elif getattr(widget, "changed", None):
+                                entered = None
+                            else:
+                                entered = target
+                        return True, entered
+
+                    submitted, entered = _vnf_agent_callback(submit_field,
+                        input_delivery.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE()))
+                    if not submitted:
+                        return
                     input_delivery["submitted"] = True
                     input_delivery["submitted_value"] = entered
                     if not _vnf_input_widget_current(widget, input_delivery):
@@ -19493,6 +21443,10 @@ init -990 python:
                         return
                 report_choice(True)
             except _VNFExternalLinkReturned as returned:
+                if is_input:
+                    fail_and_reoffer("The text was typed. Enter stopped at a blocked external link. "
+                        "Earlier effects may have run. Read state before answering again.", masked_safe=True)
+                    return
                 choice_execution["external_link"] = returned.result
                 report_choice(True)
             except _vnf_EndInteraction as exc:
@@ -19519,7 +21473,10 @@ init -990 python:
             except Exception as exc:
                 if is_input:
                     input_delivery["submitted"] = False
-                    report_guarded(report_synthetic_input, False, _vnf_text(exc))
+                    private = input_delivery.get("masked") or input_delivery.get("private_callbacks")
+                    if private and globals().get("_vnf_exception") is not None:
+                        _vnf_exception.masked_callback = True
+                    report_guarded(report_synthetic_input, False, None if private else _vnf_text(exc))
                     raise
                 if choice_execution.get("started"):
                     report_guarded(report_choice, False, _vnf_text(exc))
@@ -19612,10 +21569,12 @@ init -990 python:
             _vnf_keep_native_hover_after_restart()
 
     if not _vnf_is_renpy6:
-        renpy.display.focus.before_interact = _vnf_patched_before_interact
+        renpy.display.focus.before_interact = _vnf_reload_delegate(
+            _vnf_patched_before_interact, _vnf_original_before_interact)
     else:
         # Ren'Py 6 keeps its own default focus; only the preview is kept.
-        renpy.display.focus.before_interact = _vnf_renpy6_before_interact
+        renpy.display.focus.before_interact = _vnf_reload_delegate(
+            _vnf_renpy6_before_interact, _vnf_original_before_interact)
 
     # Pending command found by the background poll thread, awaiting
     # execution in the screen event path.  A one-element list mutated in
@@ -19918,7 +21877,7 @@ init -990 python:
             if target is not None and current_map is not None and target in current_map:
                 # Distinct choices may return equal values; the value then does
                 # not prove which was picked (as _complete_menu).
-                equal = [key for key in current_map if current_map[key] == rv]
+                equal = [key for key in current_map if _vnf_same_return_value(current_map[key], rv)]
                 matched = target in equal and len(equal) == 1
                 ambiguous = target in equal and len(equal) > 1
         except Exception:
@@ -20426,7 +22385,23 @@ init -990 python:
         def unfreeze(self, *args, **kwargs):
             attempt = getattr(_vnf_runtime, "_vnf_load_attempt", None)
             if attempt is not None and not attempt.get("retired"):
-                if attempt.get("calling") and attempt.get("log") is None:
+                # A before-load callback can enter the SDK load function
+                # again before the outer log ever reaches unfreeze.
+                nested = False
+                code = attempt.get("load_code")
+                if code is not None:
+                    import sys
+                    frame = sys._getframe(1)
+                    found = False
+                    while frame is not None:
+                        if frame.f_code is code:
+                            if found:
+                                nested = True
+                                break
+                            found = True
+                        frame = frame.f_back
+                    del frame
+                if not nested and attempt.get("calling") and attempt.get("log") is None:
                     attempt["log"] = self
                 else:
                     # A native load owns a new occurrence even if the previous
@@ -20508,6 +22483,25 @@ init -990 python:
         if state is not None and state.get("begun") and not state.get("ready"):
             state["pending_request"] = _VNF_NATIVE_DICT_TYPE(event)
 
+    def _vnf_restore_preamble():
+        """Is the game's after_load label still running above the restore?
+
+        The engine calls _after_load, which jumps to a game after_load label,
+        above the restored statement: deeper than the depth recorded at the
+        after-load callback. What that label says is new story, never the
+        saved line. Its frame stays the first one the load presents, since
+        input is blocked until a load presents one and the label may wait
+        for a click.
+        """
+        origin = _vnf_runtime._vnf_restored_story_origin
+        if origin is None:
+            return False
+        try:
+            ctx = renpy.game.context()
+            return ctx is origin[0] and len(ctx.return_stack) > origin[2]
+        except Exception:
+            return False
+
     def _vnf_restore_event(event):
         back = _vnf_runtime._vnf_back_pending
         if back is not None and event.get("type") in ("game_started", "game_resumed", "left_to_title"):
@@ -20532,7 +22526,37 @@ init -990 python:
             except Exception:
                 # No proven checkpoint identity: preserve story conservatively.
                 _vnf_runtime._vnf_restored_story_origin = None
+        if etype in ("dialogue", "narration", "nvl") and _vnf_restore_preamble():
+            # Delivered as story and never quoted as the landing line.
+            return event
+        if (etype in ("dialogue", "narration", "nvl") and state is not None and state.get("begun")
+                and not state.get("ready") and not state.get("interacted")
+                and not event.get("restored_snapshot")):
+            # The loaded statements run again up to the interaction the save
+            # was made at: everything they show before it (the saved line,
+            # a line after a show, $ or pause that the engine resumes at) was
+            # shown before the save. A row after that first interaction (a
+            # timed pause the engine ends at once after a load) is new story.
+            event = dict(event, restored_snapshot=True)
+        if (etype in ("dialogue", "narration") and state is not None
+                and state.get("begun") and not state.get("ready")):
+            # The restored frame's line: the last row the loaded statements
+            # show before that frame is ready. load_ready quotes it (see
+            # below) only when it is the re-shown saved row, which no reader
+            # delivers; a row the engine runs again as new story is
+            # delivered as story, and the notice does not repeat it.
+            shown = _vnf_readable_line(event.get("character") or event.get("who"),
+                                       event.get("text") or event.get("what"))
+            if shown is not None:
+                state["shown"] = shown if event.get("restored_snapshot") else None
+                state["fresh"] = not event.get("restored_snapshot")
         return event
+
+    def _vnf_note_restore_interaction():
+        """The loaded game reached its first interaction: later rows are new story."""
+        state = getattr(_vnf_runtime, "_vnf_restore", None)
+        if state is not None and state.get("begun") and not state.get("ready"):
+            state["interacted"] = True
 
     def _vnf_begin_restore_capture():
         origin = _vnf_runtime._vnf_restored_story_origin
@@ -20599,6 +22623,20 @@ init -990 python:
         event = dict(type="load_ready", restore_id=state["restore_id"],
                      screen_content=snapshot["screen_content"], game_state=snapshot["game_state"],
                      pending_request=ready["pending_request"])
+        shown = state.get("shown")
+        request = ready["pending_request"]
+        if shown is None and not state.get("fresh") and request is not None:
+            # A menu whose prompt is a caption item, not a said line: its
+            # caption is what the restored frame shows, as a rewind's
+            # landing names it.
+            shown = _vnf_readable_line(None, u" ".join(
+                _vnf_stringify(item.get("label")) or u"" for item in (request.get("full_items") or ())
+                if hasattr(item, "get") and item.get("is_caption")))
+        if shown is not None:
+            # Where the load landed, as a rewind's notice names it: readers
+            # quote it in the load notice. The row itself stays a restored
+            # snapshot (not new story) when it is the re-shown saved line.
+            event["landed_after"] = _VNF_NATIVE_DICT_TYPE(who=shown.get("who"), what=shown["what"])
         if state.get("command_nonce") is not None:
             event["command_nonce"] = state["command_nonce"]
         # Nonblocking bounded critical enqueue. Keep its exact occurrence
@@ -20831,8 +22869,7 @@ init -990 python:
                 applied_disabled = (not editable and delivery.get("accepted")
                     and delivery.get("applied_widget") is widget
                     and not delivery.get("callback_in_flight")
-                    and _vnf_input_text_applied(widget, delivery,
-                        _vnf_constrain_input_text(delivery.get("text", ""), widget, apply_length=False)))
+                    and _vnf_input_text_applied(widget, delivery, delivery.get("text", "")))
                 if editable or applied_disabled:
                     candidates.append((screen, key[:-1] + (ordinal,), widget))
         context = renpy.game.context()
@@ -20891,11 +22928,14 @@ init -990 python:
             # Instance-dictionary and __slots__ fields from every class, read
             # through native descriptors only (never properties or getters).
             result = _VNF_NATIVE_DICT_TYPE(_vnf_binding_instance_dict(value) or {})
-            text_types = (_vnf_bi_type(u""), _vnf_bi_type(""))
+            # Python 2 type.__getattribute__ takes native str names only, and
+            # its store code reads "" as unicode while a slot name may be bytes.
+            native = _vnf_bi_type(_vnf_bi_type.__name__)
+            text_types = (_vnf_bi_type(u""), _vnf_bi_type(b""))
             try:
-                mro = _vnf_bi_type.__getattribute__(_vnf_bi_type(value), "__mro__")
+                mro = _vnf_bi_type.__getattribute__(_vnf_bi_type(value), native("__mro__"))
                 for cls in mro:
-                    names = _vnf_bi_type.__getattribute__(cls, "__dict__")
+                    names = _vnf_bi_type.__getattribute__(cls, native("__dict__"))
                     slots = names.get("__slots__", ())
                     if _vnf_bi_type(slots) in text_types:
                         slots = (slots,)
@@ -20940,6 +22980,12 @@ init -990 python:
             if value is None:
                 return None
             identity = getattr(value, "identity_fields", ())
+            if not identity and _vnf_input_type(value) == "VariableInputValue":
+                # In 7.x this exact SDK class writes globals()[variable].
+                # In 8.x it uses the usual FieldInputValue owner below.
+                name = getattr(value, "variable", None)
+                if _vnf_bi_type(name) is _vnf_bi_type(u"") or _vnf_bi_type(name) is _vnf_bi_type(b""):
+                    return (_vnf_bi_type(value), (renpy.store,), (name,))
             if identity:
                 owners = tuple(getattr(value, name, None) for name in identity)
                 names = tuple(getattr(value, name, None)
@@ -20988,7 +23034,8 @@ init -990 python:
                 sibling_widgets=_VNF_NATIVE_LIST_TYPE(widgets[:64]),
                 sibling_values=_VNF_NATIVE_LIST_TYPE(values[:64]),
                 repeated=field_siblings(row) > 1,
-                destination=destination_identity(widget), widget=widget)
+                destination=destination_identity(widget), widget=widget, value=value,
+                changed=getattr(widget, "changed", None) if value is None else None)
 
         def note_siblings(row, evidence):
             # Rows from the field's declaration seen beside it at any redraw
@@ -21012,9 +23059,9 @@ init -990 python:
             was repeated at any redraw of this request is delivered only to
             its original widget still showing its original value; anything
             else cancels the answer and the surviving row is asked again. A
-            lone field keeps matching a rebuild by its widget or value, the
-            same complete destination, or a value of the same type whose
-            fields point at the same places.
+            lone field can tolerate matching custom fields before typing.
+            Continuing a partial edit needs the same callback, value or
+            complete destination. Equal metadata is insufficient.
             """
             widget = row[2]
             value = getattr(widget, "value", None)
@@ -21033,17 +23080,25 @@ init -990 python:
                 return False
             if evidence["repeated"]:
                 return widget is evidence["origin"][0] and value is evidence["origin"][1]
-            if _vnf_bi_any(widget is seen for seen in evidence["widgets"]) or (
-                    value is not None and _vnf_bi_any(value is seen for seen in evidence["values"])):
-                return True
+            # SL2 can replace the value *on a retained widget*. The widget
+            # alone cannot prove a new value belongs to the same destination.
+            prior_widget, prior_value = evidence["origin"]
+            partial = _vnf_request.input_delivery.get("typed") is not None
             if value is None:
-                return row[1][1] is None  # A lone plain field: its callback names it.
+                if prior_value is not None or row[1][1] is not None:
+                    return False
+                if not partial:
+                    return True
+                changed = getattr(widget, "changed", None)
+                return (same_target(changed, evidence["changed"])
+                        and (changed is not None or widget is prior_widget))
             destination, prior_destination = destination_identity(widget), evidence["destination"]
-            if same_destination(destination, prior_destination):
-                return True
             if destination is not None or prior_destination is not None:
+                return same_destination(destination, prior_destination)
+            if value is prior_value:
+                return True
+            if partial:
                 return False
-            prior_value = getattr(evidence["widget"], "value", None)
             if _vnf_bi_type(value) is not _vnf_bi_type(prior_value):
                 return False
             current, prior = value_fields(value), value_fields(prior_value)
@@ -21086,9 +23141,19 @@ init -990 python:
                 current = None  # The ordinal now names a different row.
             elif current is not None and evidence is not None:
                 _vnf_runtime.input_unproven_declaration = None
-                # A proven lone field may since have been rebuilt.
-                evidence["widget"] = current[2]
-                for name, item in (("widgets", current[2]), ("values", getattr(current[2], "value", None))):
+                # Move the partial edit only across the exact handoff just
+                # proven. The next typing tick still checks contents, mask,
+                # ownership and request before offering another character.
+                widget = current[2]
+                value = getattr(widget, "value", None)
+                delivery = _vnf_request.input_delivery
+                typed = delivery.get("typed")
+                if (typed is not None and typed[0] is evidence["widget"]
+                        and typed[1] is evidence["value"] and not evidence["repeated"]
+                        and evidence["request_id"] == _vnf_runtime._vnf_synthetic_input_req):
+                    delivery["typed"] = (widget, value, typed[2], typed[3])
+                evidence["widget"], evidence["value"] = widget, value
+                for name, item in (("widgets", widget), ("values", value)):
                     if item is not None and not _vnf_bi_any(item is seen for seen in evidence[name]):
                         evidence[name].append(item)
                     del evidence[name][:-64]
@@ -21109,6 +23174,7 @@ init -990 python:
                     _vnf_client.push_event_sync(dict(type="input_resolved",
                         request_id=_vnf_runtime._vnf_synthetic_input_req,
                         input_nonce=delivery.get("input_nonce"),
+                        masked=bool(delivery.get("masked")),
                         success=False, reason=reason,
                         timestamp=_vnf_time.time()))
                 if _vnf_request.request_id == _vnf_runtime._vnf_synthetic_input_req:
@@ -21408,20 +23474,164 @@ init -990 python:
     # Redirect Ren'Py's save directory when a save_slot is configured.
     # This isolates agent saves from the player's real saves.
     _vnf_runtime._vnf_original_savedir = None
+    _vnf_runtime.private_savedir = None  # The isolated launch's one save folder.
+    _vnf_runtime.private_location = None  # Its FileLocation (_vnf_private_save_backend).
     _vnf_runtime._vnf_engine_save_location_init = getattr(
         renpy.savelocation.init, "_vnf_original_init", renpy.savelocation.init)
+
+    def _vnf_guard_private_save_backend(location):
+        """An isolated store's own add keeps it private: a location the game adds later is left out at once."""
+        if _vnf_bi_vars(location).get("_vnf_private_add"):
+            return
+        native_add = location.add
+        namespace = globals()
+        def add(entry):
+            native_add(entry)
+            isolate = namespace.get("_vnf_isolate_save_locations")
+            if namespace.get("_vnf_runtime") is not None and isolate is not None:
+                isolate()
+        location.add = add
+        location._vnf_private_add = True
+
+    def _vnf_install_private_save_guard():
+        """Isolation where Ren'Py selects a save's locations, for every store instance.
+
+        A MultiLocation writes, renames, deletes, lists and keeps persistent
+        data through active_locations(); newest(), which picks the copy a load
+        (and json, mtime, screenshot) reads, scans its locations itself; a
+        FileLocation changes files in its own folder. While an isolated run is
+        active (a private folder recorded), active_locations() keeps only the
+        private folder, or gives the run's own private location when a store
+        holds none (one the game installed itself); newest() chooses among
+        those. Slot and persistent operations on a FileLocation elsewhere
+        also run on the private location. This includes a game replacing
+        the store and immediately loading or rotating a slot in a callback.
+        Constructing a FileLocation elsewhere touches nothing there: the
+        native writability test (create the folder, write and delete
+        text.txt) is skipped.
+        Outside an isolated run every method behaves
+        natively. Installed with each isolated store; the native method stays
+        on its wrapper, so a reload wraps the engine's own method again, not
+        an earlier wrapper.
+        """
+        sl = renpy.savelocation
+        namespace = globals()
+
+        def private_entries(entries):
+            # None outside an isolated run; else the private locations to use.
+            runtime = namespace.get("_vnf_runtime")
+            is_private = namespace.get("_vnf_private_location")
+            if runtime is None or is_private is None or getattr(runtime, "private_savedir", None) is None:
+                return None
+            kept = [entry for entry in entries if is_private(entry)]
+            own = getattr(runtime, "private_location", None)
+            return kept or ([own] if own is not None else [])
+
+        def wrap(owner, name, make):
+            current = getattr(owner, name, None)
+            if current is None:
+                return
+            native = getattr(current, "_vnf_native", current)
+            wrapper = make(native)
+            wrapper._vnf_native = native
+            setattr(owner, name, wrapper)
+
+        def guard_active(native):
+            def active_locations(self):
+                entries = native(self)
+                private = private_entries(entries)
+                return entries if private is None else private
+            return active_locations
+
+        def guard_newest(native):
+            def newest(self, slotname):
+                private = private_entries(list(getattr(self, "locations", ())))
+                if private is None:
+                    return native(self, slotname)
+                # The engine's own rule (every SDK), among the private locations.
+                if not getattr(renpy.config, "save", True):
+                    return None
+                mtime, chosen = -1, None
+                for entry in private:
+                    if not getattr(entry, "active", True):
+                        continue
+                    value = entry.mtime(slotname)
+                    if value is not None and value > mtime:
+                        mtime, chosen = value, entry
+                return chosen
+            return newest
+
+        def guard_file_operation(name):
+            def make(native):
+                def operation(self, *args, **kwargs):
+                    private = private_entries([self])
+                    if private is not None and not (private and private[0] is self):
+                        if not private:
+                            raise IOError("This isolated run has no private save folder")
+                        return getattr(private[0], name)(*args, **kwargs)
+                    return native(self, *args, **kwargs)
+                return operation
+            return make
+
+        def guard_init(native):
+            def __init__(self, directory, *args, **kwargs):
+                runtime = namespace.get("_vnf_runtime")
+                is_private = namespace.get("_vnf_private_save_directory")
+                if (runtime is None or is_private is None or getattr(runtime, "private_savedir", None) is None
+                        or is_private(directory)):
+                    return native(self, directory, *args, **kwargs)
+                # The native constructor of every SDK creates the folder, then
+                # writes and deletes text.txt in it to test it is writable:
+                # a player file of that name would go. Only its plain fields
+                # are set here; slot operations of this location run on the
+                # private folder, and active_locations leaves it out.
+                self.directory = directory
+                self.active = True
+                self.mtimes = _VNF_NATIVE_DICT_TYPE()
+                self.persistent = _vnf_os_module.path.join(directory, "persistent")
+                # 8.5 starts from the engine persistent module value; earlier SDKs from 0.
+                engine = getattr(renpy, "renpy", renpy)
+                self.persistent_mtime = getattr(getattr(engine, "persistent", None), "persistent_mtime", 0)
+                self.persistent_data = None
+            return __init__
+
+        wrap(getattr(sl, "FileLocation", None), "__init__", guard_init)
+        wrap(getattr(sl, "MultiLocation", None), "active_locations", guard_active)
+        wrap(getattr(sl, "MultiLocation", None), "newest", guard_newest)
+        # A bare store bypasses MultiLocation.newest/active_locations.
+        # scan also reads persistent data. Some SDKs omit list_files and path.
+        for name in ("scan", "list", "list_files", "mtime", "path", "json", "screenshot", "load",
+                     "save", "rename", "copy", "unlink", "load_persistent", "save_persistent", "unlink_persistent"):
+            wrap(getattr(sl, "FileLocation", None), name, guard_file_operation(name))
+
+    def _vnf_private_save_backend():
+        """An isolated launch's save store, built from the private folder recorded at launch.
+
+        The engine's MultiLocation holding only that folder's FileLocation,
+        guarded before Ren'Py or the game can use it. config.savedir is not
+        consulted: a game that changes it does not move the run's saves.
+        """
+        sl = renpy.savelocation
+        location = sl.MultiLocation()
+        private = sl.FileLocation(_vnf_runtime.private_savedir)
+        location.add(private)
+        _vnf_runtime.private_location = private
+        _vnf_guard_private_save_backend(location)
+        _vnf_install_private_save_guard()
+        location.scan()
+        return location
 
     def _vnf_init_save_location():
         # Engine init also runs after game init on R8. Keep the isolated
         # namespace exclusive on every rebuild, not just our explicit calls.
-        if _vnf_runtime._vnf_original_savedir is None:
+        if (_vnf_runtime._vnf_original_savedir is None
+                or getattr(_vnf_runtime, "private_savedir", None) is None):
             return _vnf_runtime._vnf_engine_save_location_init()
         sl = renpy.savelocation
         sl.quit()
-        location = sl.MultiLocation()
-        location.add(sl.FileLocation(renpy.config.savedir))
-        location.scan()
-        renpy.loadsave.location = location
+        # The private folder recorded at launch, guarded before any game
+        # callback can add to it; never the game's current config.savedir.
+        renpy.loadsave.location = _vnf_private_save_backend()
         clear_cache = getattr(renpy.loadsave, "clear_cache", None)
         if clear_cache is not None:
             clear_cache()
@@ -21532,7 +23742,7 @@ init -990 python:
         return prefix, count
 
     def _vnf_quick_save_reserved(slot, quick_slot, prefix):
-        """True for a name only the game's Quick Save writes (KI: callback names).
+        """True for a slot name reserved by the game's Quick Save callback.
 
         quick_slot and prefix come from the game's slot-name callback, which
         the caller runs once, inside its guard.
@@ -21565,13 +23775,487 @@ init -990 python:
         return (list(location.active_locations()) if hasattr(location, "active_locations")
                 else [location])
 
+    def _vnf_private_saves():
+        """True when this launch keeps a private save store (an isolated launch)."""
+        return (_vnf_runtime._vnf_original_savedir is not None
+                or _vnf_os_module.environ.get("VNFLIGHT_PRIVATE_SAVES") == "1")
+
+    def _vnf_save_root():
+        """The folder vnflight's own save files (debug checkpoints) live under.
+
+        An isolated launch's private folder recorded at launch: a game that
+        changes config.savedir later does not move them out of it. Otherwise
+        the game's config.savedir.
+        """
+        private = getattr(_vnf_runtime, "private_savedir", None)
+        return private if private is not None else renpy.config.savedir
+
+    def _vnf_save_tag():
+        """This launcher slot's save tag, or None in a game vnflight did not launch.
+
+        A shared install's saves (the player's, other vnflight slots') sit
+        beside this slot's. Every save this process writes records the tag in
+        its metadata (_vnf_tag_save_json), isolated launches included: should
+        one of their saves ever reach a shared folder, it shows as a vnflight
+        slot's, never the player's. The tag comes from the launcher's slot
+        (save_owner, or the isolated namespace), so it is the same after a
+        relaunch, a crash or a restart of that slot. None for the player's own
+        play. Ownership checks use _vnf_shared_save_tag.
+        """
+        if not getattr(vnf_player, "_launch_id", None):
+            return None
+        import hashlib
+        # Neither identity may reuse the old, ambiguous "vnflight" digest.
+        # The namespace validator excludes @ from all explicit slot names.
+        owner = _vnf_text(getattr(vnf_player, "save_owner", u"") or getattr(vnf_player, "save_slot", u"")
+                          or u"@default")
+        if owner == u"vnflight":
+            owner = u"@slot:vnflight"
+        return _vnf_text(hashlib.sha256(owner.encode("utf-8")).hexdigest()[:32])
+
+    def _vnf_shared_save_tag():
+        """The tag ownership checks compare saves with: None in an isolated launch, whose saves are all its own."""
+        return None if _vnf_private_saves() else _vnf_save_tag()
+
+    def _vnf_private_location(entry):
+        """True for the save location vnflight set up for an isolated launch.
+
+        Identified by its path: the native file location of the private
+        save directory vnflight redirected config.savedir to (a game that
+        changes config.savedir later does not change which folder is ours).
+        """
+        file_type = getattr(getattr(renpy, "savelocation", None), "FileLocation", None)
+        if file_type is None or not isinstance(entry, file_type):
+            return False
+        return _vnf_private_save_directory(getattr(entry, "directory", None))
+
+    def _vnf_private_save_directory(directory):
+        """True for the isolated launch's private save folder, spelled as recorded.
+
+        The absolute path, with "." and ".." resolved, must be the recorded
+        one exactly. Any other spelling counts as outside, even one that is
+        the same folder: case alone does not prove that (a case-sensitive
+        folder on Windows, say), and an outside folder taken for the private
+        one loses its files to the native writability test and a second
+        rotation. The private folder taken for outside is harmless: its
+        operations run on the private location, which stays the only one kept.
+        """
+        private = getattr(_vnf_runtime, "private_savedir", None)
+        if directory is None or private is None:
+            return False
+        def normal(path):
+            if isinstance(path, bytes) and not isinstance(path, _vnf_bi_type(u"")):
+                path = renpy.exports.fsdecode(path)
+            return _vnf_os_module.path.abspath(path)
+        return normal(directory) == normal(private)
+
+    def _vnf_isolate_save_locations():
+        """An isolated launch reads and writes only the private save folder vnflight set up.
+
+        A game can add save locations of its own (a store's cloud folder,
+        say), change config.savedir and have Ren'Py rebuild its store, or
+        replace the store, in its init or later. In an isolated launch the
+        engine's store is put back to the private folder alone: other
+        locations are left out and a missing private one is restored. The
+        game's Save and Load screens, Quick Save, autosave and persistent
+        data use that store as well as vnflight's tools. Runs whenever
+        Ren'Py builds the store (_vnf_init_save_location), from the store's
+        own add, at the end of init, before each vnflight save, load and
+        listing, and periodically. Returns the locations it left out now.
+        """
+        private = getattr(_vnf_runtime, "private_savedir", None)
+        if private is None:
+            return []  # Not isolated: every location is kept (shared rules).
+        location = getattr(renpy.loadsave, "location", None)
+        entries = getattr(location, "locations", None)
+        if not isinstance(entries, _VNF_NATIVE_LIST_TYPE):
+            # The game replaced the engine's store: the private one comes back.
+            removed = [location] if location is not None else []
+            renpy.loadsave.location = _vnf_private_save_backend()
+        else:
+            _vnf_guard_private_save_backend(location)
+            kept = [entry for entry in entries if _vnf_private_location(entry)]
+            removed = [entry for entry in entries if not _vnf_private_location(entry)]
+            if kept and not removed:
+                return []
+            if not kept:
+                # Rebuilt elsewhere (a changed config.savedir): restore the private folder.
+                kept = [getattr(_vnf_runtime, "private_location", None)
+                        or renpy.savelocation.FileLocation(private)]
+            entries[:] = kept
+            location.scan()
+        clear_cache = getattr(renpy.loadsave, "clear_cache", None)
+        if callable(clear_cache):
+            clear_cache()
+        ignored = _VNF_NATIVE_LIST_TYPE(getattr(_vnf_runtime, "ignored_save_locations", None) or ())
+        for entry in removed:
+            name = _vnf_text(_vnf_bi_type(entry).__name__)
+            directory = getattr(entry, "directory", None)
+            if isinstance(directory, basestring) and directory:
+                name += u" (" + _vnf_text(directory) + u")"
+            if name not in ignored:
+                ignored.append(name)
+            _vnf_log(u"Isolated launch: left out the game's own save location " + name)
+        _vnf_runtime.ignored_save_locations = ignored
+        return removed
+
+    def _vnf_keep_saves_private():
+        """Keep an isolated launch's saves private and tell the agent, once, what was left out."""
+        _vnf_isolate_save_locations()
+        ignored = getattr(_vnf_runtime, "ignored_save_locations", None) or []
+        noted = getattr(_vnf_runtime, "ignored_save_locations_noted", None) or 0
+        client = globals().get("_vnf_client")
+        if noted >= len(ignored) or client is None or not getattr(client, "slot_id", None):
+            return
+        _vnf_runtime.ignored_save_locations_noted = len(ignored)
+        for name in ignored[noted:]:
+            client.push_event(_VNF_NATIVE_DICT_TYPE(type="narration", source="vnflight",
+                text=u"[vnflight: this game's own save location {} is not used in this isolated run.]".format(name)))
+
+    def _vnf_tag_save_json(json):
+        """config.save_json_callbacks: mark every save this process writes.
+
+        Command saves, autosaves, the game's own Save screen and Quick Save
+        all pass through the engine's save, so one hook tags them all.
+        """
+        try:
+            tag = _vnf_save_tag()
+            if tag is not None:
+                json["_vnf_owner"] = tag
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception as exc:
+            # Runs inside the game's own saves: an untagged save, never a failed one.
+            _vnf_log(u"Save owner tag skipped: {}".format(_vnf_bi_type(exc).__name__))
+
+    def _vnf_slot_metadata(slot):
+        """Read the selected file. The SDK's slot_json cache keys on mtime alone."""
+        location = getattr(renpy.loadsave, "location", None)
+        if location is None:
+            return renpy.loadsave.slot_json(slot)
+        newest = getattr(location, "newest", None)
+        entry = newest(slot) if callable(newest) else location
+        return entry.json(slot) if entry is not None else None
+
+    def _vnf_same_save_name(stored, requested):
+        if not isinstance(stored, basestring) or not isinstance(requested, basestring):
+            return False
+        if stored == requested:
+            return True
+        try:
+            import unicodedata
+        except ImportError:
+            return False  # SDK6 can omit normalization.
+        return unicodedata.normalize("NFC", stored) == unicodedata.normalize("NFC", requested)
+
+    def _vnf_save_owner_kind(slot, tag):
+        """Whose save is selected for loading."""
+        try:
+            metadata = _vnf_slot_metadata(slot)
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            metadata = None
+        return _vnf_save_metadata_owner(metadata, tag)
+
+    def _vnf_save_metadata_owner(metadata, tag):
+        """Whose save one save file's metadata names; unreadable metadata is the player's."""
+        owner = metadata.get("_vnf_owner") if isinstance(metadata, _VNF_NATIVE_DICT_TYPE) else None
+        if not isinstance(owner, basestring) or not owner:
+            return "player"
+        return "own" if owner == tag else "slot"
+
+    def _vnf_location_copy(entry, slot, tag, loaded):
+        """One save location's copy of slot, or None when it holds none.
+
+        A dict: slot, owner (as _vnf_save_owner_kind), name (its save name)
+        and loaded (entry is loaded, the location the engine loads slot
+        from; other copies are hidden from the game's screens). Read through
+        the engine's location API (json); a native location is asked about
+        the file itself, as its rename and the writer are.
+        """
+        file_type = getattr(getattr(renpy, "savelocation", None), "FileLocation", None)
+        if file_type is not None and isinstance(entry, file_type):
+            if not _vnf_os.path.exists(entry.filename(slot)):
+                return None
+        elif entry.mtime(slot) is None:
+            return None
+        try:
+            # slot_json caches by timestamp. A sync may preserve the time
+            # while replacing an owned ZIP with someone else's save.
+            metadata = entry.json(slot)
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            metadata = None
+        name = metadata.get("_save_name") if isinstance(metadata, _VNF_NATIVE_DICT_TYPE) else None
+        return dict(slot=slot, owner=_vnf_save_metadata_owner(metadata, tag), loaded=entry is loaded,
+                    name=_vnf_unescape_save_name(name) if isinstance(name, basestring) else None)
+
+    def _vnf_save_copies(slot, tag, slots):
+        """The copies of slot a write to it replaces, one per active save location.
+
+        The engine loads only the newest copy (_vnf_save_owner_kind), but a
+        save writes every active location, so an older copy elsewhere is
+        replaced too, possibly the player's only one. slots is the store's
+        listing, used when there is no location to look into. Each copy is
+        a _vnf_location_copy.
+        """
+        location = getattr(renpy.loadsave, "location", None)
+        if location is None:
+            if slot not in slots:
+                return []
+            return [dict(slot=slot, owner=_vnf_save_owner_kind(slot, tag), name=None, loaded=True)]
+        newest = getattr(location, "newest", None)
+        loaded = newest(slot) if callable(newest) else location
+        copies = [_vnf_location_copy(entry, slot, tag, loaded) for entry in _vnf_active_save_locations(location)]
+        return [copy for copy in copies if copy is not None]
+
+    def _vnf_file_name_text(name):
+        """A file name as text: a bytes name decoded, every byte kept distinct."""
+        if isinstance(name, bytes) and not isinstance(name, _vnf_bi_type(u"")):
+            import sys
+            try:
+                return name.decode(sys.getfilesystemencoding() or "utf-8")
+            except (UnicodeError, LookupError):
+                return name.decode("latin-1")
+        return name
+
+    def _vnf_file_name_folds(name):
+        """The forms two spellings of one file may share: NFKC and NFKD, each lower and upper case.
+
+        Deliberately broad: whether a folder takes two spellings for one file
+        depends on its filesystem (Windows, a Windows drive under Linux, a
+        case-sensitive folder, Unicode case rules), which is not asked.
+        NFKD also lets Python 2, whose case rules map one letter at a time,
+        fold a dotted capital I as Python 3 does.
+        """
+        try:
+            import unicodedata
+            forms = [unicodedata.normalize(form, name) for form in ("NFKC", "NFKD")]
+        except ImportError:
+            forms = [name]  # Early SDK6 omits this extension: case alone is compared.
+        return _VNF_NATIVE_SET_TYPE(fold for form in forms for fold in (form.lower(), form.upper()))
+
+    def _vnf_quick_save_ambiguity(entry, names, slots):
+        """A quick save name one save location could take for another file: (spelling, other) or None.
+
+        Every name the quick save touches (each rotation name and the final
+        write) is compared, by the exact file name the location gives it,
+        with the others and with each name already there: a native folder's
+        own listing, or the store's slot listing for any other location.
+        Two different spellings with a fold in common (_vnf_file_name_folds)
+        may be one file or two, so the quick save cannot know what it moves;
+        so may two slot names the location gives one file name.
+        With none, each name is exactly the file of that spelling, on any
+        filesystem.
+        """
+        file_type = getattr(getattr(renpy, "savelocation", None), "FileLocation", None)
+        if entry is not None and file_type is not None and isinstance(entry, file_type):
+            paths = [entry.filename(name) for name in names]
+            planned = [_vnf_file_name_text(_vnf_os.path.basename(path)) for path in paths]
+            existing = []
+            for directory in set(_vnf_os.path.dirname(path) for path in paths):
+                if _vnf_os.path.isdir(directory):
+                    existing.extend(_vnf_os.listdir(directory))
+        else:
+            planned = [_vnf_file_name_text(name) for name in names]
+            existing = list(slots)
+        spellings = planned + [_vnf_file_name_text(name) for name in existing]
+        folds = [_vnf_file_name_folds(spelling) for spelling in spellings]
+        for index, spelling in enumerate(planned):
+            for other in range(len(spellings)):
+                if spellings[other] != spelling and folds[other] & folds[index]:
+                    return spelling, spellings[other]
+                if other < len(planned) and names[other] != names[index] and spellings[other] == spelling:
+                    # Two slot names one file (a lossy file name encoding, say).
+                    return names[index], names[other]
+        return None
+
+    def _vnf_save_folder_ambiguity(names, location):
+        """Why a save to names cannot be checked in this store, or None.
+
+        The verified writer tells the native save locations apart by the
+        paths of their files. Two different paths that differ only in letter
+        case or Unicode form (_vnf_file_name_folds), as from two save folders
+        Store and STORE, can be one file or two, so the writer could take one
+        folder for the other. Checked before anything moves.
+        """
+        if location is None:
+            return None
+        paths = []
+        for entry in _vnf_file_save_locations(location) or ():
+            for name in names:
+                path = _vnf_os.path.abspath(_vnf_file_name_text(entry.filename(name)))
+                if path not in paths:
+                    paths.append(path)
+        folds = [_vnf_file_name_folds(path) for path in paths]
+        for index in range(len(paths)):
+            for other in range(index + 1, len(paths)):
+                if folds[index] & folds[other]:
+                    return (u"this game saves to '{}' and '{}', which differ only in letter case or Unicode "
+                            u"form, so a filesystem can take them for one file or two and the save cannot be "
+                            u"checked. Nothing was saved").format(paths[index], paths[other])
+        return None
+
+    def _vnf_quick_save_plan(slot, rotation, tag, slots, approved=None):
+        """The saves a quick save destroys, in execution order, in each active save location.
+
+        The game's Quick Save first rotates: cycle_saves renames prefix N-1
+        onto prefix N, down to 1, in each location on its own, and a rename
+        whose source is missing there does nothing. Then it writes slot,
+        which the game's slot-name callback may name after one of the
+        rotated names, so the write can land on a save the rotation just
+        moved there. A name a location could take for another spelling
+        (_vnf_quick_save_ambiguity) raises before anything moves; otherwise
+        every name is exactly its own file. Each location's files are
+        followed through those steps, and the ownership check, the refusal
+        and the receipt all use this one plan.
+        Returns the lost copies (_vnf_location_copy, slot being where the
+        save was before the quick save) with at (the name it is lost at) and
+        write (lost to the final write, not the rotation).
+        """
+        prefix, kept = rotation
+        names = [prefix + _vnf_text(index) for index in range(1, kept + 1)] if kept > 1 else []
+        if slot not in names:
+            names.append(slot)
+
+        def check(entry):
+            ambiguity = _vnf_quick_save_ambiguity(entry, names, slots)
+            if ambiguity is not None:
+                raise IOError(u"the quick save files '{}' and '{}' differ only in letter case or Unicode "
+                              u"form, which a save folder can take for one file or two. Nothing was saved; "
+                              u"save with a name instead".format(*ambiguity))
+
+        location = getattr(renpy.loadsave, "location", None)
+        stores = []
+        if location is None:
+            # No store to look into: the listing and the copies the engine loads.
+            check(None)
+            stores.append(_VNF_NATIVE_DICT_TYPE(
+                (name, dict(slot=name, owner=_vnf_save_owner_kind(name, tag), name=None, loaded=True))
+                for name in names if name in slots))
+        else:
+            newest = getattr(location, "newest", None)
+            loaded = _VNF_NATIVE_DICT_TYPE((name, newest(name) if callable(newest) else location) for name in names)
+            entries = _vnf_active_save_locations(location)
+            if approved is not None:
+                approved["locations"] = entries
+            for entry in entries:
+                check(entry)
+            folders = _vnf_save_folder_ambiguity(names, location)
+            if folders is not None:
+                raise IOError(folders)
+            for entry in entries:
+                state = _VNF_NATIVE_DICT_TYPE()
+                for name in names:
+                    version = _vnf_save_version(entry, name) if approved is not None else None
+                    if approved is not None and isinstance(entry, renpy.savelocation.FileLocation):
+                        path = _vnf_save_destination(entry.filename(name))
+                        approved["rotation"][path] = version
+                    copy = _vnf_location_copy(entry, name, tag, loaded[name])
+                    if copy is not None:
+                        copy["version"] = version
+                        state[name] = copy
+                stores.append(state)
+        lost = []
+        for number, state in enumerate(stores):
+            for index in range(kept - 1, 0, -1):
+                source = prefix + _vnf_text(index)
+                target = prefix + _vnf_text(index + 1)
+                if source in state:
+                    if target in state:
+                        lost.append(dict(state[target], at=target, write=False))
+                    state[target] = state.pop(source)
+            if approved is not None and location is not None:
+                _vnf_pin_save_version(approved, entries[number], slot, state.get(slot, {}).get("version"))
+            if slot in state:
+                lost.append(dict(state.pop(slot), at=slot, write=True))
+        return lost
+
+    def _vnf_copies_owner(copies):
+        """Whose saves the copies hold: player when any is the player's, else slot, else own."""
+        owners = [copy["owner"] for copy in copies]
+        for kind in ("player", "slot"):
+            if kind in owners:
+                return kind
+        return "own"
+
+    def _vnf_hidden_other_copies(copies):
+        """The copies that are not this slot's and that the game does not load (older copies)."""
+        return [copy for copy in copies if copy["owner"] != "own" and not copy["loaded"]]
+
+    def _vnf_hidden_refused_copy(copies, owner):
+        """The hidden copy a refusal for owner is about, or None when the game shows such a save."""
+        matching = [copy for copy in copies if copy["owner"] == owner]
+        if not matching or _vnf_bi_any(copy["loaded"] for copy in matching):
+            return None
+        return matching[0]
+
+    def _vnf_named_save_slots(slot, tag, legacy=False):
+        """A name-derived save slot's two spellings in this store: (full, compact).
+
+        Page 1 and one dash, as the engine names a short slot ("1-<name>"):
+        games split the newest slot at "-" into page and slot, and a name
+        with more dashes crashed one at its title screen. In a shared store
+        both spellings start with this slot's "1-vnf<tag>_"; the compact one
+        is used when the full path would be too long. legacy gives the
+        earlier "vnf-<tag>-named-..." spelling, which loads still find.
+        """
+        if legacy:
+            prefix = u"vnf-" + tag + u"-" if tag is not None else u""
+            full = prefix + slot
+            return full, prefix + _vnf_compact_save_slot(full)
+        import hashlib
+        # The host's name-derived slots hold no "_", so this stays one-to-one.
+        prefix = u"1-vnf" + tag + u"_" if tag is not None else u"1-"
+        full = prefix + slot.replace(u"-", u"_")
+        return full, prefix + u"n" + hashlib.sha256(full.encode("utf-8")).hexdigest()[:32]
+
+    def _vnf_other_save_error(slot, owner, advice, advice_cli, copies=None):
+        """Why a save in slot that is not this slot's was left alone, and what to pass.
+
+        owner is _vnf_save_owner_kind's "player" or "slot"; advice is in MCP
+        wording, advice_cli in the CLI's. copies (_vnf_save_copies): when
+        only an older copy in another save folder is owner's, the error says
+        so, as saves() marks that slot.
+        """
+        whose = u"the player's own save" if owner == "player" else u"another vnflight slot's save"
+        hidden = _vnf_hidden_refused_copy(copies, owner) if copies is not None else None
+        if hidden is not None:
+            named = u' "{}"'.format(hidden["name"]) if hidden.get("name") else u""
+            text = (u"Another save folder holds an older copy of save slot '{}', {}{}, which the game "
+                    u"does not show (it shows a newer copy). ").format(slot, whose, named)
+        else:
+            text = u"Save slot '{}' holds {}, not one of yours. ".format(slot, whose)
+        error = _VNFGuidance(text + advice)
+        error.cli = text + advice_cli
+        return error
+
     def _vnf_file_save_locations(location):
-        """The active locations of a save store, or None unless each is a native FileLocation."""
+        """The active native FileLocations a save is written to and checked in, or None.
+
+        A shared install's store can hold locations the game added itself (a
+        cloud sync, say). The engine still saves to them; vnflight checks its
+        own write in the native file locations and leaves the game's own
+        locations to the game. An isolated launch's store must hold nothing
+        but native file locations, so another location there refuses.
+        None when no active location is a native FileLocation.
+        """
         file_type = getattr(getattr(renpy, "savelocation", None), "FileLocation", None)
         entries = _vnf_active_save_locations(location)
-        if file_type is None or not entries or _vnf_bi_any(not isinstance(entry, file_type) for entry in entries):
+        if file_type is None:
             return None
-        return entries
+        native = [entry for entry in entries if isinstance(entry, file_type)]
+        if not native or (len(native) != len(entries) and _vnf_private_saves()):
+            return None
+        return native
+
+    def _vnf_game_save_locations(location):
+        """The active locations the game added beside the native file locations."""
+        native = _vnf_file_save_locations(location) or ()
+        return [entry for entry in _vnf_active_save_locations(location)
+                if not _vnf_bi_any(entry is mine for mine in native)]
 
     def _vnf_bare_quick_load_target():
         """What a load without slot loads: (slot, quick save slot, None) or (None, None, refusal).
@@ -21597,14 +24281,36 @@ init -990 python:
         return slot, written, None
 
     def _vnf_save_backend_refusal():
-        """The checks that refuse a save before any game code or file runs."""
+        """The checks that refuse a save before any game code or file runs.
+
+        The refusal names the check that failed (backend_check), in the
+        receipt and the log, so a refusal seen in a live run can be traced.
+        """
         location = getattr(renpy.loadsave, "location", None)
         disk_lock = getattr(getattr(renpy, "savelocation", None), "disk_lock", None)
-        if (location is None or disk_lock is None
-                or not callable(getattr(location, "save", None))
-                or _vnf_file_save_locations(location) is None):
+        check = ("no_save_store" if location is None else "no_disk_lock" if disk_lock is None
+                 else "store_cannot_save" if not callable(getattr(location, "save", None))
+                 else "no_native_location" if _vnf_file_save_locations(location) is None else None)
+        if check is not None:
+            _vnf_log(u"Save refused: the save backend failed its {} check".format(check))
+            try:
+                # Only picks the wording: the refusal itself must not fail.
+                file_type = getattr(getattr(renpy, "savelocation", None), "FileLocation", None)
+                entries = _vnf_active_save_locations(location) if location is not None else []
+                game_added = bool(file_type is not None and _vnf_private_saves()
+                    and _vnf_bi_any(isinstance(entry, file_type) for entry in entries)
+                    and not _vnf_bi_all(isinstance(entry, file_type) for entry in entries))
+            except Exception:
+                game_added = False
+            if game_added:
+                # A store build's own location (a cloud sync, say) beside the
+                # private files: the agent only saw "cannot verify" before.
+                return _vnf_refusal(reason="save_backend_unverifiable", mutation_may_have_applied=False,
+                    backend_check=check, error=_vnf_guidance(u"This game adds a save location of its own, which a "
+                        u"save-isolated launch cannot verify. Nothing was saved. Use <saves()> "
+                        u"to see which saves are available."))
             return _vnf_refusal(reason="save_backend_unverifiable", mutation_may_have_applied=False,
-                error="This save backend cannot verify a completed write. Nothing was saved.")
+                backend_check=check, error="This save backend cannot verify a completed write. Nothing was saved.")
         return None
 
     def _vnf_quick_save_files(location, entries, prefix, kept):
@@ -21641,7 +24347,7 @@ init -990 python:
             loaded.append(found)
         return rows, loaded
 
-    def _vnf_quick_save_rotate(prefix, kept):
+    def _vnf_quick_save_rotate(prefix, kept, approved=None):
         """The game's Quick Save rotation, checked in each active save location.
 
         loadsave.cycle_saves renames prefix N-1 onto prefix N, down to 1, in
@@ -21675,7 +24381,7 @@ init -990 python:
         if kept < 2:
             # The engine's rotation has no step: nothing moves and nothing to check.
             try:
-                renpy.loadsave.cycle_saves(prefix, kept)
+                _vnf_engine_cycle_saves()(prefix, kept)
             except _VNF_CONTROL_EXCEPTIONS:
                 raise
             except Exception as error:
@@ -21692,7 +24398,10 @@ init -990 python:
         result.update(moved=_vnf_bi_any(entry is not None for row in before for entry in row[:-1]),
                       verified=False)
         try:
-            renpy.loadsave.cycle_saves(prefix, kept)
+            if approved is None:
+                _vnf_engine_cycle_saves()(prefix, kept)
+            else:
+                _vnf_shared_cycle(prefix, kept, approved, result["recovery_files"])
         except _VNF_CONTROL_EXCEPTIONS:
             raise
         except Exception as error:
@@ -21753,7 +24462,46 @@ init -990 python:
                             result["recovery_files"].append(path)
         return result
 
-    def _vnf_quick_save_write(slot, name, slots, rotation):
+    def _vnf_engine_cycle_saves():
+        """The rotation the game's own QuickSave runs, or None.
+
+        Every SDK's QuickSave calls renpy.renpy.loadsave.cycle_saves: the
+        engine's loadsave module, reached through the real package, since
+        the store's renpy.loadsave need not be that module (a game can put
+        its own object there). The store's name is the fallback.
+        """
+        for module in (getattr(getattr(renpy, "renpy", None), "loadsave", None),
+                       getattr(renpy, "loadsave", None)):
+            rotate = getattr(module, "cycle_saves", None)
+            if callable(rotate):
+                return rotate
+        return None
+
+    def _vnf_quick_save_backend_refusal():
+        """The backend checks a quick save needs: a save's, and the engine's rotation."""
+        refusal = _vnf_save_backend_refusal()
+        if refusal is None and _vnf_engine_cycle_saves() is None:
+            # Only the quick save needs the engine's rotation: a named save still works.
+            engine = getattr(getattr(renpy, "renpy", None), "loadsave", None) or getattr(renpy, "loadsave", None)
+            if hasattr(engine, "cycle_saves"):
+                # The engine has the rotation and the game set it to something
+                # else (None, say). Only the standard rotation is known to be
+                # off: the game can still offer a quick save of its own.
+                _vnf_log(u"Quick save refused: the game disabled the engine's cycle_saves")
+                error = (u"This game has disabled standard quick-save rotation. Nothing was saved. "
+                         u"Use a named save instead.")
+                check = "quick_save_disabled_by_game"
+            else:
+                _vnf_log(u"Quick save refused: the engine's cycle_saves is unavailable")
+                error = _vnf_guidance(u"This game's quick save rotation is unavailable to vnflight, so a quick "
+                    u"save cannot be made safely. Nothing was saved. A save with a name still works: "
+                    u"<use save()> with a name.")
+                check = "no_quick_save_rotation"
+            refusal = _vnf_refusal(reason="save_backend_unverifiable", mutation_may_have_applied=False,
+                backend_check=check, error=error)
+        return refusal
+
+    def _vnf_quick_save_write(slot, name, slots, rotation, approved=None):
         """The game's Quick Save as one operation: pre-checks, rotation, write.
 
         Returns (failure or None, receipt fields). Every check that refuses
@@ -21766,10 +24514,7 @@ init -990 python:
         before the new save is written.
         """
         prefix, kept = rotation
-        refusal = _vnf_save_backend_refusal()
-        if refusal is None and not callable(getattr(renpy.loadsave, "cycle_saves", None)):
-            refusal = _vnf_refusal(reason="save_backend_unverifiable", mutation_may_have_applied=False,
-                error="This save backend cannot verify a completed write. Nothing was saved.")
+        refusal = _vnf_quick_save_backend_refusal()
         if refusal is not None:
             return refusal, {}
         # The game's next Quick Save moves this save only when its slot is one
@@ -21782,13 +24527,13 @@ init -990 python:
         if kept > 1 and oldest in slots:
             # The name of the save the oldest slot loads now, possibly a player's own.
             try:
-                dropped = _vnf_unescape_save_name((renpy.loadsave.slot_json(oldest) or {}).get("_save_name"))
+                dropped = _vnf_unescape_save_name((_vnf_slot_metadata(oldest) or {}).get("_save_name"))
             except _VNF_CONTROL_EXCEPTIONS:
                 raise
             except Exception:
                 dropped = None
         try:
-            moved = _vnf_quick_save_rotate(prefix, kept)
+            moved = _vnf_quick_save_rotate(prefix, kept, approved)
         except _VNF_CONTROL_EXCEPTIONS:
             raise
         except Exception as error:
@@ -21802,7 +24547,8 @@ init -990 python:
             fields.update(dropped_slot=oldest,
                           dropped_name=dropped if isinstance(dropped, basestring) else None)
         rotated = moved["moved"]
-        if moved["native_error"] is not None and not rotated and moved["verified"]:
+        opaque_rotation = kept > 1 and approved is not None and bool(approved["added"])
+        if moved["native_error"] is not None and not rotated and moved["verified"] and not opaque_rotation:
             # No older quick save existed to move, so nothing changed.
             return _vnf_refusal(reason="quick_save_rotation_refused",
                 mutation_may_have_applied=False, native_error=moved["native_error"],
@@ -21844,7 +24590,7 @@ init -990 python:
                 error=u"The quick save was not written: {} The game's save code did not run. Check saves before saving again.{}".format(
                     what, u" Native error: " + moved["native_error"] if moved["native_error"] is not None else u"")), fields
         try:
-            failure = _vnf_verified_save(slot, name, True, backend_checked=True)
+            failure = _vnf_verified_save(slot, name, True, backend_checked=True, approved=approved)
         except _VNF_CONTROL_EXCEPTIONS:
             raise
         except Exception as error:
@@ -21853,8 +24599,19 @@ init -990 python:
                 command_retired=True, pending=False, execution_pending=False, retry_safe=False,
                 native_error=_vnf_text(error),
                 error=u"Native save failed; one or more locations may already contain this save or a temporary file. Inspect the slot and choose a new slot if needed; do not blindly repeat or overwrite. Native error: {}".format(_vnf_text(error)))
-        if failure is None or not rotated:
+        if failure is None or (not rotated and not opaque_rotation):
             return failure, fields
+        if not rotated:
+            # Only game-managed copies could have moved. A write refusal
+            # cannot establish that the preceding rotation did nothing.
+            result = _VNF_NATIVE_DICT_TYPE(failure)
+            result.update(success=False, reason="save_write_unconfirmed",
+                write_failure_reason=failure.get("reason"),
+                outcome_unconfirmed=True, mutation_may_have_applied=True,
+                command_retired=True, pending=False, execution_pending=False, retry_safe=False,
+                error=u"The game may have rotated quick saves in its own location before the write failed. "
+                      u"Check saves before saving again. " + (failure.get("error") or u""))
+            return result, fields
         game_code = failure.get("mutation_may_have_applied") is True
         result = dict((key, failure[key]) for key in ("recovery_files", "unresolved_locations")
                       if key in failure)
@@ -21873,7 +24630,8 @@ init -990 python:
         NTFS, APFS and case-sensitive volumes have different Unicode rules.
         No probe writes or directory changes are needed to compare existing files.
         """
-        file_locations = [entry for entry in _vnf_active_save_locations(location) if hasattr(entry, "filename")]
+        # A store without native file locations is refused before writing.
+        file_locations = _vnf_file_save_locations(location) or ()
         def filename(entry, name):
             try:
                 return entry.filename(name)
@@ -21913,7 +24671,7 @@ init -990 python:
                             records.append((info[7], info[11], info[12]))
                     same = records[0] == records[1]
                 if same:
-                    return existing
+                    return _vnf_text(existing)
             if not file_locations:
                 # An adapter-provided opaque store cannot prove distinct paths.
                 try:
@@ -21921,13 +24679,14 @@ init -990 python:
                 except ImportError:
                     unicodedata = None  # Early SDK6 omits this extension.
                 def folded(value):
+                    value = _vnf_text(value)  # Python 2 stores may list byte names.
                     if unicodedata is not None:
                         value = unicodedata.normalize("NFC", value)
                     elif _vnf_bi_any(_vnf_bi_ord(char) > 127 for char in value):
                         raise ValueError("This opaque save store needs Unicode normalization support")
                     return value.casefold() if hasattr(value, "casefold") else value.upper().lower()
                 if folded(existing) == folded(slot):
-                    return existing
+                    return _vnf_text(existing)  # Text for the refusal message.
         return None
 
     def _vnf_save_path_fits(slot, location):
@@ -21971,25 +24730,36 @@ init -990 python:
 
     def _vnf_apply_save_slot(slot_name):
         """Redirect config.savedir to a slot-specific subdirectory."""
-        if not slot_name:
+        if not slot_name and _vnf_os_module.environ.get("VNFLIGHT_PRIVATE_SAVES") != "1":
             # Restore original if previously redirected.
             if _vnf_runtime._vnf_original_savedir is not None:
                 renpy.config.savedir = _vnf_runtime._vnf_original_savedir
                 _vnf_runtime._vnf_original_savedir = None
+                _vnf_runtime.private_savedir = None
+                _vnf_runtime.private_location = None
                 _vnf_rebuild_save_location()
                 _vnf_reload_persistent()
             return
-        safe_name = _vnf_validate_save_namespace(slot_name)
-        _base_dir = (_vnf_runtime._vnf_original_savedir
-                     if _vnf_runtime._vnf_original_savedir is not None else renpy.config.savedir)
-        if not isinstance(_base_dir, _vnf_bi_type(u"")):
-            _base_dir = renpy.exports.fsdecode(_base_dir)
-        new_dir = _vnf_os_module.path.join(_base_dir, "vnflight", safe_name)
-        _parent = _vnf_os_module.path.dirname(new_dir)
-        if _vnf_os_module.path.isdir(_parent):
-            for _existing_name in _vnf_os_module.listdir(_parent):
-                if (_existing_name.lower() == safe_name and _existing_name != safe_name):
-                    raise ValueError(u"Save namespace spelling collides with existing namespace '{}' .".format(_existing_name))
+        if not slot_name:
+            # A copied project already has a unique --savedir. It still
+            # needs the guarded store, without a second slot suffix.
+            new_dir = _vnf_os_module.environ.get("RENPY_PATH_TO_SAVES")
+            if not new_dir or not _vnf_os_module.path.isabs(new_dir):
+                raise ValueError("Missing private save directory")
+            if not isinstance(new_dir, _vnf_bi_type(u"")):
+                new_dir = renpy.exports.fsdecode(new_dir)
+        else:
+            safe_name = _vnf_validate_save_namespace(slot_name)
+            _base_dir = (_vnf_runtime._vnf_original_savedir
+                         if _vnf_runtime._vnf_original_savedir is not None else renpy.config.savedir)
+            if not isinstance(_base_dir, _vnf_bi_type(u"")):
+                _base_dir = renpy.exports.fsdecode(_base_dir)
+            new_dir = _vnf_os_module.path.join(_base_dir, "vnflight", safe_name)
+            _parent = _vnf_os_module.path.dirname(new_dir)
+            if _vnf_os_module.path.isdir(_parent):
+                for _existing_name in _vnf_os_module.listdir(_parent):
+                    if (_existing_name.lower() == safe_name and _existing_name != safe_name):
+                        raise ValueError(u"Save namespace spelling collides with existing namespace '{}' .".format(_existing_name))
         # No exist_ok: Py2 (Ren'Py 6/7) doesn't have it.
         if not _vnf_os_module.path.isdir(new_dir):
             _vnf_os_module.makedirs(new_dir)
@@ -21997,6 +24767,8 @@ init -990 python:
             _vnf_runtime._vnf_original_savedir = renpy.config.savedir
         changed = renpy.config.savedir != new_dir
         renpy.config.savedir = new_dir
+        # The one save folder an isolated launch keeps (_vnf_private_location).
+        _vnf_runtime.private_savedir = new_dir
         # Ren'Py 7 creates FileLocation before init; changing savedir alone
         # leaves saves pointing at the player's directory. Runtime changes
         # on every engine also need the location and metadata rebuilt.
@@ -22115,7 +24887,8 @@ init -990 python:
                     node.varname, _vnf_text(exc)))
 
     def _vnf_apply_initial_save_slot():
-        if not vnf_player.enabled or not vnf_player.save_slot:
+        if not vnf_player.enabled or (not vnf_player.save_slot and
+                _vnf_os_module.environ.get("VNFLIGHT_PRIVATE_SAVES") != "1"):
             return
         try:
             _vnf_apply_save_slot(vnf_player.save_slot)
@@ -22158,6 +24931,8 @@ init -990 python:
         scr = renpy.get_screen(tag)
         if scr is None:
             return _vnf_refusal(reason="operation_unavailable", error=u"Screen '{}' not showing".format(tag))
+        if _vnf_masked_form((scr,)):
+            return _vnf_refusal(reason="operation_unavailable", error="Cannot inspect a masked form.")
         lines = []
         def _walk(d, depth=0):
             if d is None or depth > 20:
@@ -22165,7 +24940,7 @@ init -990 python:
             cn = d.__class__.__name__
             indent = "  " * depth
             extra = ""
-            if "Text" in cn:
+            if "Text" in cn and getattr(d, "mask", None) is None:
                 try:
                     txt = "".join(_vnf_text(t) for t in getattr(d, "text", []))
                     txt = _vnf_plain_text(txt, allow=set()).strip()
@@ -22248,16 +25023,17 @@ init 999 python:
     import threading as _vnf_threading
     import hashlib as _vnf_hashlib
 
-    # API-1/2 adapters use this clock for startup-screen timing.
+    # Adapters use this clock for startup-screen timing.
     _time_monotonic = _vnf_clock
 
     # NOTE: _vnf_log is defined once, in the init -990 block (guarded print +
     # always-on ring + bounded debug files). A second definition here
     # used to shadow it at runtime and silently drop the ring and the file.
 
-    def _vnf_apply_text_cps_preference():
+    def _vnf_apply_text_cps_preference(explicit=False):
         if vnf_player.enabled:
-            _vnf_pref_claim("text_speed", "text_cps", int(vnf_player.text_cps), 10)
+            # An explicit setting is deliberate even when its value is unchanged.
+            _vnf_pref_claim("text_speed", "text_cps", int(vnf_player.text_cps), 10, reassert=explicit)
         else:
             _vnf_pref_release("text_speed")
 
@@ -22314,9 +25090,8 @@ init 999 python:
                      or vnf_player.screenshot_on not in ("interaction", "scene_change", "both"))):
             _vnf_runtime._vnf_screenshot_pending = None
         if key == "allow_user_override" and coerced != old:
-            for name, claims in list(_vnf_runtime.preference_claims.items()):
-                winner = _vnf_bi_max(claims, key=lambda owner: (claims[owner][0], owner))
-                _vnf_pref_apply(name, claims[winner][1])
+            for name in list(_vnf_runtime.preference_claims):
+                _vnf_pref_settle(name)
             _vnf_reconcile_request_input_policy()
         if key == "enabled" and not coerced:
             _vnf_drag_retire("drag_disabled", retained=True)
@@ -22372,7 +25147,7 @@ init 999 python:
             elif old and not coerced:
                 _vnf_restore_turbo()
         elif key == "text_cps":
-            _vnf_apply_text_cps_preference()
+            _vnf_apply_text_cps_preference(explicit=True)
         elif key == "auto_advance":
             # Reconcile even an unchanged setting: load/start may have
             # restored the store's runtime flag independently of the config.
@@ -23494,11 +26269,7 @@ init 999 python:
     # scraper.  Hook config.exception_handler to set a flag that the scraper
     # checks on each cycle.
 
-    # Fresh game init can replace or remove the creator's callback. Reuse the
-    # registry only while our own public wrapper is still installed.
-    _vnf_original_exception_handler = (_vnf_save_original(
-        "exception_handler", renpy.config, "exception_handler")
-        if not _vnf_is_renpy6 else None)
+    _vnf_original_exception_handler = None
 
     def _vnf_call_exception_handler(handler, args):
         # Match the engine's 8.4+ compatibility dispatch before calling game
@@ -23521,8 +26292,12 @@ init 999 python:
         """
         _vnf_exception.exception_flag = True  # was _vnf_scrape_visible_screens._exception_flag
         _vnf_mouse.sync()
-        # Extract a description for logging.
-        if len(args) == 1:
+        # A rethrown form error can include the submitted value in both
+        # SDK signatures. Do not stringify it, even for the local log.
+        if getattr(_vnf_exception, "masked_callback", False):
+            _vnf_exception.masked_callback = False
+            _desc = "The action on the masked form did not complete."
+        elif len(args) == 1:
             _kind = getattr(args[0], "exc_type_str", None)
             _desc = ((_vnf_text(_kind) + ": ") if _kind else "") + _vnf_text(args[0])
             _desc = _desc[:200]
@@ -23567,7 +26342,11 @@ init 999 python:
 
     _vnf_exception_handler = _VNFPublicCallable(
         _vnf_exception_handler, "renpy.config.exception_handler", _vnf_exception_passthrough)
-    if not _vnf_is_renpy6:
+    # Ren'Py added this hook in 7.3.5. An existing None is a supported
+    # hook with no game callback. Leave an absent hook alone.
+    if not _vnf_is_renpy6 and hasattr(renpy.config, "exception_handler"):
+        _vnf_original_exception_handler = _vnf_save_original(
+            "exception_handler", renpy.config, "exception_handler")
         renpy.config.exception_handler = _vnf_exception_handler
 
     # -------------------------------------------------------------------------
@@ -25048,6 +27827,8 @@ init 999 python:
         while node is not None and _vnf_bi_id(node) not in seen and len(seen) < 32:
             seen.add(_vnf_bi_id(node))
             if _vnf_bi_type(node) is text_type:
+                if getattr(node, "mask", None) is not None:
+                    return None
                 pieces = node.text if _vnf_is_list(node.text) else [node.text]
                 return _vnf_plain_text("".join(part for part in pieces
                     if isinstance(part, basestring)), allow=set(),
@@ -25131,6 +27912,12 @@ init 999 python:
 
     def _vnf_observe_layer_text(args, kwargs, kind="show"):
         """Observe successful lifetime changes and publish each caption once."""
+        # The restored scene can rebuild before the first say or menu
+        # reports the rollback. Its captions are not new story on the
+        # abandoned timeline. Only an accepted rollback opens this gap.
+        if (getattr(_vnf_runtime, "rollback_serial", 0)
+                > getattr(_vnf_runtime, "rollback_observed_serial", 0)):
+            return
         scenes = renpy.game.context().scene_lists
         state = _vnf_layer_caption_state()
         # Custom hide/scene callbacks can be no-ops. Retire only captions
@@ -25290,6 +28077,7 @@ init 999 python:
 
         Explicit fast-forward changes the native timer to zero instead of
         injecting True, so the engine retains its timeout return value.
+        A predicting pause counts as timed: it ends once prediction is done.
         """
         if source == "fast_forward":
             return None
@@ -25301,20 +28089,54 @@ init 999 python:
             return "timed_pause"
         return None
 
+    def _vnf_pause_arguments(args, kwargs):
+        """One pause call, named by the running engine pause signature.
+
+        Positions differ by engine: the fifth is checkpoint on 6.99 to 7.4
+        and predict from 7.5. Pacing and playback status both read this.
+        When the signature cannot be read, as for a game wrapper taking
+        star args, only the four leading positions every supported engine
+        shares are named; the rest count by keyword alone.
+        """
+        names = ("delay", "music", "with_none", "hard")
+        try:
+            import inspect as _pause_inspect
+            signature = getattr(_pause_inspect, "signature", None)
+            if signature is not None:
+                read = _VNF_NATIVE_LIST_TYPE()
+                for parameter in signature(_vnf_original_pause).parameters.values():
+                    if parameter.kind not in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD):
+                        break
+                    read.append(parameter.name)
+            else:
+                read = _pause_inspect.getargspec(_vnf_original_pause).args
+            if read and read[0] == "delay":
+                names = tuple(read)
+        except Exception:
+            pass  # Inspection runs no game code; unreadable keeps the shared prefix.
+        bound = _VNF_NATIVE_DICT_TYPE(_vnf_bi_zip(names, args))
+        bound.update(kwargs)
+        return bound
+
     def _vnf_pause_wrapper(*args, **kwargs):
         if not vnf_player.enabled:
             return _vnf_original_pause(*args, **kwargs)
 
-        delay = args[0] if args else kwargs.get("delay")
-        music = args[1] if len(args) > 1 else kwargs.get("music")
-        native_bare = delay is None
+        called = _vnf_pause_arguments(args, kwargs)
+        delay = called.get("delay")
+        music = called.get("music")
+        # 7.5+ predict=True ends once prediction is done, returning False:
+        # like a timer, automatic pacing must not end it with a click result.
+        _predict = bool(called.get("predict", False))
+        # A music pause is timed by the engine (hard=False), never a bare one.
+        native_bare = delay is None and music is None
         source = "music" if music is not None else "script" if delay is not None else "bare"
         _override_delay = False
         # The engine can derive its timer from a music position. Do not cap
         # that call as a bare pause before the engine has resolved the timer.
         _scripted_timer = delay is not None or music is not None
-        _hard = bool(args[3] if len(args) > 3 else kwargs.get("hard", False))
-        _automatic_allowed = _vnf_pause_dismiss_reason("automatic", _hard, _scripted_timer,
+        _hard = bool(called.get("hard", False))
+        _automatic_allowed = _vnf_pause_dismiss_reason("automatic", _hard, _scripted_timer or _predict,
             getattr(renpy.store, "_dismiss_pause", True)) is None
         _vnf_log(u"pause: delay={}".format(delay))
         _vnf_client.push_event(dict(type="pause", delay=delay))
@@ -25368,8 +28190,8 @@ init 999 python:
         record = _VNF_NATIVE_DICT_TYPE(context=renpy.game.context(), source=source,
             hard=_hard, dismiss_pause=getattr(renpy.store, "_dismiss_pause", True),
             resolved_delay=delay, paced_delay=delay if _override_delay and native_bare else None,
-            # 8.x: a bare predicting pause ends once prediction is done.
-            predict=bool(kwargs.get("predict", args[4] if len(args) > 4 else False)))
+            # 7.5+: a bare predicting pause ends once prediction is done.
+            predict=_predict)
         scopes.append(record)
         runtime._vnf_auto_advance_last_what = None
         try:
@@ -25410,15 +28232,17 @@ init 999 python:
                 continue
             _vnf_walk_screen(root, data)
             screens.append(data)
-        return _vnf_autoskip_other_controls(_vnf_apply_screen_transforms(screens), (), None)
+        return _vnf_autoskip_other_controls(_vnf_apply_screen_transforms(screens), (), None,
+                                            taking_choice=False)
 
     def _vnf_wrap_paced_pause_event(original):
         def event(widget, *args, **kwargs):
             player = globals().get("vnf_player")
             if player is not None and player.enabled:
                 record = _vnf_current_pause()
-                if (record is not None and record.get("paced_behavior") is widget
-                        and record["source"] != "fast_forward"):
+                # Fast-forward skips ordinary pauses through this same zero
+                # timer, but never a rewind landing or an unanswered decision.
+                if record is not None and record.get("paced_behavior") is widget:
                     hold = getattr(_vnf_runtime, "rewind_hold", None)
                     if hold is not None and hold["context"] is renpy.game.context():
                         # A restored pause waits for advance like a restored
@@ -25490,7 +28314,7 @@ init 999 python:
             wrapper_active=wrapper_active, context=context, serial=serial, menu=menu,
             autoskip=_VNF_NATIVE_DICT_TYPE(_vnf_autoskip.__dict__),
             shim_resolved=_vnf_shim_resolved_flag[0],
-            interactions=getattr(_vnf_runtime, "_vnf_current_interactions", []),
+            surface=_vnf_interaction_surface_snapshot(),
             pipeline_shared=_vnf_runtime._vnf_pipeline_shared)
 
     # Tracks the current active menu context so that the resync command
@@ -25539,7 +28363,7 @@ init 999 python:
             _vnf_autoskip.ready = False
             _vnf_autoskip.next_check = 0.0
             _vnf_shim_resolved_flag[0] = outer["shim_resolved"]
-            _vnf_runtime._vnf_current_interactions = outer["interactions"]
+            _vnf_restore_interaction_surface(outer["surface"])
             _vnf_runtime._vnf_pipeline_shared = outer["pipeline_shared"]
             menu = outer["menu"]
             if menu is not None:
@@ -25688,13 +28512,45 @@ init 999 python:
 
     renpy.ui.menu = _vnf_wrap_legacy_menu(_vnf_save_original("ui.menu", renpy.ui, "menu"))
 
+    def _vnf_menu_label_forms(label):
+        """A menu row's raw label as (reading, forms) for the rank-2 fallback.
+
+        reading is the label as the shim reads it, _vnf_plain_text(label).
+        forms also holds the label with the engine's tags removed, read as
+        displayed: the native filter keeps escaped (doubled) braces and drops icons.
+        A renderer may draw either form behind a prefix of punctuation and
+        spaces ("> "). A shown label explains a form when it equals the form,
+        or when it ends with the form and the prefix has no letters or digits
+        ("<dice>" or "Let " make a different label). An empty form, from an
+        icon-only row, explains a label that is a marker alone.
+
+        That is the whole supported decoration envelope. A renderer outside
+        it, such as a custom 6.99-style wrapper that rebuilds (label, value)
+        tuples with new text, is a documented rank-2 limit, not a reason for
+        another heuristic. A non-text label or malformed markup gives
+        (None, ()): only object identity can prove such a row.
+        """
+        if not isinstance(label, basestring):
+            return None, ()
+        try:
+            reading = _vnf_plain_text(label, allow=set())
+        except Exception:
+            reading = None
+        try:
+            stripped = _vnf_plain_text(renpy.text.extras.filter_text_tags(label, allow=set()), allow=set())
+        except Exception:
+            stripped = None
+        return reading, tuple(form for form in (reading, stripped) if form is not None)
+
     def _vnf_match_menu_rows(sources, candidates):
         """Delegated row identity, strongest proof first, always one-to-one.
 
-        Same tuple object:          identity; labels are irrelevant.
-        Captured ChoiceReturn:      action identity; relabelling is allowed.
-        Plain value:                equal value AND a raw label unique on both sides.
-        Several matches/conflicts:  refuse; weaker proof cannot disambiguate.
+        Rank 0, same tuple object:     identity; labels are irrelevant.
+        Rank 1, captured ChoiceReturn: action identity; relabelling is allowed.
+        Rank 2, raw value:             equal value AND a raw label unique among
+                                       candidates, which no other source row
+                                       explains (see _vnf_menu_label_forms).
+        Several matches/conflicts:     refuse; weaker proof cannot disambiguate.
 
         These labels are raw intake. Preserve interpolation/escape syntax:
         [word] and [[word] can display different text; do not evaluate them again.
@@ -25703,39 +28559,44 @@ init 999 python:
         """
         source_raw = [_vnf_choice_return_value(row[1]) is row[1] for row in sources]
         candidate_raw = [_vnf_choice_return_value(row[1]) is row[1] for row in candidates]
-        def plain_label(row):
-            try:
-                return _vnf_plain_text(row[0], allow=set()) if isinstance(row[0], basestring) else None
-            except Exception:
-                # Malformed markup or legacy byte labels are not row evidence.
-                # Strong object identity still works without interpreting text.
-                return None
-        source_labels = [plain_label(row) for row in sources]
-        candidate_labels = [plain_label(row) for row in candidates]
+        source_forms = candidate_labels = None
         result = {}
         for ordinal, source in enumerate(sources):
             label, value = source
-            raw_label = source_labels[ordinal]
-            proofs = (
-                (_vnf_bi_sum(row is source for row in sources),
-                 [i for i, row in enumerate(candidates) if row is source]),
-                (_vnf_bi_sum(row[1] is value for row in sources),
-                 [i for i, row in enumerate(candidates) if row[1] is value]
-                 if not source_raw[ordinal] else []),
-                (source_labels.count(raw_label),
-                 [i for i, candidate_label in enumerate(candidate_labels) if candidate_label == raw_label]
-                 if source_raw[ordinal] and raw_label is not None else []))
-            for rank, (source_count, matches) in enumerate(proofs):
-                if not matches:
-                    continue
-                if source_count == 1 and len(matches) == 1:
-                    target = matches[0]
-                    try:
-                        if rank < 2 or (candidate_raw[target] and candidates[target][1] == value):
-                            result[ordinal] = target
-                    except Exception:
-                        pass  # A custom equality operation is not reliable evidence.
-                break
+            # Rank 0. Any candidate match ends this row's attempt: an
+            # ambiguous stronger proof is never settled by a weaker one.
+            matches = [i for i, row in enumerate(candidates) if row is source]
+            if matches:
+                if len(matches) == 1 and _vnf_bi_sum(1 for row in sources if row is source) == 1:
+                    result[ordinal] = matches[0]
+                continue
+            # Rank 1 is the only proof for a captured ChoiceReturn.
+            if not source_raw[ordinal]:
+                matches = [i for i, row in enumerate(candidates) if row[1] is value]
+                if len(matches) == 1 and _vnf_bi_sum(1 for row in sources if row[1] is value) == 1:
+                    result[ordinal] = matches[0]
+                continue
+            # Rank 2. Label forms are read only once a row needs them, but
+            # every source row, proven above or not, counts as a row that
+            # could explain the shown label.
+            if source_forms is None:
+                source_forms = [_vnf_menu_label_forms(row[0]) for row in sources]
+                candidate_labels = [_vnf_menu_label_forms(row[0])[0] for row in candidates]
+            shown = source_forms[ordinal][0]
+            if shown is None:
+                continue
+            matches = [i for i, candidate_label in enumerate(candidate_labels) if candidate_label == shown]
+            explained = _vnf_bi_sum(1 for _reading, forms in source_forms if _vnf_bi_any(
+                shown.endswith(form) and not _vnf_bi_any(
+                    ch.isalnum() for ch in shown[:len(shown) - len(form)])
+                for form in forms))
+            if len(matches) == 1 and explained == 1:
+                target = matches[0]
+                try:
+                    if candidate_raw[target] and _vnf_same_return_value(candidates[target][1], value):
+                        result[ordinal] = target
+                except Exception:
+                    pass  # A custom equality operation is not reliable evidence.
         targets = tuple(result.values())
         return dict((source, target) for source, target in result.items() if targets.count(target) == 1)
 
@@ -26199,15 +29060,17 @@ init 999 python:
                         # original menu value_map was built.  Rebuild the
                         # canonical pending choices from the transformed visible
                         # choice actions so act(number) follows the display.
+                        # Build once, after validated value keys are remapped,
+                        # and before the menu takes the transformed projection:
+                        # a failed build keeps the whole untransformed menu.
+                        _menu_interactions = _vnf_build_interactions(_at_actions)
+                        for _btn_dict, _action in _button_action_rows:
+                            _btn_dict["id"] = _action.get("interaction_id")
                         choices = _visible_choices
                         value_map = _visible_value_map
                         choice_labels = _visible_choice_labels
                         _aug_pre_sets = _remapped_aug_pre_sets
                         _aug_pre_resolve = _remapped_aug_pre_resolve
-                        # Build once, after validated value keys are remapped.
-                        _menu_interactions = _vnf_build_interactions(_at_actions)
-                        for _btn_dict, _action in _button_action_rows:
-                            _btn_dict["id"] = _action.get("interaction_id")
                     except (_vnf_EndInteraction,) + _VNF_CONTROL_EXCEPTIONS:
                         raise
                     except Exception:
@@ -26499,15 +29362,9 @@ init 999 python:
                 _vnf_last_dialogue_push[:] = [None, None, 0.0]
                 return rv
 
-            def _returned_value_matches(value, returned):
-                if value is returned:
-                    return True
-                try:
-                    return bool(value == returned)
-                except _VNF_CONTROL_EXCEPTIONS:
-                    raise
-                except Exception:
-                    return False  # Observation must not replace the game's result.
+            # A returned value names a row by identity (or plain value);
+            # never by running a game-defined equality on other rows.
+            _returned_value_matches = _vnf_same_return_value
 
             def _complete_menu(rv, published):
                 choices, value_map = published["choices"], published["value_map"]
@@ -26537,8 +29394,8 @@ init 999 python:
 
                 matched_labels = [c["label"] for c in choices
                                   if c.get("index") in value_map
-                                  and _returned_value_matches(value_map[c["index"]], rv)
-                                  and (_frame["index"] is None or c["index"] == _frame["index"])]
+                                  and (_frame["index"] is None or c["index"] == _frame["index"])
+                                  and _returned_value_matches(value_map[c["index"]], rv)]
                 if resolved_by == "user" and not matched_labels:
                     # No choice returns this value: a timer, HUD control or
                     # game code ended the menu, not a human pick.
@@ -26568,6 +29425,13 @@ init 999 python:
                     # option's, whoever activated it. A timer, HUD control or
                     # game code ending the menu (agent click included) is not.
                     note_choice()
+                note_rewind_point = globals().get("_vnf_note_choice_rollback_point")
+                if matched_labels and callable(note_rewind_point):
+                    # A rewind point: the rows this menu offered as selectable
+                    # (after adapters and the visibility filter), counted from
+                    # what was published, never by asking the game again.
+                    _vnf_engine_entry(note_rewind_point, _vnf_bi_sum(
+                        1 for c in choices if c.get("index") in value_map and not c.get("disabled")))
 
                 # Push a visible event when the user clicks a choice
                 # in the game window, so the LLM/client can see it.
@@ -26872,16 +29736,18 @@ init 999 python:
         _vnf_engine_entry(_vnf_client.push_event, dict(type="nvl_" + kind))
         _vnf_log("nvl " + kind)
 
-    _vnf_original_nvl_clear = getattr(renpy.store, "nvl_clear", None)
+    _vnf_original_nvl_clear = (_vnf_save_original("nvl_clear", renpy.store, "nvl_clear")
+        if getattr(renpy.store, "nvl_clear", None) is not None else None)
     if _vnf_original_nvl_clear is not None:
-        def _vnf_nvl_clear_wrapper():
+        def _vnf_nvl_clear_wrapper(*args, **kwargs):
             _vnf_engine_entry(_vnf_observe_nvl_boundary, "clear")
-            return _vnf_original_nvl_clear()
+            return _vnf_original_nvl_clear(*args, **kwargs)
         _vnf_nvl_clear_wrapper = _VNFPublicCallable(_vnf_nvl_clear_wrapper, "nvl_clear", _vnf_original_nvl_clear)
         renpy.store.nvl_clear = _vnf_nvl_clear_wrapper
 
     # Hook nvl_show (called by "nvl show" statement).
-    _vnf_original_nvl_show = getattr(renpy.store, "nvl_show", None)
+    _vnf_original_nvl_show = (_vnf_save_original("nvl_show", renpy.store, "nvl_show")
+        if getattr(renpy.store, "nvl_show", None) is not None else None)
     if _vnf_original_nvl_show is not None:
         def _vnf_nvl_show_wrapper(*args, **kwargs):
             _vnf_engine_entry(_vnf_observe_nvl_boundary, "show")
@@ -26890,7 +29756,8 @@ init 999 python:
         renpy.store.nvl_show = _vnf_nvl_show_wrapper
 
     # Hook nvl_hide (called by "nvl hide" statement).
-    _vnf_original_nvl_hide = getattr(renpy.store, "nvl_hide", None)
+    _vnf_original_nvl_hide = (_vnf_save_original("nvl_hide", renpy.store, "nvl_hide")
+        if getattr(renpy.store, "nvl_hide", None) is not None else None)
     if _vnf_original_nvl_hide is not None:
         def _vnf_nvl_hide_wrapper(*args, **kwargs):
             _vnf_engine_entry(_vnf_observe_nvl_boundary, "hide")
@@ -26972,7 +29839,7 @@ init 999 python:
                 previous_scope.input_prompt_attempted = False
                 previous_scope.input_delivery = _VNF_NATIVE_DICT_TYPE(
                     (key, value) for key, value in previous_scope.input_delivery.items()
-                    if key in ("screen", "screenless", "screen_layer", "masked", "constraints"))
+                    if key in ("screen", "screen_name", "screenless", "screen_layer", "masked", "constraints"))
 
     def _vnf_native_prompt_text(root, prompt):
         """Read one materialized Text by its original parameter, passively.
@@ -26984,6 +29851,9 @@ init 999 python:
         strings = (_vnf_bi_type(""), _vnf_bi_type(u""), _vnf_bi_type(b""))
         if not _vnf_bi_any(_vnf_bi_type(prompt) is cls for cls in strings):
             return None
+        list_types = tuple(cls for cls in (_VNF_NATIVE_LIST_TYPE,
+            getattr(getattr(renpy, "revertable", None), "RevertableList", None),
+            getattr(getattr(renpy, "python", None), "RevertableList", None)) if cls is not None)
         layout = renpy.display.layout
         viewport = getattr(renpy.display, "viewport", None) or layout
         transform = getattr(renpy.display, "transform", getattr(renpy.display, "motion", None))
@@ -27022,8 +29892,11 @@ init 999 python:
                 return None
             if _vnf_bi_type(node) is renpy.text.text.Text:
                 source = fields.get("text_parameter")
-                if _vnf_bi_type(source) is _VNF_NATIVE_LIST_TYPE and len(source) == 1:
-                    source = source[0]
+                # Text wraps a lone string in a native list; a list literal
+                # in screen code (text [prompt]) is the store's Revertable one.
+                if (_vnf_bi_type(source) in list_types
+                        and _VNF_NATIVE_LIST_TYPE.__len__(source) == 1):
+                    source = _VNF_NATIVE_LIST_TYPE.__getitem__(source, 0)
                 if (_vnf_bi_any(_vnf_bi_type(source) is cls for cls in strings) and source == prompt
                         and fields.get("tokenized") is not True and fields.get("mask") is None):
                     text = fields.get("text")
@@ -27075,18 +29948,28 @@ init 999 python:
             layer = delivery.get("screen_layer")
             root = (renpy.exports.get_screen(delivery["screen"], layer=layer)
                     if layer is not None else renpy.exports.get_screen(delivery["screen"]))
+            if root is None and delivery.get("screen_name"):
+                tag = delivery["screen_name"].split()[0]
+                root = (renpy.exports.get_screen(tag, layer=layer)
+                        if layer is not None else renpy.exports.get_screen(tag))
+                if root is not None:
+                    delivery["screen"] = tag
             fields = _vnf_binding_instance_dict(root)
             native_scope = fields.get("scope") if fields is not None else None
             name = fields.get("screen_name") if fields is not None else None
-            expected = delivery["screen"]
+            expected = delivery.get("screen_name", delivery["screen"])
+            # With unicode_literals the SDK 6/7 screen or layer may still
+            # be an exact native str. On Python 3 both classes are str.
+            strings = (_vnf_bi_type(u""), _vnf_bi_type(_vnf_bi_type.__name__))
             if (_vnf_bi_type(root) is not renpy.display.screen.ScreenDisplayable
                     or root is scope.input_previous_screen
-                    or _vnf_bi_type(name) is not tuple or len(name) != 1
-                    or not _vnf_bi_any(_vnf_bi_type(name[0]) is cls for cls in (_vnf_bi_type(""), _vnf_bi_type(u"")))
-                    or not _vnf_bi_any(_vnf_bi_type(expected) is cls for cls in (_vnf_bi_type(""), _vnf_bi_type(u"")))
-                    or name[0] != expected
-                    or (layer is not None and (not _vnf_bi_any(_vnf_bi_type(layer) is cls for cls in (_vnf_bi_type(""), _vnf_bi_type(u"")))
-                        or not _vnf_bi_any(_vnf_bi_type(fields.get("layer")) is cls for cls in (_vnf_bi_type(""), _vnf_bi_type(u"")))
+                    or _vnf_bi_type(name) is not tuple or not name
+                    or not _vnf_bi_any(_vnf_bi_type(expected) is cls for cls in strings)
+                    or not _vnf_bi_all(_vnf_bi_any(_vnf_bi_type(part) is cls for cls in strings)
+                                       for part in name)
+                    or name != tuple(expected.split())
+                    or (layer is not None and (not _vnf_bi_any(_vnf_bi_type(layer) is cls for cls in strings)
+                        or not _vnf_bi_any(_vnf_bi_type(fields.get("layer")) is cls for cls in strings)
                         or fields.get("layer") != layer))
                     or not isinstance(native_scope, _VNF_NATIVE_DICT_TYPE)
                     or _VNF_NATIVE_DICT_TYPE.get(native_scope, "prompt") is not scope.input_prompt):
@@ -27103,7 +29986,7 @@ init 999 python:
         # The call's explicit masking remains private even if the screen
         # removes its visual mask. No custom property is evaluated here.
         scope.input_privacy_widget = widget
-        _vnf_capture_input_privacy(delivery, scope, widget, root)
+        _vnf_capture_input_privacy(delivery, scope, widget, root, scope.request_id is not None)
         if scope.request_id is not None:
             if (not delivery.get("callback_in_flight")
                     and _vnf_request.request_id == scope.request_id
@@ -27115,6 +29998,9 @@ init 999 python:
         if scope.publication_refused or getattr(scope, "input_prompt_attempted", False):
             return
         scope.input_screen_owner = root
+        # The same ScreenDisplayable can replace the field before the
+        # first edit. Freeze its writer and Enter target with the prompt.
+        _vnf_input_callbacks_current(widget, delivery)
         prompt = _vnf_native_prompt_text(root, scope.input_prompt)
         prompt_unverified = prompt is None
         if prompt_unverified:
@@ -27140,7 +30026,8 @@ init 999 python:
             content = widget_fields.get("content")
             if _vnf_bi_type(content) in (_vnf_bi_type(u""), _vnf_bi_type(b"")):
                 scope.input_default = _vnf_text(content)
-        prompt = _vnf_transform_input_prompt(prompt, scope.input_default, delivery["screen"])
+        prompt = _vnf_transform_input_prompt(prompt, scope.input_default,
+            delivery.get("screen_name") or delivery["screen"])
         if not _vnf_native_input_current(scope):
             return
         _vnf_capture_input_privacy(delivery, scope, widget)
@@ -27277,6 +30164,16 @@ init 999 python:
                         layer = delivery.get("screen_layer")
                         request_scope.input_previous_screen = (renpy.exports.get_screen(screen, layer=layer)
                             if layer is not None else renpy.exports.get_screen(screen))
+                        # SDK screen definitions use a tuple of words, but
+                        # their default tag is just the first word.
+                        if (_vnf_bi_any(_vnf_bi_type(screen) is cls for cls in
+                                        (_vnf_bi_type(u""), _vnf_bi_type(b"")))
+                                and len(screen.split()) > 1):
+                            tag = screen.split()[0]
+                            if request_scope.input_previous_screen is None:
+                                request_scope.input_previous_screen = (renpy.exports.get_screen(tag, layer=layer)
+                                    if layer is not None else renpy.exports.get_screen(tag))
+                            delivery["screen_name"] = screen
                 except _VNF_CONTROL_EXCEPTIONS:
                     raise
                 except Exception:
@@ -27311,6 +30208,9 @@ init 999 python:
                 delivery = request_scope.input_delivery
                 if masked or delivery.get("masked"):
                     outcome["masked"] = True
+                    if (outcome.get("resolved_by") == "external" and "text" in delivery
+                            and delivery.get("entered_text", outcome.get("value")) != delivery["text"]):
+                        outcome["text_altered"] = True
                     outcome.pop("value", None)
                     if not delivery.get("published_masked", True):
                         outcome.update(success=False, reason="Input privacy changed before completion.")
@@ -27318,6 +30218,7 @@ init 999 python:
                     outcome["input_nonce"] = delivery["input_nonce"]
                 outcome["timestamp"] = _vnf_time.time()
                 if not delivery.get("outcome_reported"):
+                    _vnf_input_link_evidence(outcome, delivery)
                     request_scope.finish(outcome)
                 if delivery.get("outcome_reported"):
                     _vnf_client.cancel_request_retry(req_id)
@@ -27362,11 +30263,15 @@ init 999 python:
             return hold
         return None
 
-    def _vnf_release_rewind_hold(hold):
+    def _vnf_rewind_hold_serial(hold):
+        """Which rewind made this hold: its rollback's serial, or None."""
+        return hold.get("serial") if isinstance(hold, _VNF_NATIVE_DICT_TYPE) else None
+
+    def _vnf_release_rewind_hold(hold, wake=False):
         # An old scope unwinding after another rewind cannot release its hold.
         if hold is not None and getattr(_vnf_runtime, "rewind_hold", None) is hold:
             _vnf_runtime.rewind_hold = None
-            _vnf_pref_sync_auto_advance()
+            _vnf_pref_sync_auto_advance(wake=wake)
 
     def _vnf_abandon_rewind_hold(hold, runtime=None):
         # A Jump can end the restored scope without resolving it. Keep pacing
@@ -27400,7 +30305,8 @@ init 999 python:
                 if frame is not None:
                     frame.update(resolved_by=None, index=None, completion=None)
             previous = getattr(runtime, "rewind_interact_scope", None)
-            scope = _VNF_NATIVE_DICT_TYPE(kind=kind, context=renpy.game.context(), hold=None)
+            scope = _VNF_NATIVE_DICT_TYPE(kind=kind, context=renpy.game.context(), hold=None,
+                                          legacy_menu=kwargs.get("mouse") == "gamemenu")
             state.update(scope=scope, previous=previous)
             record = _vnf_current_pause() if kind == "pause" else None
             if record is not None and record.get("paced_delay") is None and "pause" in kwargs:
@@ -27410,6 +30316,10 @@ init 999 python:
             runtime.rewind_interact_scope = scope
             _vnf_engine_entry(_vnf_observe_rollback_resume)
             _vnf_engine_entry(_vnf_claim_interact_rewind_hold)
+            # An interaction the game can stop at (a line, menu, prompt,
+            # screen or pause): transitions run without ui.interact.
+            _vnf_engine_entry(_vnf_count_entry_interaction, scope["context"], record)
+            _vnf_engine_entry(_vnf_note_restore_interaction)
         def after(state, result):
             if state:
                 _vnf_release_rewind_hold(state["scope"]["hold"])
@@ -27449,6 +30359,68 @@ init 999 python:
 
     _vnf_original_ui_interact = _vnf_save_original("ui.interact", renpy.ui, "interact")
     renpy.ui.interact = _vnf_wrap_interact_rewind_hold(_vnf_original_ui_interact)
+
+    _VNF_SDK_STATEMENTS_FILE = "renpy/common/000statements.rpy"
+
+    def _vnf_sdk_pause_function(function, name):
+        """Is this the SDK's own pause statement function, from its common file?
+
+        Every supported engine compiles its common statements with this
+        relative file name; a game's own registration names its game file.
+        Only a plain function is read, so no game object runs code here.
+        """
+        if _vnf_bi_type(function) is not _vnf_types.FunctionType:
+            return False
+        filename = (function.__code__.co_filename or "").replace("\\", "/")
+        return function.__name__ == name and filename == _VNF_SDK_STATEMENTS_FILE
+
+    def _vnf_wrap_pause_statement(original):
+        """The SDK's pause statement: one with a delay is a timed pause.
+
+        6.99, and 7.x/8.x with config.pause_with_transition, run it as
+        with Pause(delay), a transition that never enters ui.interact. After a
+        load the engine ends that pause at once, as it ends renpy.pause(delay)
+        at once, so the rows after it are new story, not the saved screen.
+        The statement registry is engine state that no save holds, and the
+        public renpy functions stay the native ones a save may name. Only
+        the SDK's own parser and executor are wrapped (see the installer).
+        """
+        def execute(parsed, *args, **kwargs):
+            try:
+                # The SDK parser's mapping; get never inserts a key.
+                timed = bool(parsed.get("delay"))
+            except Exception:
+                timed = False
+            if timed:
+                _vnf_engine_entry(_vnf_note_restore_interaction)
+            return original(parsed, *args, **kwargs)
+        return execute
+
+    def _vnf_install_pause_statement_hook():
+        try:
+            entry = renpy.statements.registry.get(("pause",))
+        except Exception:
+            return
+        if not entry or entry.get("execute") is None:
+            return
+        registry = _vnf_sys_mod._vnf_patch_originals
+        saved = registry.get("statement.pause.execute")
+        current = entry["execute"]
+        if saved is not None and current is saved[1]:
+            current = saved[0]  # A shim reload: wrap the SDK function once.
+        if not (_vnf_sdk_pause_function(entry.get("parse"), "parse_pause")
+                and _vnf_sdk_pause_function(current, "execute_pause")):
+            # A game registered its own pause statement: leave it alone. If it
+            # replaced only the parser, our wrapper must not stay on its
+            # objects: restore the SDK executor it wraps.
+            if entry["execute"] is not current:
+                entry["execute"] = current
+            return
+        wrapper = _vnf_wrap_pause_statement(current)
+        registry["statement.pause.execute"] = (current, wrapper)
+        entry["execute"] = wrapper
+
+    _vnf_install_pause_statement_hook()
     _vnf_timer_type = renpy.display.behavior.Timer
     _vnf_timer_event = _vnf_save_original("Timer.event", _vnf_timer_type, "event")
     _vnf_timer_render = _vnf_save_original("Timer.render", _vnf_timer_type, "render")
@@ -27598,7 +30570,7 @@ init 999 python:
             try:
                 menu = _vnf_autoskip.resolve_menu or dict(native_input=_vnf_autoskip.resolve_native_input,
                     value_map=_vnf_autoskip.resolve_value_map or {1: _val}, choices=_vnf_autoskip.resolve_choices or ())
-                index = _vnf_bi_next(key for key, value in menu["value_map"].items() if value == _val)
+                index = _vnf_bi_next(key for key, value in menu["value_map"].items() if _vnf_same_return_value(value, _val))
                 _plan = _vnf_plan_choice(menu, index)
                 if _plan["error"]:
                     raise ValueError(_plan["error"])
@@ -27887,16 +30859,7 @@ init 999 python:
                 # Captions can be translated, replaced, or drawn as images.
                 # Only the native return value identifies a menu choice.
                 _value = pending["value_map"].get(c.get("index"))
-                def _rendered(value):
-                    if value is _value:
-                        return True
-                    try:
-                        return bool(value == _value)
-                    except _VNF_CONTROL_EXCEPTIONS:
-                        raise
-                    except Exception:
-                        return False  # A failed comparison is no proof of equality.
-                _found = _vnf_bi_any(_rendered(value) for value in rendered_values)
+                _found = _vnf_bi_any(_vnf_same_return_value(value, _value) for value in rendered_values)
                 if not _found:
                     hidden.append(c["label"])
                     hidden_indices.add(c["index"])
@@ -27991,21 +30954,35 @@ init 999 python:
                 is_caption=bool(c.get("caption")), is_disabled=bool(c.get("disabled")),
                 **dict((key, c[key]) for key in ("annotation", "description", "tooltip", "group_description")
                        if c.get(key))) for c in new_choices]
+            # Other controls keep display positions from the surface they were
+            # scraped on, which may have had a different choice count. Number
+            # them after the choices, as the interaction builder does.
+            def _story_row(item):
+                return (item.get("source") == "choice" or
+                        (item.get("type") == "choice" and item.get("source") != "button"))
+            _control_indices = {}
             for _field in ("interactions", "screen_buttons", "promoted_buttons"):
                 _kept = []
                 for _item in _new_kw.get(_field, []):
                     _item = dict(_item)
-                    _label = _item.get("display_label") or _item.get("label")
                     _prior = _item.get("choice_index", _item.get("index"))
-                    _story_row = (_item.get("source") == "choice" or
-                                  (_item.get("type") == "choice" and _item.get("source") != "button"))
-                    if _story_row and _prior in hidden_indices:
-                        continue
-                    if _item.get("type") == "choice" or _item.get("source") == "choice":
+                    if _story_row(_item):
+                        if _prior in hidden_indices:
+                            continue
                         if _prior in _reindexed:
                             _item["choice_index"] = _reindexed[_prior]
                             _item["index"] = _reindexed[_prior]
+                    elif _item.get("index") is not None and _field != "interactions":
+                        _item["index"] = _control_indices.get(_item.get("id"), _item["index"])
                     _kept.append(_item)
+                if _field == "interactions":
+                    _next = 1 + _vnf_bi_max([0] + [_item["index"] for _item in _kept
+                                           if _story_row(_item) and _item.get("index") is not None])
+                    for _item in _kept:
+                        if not _story_row(_item) and _item.get("index") is not None:
+                            _item["index"] = _next
+                            _control_indices[_item.get("id")] = _next
+                            _next += 1
                 _new_kw[_field] = _kept
             _vnf_client.cancel_request_retry(_old_rid)
             _new_rid = scope.publish(**_new_kw)
@@ -28028,15 +31005,7 @@ init 999 python:
                     (key, tuple(settings)) for key, settings in _vnf_runtime._vnf_choice_pre_sets.items())
 
             # Resolver indexes must change with the published replacement.
-            _vnf_runtime._vnf_current_interactions = _VNF_NATIVE_LIST_TYPE(_new_kw["interactions"])
-            _retained_ids = set(row.get("id") for row in _new_kw["interactions"])
-            _vnf_runtime._vnf_interaction_aliases = _VNF_NATIVE_DICT_TYPE(
-                (alias, _VNF_NATIVE_LIST_TYPE(iid for iid in ids if iid in _retained_ids))
-                for alias, ids in _vnf_runtime._vnf_interaction_aliases.items()
-                if _vnf_bi_any(iid in _retained_ids for iid in ids))
-            _vnf_runtime._vnf_interaction_raw_refs = _VNF_NATIVE_DICT_TYPE(
-                (iid, ref) for iid, ref in _vnf_runtime._vnf_interaction_raw_refs.items()
-                if iid in _retained_ids)
+            _vnf_retain_interaction_surface(_VNF_NATIVE_LIST_TYPE(_new_kw["interactions"]))
             _vnf_runtime._vnf_last_visible_scrape_hash = None
             # 6. Update deferred activation or active request.
             _dc = _vnf_deferred_choice[0]
@@ -28116,6 +31085,22 @@ init 999 python:
     # Claims are process-local; originals also live in persistent so a killed
     # process can recover on the next startup, including a non-agent startup.
     _vnf_runtime.preference_claims = _VNF_NATIVE_DICT_TYPE()
+    # When each claim was last set deliberately, and when the player last edited
+    # each preference, on one clock: the latest deliberate setting wins.
+    _vnf_runtime.preference_stamps = None
+
+    def _vnf_pref_stamps():
+        stamps = getattr(_vnf_runtime, "preference_stamps", None)
+        if stamps is None:
+            stamps = _VNF_NATIVE_DICT_TYPE(clock=0, claims=_VNF_NATIVE_DICT_TYPE(),
+                                           player=_VNF_NATIVE_DICT_TYPE())
+            _vnf_runtime.preference_stamps = stamps
+        return stamps
+
+    def _vnf_pref_tick():
+        stamps = _vnf_pref_stamps()
+        stamps["clock"] += 1
+        return stamps["clock"]
 
     def _vnf_pref_player_changed(name):
         """Preserve an external edit before a sync or release can overwrite it."""
@@ -28131,12 +31116,14 @@ init 999 python:
             persistent._vnf_applied_prefs = applied
             return False
         if live != marker["value"] or marker["player_override"]:
+            if live != marker["value"]:
+                # A new edit: it is now the latest deliberate setting.
+                _vnf_pref_stamps()["player"][name] = _vnf_pref_tick()
             stash = dict(getattr(persistent, "_vnf_stashed_prefs", None) or {})
             stash[name] = live
             persistent._vnf_stashed_prefs = stash
             applied = dict(applied)
-            applied[name] = dict(value=marker["value"], player_override=True,
-                                 allow_user_override=True)
+            applied[name] = dict(value=live, player_override=True, allow_user_override=True)
             persistent._vnf_applied_prefs = applied
             return True
         return False
@@ -28151,7 +31138,35 @@ init 999 python:
         persistent._vnf_applied_prefs = applied
         setattr(renpy.game.preferences, name, value)
 
+    def _vnf_pref_settle(name):
+        """Apply what the ledger gives this preference now.
+
+        The highest-priority claim wins, unless the player edited the
+        preference after that claim was set: then the player's edit (kept as
+        the restoration value) wins. So a temporary claim (rewind hold,
+        fast-forward, turbo) placed over an edit gives it back when it ends,
+        in any order, and a deliberate setting made after the edit, the
+        agent's or a newer feature's, stays. External mode never adopts edits.
+        """
+        claims = _vnf_runtime.preference_claims[name]
+        winner = _vnf_bi_max(claims, key=lambda key: (claims[key][0], key))
+        stamps = _vnf_pref_stamps()
+        player = stamps["player"].get(name)
+        stash = getattr(renpy.game.persistent, "_vnf_stashed_prefs", None) or {}
+        if (player is not None and name in stash and getattr(vnf_player, "allow_user_override", True)
+                and player > stamps["claims"].get(name, {}).get(winner, 0)):
+            setattr(renpy.game.preferences, name, stash[name])
+            persistent = renpy.game.persistent
+            applied = dict(getattr(persistent, "_vnf_applied_prefs", None) or {})
+            applied[name] = dict(value=stash[name], player_override=True, allow_user_override=True)
+            persistent._vnf_applied_prefs = applied
+        else:
+            _vnf_pref_apply(name, claims[winner][1])
+
     def _vnf_pref_claim(owner, name, value, priority, reassert=False):
+        """Claim a preference. reassert: an explicit setting, deliberate even
+        when its value is unchanged. Periodic/load reconciliation never
+        reasserts, and an unchanged claim keeps its stamp."""
         prefs = renpy.game.preferences
         if not hasattr(prefs, name):
             return
@@ -28164,34 +31179,40 @@ init 999 python:
         claims = _vnf_runtime.preference_claims.setdefault(name, _VNF_NATIVE_DICT_TYPE())
         changed_claim = claims.get(owner) != (priority, value)
         claims[owner] = (priority, value)
-        winner = _vnf_bi_max(claims, key=lambda key: (claims[key][0], key))
-        # An explicit resume may reclaim this preference, after preserving the
-        # external value above. Periodic/load reconciliation never reasserts.
+        stamps = _vnf_pref_stamps()["claims"].setdefault(name, _VNF_NATIVE_DICT_TYPE())
+        if reassert or changed_claim or owner not in stamps:
+            stamps[owner] = _vnf_pref_tick()
+        # A routine refresh leaves a live player edit alone.
         if reassert or changed_claim or not player_changed:
-            _vnf_pref_apply(name, claims[winner][1])
+            _vnf_pref_settle(name)
 
     def _vnf_pref_release(owner, preference=None):
+        stamps = _vnf_pref_stamps()
         for name, claims in list(_vnf_runtime.preference_claims.items()):
             if owner not in claims or (preference is not None and name != preference):
                 continue
             player_changed = _vnf_pref_player_changed(name)
             claims.pop(owner)
+            stamps["claims"].get(name, {}).pop(owner, None)
             if claims:
-                winner = _vnf_bi_max(claims, key=lambda key: (claims[key][0], key))
-                if not player_changed:
-                    _vnf_pref_apply(name, claims[winner][1])
+                # Settle even over a live edit: the stamps already order it
+                # against an agent setting made after it.
+                _vnf_pref_settle(name)
             else:
                 stash = getattr(renpy.game.persistent, "_vnf_stashed_prefs", None) or {}
                 if name in stash:
                     setattr(renpy.game.preferences, name, stash[name])
                     _vnf_unstash_pref(name)
                 _vnf_runtime.preference_claims.pop(name, None)
+                stamps["claims"].pop(name, None)
+                stamps["player"].pop(name, None)
 
     def _vnf_pref_restore_all():
         for name in list(_vnf_runtime.preference_claims):
             _vnf_pref_player_changed(name)
         _vnf_reconcile_stashed_prefs()
         _vnf_runtime.preference_claims.clear()
+        _vnf_runtime.preference_stamps = None
 
     def _vnf_pref_suspend():
         claims = [(owner, name, value, priority)
@@ -28237,7 +31258,7 @@ init 999 python:
         snapshot._vnf_applied_prefs = None
         return snapshot
 
-    _vnf_persistent_dumps = renpy.persistent.dumps
+    _vnf_persistent_dumps = _vnf_save_original("persistent.dumps", renpy.persistent, "dumps")
     def _vnf_persistent_dumps_wrapper(value, *args, **kwargs):
         return _vnf_persistent_dumps(_vnf_pref_persistent_snapshot(value), *args, **kwargs)
     renpy.persistent.dumps = _VNFPublicCallable(_vnf_persistent_dumps_wrapper,
@@ -28254,23 +31275,42 @@ init 999 python:
         except Exception as exc:
             _vnf_log("Preference shutdown recovery failed: " + _vnf_text(exc))
 
-    def _vnf_pref_sync_auto_advance(explicit=False):
+    def _vnf_pref_sync_auto_advance(explicit=False, wake=False):
+        """Reconcile auto-forward with the agent's pacing and a rewind hold.
+
+        wake: auto-forward that turns on here restarts the idle interaction
+        (an explicit resume, or a released rewind hold).
+        """
+        prefs = getattr(renpy.game, "preferences", None)
+        # Plays, not just enabled: a slider-only game keeps afm_enable on at speed 0.
+        was_enabled = bool(_vnf_native_afm_plays()) if (explicit or wake) else False
+        # A rewind landing holds auto-forward the player turned on too; its
+        # release gives the player's own setting back.
+        if (vnf_player.enabled and prefs is not None
+                and getattr(_vnf_runtime, "rewind_hold", None) is not None):
+            _vnf_pref_claim("rewind_hold", "afm_enable", False, 40)
+        else:
+            _vnf_pref_release("rewind_hold")
         if not vnf_player.enabled or not vnf_player.auto_advance:
             _vnf_pref_release("auto_advance")
-            return
-        mode = _vnf_effective_dialogue_advance_mode()
-        was_enabled = bool(getattr(renpy.game.preferences, "afm_enable", False)) if explicit else False
-        _vnf_pref_claim("auto_advance", "afm_enable",
-                        mode == "afm" and getattr(_vnf_runtime, "rewind_hold", None) is None, 20,
-                        reassert=explicit)
-        if mode == "afm":
-            _vnf_pref_claim("auto_advance", "afm_time", _vnf_compute_afm_time(), 20)
+            mode = None
         else:
-            _vnf_pref_release("auto_advance", "afm_time")
-        if (explicit and not was_enabled and mode == "afm"
-                and getattr(renpy.game.preferences, "afm_enable", False)):
+            mode = _vnf_effective_dialogue_advance_mode()
+            # A rewind hold's own claim outranks this one: the claim stays the
+            # same across the hold, so its release changes nothing the player set.
+            _vnf_pref_claim("auto_advance", "afm_enable", mode == "afm", 20, reassert=explicit)
+            if mode == "afm":
+                # A resume keeps the player's own speed, except 0: a slider-
+                # only game stores auto-forward off as afm_time 0.
+                _vnf_pref_claim("auto_advance", "afm_time", _vnf_compute_afm_time(), 20,
+                                reassert=explicit and not getattr(prefs, "afm_time", 1))
+            else:
+                _vnf_pref_release("auto_advance", "afm_time")
+        if (((explicit and mode == "afm") or wake) and not was_enabled
+                and _vnf_native_afm_plays()):
             # An idle line has no AFM timeout while AFM is off. Periodic command
-            # polling does not dispatch a SayBehavior event; wake that same
+            # polling does not dispatch a SayBehavior event (Ren'Py 6 runs
+            # commands without restarting the interaction); wake that same
             # interaction so the engine schedules it, without dismissing it.
             renpy.restart_interaction()
 
@@ -28299,7 +31339,8 @@ init 999 python:
         """Observe requested pacing and native AFM without taking ownership.
 
         native_afm_enabled means native auto-forward plays (afm_enable with a
-        nonzero afm_time); the pause check reads the raw flag vnflight claims.
+        nonzero afm_time). A player who turned either off while vnflight
+        claims auto-forward pauses it (native_afm_disabled).
         """
         requested = bool(getattr(vnf_player, "auto_advance", False))
         mode = _vnf_effective_dialogue_advance_mode() if requested else None
@@ -28310,18 +31351,23 @@ init 999 python:
         claim = claims.get("auto_advance")
         paused = bool(getattr(vnf_player, "enabled", False) and requested
             and getattr(_vnf_runtime, "_vnf_auto_advance_active", False)
-            and mode == "afm" and native is False
+            and mode == "afm" and (native is False or (native and getattr(getattr(
+                getattr(renpy, "game", None), "preferences", None), "afm_time", None) == 0))
             and getattr(_vnf_runtime, "rewind_hold", None) is None
             and claim is not None and claim[1] is True)
         pause = _vnf_current_pause()
-        rewind_held = getattr(_vnf_runtime, "rewind_hold", None) is not None
+        hold = getattr(_vnf_runtime, "rewind_hold", None)
+        rewind_held = hold is not None
+        # Decided when the rollback ran (_vnf_rollback_came_back); reported
+        # while the hold stands, where the game still waits.
+        returned = isinstance(hold, _VNF_NATIVE_DICT_TYPE) and bool(hold.get("returned"))
         fixed = getattr(getattr(renpy, "exports", None), "in_fixed_rollback", None)
         fixed_rollback = rewind_held and callable(fixed) and bool(_vnf_engine_entry(fixed))
         # line_awaits_click: positive evidence for the hosts' held-line rule
         # (see _vnf_line_awaits_click); pacing alone cannot tell a line that
         # waits from a {nw} segment, a pause or a menu frame.
         awaits = globals().get("_vnf_line_awaits_click")
-        return dict(auto_advance_requested=requested, mode=mode,
+        status = dict(auto_advance_requested=requested, mode=mode,
             native_afm_enabled=plays,
             line_awaits_click=bool(awaits is not None and awaits()),
             pause_reason=("fixed_rollback" if fixed_rollback
@@ -28333,6 +31379,29 @@ init 999 python:
                 else "dialogue_links" if getattr(vnf_player, "enabled", False)
                     and _vnf_engine_entry(_vnf_dialogue_links_waiting)
                 else ("native_afm_disabled" if paused else None)))
+        if returned:
+            status["rewind_returned"] = True
+        transient = globals().get("_vnf_has_transient_custom_screen")
+        if rewind_held and transient is not None and _vnf_engine_entry(transient) is not None:
+            # A called screen waits for one of its controls: advance() cannot
+            # dismiss it.
+            status["called_screen"] = True
+        serial = hold.get("serial") if isinstance(hold, _VNF_NATIVE_DICT_TYPE) else None
+        if serial is not None:
+            # Names this hold, so a release can name the one it saw.
+            status["rewind_hold"] = serial
+        if isinstance(hold, _VNF_NATIVE_DICT_TYPE) and hold.get("nonce") is not None:
+            # The rewind command this hold belongs to.
+            status["rewind_nonce"] = hold["nonce"]
+        if serial is not None:
+            # The player's own auto-forward, held with it: a release resumes it.
+            claims_afm = getattr(_vnf_runtime, "preference_claims", {}).get("afm_enable", {})
+            stash = getattr(getattr(getattr(renpy, "game", None), "persistent", None),
+                            "_vnf_stashed_prefs", None) or {}
+            if ("rewind_hold" in claims_afm and not requested and stash.get("afm_enable")
+                    and getattr(getattr(renpy.game, "preferences", None), "afm_time", 0)):
+                status["auto_forward_held"] = True
+        return status
 
     def _vnf_afm_pause_protected():
         """The agent's native-AFM pacing must not end a pause the shim keeps.
@@ -28348,7 +31417,8 @@ init 999 python:
         record = _vnf_current_pause()
         if record is None:
             return False
-        if _vnf_pause_dismiss_reason("automatic", record["hard"], _vnf_pause_is_timed(record),
+        if _vnf_pause_dismiss_reason("automatic", record["hard"],
+                _vnf_pause_is_timed(record) or record.get("predict"),
                 record["dismiss_pause"] and getattr(renpy.store, "_dismiss_pause", True)) is not None:
             return True
         if record.get("held_for_decision"):
@@ -28636,7 +31706,7 @@ init 999 python:
         _pause = _vnf_current_pause() if _itype == "pause" else None
         _owned_pause = _pause is not None
         if _owned_pause and _vnf_pause_dismiss_reason("automatic",
-                _pause["hard"], _vnf_pause_is_timed(_pause),
+                _pause["hard"], _vnf_pause_is_timed(_pause) or _pause.get("predict"),
                 _pause["dismiss_pause"] and getattr(renpy.store, "_dismiss_pause", True)):
             return
         if not _owned_pause and _say_owner is None:
@@ -28809,7 +31879,7 @@ init 999 python:
         # surface for validation. Do not overwrite that surface with a scrape
         # before the pending command has claimed it.
         if (_vnf_is_mapping(_vnf_pending_command_box[0])
-                and _vnf_pending_command_box[0].get("name") == "act"):
+                and _vnf_pending_command_box[0].get("name") in ("act", "timed_observed")):
             _vnf_execute_pending_command()
         else:
             _vnf_engine_entry(_vnf_scrape_visible_screens)
@@ -29129,7 +32199,87 @@ init 999 python:
         scale = _vnf_bi_min(scale, (float(max_pixels) / (w * h)) ** 0.5)
         return (_vnf_bi_max(1, int(_vnf_bi_round(w * scale))), _vnf_bi_max(1, int(_vnf_bi_round(h * scale))))
 
-    def _vnf_legacy_screenshot_bytes(size):
+    def _vnf_mark_screenshot(surface, marks):
+        """Draw on a private copy only. A stale binding never labels a new widget."""
+        try:
+            rects = _vnf_focus_rectangles(last_draw=True)
+            width, height = surface.get_size()
+            sx = float(width) / renpy.config.screen_width
+            sy = float(height) / renpy.config.screen_height
+            image = surface.copy()
+            badged = _VNF_NATIVE_DICT_TYPE()
+            dark, light = (12, 24, 38, 255), (88, 247, 234, 255)
+            for row in _vnf_runtime._vnf_current_interactions:
+                key = row["id"]
+                mark = marks["rows"].get(key)
+                if (not mark or row.get("disabled") or row.get("binding_revision") != mark[0]
+                        or not _vnf_act_decision_is_current(marks, row)):
+                    continue
+                if row.get("source") == "choice":
+                    menu = _vnf_current_menu_context[0]
+                    if not menu or not _vnf_menu_is_current(menu):
+                        continue
+                    widget = menu.get("pictured", {}).get(row["choice_index"])
+                else:
+                    ref = _vnf_runtime._vnf_interaction_raw_refs.get(key)
+                    widget = ref[0] if ref else None
+                rect = rects.get(_vnf_bi_id(widget))
+                if not rect:
+                    continue
+                x, y, right, bottom = rect
+                x, y, right, bottom = int(x*sx), int(y*sy), int(right*sx), int(bottom*sy)
+                for inset, color in enumerate((dark, light)):
+                    l, t, w, h = x+inset, y+inset, right-x-2*inset, bottom-y-2*inset
+                    if w > 0 and h > 0:
+                        image.fill(color, (l, t, w, 1))
+                        image.fill(color, (l, t+h-1, w, 1))
+                        image.fill(color, (l, t, 1, h))
+                        image.fill(color, (l+w-1, t, 1, h))
+                # A tiny bitmap alphabet keeps this out of game styles, font
+                # loading, text interpolation and the engine's render tree.
+                letters = u"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ .-"
+                glyphs = ("75557 26227 71747 71717 55711 74717 74757 71111 75757 75717 "
+                          "25755 65656 34443 65556 74647 74644 34553 55755 72227 11152 "
+                          "55655 44447 57755 57555 25552 65644 25573 65655 34216 72222 "
+                          "55557 55552 55775 55255 55222 71247 00000 00002 00700").split()
+                text = mark[1].upper()
+                scale = _vnf_bi_max(2, height // 220)
+                w, h = (4*len(text)+1)*scale, 7*scale
+                if (w > width // 3 or _vnf_bi_any(c not in letters for c in text)):
+                    continue
+                # Outside small targets, inside the corner on large ones.
+                bx = _vnf_bi_max(0, _vnf_bi_min(x, width-w))
+                by = y
+                if right-x < 2*w or bottom-y < 3*h:
+                    if right+w <= width:
+                        bx = right
+                    elif x >= w:
+                        bx = x-w
+                    elif y >= h:
+                        by = y-h
+                if rect in badged:
+                    # Alternate clicks and full-screen image buttons can
+                    # share a rectangle. Pack further badges from the right.
+                    bx = _vnf_bi_max(0, badged[rect]-w)
+                    by = bottom-h if bottom-y >= 2*h else bottom
+                    badged[rect] = bx-scale
+                else:
+                    badged[rect] = right
+                by = _vnf_bi_max(0, _vnf_bi_min(by, height-h))
+                image.fill(light, (bx, by, w, h))
+                for i, char in enumerate(text):
+                    for j, bits in enumerate(glyphs[letters.index(char)]):
+                        for col in (0, 1, 2):
+                            if int(bits) & (4 >> col):
+                                image.fill(dark, (bx+(4*i+1+col)*scale, by+(1+j)*scale, scale, scale))
+            return image
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            _vnf_log(u"Screenshot marks unavailable: {}".format(_vnf_text(_vnf_tb_module.format_exc())))
+            return surface
+
+    def _vnf_legacy_screenshot_bytes(size, marks=None):
         """Capture on the render thread without taking ownership of save thumbnails."""
         size = _vnf_validate_setting("screenshot_size", size)
         _iface = renpy.game.interface
@@ -29156,12 +32306,14 @@ init 999 python:
         _surface = _surface.convert_alpha()
         _buffer = _ss_io.BytesIO()
         try:
+            if marks:
+                _surface = _vnf_mark_screenshot(_surface, marks)
             renpy.display.module.save_png(_surface, _buffer, 0)
             return _buffer.getvalue()
         finally:
             _buffer.close()
 
-    def _vnf_frame_png(size):
+    def _vnf_frame_png(size, marks=None):
         """The last drawn frame as PNG bytes; the game's screenshot state is untouched.
 
         Interface.screenshot_to_bytes would also make this frame the engine's
@@ -29170,7 +32322,7 @@ init 999 python:
         readback, scale and encode without those writes.
         """
         if not hasattr(renpy.exports, "screenshot_to_bytes"):
-            return _vnf_legacy_screenshot_bytes(size)
+            return _vnf_legacy_screenshot_bytes(size, marks) if marks else _vnf_legacy_screenshot_bytes(size)
         _iface = getattr(getattr(renpy, "game", None), "interface", None)
         # Before the first frame is drawn there is no surftree (seen on
         # Linux at boot): no frame, no capture, no traceback.
@@ -29182,9 +32334,16 @@ init 999 python:
         _dims = _vnf_frame_dims(_native, size)
         if _dims != _native:
             _surface = renpy.display.scale.smoothscale(_surface, _dims)
+        # Some software renderers still use XRGB with the newer API.
+        # The encoder otherwise reads three bytes per four-byte pixel.
+        if (hasattr(_surface, "get_masks") and _surface.get_bytesize() == 4
+                and not _surface.get_masks()[3]):
+            _surface = _surface.convert_alpha()
         import io as _ss_io
         _buffer = _ss_io.BytesIO()
         try:
+            if marks:
+                _surface = _vnf_mark_screenshot(_surface, marks)
             renpy.display.module.save_png(_surface, _buffer, 0)
             return _buffer.getvalue()
         finally:
@@ -29196,7 +32355,7 @@ init 999 python:
         return bool(getattr(getattr(request, "poll_scope", None), "input_masked", False)
                     or (getattr(request, "input_delivery", None) or {}).get("masked"))
 
-    def _vnf_capture_screenshot(size=None, hide_gui=False, force=False, capture_id=None, triggers=None, view=None):
+    def _vnf_capture_screenshot(size=None, hide_gui=False, force=False, capture_id=None, triggers=None, view=None, marks=None):
         """Capture a screenshot and push it to the bridge.
 
         `hide_gui` is accepted for API compatibility but is currently a
@@ -29258,7 +32417,7 @@ init 999 python:
                     print("[LLM Player] hide_gui screenshot requested but "
                           "not supported — capturing with GUI visible.")
 
-            raw_bytes = _vnf_frame_png(size)
+            raw_bytes = _vnf_frame_png(size, marks) if marks else _vnf_frame_png(size)
 
             if raw_bytes:
                 # Gate 2 -- content dedup.  Skip an identical frame but keep
@@ -29283,8 +32442,8 @@ init 999 python:
                 b64 = _vnf_base64_module.b64encode(raw_bytes).decode("ascii")
                 if capture_id is not None:
                     _vnf_screenshot_capture_id[0] = capture_id
-                # Newer automatic frames may replace this frame in the dedicated
-                # screenshot lane, but still satisfy the explicit capture request.
+                # The bridge keeps the first image for this capture id so
+                # automatic frames cannot replace its decision marks.
                 event = dict(type="screenshot", image=b64,
                     capture_id=_vnf_screenshot_capture_id[0])
                 if force:
@@ -29869,7 +33028,8 @@ init 999 python:
             # All supported SDKs publish the newly rendered surftree before
             # returning here. A failed or skipped draw cannot satisfy intent.
             did_draw = args[2] if len(args) > 2 else kwargs.get("draw", False)
-            if did_draw:
+            # The interface can outlive the store during an engine restart.
+            if did_draw and globals().get("vnf_player") is not None and "_vnf_drag_after_draw" in globals():
                 if vnf_player.enabled and interface is renpy.display.interface:
                     _vnf_runtime.key_event_frame = (args[0] if args else kwargs.get("root_widget"),
                         renpy.game.context(), _vnf_runtime.timeline_serial)
@@ -30307,9 +33467,12 @@ init 999 python:
             _vnf_client.push_event(ev)
             _vnf_log(u"Context changed: {} {}".format(context, context_info.get("available_commands", [])))
 
-            if (context == "in_game" and not getattr(renpy.store, "main_menu", False)
+            # Before the first title even a bare bootstrap frame defaults to
+            # in_game. Only a transition or real gameplay evidence (recorded
+            # separately by _vnf_note_gameplay_event) establishes a return.
+            if (context == "in_game" and prev_context is not None
+                    and not getattr(renpy.store, "main_menu", False)
                     and not _vnf_in_engine_startup() and not _vnf_in_replay()):
-                # In gameplay (for left_to_title); not evidence of story.
                 _vnf_runtime._vnf_gameplay_seen = True
 
             # Auto-enable auto-advance when entering gameplay for the
@@ -30594,7 +33757,168 @@ init 999 python:
             pass  # The save landed; the caller removes leftover staging files.
         return True
 
-    def _vnf_verified_save(slot, name, overwrite, backend_checked=False):
+    def _vnf_save_destination(path):
+        import os
+        decode = getattr(getattr(renpy, "exports", None), "fsdecode", None)
+        if callable(decode):
+            path = decode(path)
+        return os.path.abspath(path)
+
+    def _vnf_save_digest(path):
+        import os
+        import hashlib
+        if not os.path.lexists(path):
+            return None
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise IOError("Save destination is not a regular file")
+        value = hashlib.sha256()
+        with _vnf_bi_open(path, "rb") as stream:
+            while True:
+                block = stream.read(1024 * 1024)
+                if not block:
+                    break
+                value.update(block)
+        return value.hexdigest()
+
+    def _vnf_save_version(entry, slot):
+        if isinstance(entry, renpy.savelocation.FileLocation):
+            return _vnf_save_digest(_vnf_save_destination(entry.filename(slot)))
+        return entry.mtime(slot)
+
+    def _vnf_pin_save_version(approved, entry, slot, version):
+        if isinstance(entry, renpy.savelocation.FileLocation):
+            approved["files"][_vnf_save_destination(entry.filename(slot))] = version
+        else:
+            approved["added"][_vnf_bi_id(entry)] = version
+
+    def _vnf_held_save_metadata(path):
+        # A sync can briefly substitute a different file during slot_json
+        # or entry.json. Read the actual displaced archive before deleting it.
+        import json
+        import zipfile
+        with zipfile.ZipFile(path, "r") as archive:
+            return json.loads(archive.read("json").decode("utf-8"))
+
+    def _vnf_claim_save_file(path, expected, recovery, tag=None):
+        """Take only the authorized file. Restore it on failure without clobbering a sync."""
+        import contextlib
+        import os
+        import tempfile
+
+        @contextlib.contextmanager
+        def claim():
+            if expected is None:
+                if os.path.lexists(path):
+                    raise IOError("A save appeared before publication")
+                yield None
+                return
+            fd, held = tempfile.mkstemp(prefix=".v", dir=os.path.dirname(path))
+            os.close(fd)
+            try:
+                if os.name != "nt":
+                    # Establish no-replace support before moving anything.
+                    probe = held + ".link"
+                    os.link(held, probe)
+                    os.unlink(probe)
+                _vnf_replace_save_file(path, held)
+            except BaseException:
+                # A replacement interrupted after the move may already
+                # have captured a save. Only discard an empty placeholder.
+                if os.path.getsize(held):
+                    recovery.append(held)
+                else:
+                    os.unlink(held)
+                raise
+            try:
+                if _vnf_save_digest(held) != expected:
+                    raise IOError("Save was replaced before the write")
+                if tag is not None and _vnf_save_metadata_owner(_vnf_held_save_metadata(held), tag) != "own":
+                    raise IOError("The save being replaced belongs to another owner")
+                yield held
+            except BaseException:
+                if os.path.lexists(held):
+                    try:
+                        if not _vnf_create_save_file(held, path):
+                            recovery.append(held)
+                    except BaseException:
+                        recovery.append(held)
+                        raise
+                raise
+            else:
+                # Publication (including quick rotation) has committed.
+                # A locked staging file cannot turn it back into a failure.
+                try:
+                    os.unlink(held)
+                except OSError:
+                    pass
+        return claim()
+
+    def _vnf_shared_cycle(prefix, kept, approved, recovery):
+        """Use the SDK's rotation order, guarding its destructive file moves."""
+        import threading
+        owner = threading.current_thread().ident
+        versions = approved["rotation"]
+        location = renpy.loadsave.location
+        active = getattr(location, "active_locations", None)
+        authorized = approved["locations"]
+        patched = _VNF_NATIVE_LIST_TYPE()
+        absent = _VNF_NATIVE_OBJECT_TYPE()
+
+        def checked_locations():
+            if threading.current_thread().ident != owner:
+                return active()
+            current = _VNF_NATIVE_LIST_TYPE(active())
+            if (len(current) != len(authorized)
+                    or _vnf_bi_any(entry is not authorized[i] for i, entry in enumerate(current))):
+                raise IOError("The save locations changed before rotation")
+            return current
+
+        def guarded(entry, original):
+            def rename(old, new):
+                if threading.current_thread().ident != owner:
+                    return original(old, new)
+                with renpy.savelocation.disk_lock:
+                    source = _vnf_save_destination(entry.filename(old))
+                    target = _vnf_save_destination(entry.filename(new))
+                    before = versions[source]
+                    if before is None:
+                        if _vnf_save_digest(source) is not None:
+                            raise IOError("A new quick save appeared before rotation")
+                        return
+                    with _vnf_claim_save_file(source, before, recovery) as stage:
+                        with _vnf_claim_save_file(target, versions[target], recovery, approved["tag"]):
+                            if not _vnf_create_save_file(stage, target):
+                                raise IOError("Quick save rotation needs safe creation")
+                    versions[source], versions[target] = None, before
+                    expose = getattr(getattr(renpy, "util", None), "expose_file", None)
+                    if callable(expose):
+                        expose(target)
+                    sync = getattr(entry, "sync", None)
+                    if callable(sync):
+                        sync()
+                    entry.scan()
+            return rename
+
+        def install(obj, key, replacement):
+            previous = _vnf_bi_vars(obj).get(key, absent)
+            setattr(obj, key, replacement)
+            patched.append((obj, key, previous))
+
+        try:
+            if active is not None:
+                install(location, "active_locations", checked_locations)
+            for entry in authorized:
+                if isinstance(entry, renpy.savelocation.FileLocation):
+                    install(entry, "rename", guarded(entry, entry.rename))
+            _vnf_engine_cycle_saves()(prefix, kept)
+        finally:
+            for obj, key, previous in _vnf_bi_reversed(patched):
+                if previous is absent:
+                    delattr(obj, key)
+                else:
+                    setattr(obj, key, previous)
+
+    def _vnf_verified_save(slot, name, overwrite, backend_checked=False, approved=None):
         """Verify native serialization and protect prior files until all stores finish.
 
         Only this command's SaveRecord is redirected. Autosaves and other slots
@@ -30606,7 +33930,6 @@ init 999 python:
         import shutil
         import tempfile
         import threading
-        import hashlib
         import zipfile
         if not backend_checked:
             refusal = _vnf_save_backend_refusal()
@@ -30621,10 +33944,12 @@ init 999 python:
         disk_lock = renpy.savelocation.disk_lock
         owner = threading.current_thread().ident
         original_save = location.save
-        absent = object()
+        absent = _VNF_NATIVE_OBJECT_TYPE()
         own_save = _vnf_bi_vars(location).get("save", absent)
-        rows, temporary, retained = [], [], []
-        state = dict(entered=False, locked=False, returned=False)
+        rows, temporary, retained = _VNF_NATIVE_LIST_TYPE(), _VNF_NATIVE_LIST_TYPE(), _VNF_NATIVE_LIST_TYPE()
+        # Locations the game added: whether each held this slot before.
+        game_rows = _VNF_NATIVE_LIST_TYPE()
+        state = _VNF_NATIVE_DICT_TYPE(entered=False, locked=False, returned=False)
 
         def restore_attribute(obj, key, previous):
             if previous is absent:
@@ -30632,25 +33957,8 @@ init 999 python:
             else:
                 setattr(obj, key, previous)
 
-        def filename(path):
-            decode = getattr(getattr(renpy, "exports", None), "fsdecode", None)
-            if callable(decode):
-                path = decode(path)
-            return os.path.abspath(path)
-
-        def digest(path):
-            if not os.path.exists(path):
-                return None
-            if os.path.islink(path) or not os.path.isfile(path):
-                raise IOError("Save destination is not a regular file")
-            value = hashlib.sha256()
-            with _vnf_bi_open(path, "rb") as stream:
-                while True:
-                    block = stream.read(1024 * 1024)
-                    if not block:
-                        break
-                    value.update(block)
-            return value.hexdigest()
+        filename = _vnf_save_destination
+        digest = _vnf_save_digest
 
         def sibling(path):
             fd, created = tempfile.mkstemp(prefix=".v", dir=os.path.dirname(path))
@@ -30671,6 +33979,23 @@ init 999 python:
             entries = _vnf_file_save_locations(location)
             if entries is None:
                 raise IOError("Unsupported non-file save location")
+            # Compare the actual writers and each destination separately,
+            # including absent copies in a slot that exists somewhere else.
+            game_entries = _vnf_game_save_locations(location)
+            state["game_locations"] = len(game_entries)
+            for entry in game_entries:
+                entry.scan()
+                held = entry.mtime(slot)
+                if held is not None and not overwrite:
+                    raise IOError("Save appeared before writing; overwrite was not authorized")
+                game_rows.append(_VNF_NATIVE_DICT_TYPE(entry=entry, before=held, attempted=False))
+            if approved is not None:
+                files, added = approved["files"], approved["added"]
+                if (_VNF_NATIVE_SET_TYPE(filename(entry.filename(slot)) for entry in entries)
+                        != _VNF_NATIVE_SET_TYPE(files)
+                        or _VNF_NATIVE_DICT_TYPE((_vnf_bi_id(row["entry"]), row["before"]) for row in game_rows)
+                        != added):
+                    raise IOError("The save locations changed after authorization")
             for entry in entries:
                 path = filename(entry.filename(slot))
                 if _vnf_bi_any(os.path.normcase(row["path"]) == os.path.normcase(path) for row in rows):
@@ -30678,9 +34003,11 @@ init 999 python:
                     # Preserve their callbacks, but own only one backup/commit.
                     continue
                 before = digest(path)
+                if approved is not None and before != files[path]:
+                    raise IOError("Save changed after authorization; overwrite was not authorized")
                 if before is not None and not overwrite:
                     raise IOError("Save appeared before writing; overwrite was not authorized")
-                row = dict(path=path, before=before, backup=None, after=None, attempted=False)
+                row = _VNF_NATIVE_DICT_TYPE(path=path, before=before, backup=None, after=None, attempted=False)
                 rows.append(row)
                 if before is not None:
                     row["backup"] = sibling(path)
@@ -30693,6 +34020,9 @@ init 999 python:
             def write_file(destination):
                 path = filename(destination)
                 matches = [row for row in rows if os.path.normcase(row["path"]) == os.path.normcase(path)]
+                if not matches and state.get("writing_added"):
+                    # A location the game added writes its own file: not ours to check.
+                    return native_writer(destination)
                 if len(matches) != 1:
                     raise IOError("Native writer selected an unexpected save destination")
                 row = matches[0]
@@ -30715,7 +34045,7 @@ init 999 python:
                 row["after"] = digest(stage)
                 if digest(path) != row["before"]:
                     raise IOError("Save destination changed before replacement")
-                if row["before"] is None and not overwrite:
+                if row["before"] is None and (not overwrite or approved is not None):
                     # Without overwrite permission the slot must still be
                     # free when the file lands: a save another writer
                     # completes after the check above is kept, not replaced.
@@ -30730,6 +34060,11 @@ init 999 python:
                         state["no_replace_unavailable"] = True
                         raise IOError("This save folder cannot create a new save without risking replacing one")
                     row["attempted"] = True
+                elif approved is not None:
+                    with _vnf_claim_save_file(path, row["before"], retained, approved["tag"]):
+                        if not _vnf_create_save_file(stage, path):
+                            raise IOError("The save folder does not support safe creation")
+                        row["attempted"] = True
                 else:
                     row["attempted"] = True
                     _vnf_replace_save_file(stage, path)
@@ -30738,14 +34073,52 @@ init 999 python:
                 # SDKs reuse the first completed archive at later locations.
                 record.first_filename = path
 
+            def guarded_locations():
+                # MultiLocation's native save iterates active_locations once.
+                # Guard each individual dispatch, without modifying opaque
+                # (possibly slotted) game objects or concurrent callers.
+                for entry in active():
+                    row = _vnf_bi_next((r for r in game_rows if r["entry"] is entry), None)
+                    if row is None:
+                        if not _vnf_bi_any(entry is native for native in entries):
+                            raise IOError("Unexpected save location")
+                        yield entry
+                        continue
+                    entry.scan()
+                    if row["attempted"] or entry.mtime(slot) != row["before"]:
+                        raise IOError("The game's save location changed before writing")
+                    if approved is not None and row["before"] is not None and approved["tag"] is not None:
+                        if _vnf_save_metadata_owner(entry.json(slot), approved["tag"]) != "own":
+                            raise IOError("The game's save location changed owner")
+                    row["attempted"] = True
+                    state["writing_added"] = True
+                    try:
+                        yield entry
+                    finally:
+                        state["writing_added"] = False
+
+            def for_save():
+                if threading.current_thread().ident != owner or state.get("dispatched"):
+                    return active()
+                state["dispatched"] = True
+                return guarded_locations()
+
             record.write_file = write_file
             try:
-                return original_save(native_slot, record)
+                if not game_rows:
+                    return original_save(native_slot, record)
+                active = location.active_locations
+                previous = _vnf_bi_vars(location).get("active_locations", absent)
+                location.active_locations = for_save
+                try:
+                    return original_save(native_slot, record)
+                finally:
+                    restore_attribute(location, "active_locations", previous)
             finally:
                 restore_attribute(record, "write_file", own_writer)
 
         def rollback():
-            unresolved = []
+            unresolved = _VNF_NATIVE_LIST_TYPE()
             for row in _vnf_bi_reversed(rows):
                 try:
                     current = digest(row["path"])
@@ -30753,11 +34126,20 @@ init 999 python:
                         continue
                     if not row["attempted"] or current != row["after"]:
                         raise IOError("Save changed outside this command; retaining its previous copy")
-                    if row["before"] is None:
+                    if row["before"] is not None and digest(row["backup"]) != row["before"]:
+                        raise IOError("Previous save backup did not verify")
+                    if approved is not None:
+                        # Keep the original backup until the restore has
+                        # verified. A sync may also race this last check.
+                        with _vnf_claim_save_file(row["path"], row["after"], retained):
+                            if row["backup"] is not None:
+                                restore = sibling(row["path"])
+                                shutil.copyfile(row["backup"], restore)
+                                if digest(restore) != row["before"] or not _vnf_create_save_file(restore, row["path"]):
+                                    raise IOError("Could not safely restore the previous save")
+                    elif row["before"] is None:
                         os.unlink(row["path"])
                     else:
-                        if digest(row["backup"]) != row["before"]:
-                            raise IOError("Previous save backup did not verify")
                         _vnf_replace_save_file(row["backup"], row["path"])
                     if digest(row["path"]) != row["before"]:
                         raise IOError("Restored save did not verify")
@@ -30765,6 +34147,19 @@ init 999 python:
                     unresolved.append(row["path"])
                     if row["backup"] is not None:
                         retained.append(row["backup"])
+            for row in game_rows:
+                # The opaque backend offers no compare-and-delete operation.
+                # A changed timestamp cannot prove who owns the current copy.
+                # Never unlink a player's sync, even after our save returned.
+                try:
+                    entry = row["entry"]
+                    entry.scan()
+                    if not row["attempted"] and entry.mtime(slot) == row["before"]:
+                        continue
+                except Exception:
+                    pass
+                unresolved.append(u"a save location the game added ({})".format(
+                    _vnf_text(_vnf_bi_type(row["entry"]).__name__)))
             return unresolved
 
         location.save = save_record
@@ -30773,6 +34168,9 @@ init 999 python:
             state["returned"] = True
             if not rows or _vnf_bi_any(not row["attempted"] or digest(row["path"]) != row["after"] for row in rows):
                 raise IOError("The native save returned without a verified archive at every location")
+            if approved is not None and "committed" in approved:
+                for row in rows:
+                    approved["committed"][row["path"]] = row["after"]
             return None
         except BaseException as error:
             unresolved = rollback()
@@ -30783,8 +34181,8 @@ init 999 python:
                     pass  # Receipt describes verified file effects, not cached metadata.
             if not isinstance(error, Exception) or isinstance(error, _VNF_CONTROL_EXCEPTIONS):
                 raise error
-            if unresolved:
-                return dict(success=False, reason="save_write_unconfirmed",
+            if unresolved or retained:
+                return _VNF_NATIVE_DICT_TYPE(success=False, reason="save_write_unconfirmed",
                     outcome_unconfirmed=True, mutation_may_have_applied=True,
                     command_retired=True, pending=False, execution_pending=False, retry_safe=False,
                     recovery_files=retained[:], unresolved_locations=unresolved,
@@ -30792,17 +34190,20 @@ init 999 python:
                     error=u"Native save failed and a destination could not be restored. Inspect the slot and retained recovery files; do not blindly repeat or overwrite. {}".format(_vnf_text(error)))
             if state.get("no_replace_unavailable"):
                 # Nothing was written; the slot only cannot be filled safely here.
-                return dict(success=False, reason="save_no_replace_unavailable",
+                return _VNF_NATIVE_DICT_TYPE(success=False, reason="save_no_replace_unavailable",
                     outcome_unconfirmed=True, mutation_may_have_applied=True,
                     command_retired=True, pending=False, execution_pending=False, retry_safe=False,
                     save_files_unchanged=True, native_error=_vnf_text(error),
-                    error=u"Nothing was saved: this save folder cannot create a new save without possibly replacing one another program writes at the same moment. Save again with overwrite to allow that. The game's own save code already ran and may have changed game state.")
+                    error=(u"Nothing was saved: this save folder cannot create a new save without possibly replacing one another program writes at the same moment. "
+                           + (u"Save again with overwrite to allow that. " if approved is None else
+                              u"Choose a save folder that supports safe creation. ")
+                           + u"The game's own save code already ran and may have changed game state."))
             # The files are restored, but the engine's save runs game code from
             # its first step: persistent.update, pickling the game's objects
             # (their own reduce hooks) and save_json_callbacks, also when it
             # returned without reaching the slot writer. Their effects are not
             # rolled back, so a retry can repeat them.
-            return dict(success=False, reason="save_failed_after_game_code",
+            return _VNF_NATIVE_DICT_TYPE(success=False, reason="save_failed_after_game_code",
                 outcome_unconfirmed=True, mutation_may_have_applied=True,
                 command_retired=True, pending=False, execution_pending=False, retry_safe=False,
                 save_files_unchanged=True, native_error=_vnf_text(error),
@@ -30820,9 +34221,48 @@ init 999 python:
                 if state["locked"]:
                     disk_lock.release()
 
+    def _vnf_debug_paths(slot):
+        """Use the same native filename for admission, archival and load staging."""
+        import os
+        root = os.path.join(_vnf_save_root(), "vnflight", "_debug")
+        location = getattr(renpy.loadsave, "location", None)
+        native = _vnf_file_save_locations(location) if location is not None else None
+        if native:
+            destination = _vnf_save_destination(native[0].filename(slot))
+            name = os.path.basename(destination)
+        else:
+            suffix = getattr(renpy, "savegame_suffix", None)
+            if suffix is None:
+                suffix = "-LT1.save" if os.path.exists(os.path.join(root, slot + "-LT1.save")) else ".save"
+            name = slot + suffix
+            destination = os.path.join(_vnf_save_root(), name)
+        if not name or os.path.basename(name) != name or name in (".", ".."):
+            raise IOError("Invalid debug checkpoint filename")
+        return os.path.join(root, name), destination
+
+    def _vnf_copy_checkpoint(source, version, destination, before, recovery, tag=None):
+        """Verify the staged bytes and publish only over the authorized version."""
+        import os
+        import shutil
+        import tempfile
+        fd, stage = tempfile.mkstemp(prefix=".v", dir=os.path.dirname(destination))
+        os.close(fd)
+        try:
+            shutil.copyfile(source, stage)
+            if _vnf_save_digest(stage) != version:
+                raise IOError("Debug checkpoint changed while copying")
+            with _vnf_claim_save_file(destination, before, recovery, tag):
+                if not _vnf_create_save_file(stage, destination):
+                    raise IOError("Cannot safely publish the debug checkpoint")
+        finally:
+            try:
+                os.unlink(stage)
+            except OSError:
+                pass  # Already moved, or temporarily locked after publication.
+
     def _vnf_cmd_save(cmd_name, cmd_args):
         _vnf_command_phase("checking")
-        if cmd_args.get("name") is not None and not isinstance(cmd_args["name"], basestring):
+        if "name" in cmd_args and not isinstance(cmd_args["name"], basestring):
             return _vnf_refusal(reason="invalid_save_arguments", error="Save name must be text.")
         if cmd_args.get("name") is not None and not cmd_args["name"].strip():
             return _vnf_refusal(reason="invalid_save_arguments",
@@ -30849,6 +34289,12 @@ init 999 python:
             return _vnf_refusal(reason="invalid_save_arguments",
                 error="This game has quick saves turned off; pass slot or name.")
         slot = _vnf_text(cmd_args.get("slot", "1-1"))
+        # In a shared save store a named save's slot starts with this slot's tag.
+        _vnf_isolate_save_locations()
+        _tag = _vnf_shared_save_tag()
+        _compact = None
+        if cmd_args.get("name_derived") is True:
+            slot, _compact = _vnf_named_save_slots(slot, _tag)
         try:
             # The game's slot naming names the written and the quick slots;
             # nothing ran if it raises. Asked once: the write reuses the answers.
@@ -30894,6 +34340,9 @@ init 999 python:
         if overwrite is not True and overwrite is not False:
             return _vnf_refusal(reason="invalid_save_arguments", error="overwrite must be a boolean.")
         overwrite = overwrite or _quick
+        _other = cmd_args.get("other", False)
+        if _other is not True and _other is not False:
+            return _vnf_refusal(reason="invalid_save_arguments", error="other must be a boolean.")
         # Every entry point, including numeric/default slots, requires explicit
         # permission to replace a save. A matching display name is not ownership.
         _original = None
@@ -30906,26 +34355,10 @@ init 999 python:
             if _collision is not None:
                 return _vnf_refusal(reason="save_case_collision",
                     error=u"Save slot spelling collides with existing slot '{}' .".format(_collision))
+            _using_compact = False
             if cmd_args.get("name_derived") is True and not _is_debug_save and slot not in _slots:
-                _compact = _vnf_compact_save_slot(slot)
-                if _compact in _slots:
-                    # A prior compact alias stays stable if the save directory
-                    # later changes. Never adopt an unrelated existing file.
-                    _compact_name = _vnf_unescape_save_name(
-                        (renpy.loadsave.slot_json(_compact) or {}).get("_save_name"))
-                    _same_name = _compact_name == name
-                    if not _same_name and isinstance(_compact_name, basestring):
-                        try:
-                            import unicodedata
-                            _same_name = (unicodedata.normalize("NFC", _compact_name) ==
-                                          unicodedata.normalize("NFC", name))
-                        except ImportError:
-                            pass  # SDK6 may omit normalization; exact names still work.
-                    if not _same_name:
-                        return _vnf_refusal(slot=_compact, reason="save_alias_collision",
-                            error="The compact save slot belongs to another display name. Choose another name or an explicit slot.")
-                    slot = _compact
-                elif not _vnf_save_path_fits(slot, _location):
+                _using_compact = _compact in _slots
+                if _using_compact or not _vnf_save_path_fits(slot, _location):
                     slot = _compact
                 if slot == _compact:
                     _collision = _vnf_save_name_collision(slot, _slots, _location)
@@ -30933,20 +34366,114 @@ init 999 python:
                         return _vnf_refusal(reason="save_case_collision",
                             error=u"Save slot spelling collides with existing slot '{}' .".format(_collision))
             _exists = slot in _slots
-            _debug_exists = False
+            _approved = None
+            # Even an untagged debug write must identify the exact bytes
+            # it published before the archive step can remove those files.
+            if (_tag is not None or _is_debug_save) and _location is not None:
+                _approved = _VNF_NATIVE_DICT_TYPE(files=_VNF_NATIVE_DICT_TYPE(), added=_VNF_NATIVE_DICT_TYPE(),
+                                 rotation=_VNF_NATIVE_DICT_TYPE(),
+                                 tag=None if _other else _tag)
+                if not _quick:
+                    # Pin before reading ownership. A later inventory can
+                    # veto a write, but cannot grant overwrite permission.
+                    for _entry in _vnf_active_save_locations(_location):
+                        _version = _vnf_save_version(_entry, slot)
+                        if not _exists and _version is not None:
+                            raise IOError("An unlisted save appeared before authorization")
+                        _vnf_pin_save_version(_approved, _entry, slot, _version)
+            _debug_version = None
             if _is_debug_save:
-                _debug_dir = _vnf_os.path.join(renpy.config.savedir, "vnflight", "_debug")
-                _debug_exists = _vnf_bi_any(_vnf_os.path.exists(_vnf_os.path.join(_debug_dir, slot + _suffix))
-                    for _suffix in ("-LT1.save", ".save"))
+                _archive, _primary = _vnf_debug_paths(slot)
+                _debug_version = _vnf_save_digest(_archive)
+                if _approved is not None:
+                    _approved["committed"] = _VNF_NATIVE_DICT_TYPE()
             if _exists:
-                _metadata = renpy.loadsave.slot_json(slot) or {}
+                # Check the compact alias after pinning the versions to be replaced.
+                _metadata = _vnf_slot_metadata(slot) or {}
                 _original = _vnf_unescape_save_name(_metadata.get("_save_name"))
-            _exists = _exists or _debug_exists
-            if _exists:
+                if _using_compact and not _vnf_same_save_name(_original, name):
+                    return _vnf_refusal(slot=_compact, reason="save_alias_collision",
+                        error="The compact save slot belongs to another display name. Choose another name or an explicit slot.")
+            # Shared saves: replacing the player's or another vnflight slot's
+            # save takes other=true besides overwrite=true. The write replaces
+            # the slot's copy in every save location, not only the newest.
+            _copies = (_vnf_save_copies(slot, _tag, _slots) if _exists and not _quick
+                       and _tag is not None else [])
+            if _debug_version is not None:
+                _exists = True
+                if _tag is not None:
+                    try:
+                        _debug_metadata = _vnf_held_save_metadata(_archive)
+                    except _VNF_CONTROL_EXCEPTIONS:
+                        raise
+                    except Exception:
+                        _debug_metadata = None
+                    _copies.append(_VNF_NATIVE_DICT_TYPE(slot=slot, loaded=True,
+                        owner=_vnf_save_metadata_owner(_debug_metadata, _tag)))
+            _owner = _vnf_copies_owner(_copies)
+            # Older copies other=true replaces that the game does not show.
+            _replaced_copies = [(slot, _copy) for _copy in _vnf_hidden_other_copies(_copies)]
+            _hidden = (dict(hidden_copy=True) if _owner != "own"
+                       and _vnf_hidden_refused_copy(_copies, _owner) is not None else {})
+            if _exists and not _quick:
+                if not overwrite and _owner != "own":
+                    return _vnf_refusal(slot=slot, reason="save_exists", other_save=True,
+                        save_owner=_owner, existing_name=_original, error=_vnf_other_save_error(slot, _owner,
+                            u"Choose another slot or name, or pass overwrite=true and other=true to replace it.",
+                            u"Choose another slot or name, or pass --overwrite and --other to replace it.",
+                            copies=_copies), **_hidden)
                 if not overwrite:
                     return _vnf_refusal(slot=slot, reason="save_exists",
                         existing_name=_original,
                         error=u"Save slot '{}' already exists. Choose another slot or explicitly pass overwrite=true.".format(slot))
+                if _owner != "own" and not _other:
+                    return _vnf_refusal(slot=slot, reason="save_not_own", other_save=True,
+                        save_owner=_owner, existing_name=_original, error=_vnf_other_save_error(slot, _owner,
+                            u"Pass other=true as well to replace it.", u"Pass --other as well to replace it.",
+                            copies=_copies), **_hidden)
+            if not _quick:
+                # The quick save checks this in its plan, with its rotation names.
+                _folders = _vnf_save_folder_ambiguity([slot], _location)
+                if _folders is not None:
+                    return _vnf_refusal(slot=slot, reason="existing_saves_unverifiable",
+                        error=u"Could not verify existing saves: " + _folders)
+            if _quick:
+                # The quick save's renames and final write, in execution order,
+                # per save location: what it destroys, before anything moves.
+                try:
+                    _quick_plan = _vnf_quick_save_plan(slot, _quick_rotation, _tag, _slots, _approved)
+                except Exception:
+                    # A store the quick save cannot use at all says so, rather
+                    # than that its saves could not be read.
+                    _early = _vnf_quick_save_backend_refusal()
+                    if _early is not None:
+                        return dict(_early, slot=slot)
+                    raise
+            if _quick and _tag is not None:
+                # Never the player's or another vnflight slot's save without
+                # the explicit choice: not the oldest quick save the rotation
+                # drops, nor one the final write lands on.
+                _others = [_copy for _copy in _quick_plan if _copy["owner"] != "own"]
+                if _others and not _other:
+                    _dropped = _others[0]["slot"]
+                    _dropped_copies = [_copy for _copy in _quick_plan if _copy["slot"] == _dropped]
+                    _dropped_owner = _vnf_copies_owner(_dropped_copies)
+                    return _vnf_refusal(slot=_dropped, reason="save_not_own", other_save=True,
+                        save_owner=_dropped_owner, error=_vnf_other_save_error(_dropped, _dropped_owner,
+                            u"A quick save now would delete it. Give the save a name instead, or pass other=true to let the quick save replace it.",
+                            u"A quick save now would delete it. Save with a name instead, `save --name ...`, or pass --other to let the quick save replace it.",
+                            copies=_dropped_copies),
+                        **(dict(hidden_copy=True) if _vnf_hidden_refused_copy(_dropped_copies, _dropped_owner)
+                           is not None else {}))
+                # A game backend offers no conditional rename. Even an empty
+                # listing cannot authorize it: a sync during an earlier native
+                # move may insert a player's checkpoint at the destination.
+                if (not _other and _quick_rotation[1] > 1 and _approved is not None
+                        and _approved["added"]):
+                    return _vnf_refusal(slot=slot, reason="existing_saves_unverifiable",
+                        error=u"The game added a save location where rotating quick saves could replace "
+                              u"a synced save. Nothing was saved. Save with a name instead.")
+                _replaced_copies.extend((_copy["slot"], _copy) for _copy in _others if not _copy["loaded"])
             if not _vnf_save_path_fits(slot, _location):
                 return _vnf_refusal(slot=slot, reason="save_path_too_long",
                     mutation_may_have_applied=False, retry_safe=True,
@@ -30960,10 +34487,15 @@ init 999 python:
         try:
             if _quick:
                 # Stored as the game's own Quick Save stores save_name: unescaped.
-                _write_result, _quick_fields = _vnf_quick_save_write(slot, _vnf_text(name), _slots, _quick_rotation)
-                if _quick_fields.get("next_quick_slot") or not _exists:
-                    # The old quick-1 moved down; nothing was replaced in place.
-                    _exists, _original = False, None
+                _write_result, _quick_fields = _vnf_quick_save_write(slot, _vnf_text(name), _slots, _quick_rotation, _approved)
+                # What the final write replaced, from the plan: a save the game
+                # showed (possibly one the rotation had just moved onto slot).
+                _shown = [_copy for _copy in _quick_plan if _copy["write"] and _copy["loaded"]]
+                _exists = bool(_shown)
+                _original = _shown[0]["name"] if _shown else None
+            elif _approved is not None:
+                _display = _vnf_text(name) if cmd_args.get("name") is None else _vnf_escape_save_name(_vnf_text(name))
+                _write_result = _vnf_verified_save(slot, _display, overwrite, approved=_approved)
             elif cmd_args.get("name") is None:
                 # The game's own save_name, stored as its FileSave stores it.
                 _write_result = _vnf_verified_save(slot, _vnf_text(name), overwrite)
@@ -30981,29 +34513,54 @@ init 999 python:
                 outcome_unconfirmed=True, mutation_may_have_applied=True,
                 command_retired=True, pending=False, execution_pending=False, retry_safe=False,
                 error=u"Native save failed; one or more locations may already contain this save or a temporary file. Inspect the slot and choose a new slot if needed; do not blindly repeat or overwrite. Native error: {}".format(_vnf_text(_save_e)))
-        # Move debug saves to a separate directory.
+        # Archive the verified write before retiring any native copy.
         if _is_debug_save:
+            recovery = _VNF_NATIVE_LIST_TYPE()
             try:
-                import shutil as _shutil
+                import os
                 location = renpy.loadsave.location
-                sources = [entry.filename(slot) for entry in _vnf_active_save_locations(location)
-                           if hasattr(entry, "filename")]
-                sources = [name for name in sources if _vnf_os.path.isfile(name)]
-                if not sources:
-                    raise IOError("The engine did not write the debug save")
-                debug_dir = _vnf_os.path.join(renpy.config.savedir, "vnflight", "_debug")
+                native = _vnf_file_save_locations(location) or ()
+                paths = [_vnf_save_destination(entry.filename(slot)) for entry in native]
+                if not paths or paths[0] != _primary or _vnf_debug_paths(slot) != (_archive, _primary):
+                    raise IOError("Debug save location changed")
+                versions = _approved["committed"]
+                if _VNF_NATIVE_SET_TYPE(paths) != _VNF_NATIVE_SET_TYPE(versions):
+                    raise IOError("Debug save destinations changed")
+                debug_dir = os.path.dirname(_archive)
                 if not _vnf_os.path.isdir(debug_dir):
                     _vnf_os.makedirs(debug_dir)
-                # Keep the diagnostic snapshot before removing every native
-                # MultiLocation copy. A failed copy leaves the originals intact.
-                _shutil.copy2(sources[0], _vnf_os.path.join(debug_dir, _vnf_os.path.basename(sources[0])))
-                renpy.loadsave.unlink_save(slot)
+                published = versions[_primary]
+                _vnf_copy_checkpoint(_primary, published, _archive, _debug_version,
+                                     recovery, None if _other else _tag)
+                for path, version in versions.items():
+                    with _vnf_claim_save_file(path, version, recovery):
+                        # If a sync already replaced the archive, restore
+                        # the claimed native copy instead of discarding it.
+                        if _vnf_save_digest(_archive) != published:
+                            raise IOError("Debug archive changed during cleanup")
                 location.scan()
+                if _vnf_save_digest(_archive) != published:
+                    raise IOError("Debug archive changed before verification")
             except Exception as error:
                 return dict(success=False, slot=slot, reason="debug_save_cleanup_failed",
-                    outcome_unconfirmed=True, mutation_may_have_applied=True,
+                    outcome_unconfirmed=True, mutation_may_have_applied=True, recovery_files=recovery,
                     command_retired=True, pending=False, execution_pending=False, retry_safe=False,
-                    error=u"Debug save was written but could not be archived. Inspect the slot before another save: {}".format(_vnf_text(error)))
+                    error=u"Debug save was written but archival or cleanup failed. Inspect the slot before another save: {}".format(_vnf_text(error)))
+        try:
+            # Locations the game added (a cloud sync, say) got the engine's
+            # copy too; vnflight checked its write in its own file locations.
+            _game_locations = len(_vnf_game_save_locations(renpy.loadsave.location))
+        except Exception:
+            _game_locations = 0
+        if _game_locations > 0:
+            _quick_fields["unchecked_game_locations"] = _game_locations
+        if _replaced_copies:
+            # With other=true: older copies in other save folders, not shown
+            # by the game, that this save replaced (the shown one is
+            # previous_name or dropped_slot).
+            _quick_fields["replaced_copies"] = [dict(slot=_vnf_text(_copy_slot), owner=_copy["owner"],
+                                                     name=_copy["name"])
+                                                for _copy_slot, _copy in _replaced_copies]
         _vnf_client.push_event(_vnf_receipt(command=cmd_name, success=True,
             slot=slot, overwritten=_exists, previous_name=_original,
             **_quick_fields))
@@ -31056,9 +34613,7 @@ init 999 python:
             return _vnf_refusal(reason="invalid_load_arguments",
                 error=_vnf_guidance(u"This save slot is reserved for the engine. <Use saves()> to list the save slots."))
         _created_debug_files = _VNF_NATIVE_LIST_TYPE()
-        _unlink = _vnf_os.unlink if slot.startswith("_vnf_dbg_") else None
-        _scan_debug = (getattr(getattr(renpy.loadsave, "location", None), "scan", None)
-                       if slot.startswith("_vnf_dbg_") else None)
+        _scan_debug = None
         _cleanup_entry = _vnf_engine_entry
         _quick_written = None
         try:
@@ -31068,40 +34623,58 @@ init 999 python:
                 if _quick_refusal is not None:
                     _vnf_client.push_event_sync(_vnf_receipt(command=cmd_name, **_quick_refusal))
                     return
-            # For debug loads, copy the save from the debug directory
-            # to the main savedir so renpy.loadsave.load() can find it.
+            _vnf_isolate_save_locations()
             if _is_debug_load:
+                # A private store must be installed before staging, even if the
+                # game moved config.savedir. Never replace a live slot.
                 try:
-                    import shutil as _shutil
-                    _savedir = renpy.config.savedir
-                    _dbg_dir = _vnf_os.path.join(_savedir, "vnflight", "_debug")
-                    # Find the debug save file.
-                    _found = False
-                    for _suffix in ["-LT1.save", ".save"]:
-                        _src = _vnf_os.path.join(_dbg_dir, slot + _suffix)
-                        if _vnf_os.path.exists(_src):
-                            _dst = _vnf_os.path.join(_savedir, slot + _suffix)
-                            if not _vnf_os.path.exists(_dst):
-                                fd = _vnf_os.open(_dst, _vnf_os.O_WRONLY | _vnf_os.O_CREAT | _vnf_os.O_EXCL, 0o600)
-                                _created_debug_files.append(_dst)
-                                with _vnf_os.fdopen(fd, "wb") as target:
-                                    with _vnf_bi_open(_src, "rb") as source:
-                                        _shutil.copyfileobj(source, target)
-                            renpy.loadsave.location.scan()
-                            _vnf_log("Copied debug save to main savedir for loading")
-                            _found = True
-                            break
-                    if not _found:
-                        _vnf_log(u"Debug save '{}' not found in {}".format(slot, _dbg_dir))
-                except Exception as _e:
-                    _vnf_log(u"Failed to prepare debug load: {}".format(
-                        _vnf_text(_e)))
+                    import os
+                    _src, _dst = _vnf_debug_paths(slot)
+                    _scan_debug = renpy.loadsave.location.scan
+                    _version = _vnf_save_digest(_src)
+                    if _version is not None and not os.path.lexists(_dst):
+                        _vnf_copy_checkpoint(_src, _version, _dst, None, _VNF_NATIVE_LIST_TYPE())
+                        _created_debug_files.append((_dst, _version))
+                        _scan_debug()
+                except _VNF_CONTROL_EXCEPTIONS:
+                    raise
+                except Exception as error:
+                    return _vnf_refusal(reason="existing_saves_unverifiable", slot=slot,
+                        error=u"Could not prepare the debug checkpoint for loading: {}".format(_vnf_text(error)))
             _vnf_log(u"Loading from slot '{}'{}".format(slot, " (debug)" if _is_debug_load else ""))
             try:
                 _available_slots = renpy.loadsave.list_slots()
             except Exception:
                 _available_slots = None
             _listed = _available_slots is not None
+            _tag = _vnf_shared_save_tag()
+            _named_slots = []
+            if _listed and cmd_args.get("name_derived") is True:
+                # A named save's slot starts with its vnflight slot's tag: this
+                # slot's first, then the player's (no tag) and other slots'.
+                import re
+                _tags = [_tag] if _tag is not None else []
+                _tags.append(None)
+                if _tag is not None:
+                    _found_tags = _VNF_NATIVE_SET_TYPE()
+                    for _name in _available_slots:
+                        _match = (re.match(u"1-vnf([0-9a-f]{32}|[0-9a-f]{6})_|vnf-([0-9a-f]{6})-", _name)
+                                  if isinstance(_name, basestring) else None)
+                        if _match:
+                            _found_tags.add(_match.group(1) or _match.group(2))
+                    _found_tags.discard(_tag)
+                    _tags.extend(_vnf_bi_sorted(_found_tags))
+                # Owner first: this slot's save in the earlier spelling beats
+                # another slot's in the new one.
+                for _each in _tags:
+                    for _legacy in (False, True):
+                        _named_slots.append(_vnf_named_save_slots(slot, _each, _legacy))
+                slot = _named_slots[0][0]
+                for _full, _short in _named_slots:
+                    if _full in _available_slots or _short in _available_slots:
+                        slot = _full
+                        break
+            _resolved_compact = False
             _exact = _listed and slot in _available_slots
             # A listed physical name never goes through the game's slot naming:
             # its callback need not accept a physical name as a logical one.
@@ -31110,20 +34683,13 @@ init 999 python:
             if _exact:
                 pass  # Physical names from saves() and save receipts load as named.
             elif _listed and cmd_args.get("name_derived") is True:
-                _compact = _vnf_compact_save_slot(slot)
+                _compact = _VNF_NATIVE_DICT_TYPE(_named_slots).get(slot) or _vnf_compact_save_slot(slot)
                 if _compact in _available_slots:
                     _stored_name = _vnf_unescape_save_name(
-                        (renpy.loadsave.slot_json(_compact) or {}).get("_save_name"))
-                    _same_name = _stored_name == cmd_args.get("display_name")
-                    if not _same_name and isinstance(_stored_name, basestring):
-                        try:
-                            import unicodedata
-                            _same_name = (unicodedata.normalize("NFC", _stored_name) ==
-                                          unicodedata.normalize("NFC", cmd_args.get("display_name", u"")))
-                        except ImportError:
-                            pass
-                    if _same_name:
+                        (_vnf_slot_metadata(_compact) or {}).get("_save_name"))
+                    if _vnf_same_save_name(_stored_name, cmd_args.get("display_name")):
                         slot = _compact
+                        _resolved_compact = True
             elif _vnf_bare_number_slot(slot) or (len(slot.split(u"-")) == 2
                     and _vnf_bi_all(_vnf_bare_number_slot(part) for part in slot.split(u"-"))):
                 # An unlisted number is the file save(slot=number) writes: what
@@ -31212,6 +34778,29 @@ init 999 python:
                 if _quick_missing:
                     _quick_notice = u"There is no quick save in '{}'; this load targets the older quick save '{}'.".format(
                         _quick_written, slot)
+            _owner = "own"
+            _check_owner = _tag is not None and cmd_args.get("other") is not True
+            if _resolved_compact:
+                # The selected file may have changed after resolving the
+                # compact alias. Check both facts on the same final read.
+                _metadata = _vnf_slot_metadata(slot) or {}
+                _stored_name = _vnf_unescape_save_name(_metadata.get("_save_name"))
+                if not _vnf_same_save_name(_stored_name, cmd_args.get("display_name")):
+                    _vnf_client.push_event_sync(_vnf_receipt(command=cmd_name, slot=slot,
+                        **_vnf_refusal(reason="save_slot_not_found", error=_vnf_guidance(
+                            u"The named save changed. <Use saves()> to list the save slots."))))
+                    return
+                if _check_owner:
+                    _owner = _vnf_save_metadata_owner(_metadata, _tag)
+            elif _check_owner:
+                _owner = _vnf_save_owner_kind(slot, _tag)
+            if _owner != "own":
+                # Shared saves: loading the player's or another vnflight slot's is a choice.
+                _vnf_client.push_event_sync(_vnf_receipt(command=cmd_name, slot=slot,
+                    **_vnf_refusal(reason="save_not_own", other_save=True, save_owner=_owner,
+                        error=_vnf_other_save_error(slot, _owner, u"Pass other=true to load it anyway.",
+                                                    u"Pass --other to load it anyway."))))
+                return
             # Older engines replace the store before raising RestartContext.
             # Capture the receipt and its delivery path before that boundary.
             _load_nonce = cmd_args.get("nonce")
@@ -31221,7 +34810,44 @@ init 999 python:
             if _quick_notice is not None:
                 _load_receipt["warning"] = _quick_notice
             _remember_load = _vnf_remember_command_result
+            _load_attempt["load_code"] = getattr(_load_fn, "__code__", None)
+            restore_reader = None
             try:
+                # The SDK reopens the slot after admission. Check the actual
+                # log it read against metadata from the same archive before
+                # returning it to the SDK for signature checks and decoding.
+                store = getattr(renpy.loadsave, "location", None)
+                native_read = getattr(store, "load", None)
+                if native_read is not None and (_check_owner or _resolved_compact):
+                    previous = store.__dict__.get("load")
+                    def restore_reader():
+                        if store.__dict__.get("load") is checked_read:
+                            if previous is None:
+                                del store.load
+                            else:
+                                store.load = previous
+                    def checked_read(name):
+                        import json
+                        import zipfile
+                        restore_reader()  # Nested native loads keep their own policy.
+                        if name != slot:
+                            raise ValueError("The requested save slot changed.")
+                        newest = getattr(store, "newest", None)
+                        entry = newest(name) if callable(newest) else store
+                        path = entry.filename(name)
+                        data = native_read(name)
+                        # Newer SDKs return (log, signatures), older ones just log.
+                        log = data[0] if isinstance(data, _vnf_bi_type(())) else data
+                        with zipfile.ZipFile(path, "r") as archive:
+                            metadata = json.loads(archive.read("json").decode("utf-8"))
+                            if (_check_owner and _vnf_save_metadata_owner(metadata, _tag) != "own"
+                                    or _resolved_compact and not _vnf_same_save_name(
+                                        _vnf_unescape_save_name(metadata.get("_save_name")),
+                                        cmd_args.get("display_name"))
+                                    or log != archive.read("log")):
+                                raise ValueError("The selected save changed during load.")
+                        return data
+                    store.load = checked_read
                 _load_fn(slot)
             except BaseException as _load_e:
                 if _vnf_is_load_success_exception(_load_e):
@@ -31257,16 +34883,21 @@ init 999 python:
                 # success. A normal return includes the save-token refusal path.
                 _vnf_finish_load_attempt(_load_attempt, success=False, reason="load_declined",
                     error="The engine declined to load the save.")
+            finally:
+                if restore_reader is not None:
+                    restore_reader()
         finally:
             if _load_attempt is not None:
                 _load_attempt["calling"] = False
-            # Never unlink a native debug save left by a failed archive. Only
-            # remove files this invocation created, including partial copies.
-            for path in _created_debug_files:
+            # A sync may have replaced the staged checkpoint during the load.
+            for path, version in _created_debug_files:
+                recovery = _VNF_NATIVE_LIST_TYPE()
                 try:
-                    _unlink(path)
-                except OSError:
-                    pass
+                    if _vnf_save_digest(path) == version:
+                        with _vnf_claim_save_file(path, version, recovery):
+                            pass
+                except Exception:
+                    _vnf_log(u"Could not retire staged checkpoint {}. Recovery files: {}".format(path, recovery))
             if _created_debug_files and _scan_debug is not None:
                 _cleanup_entry(_scan_debug)
 
@@ -31450,21 +35081,18 @@ init 999 python:
                 )
         except Exception:
             pass
-        if not renpy.config.rollback_enabled:
-            return _vnf_refusal(
-                reason="rollback_disabled_by_game",
-                error="Rollback is disabled by this game (config.rollback_enabled "
-                "is False) -- rewind is never available in this "
-                "playthrough. Use save/load to revisit an earlier point "
-                "instead.",
-            )
-
-        if getattr(renpy.config, "hard_rollback_limit", None) == 0:
-            return _vnf_refusal(
-                reason="rollback_disabled_by_game",
-                error="Rollback is disabled by this game's hard_rollback_limit = 0. "
-                "Use save/load to revisit an earlier point instead.",
-            )
+        # The game's own switches (rollback_enabled, a hard_rollback_limit of
+        # 0) and a reach it zeroed get one text; engine names stay out of it.
+        disabled = _vnf_guidance(
+            u"Rewind is disabled by the game. <Use load()> on a save to go back, or continue.")
+        if (not renpy.config.rollback_enabled
+                or getattr(renpy.config, "hard_rollback_limit", None) == 0):
+            return _vnf_refusal(reason="rollback_disabled_by_game", error=disabled)
+        if getattr(renpy.store, "main_menu", False):
+            # The title (or a screen called from it) runs no story.
+            return _vnf_refusal(reason="main_menu_active", error=_vnf_guidance(
+                u"Rewind is disabled at the main menu: there is nothing to rewind to. "
+                u"Start the game, or <use load()> on a save."))
 
         if not bool(getattr(renpy.store, "_rollback", True)):
             return _vnf_refusal(
@@ -31481,20 +35109,221 @@ init 999 python:
                 "normal story flow and try rewind again.",
             )
         if not renpy.exports.can_rollback():
-            return _vnf_refusal(
-                reason="no_checkpoint_yet",
-                error="No rollback checkpoint is available yet at this point in "
-                "the story.",
-            )
+            # No reach: say only what the log shows, with no time implied.
+            # The game blocked rollback (block_rollback keeps the entries,
+            # zeroes the reach) when a completed checkpoint it cannot return
+            # to still holds story the shim published. Completed checkpoints
+            # alone prove nothing: a new game's log keeps entries from before
+            # the engine's own start-of-story block. Otherwise the statement
+            # showing now (logged before its checkpoint completes) has
+            # nothing to return to; whether that is the story's first step or
+            # a reach spent mid-story, the published rows tell: a row or a
+            # decision before this step means the story went on before it.
+            # An unreadable log gets a neutral line.
+            log = getattr(renpy.game, "log", None)
+            entries = getattr(log, "log", None)
+            reach = getattr(log, "rollback_limit", None)
+            if _vnf_bi_type(reach) is int and reach <= 0 and entries is not None:
+                current = getattr(log, "current", None)
+                blocked = [_vnf_story_entry_key(entry) for entry in entries
+                           if entry is not current and (getattr(entry, "checkpoint", False)
+                                                        or getattr(entry, "hard_checkpoint", False))]
+                if blocked and _vnf_bi_any(key in blocked for key, _line
+                                           in (getattr(_vnf_runtime, "story_marks", None) or ())):
+                    return _vnf_refusal(reason="rollback_disabled_by_game", error=disabled)
+                message = u"Rewind is disabled: there is nothing to rewind to."
+                if _vnf_story_shown_before():
+                    message = _vnf_guidance(message + u" <Use load()> on a save to go back, or continue.")
+                return _vnf_refusal(reason="no_checkpoint_yet", error=message)
+            return _vnf_refusal(reason="no_checkpoint_yet", error="No rollback is available here.")
         return _vnf_screen_command_refusal("rollback")
+
+    def _vnf_is_choice_row(row):
+        """A published row the game offers as a choice. An explicit category
+        decides (a Return-bound Close an adapter files under navigation is no
+        choice); without one, a row the shim typed as a choice."""
+        if row.get("source") == "choice":
+            return True
+        category = row.get("category")
+        if category is not None:
+            return category == "choices"
+        return row.get("type") == "choice"
+
+    def _vnf_row_records_choice(row):
+        """Does a click on this row make a decision rewind(to="choice") can
+        return to? Either the row is one of at least two enabled choices the
+        interaction offered, or an adapter declared it the decision
+        (_decision_point: a chooser's confirm button after in-place picks).
+
+        Read when the act is accepted, from the rows that interaction
+        published: the click's own row decides, not a label matched later.
+        """
+        if not _vnf_is_mapping(row):
+            return False
+        if row.get("id") in (getattr(_vnf_runtime, "_vnf_decision_point_ids", None) or ()):
+            return True
+        if not _vnf_is_choice_row(row):
+            return False
+        count = 0
+        # The interaction's choices, wherever its screens draw them.
+        for other in (getattr(_vnf_runtime, "_vnf_current_interactions", None) or ()):
+            if not (_vnf_is_mapping(other) and _vnf_is_choice_row(other)):
+                continue
+            if (other.get("disabled") is True or other.get("is_disabled") is True
+                    or other.get("sensitive") is False or other.get("enabled") is False):
+                continue
+            count += 1
+        return count >= 2
+
+    def _vnf_note_choice_rollback_point(selectable):
+        """Remember a decision just made, so rewind(to="choice") can return to it.
+
+        Called while the decision's statement is still running: its rollback
+        entry is the point Ren'Py's own history screen rolls back to
+        (6.99.12+), and rolling back there shows the decision again. One rule
+        for menus and called screens: the pick was one of at least two
+        selectable choices the interaction presented (its callers count them).
+        """
+        if selectable >= 2:
+            _vnf_record_choice_rollback_point()
+
+    def _vnf_record_choice_rollback_point():
+        """Remember the decision the running statement just made."""
+        try:
+            if not renpy.game.context().rollback:
+                return
+            identifier = getattr(renpy.game.log.current, "identifier", None)
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            return
+        if identifier is None:
+            return
+        points = getattr(_vnf_runtime, "menu_rollback_points", None)
+        if points is None:
+            points = _vnf_runtime.menu_rollback_points = _VNF_NATIVE_LIST_TYPE()
+        if identifier in points:
+            points.remove(identifier)
+        points.append(identifier)
+        # Kept while the engine may still reach them: a load can bring back a
+        # log holding older choices. Past the bound, the oldest the current
+        # log cannot reach go first (abandoned branches), then the oldest.
+        overflow = len(points) - 4096
+        if overflow > 0:
+            lookup = getattr(renpy.exports, "get_identifier_checkpoints", None)
+            if lookup is not None:
+                for old in list(points[:-1]):
+                    if overflow <= 0:
+                        break
+                    if not lookup(old):
+                        points.remove(old)
+                        overflow -= 1
+            if overflow > 0:
+                del points[:overflow]
+
+    def _vnf_last_choice_checkpoints(count=1):
+        """The count'th earlier choice made that is still in reach, or a refusal."""
+        lookup = getattr(renpy.exports, "get_identifier_checkpoints", None)
+        if lookup is None:
+            return None, _vnf_refusal(reason="rewind_to_choice_unsupported",
+                error=_vnf_guidance(u"This engine version cannot rewind to a choice; "
+                u"<use rewind()> to step back one line at a time."))
+        current = getattr(getattr(renpy.game.log, "current", None), "identifier", None)
+        # Ordered by the engine's own distance in the current log, nearest
+        # first: after a load, the order choices were made in can differ.
+        candidates = []
+        # Newest first, so the stable sort breaks equal distances by recency.
+        for identifier in _vnf_bi_reversed(list(getattr(_vnf_runtime, "menu_rollback_points", None) or ())):
+            if identifier == current:
+                continue  # The decision showing now: the one before it.
+            steps = lookup(identifier)
+            if steps:
+                candidates.append((steps, identifier))
+        candidates = _vnf_bi_sorted(candidates, key=lambda pair: pair[0])
+        # Choices the engine reaches with the same rollback are one place to
+        # return to (the newest names it): count distinct destinations.
+        distinct, seen = [], set()
+        for steps, identifier in candidates:
+            if steps not in seen:
+                seen.add(steps)
+                distinct.append((steps, identifier))
+        candidates = distinct
+        reachable = len(candidates)
+        if count <= reachable:
+            return candidates[count - 1][1], None
+        if reachable == 0:
+            return None, _vnf_refusal(reason="no_earlier_choice", error=_vnf_choice_out_of_reach_error())
+        return None, _vnf_refusal(reason="fewer_earlier_choices", reachable=reachable,
+            error="Only {} remembered choice(s) are within the game's rollback reach.".format(reachable))
+
+    def _vnf_choice_out_of_reach_error():
+        """Why no remembered choice is reachable, and what still helps.
+
+        The engine's identifier lookup walks the log from its end and stops
+        once the remaining rollback_limit is spent (a block_rollback fence,
+        or the hard_rollback_limit). A remembered choice logged past that
+        point is behind the game's limit: stepping back reaches only that
+        many steps, never the choice. The lookup also omits an entry whose
+        statement no longer resolves; a choice within reach that was still
+        not found says nothing about the game's limit.
+        """
+        log = getattr(renpy.game, "log", None)
+        points = _VNF_NATIVE_SET_TYPE(getattr(_vnf_runtime, "menu_rollback_points", None) or ())
+        points.discard(getattr(getattr(log, "current", None), "identifier", None))  # Showing now.
+        points.discard(None)
+        reach = getattr(log, "rollback_limit", None)
+        logged = beyond = False
+        # A reach of 0 never gets here: rewind refuses first (can_rollback).
+        remaining = reach if _vnf_bi_type(reach) is int and reach > 0 else None
+        passed = False
+        for entry in _vnf_bi_reversed(list(getattr(log, "log", None) or ())):
+            if getattr(entry, "identifier", None) in points:
+                logged = True
+                beyond = beyond or passed
+            if remaining is not None and getattr(entry, "checkpoint", False):
+                remaining -= 1
+                passed = passed or not remaining  # As the engine's lookup counts.
+        if beyond:
+            # No step count: the reach counts checkpoints, and a game can
+            # land each of them back on the line showing now.
+            return _vnf_guidance(u"The game does not allow rolling back as far as your earlier "
+                u"choices. <Use load()> on a save to return further, or continue from here.")
+        if logged:
+            return _vnf_guidance(u"Your earlier choice can't be restored here; <use rewind()> to "
+                u"step back or <load()> a save.")
+        return _vnf_guidance(u"No remembered choice could be found within the game's rollback "
+            u"reach; <use rewind()> to step back one line at a time, or <load()> a save.")
+
+    def _vnf_rewind_to_identifier(identifier):
+        def _vnf_rewind_to_choice():
+            # Counted at execution: the log may have moved since admission.
+            checkpoints = renpy.exports.get_identifier_checkpoints(identifier)
+            if checkpoints is not None:
+                return renpy.rollback(force=False, checkpoints=checkpoints)
+        return _vnf_rewind_to_choice
 
     def _vnf_cmd_rewind(cmd_name, cmd_args):
         _vnf_command_phase("checking")
         _refusal = _vnf_rewind_refusal_reason()
+        to = cmd_args.get("to") if hasattr(cmd_args, "get") else None
+        counted = hasattr(cmd_args, "get") and "count" in cmd_args
+        count = cmd_args.get("count") if counted else 1
+        target = None
+        if _refusal is None and to is not None and to != "choice":
+            _refusal = _vnf_refusal(reason="invalid_arguments",
+                error='The to argument of rewind accepts only "choice".')
+        elif _refusal is None and (_vnf_bi_type(count) is not int or count < 1
+                                   or (counted and to != "choice")):
+            _refusal = _vnf_refusal(reason="invalid_arguments",
+                error='count is a whole number of choices, 1 or more, used with to="choice".')
+        elif _refusal is None and to == "choice":
+            target, _refusal = _vnf_last_choice_checkpoints(count)
         if _refusal is not None:
             _vnf_client.push_event(_vnf_receipt(command=cmd_name, **_refusal))
         else:
-            return _vnf_queue_native_command(cmd_name, cmd_args, (_vnf_rewind_without_force if _vnf_is_renpy6 else Rollback(force=False)), kind="rollback")
+            action = (_vnf_rewind_to_identifier(target) if target is not None
+                      else _vnf_rewind_without_force if _vnf_is_renpy6 else Rollback(force=False))
+            return _vnf_queue_native_command(cmd_name, cmd_args, action, kind="rollback")
 
     def _vnf_replay_refusal(screen_override=True):
         """Refuse a roll-forward that a restored menu would not take.
@@ -31517,7 +35346,8 @@ init 999 python:
         value = renpy.exports.roll_forward_info()
         if value is None:
             return None
-        indices = [index for index, target in menu.get("value_map", {}).items() if target == value]
+        indices = [index for index, target in menu.get("value_map", {}).items()
+                   if _vnf_same_return_value(target, value)]
         if not indices:
             return _vnf_refusal(reason="replay_choice_unavailable", error=_vnf_guidance(
                 u"The recorded answer is not one of this menu's current choices, "
@@ -31605,6 +35435,16 @@ init 999 python:
         else:
             _vnf_finish_quit(False, "quit_declined")
 
+    def _vnf_skip_stuck_on(action):
+        """Skipping is on where Skip() cannot turn it off.
+
+        Skip after choices keeps skipping into an unseen menu, where the
+        native action is insensitive. Stopping never skips content, so a
+        stop request turns skipping off directly.
+        """
+        return bool(renpy.config.skipping and not action.get_sensitive()
+                    and not getattr(renpy.context(), "_menu", False))
+
     def _vnf_skip_refusal(action):
         if action.get_sensitive():
             if renpy.config.skipping:
@@ -31625,10 +35465,7 @@ init 999 python:
         # and seen-text rules. Fast skip deliberately bypasses timed pauses.
         _vnf_command_phase("checking")
         action = Skip()
-        if (renpy.config.skipping and not action.get_sensitive()
-                and not getattr(renpy.context(), "_menu", False)):
-            # Skip after choices keeps skipping into an unseen menu, where the
-            # native action is insensitive. Stopping never skips content.
+        if _vnf_skip_stuck_on(action):
             _vnf_command_phase("executing")
             renpy.config.skipping = None
             renpy.exports.restart_interaction()
@@ -31645,6 +35482,24 @@ init 999 python:
     def _vnf_cmd_auto_advance_off(cmd_name, cmd_args):
         _vnf_disable_auto_advance(explicit=True)
         _vnf_client.push_event(_vnf_receipt(command="auto_advance_off", success=True))
+
+    def _vnf_cmd_release_rewind_hold(cmd_name, cmd_args):
+        """Resume the game's pacing where a rewind landed.
+
+        The landing holds auto-advance, native auto-forward and single-choice
+        auto-skip so a rewind can be read and repeated; the agent's next wait
+        lets them run again if they were on.
+        """
+        hold = getattr(_vnf_runtime, "rewind_hold", None)
+        # Only the hold the caller saw: a later rewind's landing stays held.
+        expected = cmd_args.get("hold") if hasattr(cmd_args, "get") else None
+        # An integer serial only: True would equal hold 1.
+        if hold is not None and (_vnf_bi_type(expected) is not int or _vnf_rewind_hold_serial(hold) != expected):
+            hold = None
+        # Ren'Py 6 runs this without restarting the interaction: wake it.
+        _vnf_release_rewind_hold(hold, wake=True)
+        _vnf_client.push_event(_vnf_receipt(command="release_rewind_hold", success=True,
+                                            released=hold is not None))
 
     def _vnf_cmd_fast_forward_on(cmd_name, cmd_args):
         _vnf_enable_fast_forward()
@@ -31796,15 +35651,18 @@ init 999 python:
         return found
 
     def _vnf_control_label_ranked_match(target, rows, partial):
-        identities = [row for row in rows if row.get("id") == target]
+        # Id and index have explicit selectors. A digit label must never
+        # match a different row solely by its numeric id.
+        use_ids = not target.isdigit()
+        identities = [row for row in rows if use_ids and row.get("id") == target]
         literal = _vnf_control_label_key(target)
         exact = _vnf_control_label_key(target, exact=True)
         ranks = [
             identities,
             [row for row in rows if _vnf_bi_any(_vnf_control_label_key(alias) == literal
-                                       for alias in _vnf_control_label_aliases(row))],
+                                       for alias in _vnf_control_label_aliases(row, ids=use_ids))],
             [row for row in rows if _vnf_bi_any(_vnf_control_label_key(alias, exact=True) == exact
-                                       for alias in _vnf_control_label_aliases(row))],
+                                       for alias in _vnf_control_label_aliases(row, ids=use_ids))],
         ]
         for candidates in ranks:
             if candidates:
@@ -31820,6 +35678,8 @@ init 999 python:
         # the label is searched past its start.
         ranked = []
         for row in rows:
+            if _vnf_control_label_text(row.get("display_label") or row.get("label")).startswith(u"[image button, "):
+                continue
             kinds = [_vnf_control_label_match_kind(_vnf_control_label_key(alias, exact=True), exact, False)
                      for alias in _vnf_control_label_aliases(row, ids=False)]
             kinds.append(_vnf_control_label_match_kind(_vnf_control_label_key(
@@ -32300,7 +36160,7 @@ init 999 python:
         else:
             return _vnf_cmd_act_button(_itr_matched, cmd_args)
 
-    def _vnf_cmd_act_button(_itr_matched, cmd_args):
+    def _vnf_cmd_act_button(_itr_matched, cmd_args, screen_option=None):
         """Click an admitted button row through its proven native binding."""
         # Resolve as a screen-button action using cached raw ref.
         _itr_id = _itr_matched["id"]
@@ -32321,9 +36181,15 @@ init 999 python:
         if _raw:
             _disp, action_obj, matched_label, matched_screen = _raw[:4]
             _native_locator = _raw[4]
+            _masked_form = len(_raw) > 5 and _raw[5]
             if _vnf_already_selected_menu(action_obj):
                 return _vnf_refusal(reason="already_selected",
                     error="That menu is already open. Choose another button.")
+            if screen_option is not None:
+                _vnf_queue_native_click(action_obj, matched_label, matched_screen,
+                    native_locator=_native_locator, screen_option=screen_option,
+                    option_label=_itr_matched["display_label"])
+                return
             _vnf_log(u"Interact: clicking button {!r} on {!r}".format(
                 matched_label, matched_screen))
             _vnf_client.push_event(_vnf_receipt(command="act",
@@ -32343,12 +36209,17 @@ init 999 python:
                 and not getattr(renpy.store, "main_menu", False)
                 and matched_screen not in ("menu", "main_menu")
             )
+            # Decision evidence for rewind(to="choice"), read now from the row
+            # accepted; optional bookkeeping that never blocks the click.
+            _decision = globals().get("_vnf_row_records_choice")
+            _decision = bool(_vnf_engine_entry(_decision, _itr_matched)) if _decision is not None else False
             if _use_button_observation:
                 # Start button observation: highlight, delay, then fire.
                 _vnf_runtime._vnf_button_observation_target = (
                     _disp, action_obj, matched_label, matched_screen,
                     _vnf_navigation_nonce(_itr_matched, cmd_args.get("nonce")), cmd_args.get("nonce"), _native_locator,
-                    _vnf_context_token())  # The click runs in the context it was admitted in.
+                    _vnf_context_token(),  # The click runs in the context it was admitted in.
+                    _decision, _masked_form)
                 try:
                     _vnf_runtime._vnf_button_observation_focus_applied = _vnf_show_button_outline(
                         _disp, matched_label, matched_screen)
@@ -32366,8 +36237,9 @@ init 999 python:
             else:
                 _vnf_queue_native_click(action_obj, matched_label, matched_screen,
                     nonce=cmd_args.get("nonce"),
-                    native_locator=_native_locator,
-                    navigation_nonce=_vnf_navigation_nonce(_itr_matched, cmd_args.get("nonce")))
+                    native_locator=_native_locator, masked_form=_masked_form,
+                    navigation_nonce=_vnf_navigation_nonce(_itr_matched, cmd_args.get("nonce")),
+                    **({"records_choice": True} if _decision else {}))
 
     def _vnf_cmd_screenshot(cmd_name, cmd_args):
         hide_gui = cmd_args.get("hide_gui", True)
@@ -32376,7 +36248,8 @@ init 999 python:
             size = _vnf_validate_setting("screenshot_size", size)
         _vnf_log("Manual screenshot requested (hide_gui={})".format(hide_gui))
         captured = _vnf_capture_screenshot(size=size, hide_gui=hide_gui,
-            force=True, capture_id=cmd_args.get("capture_id"))
+            force=True, capture_id=cmd_args.get("capture_id"),
+            **({"marks": cmd_args["marks"]} if cmd_args.get("marks") else {}))
         if not captured:
             return dict(success=False, reason="observation_unavailable",
                         error="Screenshot capture unavailable")
@@ -32439,6 +36312,13 @@ init 999 python:
                       u"Ignore or Rollback. The <back()> command cannot dismiss "
                       u"this screen."))))
             return
+        if owner.get("ambiguous_menu"):
+            _vnf_client.push_event(_vnf_receipt(command="back", **_vnf_refusal(
+                reason="confirmation_pending",
+                error=_vnf_guidance(
+                      u"This menu may be asking for confirmation. <Read state()> and "
+                      u"<use act()> on a visible control. Nothing was closed."))))
+            return
         if owner.get("confirmation_screen"):
             _vnf_client.push_event(_vnf_receipt(command="back", **_vnf_refusal(
                 reason="confirmation_pending",
@@ -32471,6 +36351,12 @@ init 999 python:
             # Ren'Py's game-menu wrapper owns Return(), so Escape-style
             # dismissal cannot fall through into story code.
             _vnf_queue_back_action(Return(), cmd_args, generic_menu=True)
+        elif _called_screen == "menu" and not _covered_overlay:
+            # A startup picker may have neither a close action nor history.
+            _vnf_client.push_event(_vnf_receipt(command="back", **_vnf_refusal(
+                reason="custom_called_screen",
+                error=_vnf_guidance(u"The game is waiting for a selection. "
+                                    u"Back cannot choose it. <Call state()> to see the available controls."))))
         elif _called_screen and not _covered_overlay:
             # `call screen` always owns the interaction even when its
             # screen is non-modal. Its caller may handle only named return
@@ -32555,6 +36441,8 @@ init 999 python:
                 reason="invalid_arguments", error="Use offset >= 0 and limit between 1 and 100.")))
             return
         try:
+            # An isolated launch lists only its private saves.
+            _vnf_isolate_save_locations()
             # list_slots is the engine's active FileLocation/MultiLocation view.
             # No filesystem path supplied by an agent can escape this namespace.
             import re as _save_re
@@ -32566,6 +36454,25 @@ init 999 python:
             slots = _vnf_bi_sorted((slot for slot in renpy.loadsave.list_slots()
                            if isinstance(slot, basestring) and slot and not slot.startswith("_")),
                            key=slot_key)
+            tag = _vnf_shared_save_tag()
+            owners = None
+            if tag is not None:
+                # A shared save store: this slot's saves, then other vnflight
+                # slots', then the player's.
+                # Group and label each entry from the same selected archive.
+                owners, shared_names = _VNF_NATIVE_DICT_TYPE(), _VNF_NATIVE_DICT_TYPE()
+                for slot in slots:
+                    try:
+                        metadata = _vnf_slot_metadata(slot)
+                        shared_names[slot] = (_vnf_unescape_save_name(metadata.get("_save_name", ""))
+                            if isinstance(metadata, _VNF_NATIVE_DICT_TYPE) else "")
+                    except _VNF_CONTROL_EXCEPTIONS:
+                        raise
+                    except Exception:
+                        metadata = None
+                    owners[slot] = _vnf_save_metadata_owner(metadata, tag)
+                rank = {"own": 0, "slot": 1, "player": 2}
+                slots = _vnf_bi_sorted(slots, key=lambda slot: rank[owners[slot]])
             try:
                 # The same choice a load without slot makes.
                 quick_load = _vnf_bare_quick_load_target()[0]
@@ -32576,9 +36483,12 @@ init 999 python:
             rows = []
             for slot in slots[offset:offset + limit]:
                 try:
-                    metadata = renpy.loadsave.slot_json(slot)
-                    name = (_vnf_unescape_save_name(metadata.get("_save_name", ""))
-                            if isinstance(metadata, _VNF_NATIVE_DICT_TYPE) else "")
+                    if owners is not None:
+                        name = shared_names[slot]
+                    else:
+                        metadata = _vnf_slot_metadata(slot)
+                        name = (_vnf_unescape_save_name(metadata.get("_save_name", ""))
+                                if isinstance(metadata, _VNF_NATIVE_DICT_TYPE) else "")
                     rows.append(dict(slot=_vnf_text(slot), name=_vnf_text(name)))
                 except _VNF_CONTROL_EXCEPTIONS:
                     raise
@@ -32597,8 +36507,27 @@ init 999 python:
                     pass  # A row without a time still names its slot.
                 if quick_load is not None and slot == quick_load:
                     rows[-1]["quick_load"] = True
+                if owners is not None:
+                    rows[-1]["owner"] = owners[slot]
+                if owners is not None and owners[slot] == "own":
+                    try:
+                        # The game shows this slot's save, but an older copy in
+                        # another save folder is someone else's: replacing the
+                        # slot replaces it too, so save refuses without other.
+                        hidden = _vnf_hidden_other_copies(_vnf_save_copies(slot, tag, slots))
+                        if hidden:
+                            rows[-1]["other_copies"] = _vnf_copies_owner(hidden)
+                    except _VNF_CONTROL_EXCEPTIONS:
+                        raise
+                    except Exception:
+                        pass  # The row still lists the save the game shows.
             # Named even when it is not on this page.
             extra = dict(quick_load_slot=_vnf_text(quick_load)) if quick_load else {}
+            if owners is not None:
+                extra["own_total"] = _vnf_bi_sum(1 for owner in owners.values() if owner == "own")
+                if quick_load:
+                    # A load without slot refuses another's quick save without other=true.
+                    extra["quick_load_owner"] = owners.get(quick_load) or _vnf_save_owner_kind(quick_load, tag)
             _vnf_client.push_event(_vnf_receipt(command="saves", success=True,
                 saves=rows, total=len(slots), offset=offset,
                 next_offset=offset + limit if offset + limit < len(slots) else None, **extra))
@@ -32791,6 +36720,7 @@ init 999 python:
     _vnf_add_command_handler("skip_toggle", _vnf_cmd_skip_toggle, capability="remote", builtin=True)
     _vnf_add_command_handler("auto_advance_on", _vnf_cmd_auto_advance_on, causal_boundary=True, capability="remote", builtin=True)
     _vnf_add_command_handler("auto_advance_off", _vnf_cmd_auto_advance_off, capability="remote", builtin=True)
+    _vnf_add_command_handler("release_rewind_hold", _vnf_cmd_release_rewind_hold, causal_boundary=True, capability="remote", builtin=True)
     _vnf_add_command_handler("fast_forward_on", _vnf_cmd_fast_forward_on, causal_boundary=True, capability="remote", builtin=True)
     _vnf_add_command_handler("fast_forward_off", _vnf_cmd_fast_forward_off, capability="remote", builtin=True)
     _vnf_add_command_handler("act", _vnf_cmd_act, capability="remote", builtin=True)
@@ -32942,6 +36872,17 @@ init 999 python:
                 and not _vnf_prepare_ui_command(cmd_data)):
             hold()
             return
+
+        if (_vnf_is_mapping(cmd_data) and cmd_data.get("name") == "timed_observed"
+                and getattr(_vnf_runtime, "key_event_frame", None) is None):
+            # An interact callback can run after focus invalidated the tree
+            # and before draw_screen replaces it. Retry on the poller just
+            # like a click. The handler still checks the exact timer id and
+            # rejects a missing frame once the original deadline expires.
+            now = _vnf_time_monotonic()
+            if now < cmd_data.setdefault("native_frame_deadline", now + 2.0):
+                hold()
+                return
 
         # Clear the pending command BEFORE executing so the background
         # thread can start looking for the next one, and so the screen
@@ -33287,11 +37228,14 @@ init 999 python:
     def _vnf_extract_widget_label(widget):
         """Extract text label from a button/hotspot widget's children."""
         try:
+            if getattr(widget, "mask", None) is not None or _vnf_is_displayable(widget, "Input"):
+                return None
             ch_list = getattr(widget, "children", [])
             ch_single = getattr(widget, "child", None)
             for src in [ch_list, [ch_single] if ch_single else []]:
                 for ch in src:
-                    if ch is None:
+                    if (ch is None or getattr(ch, "mask", None) is not None
+                            or _vnf_is_displayable(ch, "Input")):
                         continue
                     t = getattr(ch, "text", None)
                     if t is None:
@@ -33369,6 +37313,7 @@ init 999 python:
 
         # Active screens.
         screens_info = []
+        showing = []
         try:
             showing = _vnf_get_showing_screens(None)
             for tag, scr in showing:
@@ -33396,6 +37341,8 @@ init 999 python:
         seen_viewports = set()
         try:
             fl = renpy.display.focus.focus_list
+            private = _vnf_masked_form([scr for tag, scr in showing] +
+                [getattr(f, "screen", None) for f in fl] + [f.widget for f in fl])
             current_focused = renpy.display.focus.get_focused()
             for f in fl:
                 if f.x is None:
@@ -33450,20 +37397,8 @@ init 999 python:
                 if is_focused:
                     item["is_focused"] = True
 
-                # Action detail strings (field, value, etc.)
                 if action is not None:
-                    _acts = action if _vnf_is_sequence(action) else [action]
-                    _detail = []
-                    for _a in _acts:
-                        _a_cls = _vnf_bi_type(_a).__name__
-                        _parts = [_a_cls]
-                        for _attr in ("property", "field", "variable",
-                                      "screen", "value", "label"):
-                            _v = getattr(_a, _attr, None)
-                            if _v is not None:
-                                _parts.append(u"{}={}".format(_attr, _v))
-                        _detail.append(" ".join(_parts))
-                    item["action_strs"] = _detail
+                    item["action_strs"] = _vnf_action_descriptions(action, private)
 
                 # Image path for ImageButtons.
                 if "ImageButton" in widget_type:
@@ -33477,9 +37412,10 @@ init 999 python:
                                 _inner = getattr(_img, "child", None)
                                 if _inner is not None:
                                     _fname = getattr(_inner, "filename", None)
-                            if _fname is None:
+                            if _fname is None and not private:
                                 _fname = _vnf_text(_img)
-                            item["image"] = _fname
+                            if _fname is not None:
+                                item["image"] = _fname
                             break
 
                 focus_items.append(item)
@@ -33515,49 +37451,27 @@ init 999 python:
             input_snapshot = _vnf_screen_input_snapshot()
             showing = _vnf_get_showing_screens(vnf_player.scrape_visible_list,
                 input_snapshot=input_snapshot)
-            per_screen = []
-            for tag, scr in showing:
-                try:
-                    if scr.child is None and hasattr(scr, "update"):
-                        try:
-                            scr.update()
-                        except _VNF_CONTROL_EXCEPTIONS:
-                            raise
-                        except Exception:
-                            pass
-                    _is_modal = getattr(scr, "modal", False)
-                    scr_data = {"_tag": tag, "modal": bool(_is_modal), "texts": [], "_text_sections": [], "_text_paths": [], "choices": [], "value_map": {}, "buttons": []}
-                    _sec_depth = _vnf_screen_section_depths.get(tag)
-                    _vnf_walk_screen(scr, scr_data, _section_depth=_sec_depth)
-                    for btn in scr_data["buttons"]:
-                        btn["screen"] = tag
-                        btn["_native_locator"] = _vnf_button_locator(
-                            btn["_displayable"], tag, scr, btn.get("_path"), input_snapshot)
-                    per_screen.append(scr_data)
-                except _VNF_CONTROL_EXCEPTIONS:
-                    raise
-                except Exception:
-                    pass
+            per_screen, _complete = _vnf_walk_action_screens(showing, input_snapshot, locate=True)
             per_screen = _vnf_apply_screen_transforms(per_screen)
             _insp_modal_screens = [
                 sd["_tag"] for sd in per_screen if sd.get("modal")]
             for scr_data in per_screen:
                 scraped["screens"].append(scr_data["_tag"])
-                scraped["buttons"].extend(scr_data["buttons"])
+            buttons = [button for sd in per_screen for button in sd["buttons"]]
             # Apply action transforms (includes modal filter) so the
             # scraped list matches what the normal pipeline produces.
-            if _vnf_action_transforms and scraped["buttons"]:
-                _iat_actions, _iat_ctx = _vnf_build_action_list(
-                    [], scraped["buttons"], _insp_modal_screens)
-                _iat_actions = _vnf_apply_action_transforms(
-                    _iat_actions, _iat_ctx)
-                scraped["buttons"] = [
-                    dict(label=a["label"], actions=a["actions"],
-                         action_strs=a.get("action_strs", []),
-                         screen=a.get("screen", ""),
-                         is_selected=a.get("is_selected", False))
-                    for a in _iat_actions if a["source"] == "button"
-                ]
+            if _vnf_action_transforms and buttons:
+                actions, context = _vnf_build_action_list([], buttons, _insp_modal_screens)
+                buttons = [a for a in _vnf_apply_action_transforms(actions, context)
+                           if a["source"] == "button"]
+            # Never include native locators, even without transforms or if
+            # one of the transforms failed.
+            scraped["buttons"] = [
+                dict(label=a["label"], actions=a["actions"],
+                     action_strs=a.get("action_strs", []),
+                     screen=a.get("screen", ""),
+                     is_selected=a.get("is_selected", False))
+                for a in buttons]
         except _VNF_CONTROL_EXCEPTIONS:
             raise
         except Exception:
@@ -33602,7 +37516,7 @@ init 999 python:
                         wanted.add(_vnf_bi_id(scr))
             return [(tag, root) for layer, tag, root, screen, sensitive, modal
                     in _vnf_bi_reversed(records)
-                    if (wanted is None or _vnf_bi_id(root) in wanted)
+                    if (wanted is None or _vnf_bi_id(root) in wanted or _vnf_bi_id(screen) in wanted)
                     and (wanted is not None or tag not in _VNF_VISIBLE_SCRAPE_SKIP)]
         except Exception:
             if strict:
@@ -33681,7 +37595,7 @@ init 999 python:
             for action in actions:
                 if (_vnf_bi_type(action).__name__ == "ChoiceReturn"
                         and getattr(action, "value", None) is not None
-                        and action.value in values):
+                        and _vnf_bi_any(_vnf_same_return_value(action.value, value) for value in values)):
                     screens.add(button.get("screen", ""))
         # With no proven renderer, keep canonical disabled rows. An unrelated
         # HUD (including Return buttons) cannot establish that they disappeared.
@@ -33729,7 +37643,7 @@ init 999 python:
                         or not hasattr(action, "value")):
                     continue
                 try:
-                    if choice_value == _vnf_unwrap_choice_value(action):
+                    if _vnf_same_return_value(choice_value, _vnf_unwrap_choice_value(action)):
                         return True
                 except Exception:
                     pass
@@ -34061,6 +37975,9 @@ init 999 python:
                "modal_screens": list(modal_screens),
                "choices_covered": bool(_story_choices_masked),
                "overlay_active": bool(_story_choices_masked)}
+        # Settlement must see the title and its controls on the same frame.
+        if all_data.get("title_showing"):
+            _gs["title_showing"] = True
         # A popup's question is part of its current surface even when general
         # screen text scraping is off. Keep the screen owner so a closed popup
         # cannot lend its question to a later Yes/No decision. Every screen
@@ -34092,6 +38009,8 @@ init 999 python:
             _gs["custom_commands"] = _gs_mod_cmds
         if _vnf_button_categories:
             _gs["button_categories"] = dict(_vnf_button_categories)
+        if _vnf_info_blocks:
+            _gs["info_blocks"] = dict(_vnf_info_blocks)
         _gs["interactions"] = _interactions
         if _choice_dicts or _had_choice_context:
             _gs["choices"] = [c["label"] for c in _choice_dicts
@@ -34121,11 +38040,18 @@ init 999 python:
             per_screen, _vnf_modal_overlay_screens)
         if _gs_modal_overlays:
             _gs["modal_overlay_screens"] = _gs_modal_overlays
-        _gs["_auto_advancing"] = _vnf_tag_autoskip_interaction(
+        _gs["_auto_advancing"] = action_surface.get("screen_option") or _vnf_tag_autoskip_interaction(
             _interactions, modal_screens if not overlay_active else ["overlay"])
         _gs["_auto_advancing_request_id"] = _ctx.get("req_id") if _ctx else None
+        # An adapter-declared surface whose text comes a moment later: replies
+        # wait up to this many seconds for it (_vnf_expect_text_after).
+        _text_follows = _vnf_text_follows_seconds(_interactions, _gs["modal_texts_by_screen"])
+        if _text_follows is not None:
+            _gs["_text_follows"] = _text_follows
         # Bind this post-filter projection to its menu. Clients must use these
         # identities after a row disappears, not the first request's numbering.
+        if action_surface.get("publication_refused"):
+            _gs["publication_refused"] = True
         _gs["choice_request_id"] = (_ctx.get("req_id") if _ctx
             and not action_surface.get("publication_refused") else None)
         try:
@@ -34800,7 +38726,104 @@ init 999 python:
         if due and delta:
             _vnf_client.push_event(dict(type="screen_text", texts=delta, screens=[tag]))
 
-    def _vnf_scrape_visible_screens(force=False):
+    def _vnf_single_screen_option(surface, screens, inputs):
+        """One proven story exit on a screen the current interaction awaits.
+
+        Count alternatives before checking availability. A disabled path is
+        information for the reader, and a lone HUD action is never an answer.
+        """
+        if (not vnf_player.auto_skip_single_choice
+                or _vnf_bi_any(screen.get("_other_interactive") for screen in screens)
+                or _vnf_bi_any(r.get("kind") != "key" and r.get("_player_usable", True)
+                    and not (r.get("kind") == "bar"
+                             and r.get("destination") in ("scroll", "preference", "volume"))
+                    for r in inputs or ())
+                or _vnf_bi_any(getattr(widget, "editable", True) for screen in screens
+                    for path, widget in screen.get("_input_widgets", ()))
+                or surface["had_choice_context"] or surface["publication_refused"]
+                or surface["choices_covered"] or surface["visibility_changed"]
+                or _vnf_runtime.rewind_hold is not None or _vnf_autoskip.pause_reasons
+                or _vnf_autoskip.resolve_value is not None or _vnf_ending_edges_open):
+            return
+        rows = [r for r in surface["interactions"] if not r.get("caption")
+                and (r.get("category") or r["type"]) not in ("nav", "navigation", "info")]
+        if len(rows) != 1:
+            return
+        row = rows[0]
+        if (row["source"] != "button" or row.get("disabled") or row.get("promoted")
+                or row.get("type") in ("key", "drag", "slider", "timer", "hyperlink")
+                or row["id"] in _vnf_runtime._vnf_decision_point_ids
+                or row.get("binding_support") != "snapshot"
+                or row.get("screen") not in _vnf_prompt_screen_tags(screens, ())):
+            return
+        raw = _vnf_runtime._vnf_interaction_raw_refs.get(row["id"])
+        if (not raw or raw[5] or _vnf_button_event_overridden(raw[0])
+                or _vnf_button_alternate(raw[0], raw[1]) is not None
+                or not _vnf_action_ends_interaction(raw[1])
+                or _vnf_external_action_urls(raw[1])):
+            return
+        # A transform may keep a manual control out of the numbered list.
+        for button in surface["actions"]:
+            if (button.get("hidden") or button.get("caption")
+                    or button.get("interaction_id") == row["id"]):
+                continue
+            # A disabled textbutton with action None is inferred as info.
+            # Only an explicit classification makes it safe to ignore.
+            if ((button.get("is_disabled") or button.get("disabled"))
+                    and not (button.get("_category") or button.get("category"))
+                    and _vnf_categorize_action(button) != "nav"):
+                return
+            if ((button.get("_category") or button.get("category") or _vnf_categorize_action(button))
+                    not in ("navigation", "nav", "info")):
+                return
+        if (_vnf_bi_any(value for key, value in _vnf_interaction_owner().items()
+                        if key != "called_screen")
+                or _vnf_drawn_game_timer() or _vnf_timed_metadata() is not None
+                or _vnf_in_engine_startup() or _vnf_in_replay()
+                or _vnf_is_autoskip_loop(row["display_label"])
+                or not _vnf_auto_skip_predicate_allows(row["display_label"])):
+            return
+        return row
+
+    def _vnf_screen_option_tick(surface, screens, inputs, blocked, verify, snapshot=None):
+        """Wait for a stable presentation, then use the normal located click.
+
+        A pending click rechecks the entire projection, including any
+        alternatives that became visible on hover. Never retry a failed click.
+        """
+        runtime = _vnf_runtime
+        serial = _vnf_current_interaction()
+        row = None
+        if not blocked and serial is not None:
+            row = _vnf_single_screen_option(surface, screens, inputs)
+            # Window-level modals can cover all alternatives without a
+            # modal screen tag. Their close button is not a sole exit.
+            if row and snapshot is not None and _vnf_pointer_snapshot(snapshot)["cuts"]:
+                row = None
+        key = (runtime.timeline_serial, serial, row["id"], row["binding_revision"]) if row else None
+        if verify is not None:
+            return key == verify
+        previous = getattr(runtime, "screen_option", None)
+        if previous and previous[1] is None and previous[0][:2] == (runtime.timeline_serial, serial):
+            pending = runtime._vnf_pending_click
+            return bool(key and pending and pending.get("screen_option") == key)
+        if not row or _vnf_native_pending() or _vnf_pending_command_box[0] is not None:
+            runtime.screen_option = None
+            return False
+        now = _vnf_time_monotonic()
+        if not previous or previous[0] != key:
+            delay = _vnf_bi_max(2.0 if vnf_player.allow_user_override else 0.4,
+                                vnf_player.post_action_delay)
+            runtime.screen_option = (key, now + delay)
+        elif now >= previous[1]:
+            runtime.screen_option = (key, None)
+            if _vnf_cmd_act_button(row, {}, screen_option=key) is not None:
+                return False
+            renpy.restart_interaction()  # Let the native poller see its new queue.
+        row["_auto_advancing"] = True
+        return True
+
+    def _vnf_scrape_visible_screens(force=False, verify_option=None):
         """Walk visible screens and push a screen_content event if new.
 
         Uses adaptive rate: scrapes every tick after recent actions,
@@ -35001,6 +39024,7 @@ init 999 python:
         _at_mm = getattr(renpy.store, "main_menu", False)
         try:
             _title_flag = _vnf_title_showing()  # rule D1; main_menu stays D2
+            all_data["title_showing"] = bool(_title_flag)
         except Exception:
             _title_flag = bool(_at_mm)
         _showing_tags = set(t for t, s in showing)
@@ -35060,11 +39084,15 @@ init 999 python:
             for k, v in scr_data["value_map"].items():
                 all_data["value_map"][k + offset] = v
             if _suppress_menu_buttons and _tag in _vnf_menu_screens:
-                pass  # skip buttons from menu screens during gameplay
-            else:
-                all_data["buttons"].extend(
-                    b for b in scr_data["buttons"]
-                    if not b.get("_hidden"))
+                # A called screen may borrow the menu tag even in the splash
+                # interaction. Only its own layer is the caller's decision.
+                called = _vnf_called_screen_owner(binding=True)
+                if not (_tag == "menu" and called and called["screen"] == _tag
+                        and called["layer"] == scr_data.get("_layer")):
+                    continue
+            all_data["buttons"].extend(
+                b for b in scr_data["buttons"]
+                if not b.get("_hidden"))
 
         # Supplement with focus_list buttons when the screen layer has none.
         # This catches renpy.ui-built screens and image-map style widgets
@@ -35114,7 +39142,12 @@ init 999 python:
             # A native Drag's click is its own act row, never a
             # focus-list row that would run `clicked` outside Drag.event.
             _existing_widgets = _vnf_focus_fallback_existing_widgets(
-                list(all_data["buttons"]) + list(getattr(_vnf_runtime, "drag_actions", None) or ()))
+                # A suppressed or adapter-hidden control already has an owner.
+                # Focus fallback must not undo those exclusions.
+                list(all_data["buttons"]) + [b for sd in per_screen for b in sd["buttons"]
+                    if b.get("_hidden") or (_suppress_menu_buttons and sd["_tag"] in _vnf_menu_screens)]
+                + list(getattr(_vnf_runtime, "drag_actions", None) or ()))
+            _private_focus = None
             try:
                 for _f in (renpy.display.focus.focus_list
                            if _vnf_focus_snapshot_is_current() else ()):
@@ -35138,8 +39171,13 @@ init 999 python:
                         _act = getattr(_w, "clicked", None)
                     _focus_selected = _vnf_button_is_selected(_w)
                     _label_provenance = {}
+                    if _private_focus is None:
+                        _fl = renpy.display.focus.focus_list
+                        _private_focus = (_vnf_bi_any(sd.get("_masked_form") for sd in per_screen)
+                            or _vnf_masked_form([getattr(f, "screen", None) for f in _fl]
+                                                + [getattr(f, "widget", None) for f in _fl]))
                     _label = _vnf_button_label(_w, _act, _vnf_bi_type(_w).__name__,
-                                               provenance=_label_provenance)
+                                               provenance=_label_provenance, private=_private_focus)
                     _label = _vnf_normalize_focus_label(_label)
                     if not _label and _act is None:
                         continue
@@ -35151,24 +39189,10 @@ init 999 python:
                         # menu refused as "decision changed".
                         continue
                     _existing_widgets.add(_vnf_bi_id(_w))
-                    _act_strs = []
-                    _act_names = []
+                    _act_names, _act_strs = [], []
                     if _act is not None:
-                        _acts = _vnf_choice_action_parts(_act)
-                        for _a in _acts:
-                            _a_cls = _a.__class__.__name__
-                            _act_names.append(_a_cls)
-                            _parts = [_a_cls]
-                            _func = getattr(_a, "func", None)
-                            _args = getattr(_a, "args", None)
-                            if getattr(_func, "__name__", "") == "_returns" and _args:
-                                _parts.append(u"value={}".format(_args[0]))
-                            for _attr in ("property", "field", "variable",
-                                          "screen", "value", "label"):
-                                _detail = _vnf_action_metadata_detail(_a, _attr)
-                                if _detail is not None:
-                                    _parts.append(_detail)
-                            _act_strs.append(" ".join(_parts))
+                        _act_names = [_vnf_bi_type(a).__name__ for a in _vnf_choice_action_parts(_act)]
+                        _act_strs = _vnf_action_descriptions(_act, _private_focus, focus=True)
                     _focus_button = {
                         "label": _label or "[unlabelled]",
                         "_label_source": _label_provenance["_label_source"],
@@ -35189,7 +39213,10 @@ init 999 python:
                         "_action_obj": _act,
                         "_native_locator": _vnf_button_locator(_w, _focus_screen or "_focus_list", input_snapshot=_input_snapshot),
                     }
-                    _focus_button.update(_vnf_author_text(_w, _act, _label))
+                    if _private_focus:
+                        _focus_button["_masked_form"] = True
+                    else:
+                        _focus_button.update(_vnf_author_text(_w, _act, _label))
                     if (set(_act_names).intersection({"ChoiceReturn", "Return"})
                             or (_focus_button["label"] != "[unlabelled]" and _focus_button["label"].startswith("[")
                                 and _focus_button["label"].endswith("]"))):
@@ -35211,9 +39238,13 @@ init 999 python:
         all_data["buttons"].extend(_vnf_runtime.slider_actions)
         all_data["buttons"].extend(_vnf_runtime.drag_actions)
         all_data["buttons"].extend(_vnf_native_dismiss_rows())
+        # A new observed countdown needs a new acknowledgment even on
+        # an identical screen without a release button. Ignore clock ticks.
+        _timer_now = _vnf_timed_metadata() if _snapshot_available else None
+        _timer_id = _timer_now and _timer_now["id"]
         if _snapshot_available:
             all_data["buttons"].extend(_vnf_hyperlink_rows(_input_snapshot))
-            all_data["buttons"].extend(_vnf_timed_rows())
+            all_data["buttons"].extend(_vnf_timed_controls(_timer_now))
 
         # This independent channel describes observed post-transform ordinary
         # texts only. It does not change event deltas or control provenance.
@@ -35249,7 +39280,7 @@ init 999 python:
             # metadata. A pacing-only update is never a new screen event.
             _empty_hash = (("__empty__", bool(_overlay_active),
                             tuple(_vnf_bi_sorted(modal_screens or [])), bool(_snapshot_available)),
-                           (_playback_sig, _input_sig, _visual_sig))
+                           (_playback_sig, _input_sig, _visual_sig, _timer_id))
             if (_vnf_runtime._vnf_last_visible_scrape_hash == _empty_hash
                     and not force and not _snapshot_changed):
                 _vnf_runtime._vnf_consecutive_unchanged_scrapes += 1
@@ -35285,6 +39316,15 @@ init 999 python:
         # labels and metadata back through the action pipeline.
         _action_surface = _vnf_prepare_action_surface(all_data, modal_screens, _overlay_active)
         _scrape_interactions = _action_surface["interactions"]
+        option_tick = globals().get("_vnf_screen_option_tick")
+        if option_tick is not None:
+            advancing = _vnf_engine_entry(option_tick, _action_surface, per_screen,
+                (r for s in per_screen for r in s.get("_input_controls", ())),
+                bool(_at_mm or _title_flag or modal_screens
+                    or _overlay_active or not _snapshot_available or _timer_now), verify_option, _input_snapshot)
+            if verify_option is not None:
+                return advancing is True
+            _action_surface["screen_option"] = bool(advancing)
         _surface_buttons = _vnf_surface_screen_buttons(_action_surface)
 
         # Deduplicate: only push when content actually changes.
@@ -35326,16 +39366,28 @@ init 999 python:
             _vnf_autoskip.ready,
             _vnf_autoskip.resolve_owner,
             _vnf_autoskip.resolve_timeline,
+            bool(_action_surface.get("screen_option")),
             bool(_at_mm),
             bool(_snapshot_available),
+            # Which screens show, which owns input: equal words and controls
+            # on another screen are a new surface.
+            tuple(scraped_screens),
+            tuple(_vnf_bi_sorted(modal_screens or ())),
+            bool(_overlay_active),
+            bool(_title_flag),
         )
         # Pacing changes publish current metadata, not a new screen text event.
         # Keep both parts in the dedup key so unchanged pacing also backs off.
-        content_hash = (_vnf_bi_hash(content_key), (_playback_sig, _input_sig, _visual_sig))
+        content_hash = (_vnf_bi_hash(content_key), (_playback_sig, _input_sig, _visual_sig, _timer_id))
         _new_bindings = _VNF_NATIVE_DICT_TYPE((row["id"], row.get("binding_revision"))
             for row in _scrape_interactions if row.get("source") in ("button", "input"))
         _old_bindings = getattr(_vnf_runtime, "last_scan_bindings", None)
         _vnf_runtime.last_scan_bindings = _new_bindings
+        # The shortcuts below publish game_state alone: only for content
+        # whose screen_content was published, so the two never disagree. A
+        # scrape cut short after it noted its content publishes it again.
+        if content_hash[0] != getattr(_vnf_runtime, "published_surface_key", None):
+            _vnf_runtime._vnf_last_visible_scrape_hash = None
         if content_hash == _vnf_runtime._vnf_last_visible_scrape_hash:
             _vnf_runtime._vnf_consecutive_unchanged_scrapes += 1
             # Same words: no story row, except the question of a
@@ -35391,7 +39443,9 @@ init 999 python:
             all_data["texts"], _text_sources)
 
         # Detect user-initiated screen changes.
-        _cur_screens = set(scraped_screens)
+        # Builtin sets: on Ren'Py 6.99 a store set (sets.Set) takes no
+        # operator with a frozenset, and the difference below raised.
+        _cur_screens = _vnf_bi_frozenset(scraped_screens)
         _prev_screens = _vnf_runtime._vnf_last_scraped_screens
         _screens_changed = (_cur_screens != _prev_screens
                             and _prev_screens)
@@ -35534,6 +39588,7 @@ init 999 python:
         # of call_screen popups is invisible.
         # Once per showing: a self-changing prompt body is surface text.
         _vnf_emit_prompt_story(per_screen, modal_screens, all_data["texts"], _text_sources, _prev_pairs)
+        _vnf_runtime.published_surface_key = content_hash[0]  # screen_content is out.
 
         # Push game_state with post-transform interactions, stats, inventory.
         _vnf_push_game_state(all_data, per_screen, modal_screens,
@@ -35672,10 +39727,22 @@ init 999 python:
                 "_vnf_active_choices": ("interaction", None),
                 "_vnf_auto_advance_active": ("process", None),
                 "rewind_hold": ("timeline", None),
+                "menu_rollback_points": ("process", None),
+                "rewind_nonce": ("operation", None),
+                # Published rows and noted interactions by rollback entry
+                # outlive rollbacks and loads; a new game clears them. The panel
+                # baseline is per timeline.
+                "story_marks": ("process", None),
+                "story_interactions": ("process", None),
+                "story_loaded_unknown": ("process", None),
+                "story_mark_panel": ("timeline", None),
+                "story_mark_screen_step": ("timeline", None),
+                "rollback_log_snapshot": ("process", None),
                 "fast_skipped_rows": ("timeline", None),
                 "_vnf_screenshot_pending": ("timeline", None),
                 "_vnf_screenshot_capture_active": ("operation", None),
                 "mouse_event_claims": ("process", None),
+                "layout_names_failed": ("process", None),
                 "_vnf_auto_advance_last_what": ("timeline", None),
                 "_vnf_auto_advance_say_time": ("timeline", None),
                 "_vnf_back_pending": ("operation", None),
@@ -35705,6 +39772,7 @@ init 999 python:
                 "pause_scopes": ("interaction", _VNF_NATIVE_LIST_TYPE),
                 "_vnf_interaction_aliases": ("interaction", None),
                 "_vnf_interaction_raw_refs": ("interaction", None),
+                "_vnf_decision_point_ids": ("interaction", None),
                 "_vnf_last_context": ("timeline", None),
                 "_vnf_last_title_context": ("timeline", None),
                 "_vnf_last_save_permission": ("timeline", None),
@@ -35715,6 +39783,7 @@ init 999 python:
                 "_vnf_last_shim_action_time": ("process", None),
                 "_vnf_last_stats": ("timeline", None),
                 "_vnf_last_visible_scrape_hash": ("timeline", None),
+                "published_surface_key": ("timeline", None),
                 "_vnf_last_snapshot_texts": ("timeline", None),
                 "_vnf_launch_file_note": ("process", None),
                 "_vnf_load_attempt": ("operation", None),
@@ -35723,10 +39792,15 @@ init 999 python:
                 "_vnf_native_menu_entries": ("operation", None),
                 "_vnf_old_max_default": ("process", None),
                 "_vnf_original_savedir": ("process", None),
+                "ignored_save_locations": ("process", None),
+                "private_savedir": ("process", None),
+                "private_location": ("process", None),
+                "ignored_save_locations_noted": ("process", None),
                 "_vnf_orphan_resync_last": ("process", None),
                 "_vnf_orphan_skip_next": ("process", None),
                 "_vnf_overlay_active_instance_tags": ("process", None),
                 "_vnf_overlay_instance_serial": ("process", None),
+                "screen_option": ("interaction", None),
                 "_vnf_pending_click": ("operation", None),
                 "_vnf_pending_click_action": ("operation", None),
                 "_vnf_pipeline_shared": ("process", None),
@@ -35873,6 +39947,7 @@ init 999 python:
                 "after_load_synced_log": ("process", None),
                 "owned_launch_id": ("process", None),
                 "preference_claims": ("process", None),
+                "preference_stamps": ("process", None),
                 "progress_graph": ("process", None),
                 "rollforward_resume_pending": ("operation", None),
                 "rewind_interact_scope": ("operation", None),
@@ -35938,11 +40013,13 @@ init 999 python:
                 "_vnf_progress_checkers": "process",
                 "_VNF_QUOTE_MAP": "process",
                 "_vnf_screen_transforms": "process",
+                "_vnf_input_control_transforms": "process",
                 "_vnf_menu_augmenters": "process",
                 "_vnf_action_transforms": "process",
                 "_vnf_screen_display_names": "process",
                 "_vnf_timer_descriptions": "process",
                 "_vnf_timer_exempt_screens": "process",
+                "_vnf_text_follows_rules": "process",
                 "_vnf_overlay_screens": "process",
                 "_vnf_passive_overlay_screens": "process",
                 "_vnf_retained_overlay_screens": "process",
@@ -35951,6 +40028,7 @@ init 999 python:
                 "_vnf_overlay_instance_state": "overlay-owner",
                 "_vnf_menu_screens": "process",
                 "_vnf_button_categories": "process",
+                "_vnf_info_blocks": "process",
                 "_vnf_screen_section_depths": "process",
                 "_vnf_alias_providers": "process",
                 "_VNF_SCREEN_CATEGORIES": "process",
@@ -36011,12 +40089,35 @@ init 999 python:
             visual_client = globals().get("_vnf_client")
             if visual_client is not None:
                 visual_client._visual_last_story_id = None
+        if reason == "load":
+            # A load keeps the record of published rows and noted
+            # interactions: only rows filed under entries of the log in play
+            # are ever quoted or counted, so rows of an abandoned branch stay
+            # out, while a save that shares entries with this process (made
+            # before a rewind or a later load) still finds its own rows. Of
+            # the loaded entries this process did not see interact, it is
+            # unknown whether they showed an interaction (see
+            # _vnf_rollback_landing and _vnf_rollback_came_back).
+            counts = getattr(_vnf_runtime, "story_interactions", None) or {}
+            try:
+                log = renpy.game.log
+                present = [_vnf_story_entry_key(entry) for entry in list(log.log) + [log.current]]
+                unknown = _VNF_NATIVE_LIST_TYPE(key for key in present if not counts.get(key))
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception:
+                unknown = None
+            _vnf_runtime.story_loaded_unknown = unknown
         elif reason == "start":
             # The kept line belongs to the previous run: the title may follow
             # it, a new game's frames may not (see _vnf_capture_screenshot).
             visual_client = globals().get("_vnf_client")
             if visual_client is not None:
                 visual_client._visual_title_story_id = getattr(visual_client, "_visual_last_story_id", None)
+            # A new story: no row of the last one lies before its first step.
+            _vnf_runtime.story_marks = None
+            _vnf_runtime.story_interactions = None
+            _vnf_runtime.story_loaded_unknown = None
         _vnf_runtime.timeline_serial += 1
         # Equal dialogue after a timeline boundary is a new occurrence, not
         # the prior menu's redisplay. Keep this native cache's fixed shape.
@@ -36035,6 +40136,9 @@ init 999 python:
                     collection.clear()
                 else:
                     collection[:] = []
+        if reason in ("load", "rollback"):
+            # The panel shown next is the restored one (_vnf_note_story_mark).
+            _vnf_runtime.story_mark_panel = "restored"
 
     def _vnf_after_load_callback():
         if not vnf_player.enabled:
@@ -36150,6 +40254,12 @@ init 999 python:
         _vnf_after_load_callback()
 
     _register_periodic(_vnf_load_transfer_watchdog, 0.5)
+    # An isolated launch: the class-level guard keeps every save private at
+    # once; this tidies the store a game added to and tells the agent once.
+    _register_periodic(_vnf_keep_saves_private, 1.0)
+    # Every save this process writes carries this slot's tag in a shared
+    # save store: registered after the game's own init, kept like the others.
+    _vnf_register_engine_callback("save_json_callbacks", _vnf_tag_save_json)
     if hasattr(renpy.config, "after_load_callbacks"):
         _vnf_register_engine_callback("after_load_callbacks", _vnf_after_load_callback)
     else:
@@ -36178,7 +40288,7 @@ init 999 python:
     _vnf_previous_rollback_wrapper = getattr(
         _vnf_sys_mod, "_vnf_rollback_wrapper", None)
 
-    def _vnf_record_rollback_restart(exc, before):
+    def _vnf_record_rollback_restart(exc, before, snapshot=None):
         if getattr(_vnf_runtime, "rollback_serial", 0) == before:
             # 8.4+ requests rollback before rollback_core sets after_rollback.
             # Use the engine class, never the name of an arbitrary game error.
@@ -36194,6 +40304,8 @@ init 999 python:
             # even when abnormal=False suppresses the after_rollback flag.
             if _rollback_requested or _restart:
                 _vnf_runtime.rollback_serial = getattr(_vnf_runtime, "rollback_serial", 0) + 1
+                # The log as it stood before, for this rollback's landing.
+                _vnf_runtime.rollback_log_snapshot = (_vnf_runtime.rollback_serial, snapshot)
                 # A real rollback supersedes any earlier forward intent.
                 _vnf_runtime.rollforward_resume_pending = False
                 if (_vnf_is_renpy6
@@ -36206,11 +40318,12 @@ init 999 python:
             # log can invoke rollback(on_load=True); it is a load boundary.
             on_load = kwargs.get("on_load", args[4] if len(args) > 4 else False)
             before = getattr(_vnf_runtime, "rollback_serial", 0)
+            snapshot = None if on_load else _vnf_rollback_log_snapshot(self)
             try:
                 return original(self, *args, **kwargs)
             except BaseException as exc:
                 if not on_load:
-                    _vnf_record_rollback_restart(exc, before)
+                    _vnf_record_rollback_restart(exc, before, snapshot)
                 raise
         # Keep a real descriptor and the native method name for SDK method
         # pickling. During disabled play/reload, call the original directly.
@@ -36284,14 +40397,327 @@ init 999 python:
     renpy.exports.roll_forward_core = _vnf_wrap_roll_forward_core(_vnf_original_roll_forward_core)
     renpy.roll_forward_core = renpy.exports.roll_forward_core
 
+    # Rewind landings come from the shim's own record of what it published,
+    # not from the engine's dialogue history: that holds only say lines, so on
+    # a step that shows text drawn some other way (a terminal row, an overlay)
+    # its last entry is an older line. Each row the engine thread publishes is
+    # filed under the rollback log entry running when it was published.
+
+    def _vnf_story_entry_key(entry):
+        """A rollback log entry's identity: its identifier (6.99.12+), else the entry."""
+        identifier = getattr(entry, "identifier", None)
+        return entry if identifier is None else identifier
+
+    def _vnf_readable_line(raw_who, raw_what):
+        """A published row as {who, what}, or None when it has no text.
+
+        Rows are published as plain text already; only whitespace is evened
+        out and a long line shortened.
+        """
+        what = _vnf_stringify(raw_what) or u""
+        what = u" ".join(what.split())
+        if not what:
+            return None
+        if len(what) > 300:
+            what = what[:297] + u"..."
+        who = _vnf_stringify(raw_who) or u""
+        who = u" ".join(who.split())
+        return _VNF_NATIVE_DICT_TYPE(who=who or None, what=what)
+
+    def _vnf_note_story_mark(event, request=False):
+        """File a published story row, or a decision (request), under the
+        rollback log entry running now. The client calls it for what the
+        engine thread publishes: only that thread runs story statements.
+        The splashscreen and the title are not story.
+
+        One row per thing a step shows: a row already filed under the step
+        (a restored line or menu published again, a reissued request) is not
+        filed again. A real repeat is a new statement, so a new entry.
+
+        Passive overlay rows (a terminal scrollback) arrive as whole panels in
+        screen_content; only the rows a panel gained are new. A shorter panel
+        that is the start of the last one is a stale scrape, as the bridge
+        reads it. After a load or rollback the first panel is the restored
+        one: it is taken as the baseline, not as new rows. A screen's text
+        (screen_text) counts at its step's first publication only: rollback
+        restores that, not what a click changed on the screen later.
+        """
+        try:
+            if (not renpy.game.context().rollback or getattr(renpy.store, "main_menu", False)
+                    or _vnf_in_engine_startup()):
+                return  # A menu context, the title or the splash: no story step.
+            entry = getattr(renpy.game.log, "current", None)
+            if entry is None:
+                return
+            key = _vnf_story_entry_key(entry)
+            kind = event.get("type")
+            lines = []
+            if request:
+                # A menu's caption travels in its request, not as narration:
+                # it is the row that step shows. Without one, a decision.
+                caption = u" ".join(_vnf_stringify(item.get("label")) or u""
+                                    for item in (event.get("full_items") or ())
+                                    if hasattr(item, "get") and item.get("is_caption"))
+                lines.append(_vnf_readable_line(None, caption))
+            elif kind in ("dialogue", "narration"):
+                lines.append(_vnf_readable_line(event.get("character") if kind == "dialogue" else None,
+                                                event.get("text")))
+                owner = getattr(_vnf_runtime, "say_owner", None)
+                if (lines[0] is not None and owner is not None and owner.get("interactive")
+                        and owner.get("context") is renpy.game.context()):
+                    # A line that waits for a click: the first one of a step
+                    # is what the step shows when a rollback restarts it.
+                    lines[0]["waits"] = True
+            elif kind == "screen_text":
+                lines.extend(_vnf_readable_line(None, text) for text in (event.get("texts") or ()))
+            elif kind == "screen_content" and "overlay_texts" in event and not event.get("overlay_active"):
+                panel = tuple(text for text in (_vnf_stringify(text) for text in event.get("overlay_texts") or ())
+                              if text and text.strip())
+                previous = getattr(_vnf_runtime, "story_mark_panel", None)
+                if previous == "restored":
+                    # The first panel after a load or rollback is the
+                    # restored one: the baseline, not new rows.
+                    _vnf_runtime.story_mark_panel = panel
+                    return
+                previous = previous or ()  # A panel the story opens: its rows are new.
+                if len(panel) < len(previous) and previous[:len(panel)] == panel:
+                    return
+                _vnf_runtime.story_mark_panel = panel
+                if panel == previous:
+                    return
+                overlap = _vnf_bi_min(len(previous), len(panel))
+                while overlap and previous[len(previous) - overlap:] != panel[:overlap]:
+                    overlap -= 1
+                lines.extend(_vnf_readable_line(None, text) for text in panel[overlap:])
+            if request and lines[0] is not None:
+                request = False  # The caption row stands for the decision.
+            lines = [line for line in lines if line is not None or request]
+            if not lines:
+                return
+            if kind == "screen_text":
+                if getattr(_vnf_runtime, "story_mark_screen_step", None) == key:
+                    return
+                _vnf_runtime.story_mark_screen_step = key
+            marks = getattr(_vnf_runtime, "story_marks", None)
+            if marks is None:
+                marks = _vnf_runtime.story_marks = _VNF_NATIVE_LIST_TYPE()
+            def shown(line):
+                return None if line is None else (line.get("who"), line.get("what"))
+            filed = [shown(line) for mark_key, line in marks if mark_key == key]
+            for line in lines:
+                if shown(line) not in filed:
+                    marks.append((key, line))
+            if len(marks) > 1024:
+                del marks[:len(marks) - 1024]  # Bounded; the oldest go first.
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            pass  # A landing without its row names nothing.
+
+    def _vnf_rollback_log_snapshot(log):
+        """The log before a rollback, oldest first: (entry key, counted a checkpoint)."""
+        try:
+            return _VNF_NATIVE_LIST_TYPE(
+                (_vnf_story_entry_key(entry),
+                 bool(getattr(entry, "hard_checkpoint", getattr(entry, "checkpoint", False))))
+                for entry in list(log.log))
+        except Exception:
+            return None
+
+    def _vnf_story_shown_before():
+        """Did this story publish a row or a decision before the step running now?
+
+        Only rows filed under entries of the log in play count: the record
+        also keeps rows of branches a load or rollback left.
+        """
+        try:
+            log = renpy.game.log
+            current = _vnf_story_entry_key(log.current)
+            present = [_vnf_story_entry_key(entry) for entry in list(log.log)]
+        except Exception:
+            return False
+        return _vnf_bi_any(key != current and key in present
+                           for key, _line in (getattr(_vnf_runtime, "story_marks", None) or ()))
+
+    def _vnf_count_entry_interaction(context, pause=None):
+        """Count each ui.interact call under the rollback log entry running it.
+
+        Lines, menus, prompts, screens and pauses interact through
+        ui.interact; a transition (a with statement, the window hiding
+        before a screen) does not, and a rollback replays without it. Nor
+        does a timed pause count: after a rollback it passes at once.
+
+        Only where rollback runs (not in a game menu or at the title). A
+        rollback restarts the game at the start of an entry it removed and
+        runs on to the first interaction that waits: a checkpoint the game
+        set with no interaction under it is no such place (see
+        _vnf_rollback_landing), and the counts the removed entries held tell
+        whether the game stops before the interaction it was rewound from
+        (see _vnf_rollback_came_back).
+        """
+        try:
+            if not getattr(context, "rollback", False) or getattr(renpy.store, "main_menu", False):
+                return
+            if pause is not None and _vnf_pause_is_timed(pause):
+                return
+            log = renpy.game.log
+            key = _vnf_story_entry_key(log.current)
+        except Exception:
+            return
+        counts = getattr(_vnf_runtime, "story_interactions", None)
+        if counts is None:
+            counts = _vnf_runtime.story_interactions = _VNF_NATIVE_DICT_TYPE()
+        counts[key] = counts.get(key, 0) + 1
+        if len(counts) > 512:
+            try:
+                present = [_vnf_story_entry_key(entry) for entry in list(log.log)] + [key]
+            except Exception:
+                return
+            for old in list(counts):
+                if old not in present:
+                    del counts[old]  # Bounded: entries the log no longer holds.
+
+    def _vnf_rollback_removed_keys():
+        """The log entries the rollback being reported removed, oldest first, or None."""
+        held = getattr(_vnf_runtime, "rollback_log_snapshot", None)
+        if not held or held[0] != getattr(_vnf_runtime, "rollback_observed_serial", None) or held[1] is None:
+            return None
+        try:
+            present = [_vnf_story_entry_key(entry) for entry in list(renpy.game.log.log)]
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            return None
+        keys = [key for key, _counted in held[1]]
+        start = len(keys)
+        while start and keys[start - 1] not in present:
+            start -= 1
+        return keys[start:]
+
+    def _vnf_rollback_came_back():
+        """Did the rollback being reported come straight back where it started?
+
+        The game restarts at the first entry the rollback removed and runs on
+        until it stops for input; nothing in between stops it. So it comes
+        back to the interaction it was rewound from exactly when that was the
+        only interaction the removed entries held, under the entry the rewind
+        left (a timed pause the rewind interrupted is none): a defeat page
+        shown after the last checkpoint. Two prompts or lines of one statement, a hub
+        screen called again with no line between passes, or any earlier
+        interaction mean the game stops before it, one step back. An entry
+        whose interactions are unknown (from a loaded save) claims nothing.
+        """
+        removed = _vnf_rollback_removed_keys()
+        if not removed:
+            return False
+        unknown = getattr(_vnf_runtime, "story_loaded_unknown", None) or ()
+        if _vnf_bi_any(key in unknown for key in removed):
+            return False
+        counts = getattr(_vnf_runtime, "story_interactions", None) or {}
+        return counts.get(removed[-1], 0) == 1 and _vnf_bi_sum(counts.get(key, 0) for key in removed) == 1
+
+    def _vnf_rollback_landing():
+        """Where the rollback being reported landed, from the published rows.
+
+        One rule picks every row a landing quotes: the rollback hook kept the
+        log as it stood before, and only rows filed under an entry of that log
+        may be quoted, in the log's order (rows of one entry in the order they
+        were published). Rows of an abandoned branch (published before a load
+        of an earlier save) are under entries that log does not hold.
+
+        The entries the rollback removed are the log's tail; the restored step
+        runs from the first of them through the first that counted a
+        checkpoint at an interaction. A checkpoint the game set with no
+        interaction under it does not stop the restored story: timed pauses
+        and transitions pass at once after a rollback, so it runs on to the
+        next interaction that waits, at the latest the step the rewind left.
+        The step shows what it showed at its first interaction: its first
+        line that waited for a click (one statement can say several), else
+        its last row (a menu's caption, a terminal row). A step
+        that showed a decision (a menu, an input) but no row shows the last
+        row before it in the log. A step with neither names nothing: its text
+        may have been published late, under a later step, or never. Context
+        either side: the row before the landing row in the log, and the row
+        after it among the removed entries. A part the log cannot establish
+        is left out. The removed entries leave the record; the rows of the
+        restored step stay, filed under the entry running now.
+        """
+        # Rollbacks observed together are reported one by one; the snapshot
+        # belongs to the last of them only.
+        held = getattr(_vnf_runtime, "rollback_log_snapshot", None)
+        if not held or held[0] != getattr(_vnf_runtime, "rollback_observed_serial", None):
+            return None
+        _vnf_runtime.rollback_log_snapshot = None
+        marks = getattr(_vnf_runtime, "story_marks", None)
+        if held[1] is None or marks is None:
+            return None
+        try:
+            log = renpy.game.log
+            present = [_vnf_story_entry_key(entry) for entry in list(log.log)]
+            current = _vnf_story_entry_key(log.current)
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            return None
+        snapshot = held[1]
+        keys = [key for key, _counted in snapshot]
+        start = len(snapshot)
+        while start and keys[start - 1] not in present:
+            start -= 1
+        interacted = getattr(_vnf_runtime, "story_interactions", None) or {}
+        stop = start
+        # The step ends at its first counted checkpoint at an interaction.
+        # An entry a load brought in without a noted interaction may have
+        # shown one in the run that saved it: it ends the step too.
+        unknown = getattr(_vnf_runtime, "story_loaded_unknown", None) or ()
+        while stop < len(snapshot) - 1 and not (
+                snapshot[stop][1] and (interacted.get(keys[stop]) or keys[stop] in unknown)):
+            stop += 1
+        # (log position, publication order, row): None rows are decisions.
+        quotable = _vnf_bi_sorted((keys.index(key), order, line)
+                                  for order, (key, line) in enumerate(marks) if key in keys)
+        rows = [item for item in quotable if item[2] is not None]
+        own = [item for item in rows if start <= item[0] <= stop]
+        waits = [item for item in own if item[2].get("waits")]
+        if own:
+            at = waits[0] if waits else own[-1]
+        elif _vnf_bi_any(start <= item[0] <= stop for item in quotable):
+            earlier = [item for item in rows if item[0] < start]
+            at = earlier[-1] if earlier else None
+        else:
+            at = None
+        landing = None
+        if at is not None:
+            landing = _VNF_NATIVE_DICT_TYPE(who=at[2].get("who"), what=at[2]["what"])
+            before = [item for item in rows if item[:2] < at[:2]]
+            if before:
+                landing["before"] = _VNF_NATIVE_DICT_TYPE(who=before[-1][2].get("who"), what=before[-1][2]["what"])
+            after = [item for item in rows if item[:2] > at[:2] and item[0] >= start]
+            if after:
+                landing["after"] = _VNF_NATIVE_DICT_TYPE(who=after[0][2].get("who"), what=after[0][2]["what"])
+        # The restored step's rows are filed under the entry running it too;
+        # showing them again there adds no copy. The removed entries keep
+        # theirs (and their noted interactions): no log in play holds them,
+        # but a save made before this rewind does, and loading it quotes
+        # them again.
+        marks.extend((current, item[2]) for item in own)
+        if len(marks) > 1024:
+            del marks[:len(marks) - 1024]  # Bounded; the oldest go first.
+        return landing
+
     def _vnf_finish_rollback_resume():
         _poll_scope = _vnf_capture_request_poll_boundary()
         _vnf_runtime.command_poll_epoch = None
         try:
             _vnf_cancel_unexecuted_native_actions("rollback")
             _vnf_reset_timeline_state("rollback")
+            # A player's own rollback has no command; an agent rewind's is used once.
+            _nonce = getattr(_vnf_runtime, "rewind_nonce", None)
+            _vnf_runtime.rewind_nonce = None
             _vnf_runtime.rewind_hold = _VNF_NATIVE_DICT_TYPE(
-                context=renpy.game.context(), claimed=False)
+                context=renpy.game.context(), claimed=False, nonce=_nonce,
+                returned=_nonce is not None and _vnf_rollback_came_back(),
+                serial=getattr(_vnf_runtime, "rollback_observed_serial", 0))
             # On legacy engines the watcher can first see the rollback
             # inside ui.interact, after the owning wrapper has entered.
             _vnf_claim_interact_rewind_hold()
@@ -36302,8 +40728,15 @@ init 999 python:
             _vnf_reset_overlay_instance_generations()
             _vnf_runtime._vnf_restore = None
             _vnf_runtime._vnf_restored_story_origin = None
-            _vnf_client.push_event_sync(dict(
-                type="game_resumed", reason="rollback", timestamp=_vnf_time.time()))
+            _resumed = dict(type="game_resumed", reason="rollback", timestamp=_vnf_time.time())
+            if _nonce is not None:
+                # The agent's rewind that landed here: the bridge keeps this
+                # landing on that command, up to the frame held for it.
+                _resumed["rewind_nonce"] = _nonce
+            _landing = _vnf_rollback_landing()
+            if _landing is not None:
+                _resumed["landed_after"] = _landing
+            _vnf_client.push_event_sync(_resumed)
             _vnf_publish_resume_progress()
 
         finally:
@@ -36576,6 +41009,8 @@ init 999 python:
             if (not vnf_player.enabled or not _vnf_client
                     or not _vnf_client.slot_id or _vnf_client._closed):
                 return
+            if not _vnf_command_poll_stop:
+                _vnf_start_poll_worker("command")
             if not _vnf_client.has_pending_critical_events():
                 _vnf_execute_pending_command()
         _vnf_6x_poll_and_execute = _vnf_install_hook(_vnf_6x_poll_and_execute, kind="executor")
@@ -36633,3 +41068,7 @@ init 999 python:
     _vnf_overlay = _vnf_observer_hook(_vnf_overlay)
     if not _vnf_is_renpy6:
         _vnf_register_engine_callback("overlay_functions", _vnf_overlay)
+
+    # The latest init point the shim has: an isolated launch leaves out the
+    # save locations the game added in its own init.
+    _vnf_isolate_save_locations()

@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from engine_inventory import sdk_fact
 from test_shim_static import load_shim_functions
 
 
@@ -15,9 +16,9 @@ ENGINES = ('6.99.4', '7.4.11', '7.5.2', '8.0.3', '8.2.3', '8.5.2')
 
 
 def native_timer(version, *, repeat=False, delay=3.0):
-    source = (SDK_ROOT / ('renpy-' + version + '-sdk') / 'renpy/display/behavior.py').read_text(encoding='utf-8-sig')
-    # These are the SDK's Timer/TimerState classes, not a rewritten timer model.
-    code = source[source.index('class TimerState('):source.index('class MouseArea(')]
+    # These are the SDK's Timer/TimerState classes (pinned excerpt), not a
+    # rewritten timer model.
+    code = sdk_fact(version, 'display/behavior.py:timer_classes')
     timeouts, fired = [], []
     class Base:
         def __init__(self, **kwargs): pass
@@ -26,7 +27,7 @@ def native_timer(version, *, repeat=False, delay=3.0):
         display=NS(layout=NS(Null=Base), core=NS(TIMEEVENT=7)),
         config=NS(modal_blocks_timer=False), game=NS(interface=NS(timeout=timeouts.append)))
     env = dict(renpy=renpy, run=lambda action, *args, **kwargs: action(*args, **kwargs))
-    exec(compile(ast.parse(code), str(SDK_ROOT / version / 'Timer'), 'exec'), env)
+    exec(compile(ast.parse(code), version + ' Timer', 'exec'), env)
     renpy.run = env['run']
     timer = env['Timer'](delay, action=lambda: fired.append('native action'), repeat=repeat)
     event = NS(type=7, modal=False)
@@ -296,19 +297,14 @@ def test_auto_mode_holds_a_one_shot_unreadable_game_action(engine):
 def sdk_display_actions(q, sdk, engine):
     """The SDK's own Notify/ToggleScreen/With/audio action classes, unchanged,
     installed in the store before the shim captures its exact types."""
-    import re
-    import textwrap
     env = dict(vars(sdk), basestring=str)  # The 7.x audio actions are Python 2 source.
-    root = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/common'
     found = {}
     for path in ('00action_other.rpy', '00action_control.rpy', '00action_audio.rpy'):
-        source = (root / path).read_text(encoding='utf-8-sig')
-        for name in ('Notify', 'ToggleScreen', 'With', 'SetMute'):
-            match = re.search(r'\n    class ' + name + r'\(.*?(?=\n    \S)', source, re.S)
-            if match:
-                exec(compile(textwrap.dedent(match.group(0)), str(root / path), 'exec'), env)
-                found[name] = env[name]
-                setattr(q.ns['renpy'].store, name, env[name])
+        key = 'common/' + path + ':display_actions'
+        for name, source in sdk_fact(engine, key).items():
+            exec(compile(source, '{} {} {}'.format(engine, key, name), 'exec'), env)
+            found[name] = env[name]
+            setattr(q.ns['renpy'].store, name, env[name])
     q.ns['_vnf_runtime'].action_binding_types = q.ns['_vnf_capture_sdk_action_types']()
     return found
 
@@ -717,15 +713,9 @@ def test_exemption_survives_a_layer_the_engine_rejects():
 
 
 def sdk_if(engine):
-    """The SDK's own If() from renpy/common, unchanged."""
-    import textwrap
-    path = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/common/00action_other.rpy'
-    source = path.read_text(encoding='utf-8-sig')
-    start = source.index('    def If(')
-    end = source.index('\n    @', start) if '\n    @' in source[start:] else len(source)
-    end = min(end, source.index('\n    class ', start))
+    """The SDK's own If() from renpy/common, unchanged (pinned excerpt)."""
     env = {}
-    exec(compile(textwrap.dedent(source[start:end]), str(path), 'exec'), env)
+    exec(compile(sdk_fact(engine, 'common/00action_other.rpy:If'), engine + ' If', 'exec'), env)
     return env['If']
 
 
@@ -737,13 +727,12 @@ def cookbook_countdown(engine, mode='auto', wrap=True):
     q = decision_timer(engine, mode=mode)
     sdk = install(q.ns, sdk_fixture(engine))
     native_if = sdk_if(engine)
-    from test_shim_static import parse_shim_python
+    from test_shim_static import shim_nodes
     q.ns.update(load_shim_functions('_vnf_wrap_if', '_vnf_wrap_timer_init', '_vnf_guard_hook',
                                     namespace=q.ns))
     # The real public wrapper, as installed over store.If.
     q.ns.setdefault('_VNF_NATIVE_OBJECT_TYPE', object)
-    exec(compile(ast.Module(body=[node for node in parse_shim_python().body
-        if isinstance(node, ast.ClassDef) and node.name == '_VNFPublicCallable'], type_ignores=[]),
+    exec(compile(ast.Module(body=shim_nodes(classes=('_VNFPublicCallable',)), type_ignores=[]),
         '<public If>', 'exec'), q.ns)
     if_ = q.ns['_vnf_wrap_if'](native_if) if wrap else native_if
     timer_type = type(q.p.timer)
@@ -786,14 +775,14 @@ def test_cookbook_if_countdown_is_held_for_its_whole_duration(engine):
     assert not q.faults
 
 
-def no_else_countdown(q, sdk, store, if_):
+def no_else_countdown(q, sdk, store, if_, label='menu_timeout'):
     """timer 1.0 repeat True action [SetVariable("time", time - 1),
     If(time <= 1, Jump("menu_timeout"))]: If() returns None until the last tick."""
     q.p.types['run'] = lambda action, *a, **k: [part(*a, **k) for part in action if part is not None][-1:] or None
     timer_type = type(q.p.timer)
     init = q.ns['_vnf_wrap_timer_init'](timer_type.__init__)
     def evaluate(replaces=None):
-        action = [sdk.SetVariable('time', store.time - 1), if_(store.time <= 1, sdk.Jump('menu_timeout'))]
+        action = [sdk.SetVariable('time', store.time - 1), if_(store.time <= 1, sdk.Jump(label))]
         timer = timer_type.__new__(timer_type)
         init(timer, 1.0, action=action, repeat=True, replaces=replaces)
         q.p.timer = timer
@@ -949,10 +938,7 @@ def test_a_real_time_minigame_step_keeps_running_until_if_picks_its_return(engin
 def sdk_run_timer(engine):
     """A decision timer whose action lists run through the SDK's own run()."""
     q, sdk, store, _ = cookbook_countdown(engine)
-    path = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/display/behavior.py'
-    source = path.read_text(encoding='utf-8-sig')
-    start = source.index('def run(action,')
-    exec(compile(source[start:source.index('\ndef ', start + 1)], str(path), 'exec'), q.p.types)
+    exec(compile(sdk_fact(engine, 'display/behavior.py:run'), engine + ' run', 'exec'), q.p.types)
     q.p.renpy.run = q.p.types['run']
     return q, sdk, store
 
@@ -1029,17 +1015,13 @@ def test_nesting_beyond_the_scan_bound_may_end_the_decision():
 
 def nested_timer(engine, levels):
     """A one-shot Return timer below `levels` SDK Container.event parents."""
-    import textwrap
     q, sdk, _ = sdk_run_timer(engine)
     q.p.timer = _new_timer(q, sdk.Return('timed_out'))
     q.p.timer.repeat = False
     timer_type = type(q.p.timer)
     event = q.ns['_vnf_wrap_timer_event'](timer_type.event)
-    path = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/display/layout.py'
-    source = path.read_text(encoding='utf-8-sig')
-    start = source.index('    def event(', source.index('class Container('))
     namespace = {'xrange': range}
-    exec(compile(textwrap.dedent(source[start:source.index('\n    def ', start + 1)]), str(path), 'exec'),
+    exec(compile(sdk_fact(engine, 'display/layout.py:Container.event'), engine + ' Container.event', 'exec'),
          namespace)
     container = type('Container', (), {'event': namespace['event']})
     timer_type.event = event
@@ -1081,24 +1063,18 @@ def test_a_timer_is_held_only_where_its_release_control_reaches(engine, levels):
 def modal_covered_timer(engine, screen_modal, timer_modal=None):
     """A one-shot Return timer below another screen, routed by the SDK's own
     Container.event, ScreenDisplayable.event and check_modal."""
-    import textwrap
     q, sdk, _ = sdk_run_timer(engine)
     timer = _new_timer(q, sdk.Return('timed_out'))
     timer.repeat = False
     if timer_modal is not None:
         timer.modal = timer_modal  # Ren'Py 8: the timer's own `modal` property.
     q.p.timer = timer
-    sdk_dir = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/display'
 
     def method(name, cls):
-        source = (sdk_dir / name).read_text(encoding='utf-8-sig')
-        start = source.index('    def event(', source.index('class ' + cls + '('))
-        return textwrap.dedent(source[start:source.index('\n    def ', start + 1)])
-    layout = (sdk_dir / 'layout.py').read_text(encoding='utf-8-sig')
-    start = layout.index('def default_modal_function(')
+        return sdk_fact(engine, 'display/' + name + ':' + cls + '.event')
     ns = {'renpy': q.p.renpy, 'OLD': 'OLD', 'HIDE': 'HIDE', 'xrange': range,
           'push_current_screen': lambda screen: None, 'pop_current_screen': lambda: None}
-    exec(compile(layout[start:layout.index('\nclass ', start)], str(sdk_dir / 'layout.py'), 'exec'), ns)
+    exec(compile(sdk_fact(engine, 'display/layout.py:modal_functions'), engine + ' check_modal', 'exec'), ns)
     q.p.renpy.display.layout.check_modal = ns['check_modal']
     q.p.renpy.python.py_eval = lambda value, locals: value
     exec(compile(method('layout.py', 'Container'), 'Container.event', 'exec'), ns)
@@ -1157,3 +1133,641 @@ def test_a_timer_that_still_fires_under_the_screen_is_offered_and_held(engine, s
     assert q.p.timer.state.next_event is None
     assert [event['type'] for event in q.events] == ['timed_choice_elapsed']
     assert not q.faults
+
+
+@pytest.mark.parametrize("engine", ["6.99.12.4", "7.5.2", "8.5.2"])
+def test_choice_jump_timer_uses_its_target_and_holds(engine):
+    q, sdk, _ = sdk_run_timer(engine)
+    q.p.timer = _new_timer(q, sdk.ChoiceJump('Go north', 'north', 'owned'))
+    q.runtime.key_event_frame = (q.p.timer, q.context, q.runtime.timeline_serial)
+    q.render(0)
+    q.tick(0)
+    md = q.ns['_vnf_timed_metadata']()
+    assert md and md['held'] and md['outcomes'] == [dict(kind='jump', target='north')]
+    assert q.ns['_vnf_timed_rows']() and not q.faults
+
+
+@pytest.mark.parametrize("mode", ["auto", "real_time"])
+@pytest.mark.parametrize("delayed", [True, False])
+@pytest.mark.parametrize("same_state", [True, False])
+def test_redrawn_timer_authority_follows_native_state(mode, delayed, same_state):
+    q, sdk, _ = sdk_run_timer('8.5.2')
+    q.player.timed_choices = mode
+    q.player.timer_start = 'observed'
+    q.runtime.rewind_interact_scope.update(kind='screen')
+    q.owners.update(menu=False, called_screen=True)
+
+    def draw(answer, state=None):
+        timer = q.p.timer = _new_timer(q, sdk.Return(answer))
+        timer.repeat = False
+        if state is not None:
+            timer.state = state
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(0)
+        q.tick(0)
+        return q.ns['_vnf_timed_metadata']()
+
+    first = draw('A')
+    state = q.p.timer.state
+    if mode == 'auto':
+        release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+
+        def authorize():
+            try:
+                release()
+            except ValueError:
+                return False
+            return True
+    else:
+        def authorize():
+            return q.ns['_vnf_cmd_timed_observed']('timed_observed', dict(timer_id=first['id']))['success']
+    if not delayed:
+        assert authorize()
+        q.tick(.1)
+    second = draw('A' if same_state else 'B', state if same_state else None)
+    assert (first['id'] == second['id']) is same_state
+    if delayed:
+        assert authorize() is same_state
+    assert q.ns['_vnf_timed_metadata']()['held'] is not same_state
+    q.tick(.1)
+    assert q.tick(1.3) == ('A' if same_state else None)
+    assert not q.faults
+
+
+def test_a_persistent_sibling_cannot_authorize_a_replacement_countdown():
+    q, sdk, _ = sdk_run_timer('8.5.2')
+    q.ns['_vnf_displayable_children'] = lambda node: getattr(node, 'children', ())
+    sibling = _new_timer(q, sdk.Return('other'), delay=10.0)
+
+    def draw(answer):
+        current = _new_timer(q, sdk.Return(answer))
+        root = NS(children=[sibling, current])
+        q.runtime.key_event_frame = (root, q.context, q.runtime.timeline_serial)
+        for timer in root.children:
+            q.p.timer = timer
+            q.render(0)
+            q.tick(0)
+        metadata = q.ns['_vnf_timed_metadata']()
+        assert metadata['timer_count'] == 2 and metadata['held']
+        return metadata['id']
+
+    original = draw('A')
+    release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    release()
+    assert draw('B') != original
+    with pytest.raises(ValueError):
+        release()
+    assert q.tick(1.3) is None and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('mode', ['auto', 'hold', 'real_time'])
+def test_spent_sibling_never_restarts_a_running_decision(engine, mode):
+    q, sdk, _ = sdk_run_timer(engine)
+    q.player.timed_choices = mode
+    q.player.timer_start = 'observed'
+    fired = []
+    early = _new_timer(q, sdk.Function(lambda: fired.append('early')), .2)
+    late = _new_timer(q, sdk.Return('late'))
+    early.repeat = late.repeat = False
+    root = NS(children=[early, late])
+    q.ns['_vnf_displayable_children'] = lambda node: getattr(node, 'children', ())
+    q.runtime.key_event_frame = (root, q.context, q.runtime.timeline_serial)
+
+    def tick(st):
+        for timer in root.children:
+            q.p.timer = timer
+            if st == 0:
+                q.render(0)
+            result = q.tick(st)
+            if result is not None:
+                return result
+
+    tick(0)
+    md = q.ns['_vnf_timed_metadata']
+    first = md()
+    assert first['timer_count'] == 2
+    if mode == 'real_time':
+        assert q.ns['_vnf_cmd_timed_observed']('timed_observed', dict(timer_id=first['id']))['success']
+    else:
+        q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    tick(.01)
+    tick(.3)
+    assert fired == ['early'] and md()['timer_count'] == 1
+    tick(.4)
+    remaining = md()
+    assert remaining['id'] == first['id'] and not remaining['held']
+    assert tick(1.5) == 'late' and not q.faults
+
+
+def test_a_rendered_timer_beyond_the_tree_bound_does_not_revoke_release():
+    q, sdk, _ = sdk_run_timer('8.5.2')
+    q.ns['_vnf_displayable_children'] = lambda node: getattr(node, 'children', ())
+    live = _new_timer(q, sdk.Return('late'))
+    deep = _new_timer(q, sdk.Return('unreachable'), 9)
+    branch = deep
+    for _ in range(32):
+        branch = NS(children=[branch])
+    q.runtime.key_event_frame = (NS(children=[live, branch]), q.context, q.runtime.timeline_serial)
+
+    def draw(st):
+        for timer in (deep, live):
+            q.p.timer = timer
+            q.render(st)
+            q.tick(st)
+        return q.ns['_vnf_timed_metadata']()
+
+    first = draw(0)
+    assert first['timer_count'] == 1
+    q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    q.tick(.01)
+    assert draw(.3)['id'] == first['id']
+    assert q.tick(1.5) == 'late' and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('mode', ['auto', 'real_time'])
+def test_release_after_a_new_frame_but_before_the_first_timer_event(engine, mode):
+    q, sdk, _ = sdk_run_timer(engine)
+    q.ns['_vnf_displayable_children'] = lambda node: getattr(node, 'children', ())
+    q.player.timed_choices = mode
+    q.player.timer_start = 'observed'
+    sibling = _new_timer(q, sdk.Return('other'), delay=10.0)
+
+    def publish(answer):
+        root = NS(children=[sibling, _new_timer(q, sdk.Return(answer))])
+        for timer in root.children:
+            q.p.timer = timer
+            q.render(0)
+        q.runtime.key_event_frame = (root, q.context, q.runtime.timeline_serial)
+        return root
+
+    for timer in publish('A').children:
+        q.p.timer = timer
+        q.tick(0)
+    md = q.ns['_vnf_timed_metadata']
+    first = md()
+    assert first['timer_count'] == 2
+    if mode == 'auto':
+        release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    publish('B')
+    if mode == 'auto':
+        with pytest.raises(ValueError):
+            release()
+    else:
+        ack = q.ns['_vnf_cmd_timed_observed']('timed_observed', dict(timer_id=first['id']))
+        assert not ack['success']
+    assert md()['held'] and md()['id'] != first['id']
+    q.tick(0)
+    assert q.tick(1.5) is None and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('mode', ['auto', 'real_time'])
+@pytest.mark.parametrize('action', ['Jump', 'Return', 'tuple'])
+def test_replaced_action_requires_new_authority_even_if_native_clock_is_shared(engine, mode, action):
+    q, sdk, _ = sdk_run_timer(engine)
+    q.player.timed_choices = mode
+    q.player.timer_start = 'observed'
+    jumps = []
+    sdk.renpy.jump = jumps.append
+
+    def draw(target, old=None):
+        cls = type(q.p.timer)
+        timer = q.p.timer = cls.__new__(cls)
+        effect = sdk.Return(('ending', (target, 1))) if action == 'tuple' else getattr(sdk, action)(target)
+        q.ns['_vnf_wrap_timer_init'](cls.__init__)(
+            timer, 1.0, action=effect, repeat=False, replaces=old)
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(0)
+        q.tick(0)
+        return timer, q.ns['_vnf_timed_metadata']()
+
+    original, first = draw('first')
+    if mode == 'auto':
+        release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    unchanged, same = draw('first', original)
+    assert same['id'] == first['id']
+    replacement, second = draw('second', unchanged)
+    assert original.state is unchanged.state is replacement.state
+    assert second['id'] != first['id']
+    if mode == 'auto':
+        with pytest.raises(ValueError):
+            release()
+    else:
+        ack = q.ns['_vnf_cmd_timed_observed']
+        assert not ack('timed_observed', dict(timer_id=first['id']))['success']
+    assert q.tick(1.2) is None and not jumps
+    if mode == 'auto':
+        q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    else:
+        assert ack('timed_observed', dict(timer_id=second['id']))['success']
+    q.tick(1.3)
+    result = q.tick(2.4)
+    if action in ('Return', 'tuple'):
+        assert result == (('ending', ('second', 1)) if action == 'tuple' else 'second')
+        assert second['outcomes'] == [dict(kind='return')]
+    else:
+        assert jumps == ['second']
+    assert not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('shape', ['tuple', 'list', 'dict', 'writer'])
+def test_timer_release_tracks_result_fields_and_terminal_writes(engine, shape):
+    q, sdk, store = sdk_run_timer(engine)
+    blob = tuple(range(511))
+    store.route = 'initial'
+
+    def draw(route, old=None):
+        cls = type(q.p.timer)
+        timer = q.p.timer = cls.__new__(cls)
+        if shape == 'writer':
+            action = [[sdk.SetVariable('route', route)], sdk.Return(True)]
+        else:
+            action = sdk.Return({'tuple': (blob, route), 'list': [blob, route],
+                                 'dict': {'state': blob, 'route': route}}[shape])
+        q.ns['_vnf_wrap_timer_init'](cls.__init__)(
+            timer, 1.0, action=action, repeat=False, replaces=old)
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(0)
+        q.tick(0)
+        metadata = q.ns['_vnf_timed_metadata']()
+        assert metadata['outcomes'] == [dict(kind='return')]
+        return timer, metadata['id']
+
+    first, first_id = draw('A')
+    release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    same, same_id = draw('A', first)
+    last, last_id = draw('B', same)
+    assert first.state is same.state is last.state
+    assert first_id == same_id and same_id != last_id
+    with pytest.raises(ValueError):
+        release()
+    assert q.tick(1.2) is None and store.route == 'initial'
+    q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    q.tick(1.3)
+    answer = q.tick(2.4)
+    if shape == 'writer':
+        assert store.route == 'B' and answer is True
+    else:
+        assert (answer['route'] if shape == 'dict' else answer[-1]) == 'B'
+    assert not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('change', ['progress', 'redraw', 'second_redraw', 'field', 'order', 'route', 'result'])
+def test_repeating_tick_only_advances_its_own_setter_once(engine, change):
+    q, sdk, store = sdk_run_timer(engine)
+    if_ = q.ns['_vnf_wrap_if'](sdk_if(engine))
+    store.time, store.tick, store.route = 3, False, 0
+
+    def draw(at, old=None, mutation=None):
+        cls = type(q.p.timer)
+        timer = q.p.timer = cls.__new__(cls)
+        counter = sdk.SetVariable('other_time' if mutation == 'field' else 'time', store.time - 1)
+        ending = [sdk.SetVariable('route', 2 if mutation == 'route' else 1),
+                  sdk.Return('other' if mutation == 'result' else 'done')]
+        action = [counter, if_(store.time <= 1, ending, sdk.SetVariable('tick', True))]
+        if mutation == 'order':
+            action.reverse()
+        q.ns['_vnf_wrap_timer_init'](cls.__init__)(
+            timer, 1.0, action=action, repeat=True, replaces=old)
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(at)
+        q.tick(at)
+        metadata = q.ns['_vnf_timed_metadata']()
+        assert metadata['outcomes'] == [dict(kind='return')] and not q.faults
+        return timer, metadata
+
+    timer, first = draw(0)
+    q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    q.tick(.1)
+    if change == 'redraw':
+        store.time = 2
+        timer, current = draw(.2, timer)
+    else:
+        q.tick(1.2)
+        assert store.time == 2 and store.tick and store.route == 0
+        timer, current = draw(1.21, timer, change)
+        if change in ('progress', 'second_redraw'):
+            assert current['id'] == first['id'] and not current['held']
+            if change == 'progress':
+                q.tick(2.4)
+                assert store.time == 1
+                timer, current = draw(2.41, timer)
+                assert current['id'] == first['id'] and not current['held']
+                assert q.tick(3.6) == 'done' and store.route == 1
+                return
+            store.time = 1
+            timer, current = draw(1.3, timer)
+    assert current['id'] != first['id'] and current['held']
+    assert q.tick(3.6) is None and store.route == 0
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+def test_jump_cannot_move_across_a_timer_write_under_an_old_release(engine):
+    q, sdk, store = sdk_run_timer(engine)
+    store.route = 'initial'
+
+    def draw(swap, old=None):
+        cls = type(q.p.timer)
+        timer = q.p.timer = cls.__new__(cls)
+        action = [sdk.Jump('end'), sdk.SetVariable('route', 'A')]
+        if swap:
+            action.reverse()
+        q.ns['_vnf_wrap_timer_init'](cls.__init__)(
+            timer, 1.0, action=action, repeat=False, replaces=old)
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(0)
+        q.tick(0)
+        metadata = q.ns['_vnf_timed_metadata']()
+        assert metadata['outcomes'] == [dict(kind='jump', target='end')]
+        return timer, metadata['id']
+
+    first, first_id = draw(False)
+    release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    same, same_id = draw(False, first)
+    last, last_id = draw(True, same)
+    assert first.state is same.state is last.state
+    assert first_id == same_id and same_id != last_id
+    with pytest.raises(ValueError):
+        release()
+    assert q.tick(1.2) is None and store.route == 'initial' and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+def test_observed_replacement_reaches_unchanged_screen_publication_gate(engine):
+    from test_control_scraping_transforms import scrape_publication_gate
+
+    ns, published = scrape_publication_gate('button', 'choice')
+    q, sdk, _ = sdk_run_timer(engine)
+    q.player.timed_choices = 'real_time'
+    q.player.timer_start = 'observed'
+    vars(q.runtime).update(vars(ns['_vnf_runtime']))
+    ns['_vnf_runtime'] = q.runtime
+    ns['_vnf_push_game_state'] = lambda *a, **kw: published.append(q.ns['_vnf_timed_metadata']())
+
+    def draw():
+        timer = q.p.timer = _new_timer(q, sdk.Return('same'))
+        timer.repeat = False
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(0)
+        q.tick(0)
+        ns['_timer_now'] = q.ns['_vnf_timed_metadata']()
+        assert not q.ns['_vnf_timed_controls'](ns['_timer_now'])
+
+    def sample():
+        key = ns['sample']()
+        if key is not None:
+            q.runtime._vnf_last_visible_scrape_hash = key
+            q.runtime.published_surface_key = key[0]
+            q.runtime._vnf_consecutive_unchanged_scrapes = 0
+            ns['_vnf_push_game_state']()
+
+    draw()
+    sample()
+    first = published[-1]['id']
+    ack = q.ns['_vnf_cmd_timed_observed']
+    assert ack('timed_observed', dict(timer_id=first))['success']
+    q.tick(.1)
+    for _ in range(5):
+        sample()
+    assert published[-1]['observed']
+    draw()
+    sample()
+    assert published[-1]['id'] != first and published[-1]['held']
+    assert ack('timed_observed', dict(timer_id=published[-1]['id']))['success']
+    q.tick(.1)
+    assert q.tick(1.2) == 'same' and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['7.5.2', '8.5.2'])
+@pytest.mark.parametrize('changed', ['args', 'kwargs'])
+@pytest.mark.parametrize('large_prefix', [False, True])
+def test_release_cannot_follow_changed_call_arguments(engine, changed, large_prefix):
+    q, sdk, _ = sdk_run_timer(engine)
+    prefix = (tuple(range(511)),) if large_prefix else ()
+    old = q.p.timer = _new_timer(q, sdk.Call('route', *prefix, 1, locked=1))
+    q.runtime.key_event_frame = (old, q.context, q.runtime.timeline_serial)
+    q.render(0)
+    q.tick(0)
+    release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    new = q.p.timer = _new_timer(q, sdk.Call('route', *prefix, 2 if changed == 'args' else 1,
+                                             locked=2 if changed == 'kwargs' else 1))
+    new.state = old.state
+    q.runtime.key_event_frame = (new, q.context, q.runtime.timeline_serial)
+    q.render(0)
+    with pytest.raises(ValueError):
+        release()
+    assert q.ns['_vnf_timed_metadata']()['outcomes'] == [dict(kind='call', target='route')]
+    assert not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('mode', ['hold', 'real_time'])
+@pytest.mark.parametrize('label', ['menu_timeout', 'x' * 513], ids=['public', 'private'])
+def test_running_repeat_can_reach_its_first_terminal_tick_without_a_second_release(engine, mode, label):
+    q, sdk, store, _ = cookbook_countdown(engine, mode=mode)
+    q.player.timer_start = 'observed'
+    jumps = []
+    sdk.renpy.jump = jumps.append
+    evaluate = no_else_countdown(q, sdk, store, q.ns['_vnf_wrap_if'](sdk_if(engine)), label)
+    exec(compile(sdk_fact(engine, 'display/behavior.py:run'), engine + ' run', 'exec'), q.p.types)
+    q.p.renpy.run = q.p.types['run']
+    timer = evaluate()
+    q.render(0)
+    q.tick(0)
+    first = q.ns['_vnf_timed_metadata']()
+    if mode == 'hold':
+        q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    else:
+        assert q.ns['_vnf_cmd_timed_observed']('timed_observed', dict(timer_id=first['id']))['success']
+    q.tick(.1)
+    for st in (1.2, 2.2):
+        q.tick(st)
+        timer = evaluate(replaces=timer)
+        q.render(st)
+        current = q.ns['_vnf_timed_metadata']()
+        assert current['id'] == first['id'] and not current['held']
+    q.tick(3.2)
+    assert jumps == [label] and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['7.5.2', '8.5.2'])
+@pytest.mark.parametrize('kind', ['Jump', 'Call'])
+@pytest.mark.parametrize('target', ['long', 'local', 'subclass', 'call_args', 'local_subclass', 'composite', 'keyword'])
+def test_private_timer_targets_revoke_the_old_release(engine, kind, target):
+    q, sdk, _ = sdk_run_timer(engine)
+    touched = []
+    if target == 'keyword':
+        from sdk_action_bindings import install
+        q.ns['renpy'].exports = NS(jump=lambda label: None, call=lambda label: None)
+        install(q.ns, engine)
+
+    class Label(str):
+        def __hash__(self):
+            touched.append("hash")
+            return 0
+
+        def __eq__(self, other):
+            touched.append("eq")
+            return True
+
+        def __ne__(self, other):
+            touched.append("ne")
+            return False
+
+    def callback():
+        raise AssertionError('inspect only')
+
+    def action(n):
+        if target == 'local_subclass':
+            label = (Label('scene' + str(n)), 1)
+        elif target == 'composite':
+            return [callback, getattr(sdk, kind)('a' * 513 + str(n))]
+        elif target == 'keyword':
+            return sdk.Function(getattr(q.ns['renpy'].exports, kind.lower()), label='a' * 513 + str(n))
+        elif target == 'long':
+            label = 'a' * 513 + str(n)
+        elif target == 'local':
+            label = ('script.rpy', n)
+        elif target == 'subclass':
+            label = Label('route_' + str(n))
+        elif kind == 'Call':
+            return sdk.Call('a' * 513, n)
+        else:
+            return sdk.Jump('a' * 513) if n == 1 else sdk.Call('a' * 513)
+        return getattr(sdk, kind)(label)
+
+    def draw(n, previous=None):
+        timer = q.p.timer = _new_timer(q, action(n))
+        if previous is not None:
+            timer.state = previous.state
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(0)
+        return timer
+
+    old = draw(1)
+    q.tick(0)
+    release = q.ns['_vnf_timed_rows']()[0]['_action_obj']
+    draw(2, old)
+    assert not touched
+    with pytest.raises(ValueError):
+        release()
+    assert q.ns['_vnf_timed_metadata']()['outcomes'] == [dict(kind='game_defined')]
+    assert not q.faults
+
+
+@pytest.mark.parametrize("engine", ["6.99.12.4", "7.5.2", "8.5.2"])
+@pytest.mark.parametrize("change", ["timeout", "before_tick", "later_frame", "other_parent",
+                                    "new_clock", "different_writer", "known_ending", "second_jump",
+                                    "same_value", "increasing", "new_route"])
+def test_a_released_countdown_can_draw_its_first_timeout_as_a_sibling(engine, change):
+    """Screen language can add a separate one-shot timer instead of changing If()."""
+    q, sdk, store = sdk_run_timer(engine)
+    q.ns["_vnf_displayable_children"] = lambda node: getattr(node, "children", ())
+    q.player.timed_choices = "hold"
+    store.time = 1
+    tick = _new_timer(q, sdk.SetVariable("time", 0))
+    timeout = sdk.Jump("timeout")
+    if change == "new_route":
+        timeout = [sdk.SetVariable("route", "changed"), timeout]
+    alarm = _new_timer(q, timeout, .01)
+    alarm.repeat = False
+    original = _new_timer(q, sdk.Jump("first"), 10)
+    original.repeat = False
+    def draw(children, at):
+        # Before the first Timer.event, SDK 6 can publish both drawn timers.
+        for child in children:
+            q.p.timer = child
+            q.render(at)
+        if change == "other_parent":
+            children = [NS(children=[child]) for child in children]
+        q.runtime.key_event_frame = (NS(children=children), q.context, q.runtime.timeline_serial)
+        return q.ns["_vnf_timed_metadata"]()
+
+    initial = [tick, original] if change == "known_ending" else [tick]
+    draw(initial, 0)
+    for timer in initial:
+        q.p.timer = timer
+        q.tick(0)
+    first = q.ns["_vnf_timed_metadata"]()
+    q.ns["_vnf_timed_rows"]()[0]["_action_obj"]()
+    q.p.timer = tick
+    q.tick(.1)
+    if change != "before_tick":
+        q.tick(1.2)
+        assert store.time == 0
+    if change == "later_frame":
+        draw([tick], 1.21)
+    value = {"same_value": 0, "increasing": 1}.get(change, -1)
+    rebuilt = _new_timer(q, sdk.SetVariable("other" if change == "different_writer" else "time", value))
+    if change != "new_clock":
+        rebuilt.state = tick.state
+    current = draw([rebuilt, alarm], 1.22)
+    if change in ("timeout", "second_jump"):
+        assert not current["held"] and current["id"] == first["id"], current
+        if change == "timeout":
+            jumps = []
+            sdk.renpy.jump = jumps.append
+            q.p.timer = alarm
+            q.tick(1.23)
+            q.tick(1.26)
+            assert jumps == ["timeout"] and not q.faults
+            return
+        alarm.function = sdk.Jump("replacement")
+        current = draw([rebuilt, alarm], 1.23)
+    assert current["held"] and current["id"] != first["id"] and not q.faults
+
+
+@pytest.mark.parametrize("redraw", ["same", "other", "absent"])
+def test_observation_waits_for_a_drawn_timer_before_deciding(redraw):
+    """The command poller can wake between before_interact and draw_screen."""
+    q = decision_timer("8.5.2", mode="real_time")
+    q.player.timer_start = "observed"
+    q.render(0)
+    q.tick(0)
+    first = q.ns["_vnf_timed_metadata"]()
+    assert first["held"]
+    command = dict(name="timed_observed", nonce="obs", args=dict(timer_id=first["id"]))
+    box, events, now = [command], [], [10.]
+    client = NS(has_pending_critical_events=lambda: False,
+                push_event=events.append, push_event_sync=events.append)
+    q.runtime._vnf_back_pending = None
+    ns = load_shim_functions("_vnf_execute_pending_command", namespace={
+        "_vnf_runtime": q.runtime, "vnf_player": q.player, "_vnf_client": client,
+        "_vnf_pending_command_box": box, "_vnf_time_monotonic": lambda: now[0],
+        "_vnf_command_handlers": {"timed_observed": q.ns["_vnf_cmd_timed_observed"]},
+        "_VNF_BUILTIN_COMMAND_NAMES": {"timed_observed"},
+        "_vnf_command_result_cache": {}, "_vnf_command_causal_boundaries": {},
+        "_vnf_log": lambda message: None,
+        "_vnf_remember_command_result": lambda nonce, event: None,
+        "_VNF_CONTROL_EXCEPTIONS": (),
+    })
+    execute = ns["_vnf_execute_pending_command"]
+    frame = q.runtime.key_event_frame
+    q.runtime.key_event_frame = None
+    execute()
+    assert box[0] is command and q.runtime.pending_command_held is command and not events
+    now[0] += 1.5
+    execute()
+    assert box[0] is command and not events
+    if redraw == "absent":
+        now[0] += .6
+    else:
+        q.runtime.key_event_frame = frame
+        if redraw == "other":
+            q.runtime.rewind_interact_scope = dict(kind="menu", context=q.context)
+            q.render(.1)
+            assert q.ns["_vnf_timed_metadata"]()["id"] != first["id"]
+    execute()
+    assert box[0] is None
+    result, = events
+    assert result["nonce"] == "obs"
+    if redraw == "same":
+        assert result["success"] and result["timer_observed"] == first["id"]
+        assert not q.ns["_vnf_timed_metadata"]()["held"]
+    else:
+        assert not result["success"] and result["reason"] == "timed_decision_changed"
+        assert not q.ns["_vnf_timed_scope"]()["observed"]

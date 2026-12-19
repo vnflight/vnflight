@@ -38,6 +38,8 @@ SAVE_SCAN_PATTERNS = (
 ) + SAVE_SCAN_SHIM_CLASSES
 SAVE_SCAN_ENTRY_LIMIT = 16 * 1024 * 1024
 SAVE_SCAN_RAW_LIMIT = SAVE_SCAN_ENTRY_LIMIT
+SAVE_SCAN_ARCHIVE_LIMIT = 64 * 1024 * 1024
+SAVE_SCAN_MEMBER_LIMIT = 256
 MCP_SAVE_SCAN_TIMEOUT = 20.0
 _ZIP_LOCAL_HEADER = b"PK\x03\x04"
 _scan_capacity = threading.BoundedSemaphore(1)
@@ -120,14 +122,31 @@ def scan_save_file(path: Path, *, _cancelled=None) -> dict[str, Any]:
         result["size"] = path.stat().st_size
         if zipfile.is_zipfile(path):
             with zipfile.ZipFile(path) as zf:
-                for info in zf.infolist():
+                remaining = SAVE_SCAN_ARCHIVE_LIMIT
+                for index, info in enumerate(zf.infolist()):
                     _check_cancelled(_cancelled)
+                    if index >= SAVE_SCAN_MEMBER_LIMIT:
+                        result["warnings"].append(f"stopped after {SAVE_SCAN_MEMBER_LIMIT} ZIP members")
+                        break
                     if info.file_size > SAVE_SCAN_ENTRY_LIMIT:
                         result["warnings"].append(
                             f"skipped {info.filename}: {info.file_size} bytes"
                         )
                         continue
-                    data = zf.read(info)
+                    if info.file_size > remaining:
+                        result["warnings"].append(
+                            f"stopped before {info.filename}: ZIP scan exceeds {SAVE_SCAN_ARCHIVE_LIMIT} bytes"
+                        )
+                        break
+                    # Do not rely solely on the directory. Allow one probe
+                    # byte to detect overflow, then stop processing this ZIP.
+                    limit = min(SAVE_SCAN_ENTRY_LIMIT, remaining)
+                    with zf.open(info) as stream:
+                        data = stream.read(limit + 1)
+                    if len(data) > limit:
+                        result["warnings"].append(f"stopped at {info.filename}: more than {limit} bytes")
+                        break
+                    remaining -= len(data)
                     result["matches"].extend(
                         scan_save_bytes(data, entry=info.filename, _cancelled=_cancelled)
                     )
@@ -189,7 +208,7 @@ def iter_save_files(path: Path, recursive: bool = False, *, _cancelled=None,
     """
     def is_save_file(candidate: Path) -> bool:
         _check_cancelled(_cancelled)
-        return candidate.is_file() and candidate.suffix.lower() == ".save"
+        return candidate.suffix.lower() == ".save" and candidate.is_file()
 
     def unreadable(folder, exc):
         if errors is not None:
@@ -212,6 +231,8 @@ def iter_save_files(path: Path, recursive: bool = False, *, _cancelled=None,
             continue
         for entry in entries:
             _check_cancelled(_cancelled)
+            if not recursive and not entry.name.lower().endswith(".save"):
+                continue
             try:
                 if entry.is_dir(follow_symlinks=False):
                     if not recursive:
@@ -242,6 +263,10 @@ def bounded_save_scan(root: Path, recursive: bool = False) -> dict[str, Any]:
     """
     deadline = time.monotonic() + MCP_SAVE_SCAN_TIMEOUT
     base = {"path": str(root), "recursive": recursive}
+    # Reject remote shares and device namespaces before any filesystem I/O.
+    if str(root).replace("\\", "/").startswith(("//", "/??/")):
+        return dict(base, error="invalid_arguments", incomplete=True,
+                    message="Provide a local save folder without a network or device prefix.")
     capacity = _scan_capacity
     if not capacity.acquire(blocking=False):
         return dict(base, error="save_scan_busy", incomplete=True,

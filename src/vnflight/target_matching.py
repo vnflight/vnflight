@@ -148,15 +148,18 @@ def match_control_label(target, rows):
 
 
 def control_label_ranked_match(target, rows, partial):
-    identities = [row for row in rows if row.get("id") == target]
+    # Id and index have explicit selectors. A digit label must never
+    # match a different row solely by its numeric id.
+    use_ids = not target.isdigit()
+    identities = [row for row in rows if use_ids and row.get("id") == target]
     literal = control_label_key(target)
     exact = control_label_key(target, exact=True)
     ranks = [
         identities,
         [row for row in rows if any(control_label_key(alias) == literal
-                                   for alias in control_label_aliases(row))],
+                                   for alias in control_label_aliases(row, ids=use_ids))],
         [row for row in rows if any(control_label_key(alias, exact=True) == exact
-                                   for alias in control_label_aliases(row))],
+                                   for alias in control_label_aliases(row, ids=use_ids))],
     ]
     for candidates in ranks:
         if candidates:
@@ -172,6 +175,8 @@ def control_label_ranked_match(target, rows, partial):
     # the label is searched past its start.
     ranked = []
     for row in rows:
+        if control_label_text(row.get("display_label") or row.get("label")).startswith(u"[image button, "):
+            continue
         kinds = [control_label_match_kind(control_label_key(alias, exact=True), exact, False)
                  for alias in control_label_aliases(row, ids=False)]
         kinds.append(control_label_match_kind(control_label_key(

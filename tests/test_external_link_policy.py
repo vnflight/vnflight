@@ -32,7 +32,9 @@ def prepare(monkeypatch, version="8.5.2", factory=None):
     p.ns["_vnf_runtime"].action_binding_types = p.ns["_vnf_capture_sdk_action_types"]()
     p.ns['renpy'].exports.open_url = lambda url: p.opened.append(url)
     p.ns['_vnf_sys_mod'] = NS(_vnf_patch_originals={})
-    exec_shim_nodes(shim_nodes('_vnf_save_original', '_vnf_guard_hook'), p.ns)
+    exec_shim_nodes(shim_nodes('_vnf_save_original', '_vnf_guard_hook',
+                               classes=('_VNFExceptionState',)), p.ns)
+    p.ns['_vnf_exception'] = p.ns['_VNFExceptionState']()
     p.ns['_vnf_install_external_url_guards']()
     p.ns["vnf_player"].external_links = "return"
     def queue():

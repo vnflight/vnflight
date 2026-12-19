@@ -186,7 +186,7 @@ def test_legacy_screen_definition_is_required_but_sensitive_feature_is_optional(
 
 
 def test_legacy_dispatch_never_fetches_or_starves_pending_commands():
-    executed = []
+    executed, workers = [], []
     ns = load_shim_functions('_vnf_6x_poll_and_execute', namespace={
         'vnf_player': NS(enabled=True),
         '_vnf_client': NS(slot_id=1, _closed=False,
@@ -194,9 +194,11 @@ def test_legacy_dispatch_never_fetches_or_starves_pending_commands():
         '_vnf_urllib_request': NS(urlopen=lambda *args, **kw: pytest.fail('main-thread I/O')),
         '_vnf_execute_pending_command': lambda: executed.append(True),
     })
+    ns.update(_vnf_command_poll_stop=False, _vnf_start_poll_worker=workers.append)
     ns['_vnf_6x_poll_and_execute']()
     ns['_vnf_6x_poll_and_execute']()
     assert executed == [True, True]
+    assert workers == ['command', 'command']
 
 
 @pytest.mark.parametrize('blocking_overlay', [False, True])

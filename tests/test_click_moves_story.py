@@ -107,3 +107,38 @@ def test_skip_from_a_game_menu_is_confirmed_back_in_the_game(after):
     p.frame()
     confirmed = p.ns["_vnf_click_render_ready"]() is not None
     assert confirmed is (after in ("returned", "stay_in_menu_moved"))
+
+
+@pytest.mark.parametrize("effect", ["skip", "auto", "nothing", "timer_after_click", "already_skipping"])
+def test_a_game_function_that_sets_the_story_moving_is_confirmed_by_cause(effect):
+    """A game's own skip function (a None-returning Function, as Long Live
+    the Queen's "Skip Ahead") is confirmed when its action turned skipping or
+    auto-forward on: the story moved on because of this click. A timer that
+    starts skipping after the click returned, or skipping already on before
+    it, is not this click: the render stays unobserved."""
+    p = setup()
+    renpy = p.ns["renpy"]
+    preferences = type("Preferences", (), {"afm_enable": False})()
+    renpy.store._preferences = preferences
+    renpy.config.skipping = "fast" if effect == "already_skipping" else None
+
+    def skip_ahead():
+        if effect == "skip":
+            renpy.config.skipping = "fast"
+        if effect == "auto":
+            preferences.afm_enable = True
+    p.owner.child.action = p.sdk.Function(skip_ahead)
+    p.queue(); p.ns["_vnf_execute_native_action_once"]()
+    p.frame(); p.ns["_vnf_execute_native_action_once"]()
+    stage = p.ns["_vnf_runtime"].click_render_pending
+    assert stage is not None
+    if effect == "timer_after_click":
+        renpy.config.skipping = "fast"  # A clock callback, after the click returned.
+    p.e.p.contexts[-1].current = "new-node"  # The story moved on.
+    p.frame()
+    confirmed = p.ns["_vnf_click_render_ready"]() is not None
+    assert confirmed is (effect in ("skip", "auto"))
+    lost = [e for e in p.e.p.events if e.get("reason") == "click_render_unconfirmed"]
+    assert bool(lost) is (not confirmed)
+    if lost:
+        assert "do not repeat" in lost[0]["error"].lower() and lost[0]["retry_safe"] is False

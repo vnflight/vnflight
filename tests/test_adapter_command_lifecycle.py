@@ -194,9 +194,9 @@ def test_deferred_command_that_jumps_keeps_its_completion_as_the_result(bridge, 
     with pytest.raises(signal_type):
         peer.dispatch()
     assert ns['_vnf_command_result_cache']['first']['execution_pending'] is True
-    handles[0].finish(success=True, message='Arrived at Creeks')
+    handles[0].finish(success=True, message='Arrived at Bracken')
     receipt = ns['_vnf_command_result_cache']['first']
-    assert receipt['success'] is True and receipt['message'] == 'Arrived at Creeks'
+    assert receipt['success'] is True and receipt['message'] == 'Arrived at Bracken'
     finals = [e for e in peer.state.transcript if e.get('nonce') == 'first'
               and e.get('execution_pending') is False]
     assert len(finals) == 1 and finals[0]['success'] is True

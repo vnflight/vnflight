@@ -30,7 +30,7 @@ def test_native_timer_only_waits_for_game_decisions(version, source, screen):
         record["paced_behavior"] = widget
     e.ns["_vnf_runtime"].pause_scopes = [record]
     wrapped = e.ns["_vnf_wrap_paced_pause_event"](native["event"])
-    held = screen == "map" and source in ("shim_limit", "external_instant")
+    held = screen == "map" and source in ("shim_limit", "external_instant", "fast_forward")
     assert wrapped(widget, NS(type=999, modal=False), 0, 0, 6) is (None if held else True)
     assert timeouts == ([.05] if held else [])
     assert record.get("held_for_decision", False) is held
@@ -111,3 +111,23 @@ def test_native_bare_pause_releases_with_an_actual_discovered_keymap(version):
     wrapped = e.ns["_vnf_wrap_paced_pause_event"](native["event"])
     assert wrapped(widget, NS(type=999, modal=False), 0, 0, 6) is True
     assert timeouts == []
+
+
+@pytest.mark.parametrize("kind", ["mouse", "creator", "focus"])
+def test_uncategorized_event_area_does_not_turn_a_pause_into_a_decision(kind):
+    e = engine()
+    exec_shim_nodes(shim_nodes("_vnf_pause_has_decision"), e.ns)
+    class MouseArea:
+        pass
+    class Creator:
+        def event(self, *args):
+            pytest.fail("must not call event")
+    class Focusable:
+        focusable = True
+    e.ns["renpy"].display.behavior.MouseArea = MouseArea
+    root = e.add("quick_menu", label="Journal")
+    root.child = dict(mouse=MouseArea(), creator=Creator(), focus=Focusable())[kind]
+    root.children = [root.child]
+    assert e.ns["_vnf_pause_has_decision"]() is False
+    e.add("map", label="Travel")
+    assert e.ns["_vnf_pause_has_decision"]() is True

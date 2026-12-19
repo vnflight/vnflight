@@ -107,7 +107,7 @@ def emit_button(namespace, button, emitter):
                         and getattr(node.targets[0], "id", None) == "_focus_fallback_full")
         producer = next(node for node in scrape.body if isinstance(node, ast.If)
                         and "_focus_fallback_full" in ast.unparse(node.test))
-        namespace.update(all_data=data, _generic_game_menu_active=False, _input_snapshot=None,
+        namespace.update(all_data=data, per_screen=[], _generic_game_menu_active=False, _input_snapshot=None,
                          _vnf_focus_snapshot_is_current=lambda: True,
                          _vnf_get_focus_screen_name=lambda focus: "menu",
                          _vnf_button_locator=lambda *args, **kwargs: None)

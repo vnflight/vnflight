@@ -143,6 +143,14 @@ def stat_delta_line(deltas: Iterable[Section], *, protect_text: bool = True) -> 
         for d in deltas) + ")"
 
 
+def is_story_progress(row: Section) -> bool:
+    # A HUD edit can produce text at a later source position while
+    # leaving a rewind on exactly the same line.
+    return (row.get("type") in ("dialogue", "narration")
+            and row.get("source") in (None, "auto_skipped", "user_choice")
+            and not row.get("_non_story_feedback") and not row.get("passive_overlay_snapshot"))
+
+
 def story_section(row: Section, *, protect_text: bool = True) -> Section:
     marker = "[Notification] "
     if row.get("type") == "stat_delta" and isinstance(row.get("deltas"), list):
@@ -165,6 +173,8 @@ def story_section(row: Section, *, protect_text: bool = True) -> Section:
         character = render_speaker(row["character"]) if protect_text else row["character"]
         text = ("[user] " if row.get("user") else "") + f"[{character}] {text}"
     section = dict(channel="text", text=text)
+    if is_story_progress(row):
+        section["_story_progress"] = True
     if row.get("source") == "screen_text":
         # A panel/list row, not narration: the menu-caption echo rule
         # is about story lines only.
@@ -177,6 +187,8 @@ def story_section(row: Section, *, protect_text: bool = True) -> Section:
         section["occurrence_ids"] = row.get("_occurrence_ids") or [row["_occurrence_id"]]
     if type(row.get("_bridge_seq")) is int:
         section["_bridge_seq"] = row["_bridge_seq"]
+    if row.get("source") == "timeline_boundary" and type(row.get("_timeline_serial")) is int:
+        section["_timeline_boundary_serial"] = row["_timeline_serial"]
     if row.get("_story_parts"):
         section["_story_parts"] = story_parts(row)
     if row.get("source") == "auto_skipped" and isinstance(row.get("label"), str):

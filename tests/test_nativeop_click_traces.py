@@ -34,7 +34,7 @@ def pipeline():
             '_vnf_client': NS(push_event=events.append, push_event_sync=events.append),
             '_vnf_remember_command_result': lambda nonce, event: cache.update({nonce: event}),
             '_vnf_focus_snapshot_is_current': lambda: True,
-            '_vnf_button_label': lambda *args: 'Control',
+            '_vnf_button_label': lambda *args, **kwargs: 'Control',
             '_vnf_get_showing_screens': lambda: [('menu', object())] if menu[0] else [],
             '_vnf_story_advance_block_reason': lambda: None,
             '_vnf_is_load_success_exception': lambda exc: False,

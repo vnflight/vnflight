@@ -66,4 +66,5 @@ def test_successful_story_navigation_says_what_happened(name, monkeypatch):
               "message": "Rolled back one checkpoint."}
     shown = mcp._mcp_result_text(name, {}, result, "text")
     assert "(no new events)" not in shown
-    assert "Rolled back one checkpoint." in shown and "wait()" in shown
+    # A rewind's landing is held: state() inspects it, wait() would resume pacing.
+    assert "Rolled back one checkpoint." in shown and ("state()" if name == "rewind" else "wait()") in shown

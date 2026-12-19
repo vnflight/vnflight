@@ -81,4 +81,28 @@ def test_values_are_clamped_to_the_call_budget(value, expected):
 
 def test_the_window_bounds_a_call_budget():
     assert act_settle.story_handback_seconds(300.0, 30.0) == 30.0
-    assert act_settle.story_handback_seconds(30.0, 120.0) == 25.0
+    assert act_settle.story_handback_seconds(30.0, 120.0) == 30.0
+
+
+@pytest.mark.parametrize("configured, expected", [(None, 240.0), (45.0, 45.0)])
+def test_act_uses_the_shared_window_and_honours_explicit_settings(monkeypatch, configured, expected):
+    from test_handlers import _choice_handoff_settle, _choice_handoff_act_params
+
+    monkeypatch.delenv("VNFLIGHT_STORY_WINDOW_SECONDS", raising=False)
+    ctx = _ctx({"story_window_seconds": configured} if configured else {})
+    seen = []
+
+    def read(ctx, params):
+        seen.append(params)
+        return {"_interrupted": True}
+
+    monkeypatch.setattr(handlers, "handle_wait", read)
+    _choice_handoff_settle(ctx, {}, _choice_handoff_act_params(handlers.time.monotonic(), timeout=290))
+    assert seen[0]["_handback_seconds"] == expected
+    assert seen[0]["_act_story_handback"]
+
+
+def test_settings_report_both_windows_when_they_differ():
+    from vnflight.tool_text import render_tool_text
+    text = render_tool_text("set_format", dict(ok=True, story_window_seconds=285.0, act_story_window_seconds=20.0))
+    assert "act 20 s" in text and "wait 285 s" in text

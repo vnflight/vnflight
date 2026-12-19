@@ -18,9 +18,14 @@ def connect_http(p, server):
 
     def post(route, row):
         sequence[0] += 1
-        status, result = shim_request(client, 'POST', client._url(route), dict(row,
-            _shim_instance=client.fixture_shim_instance,
-            _source_lane='story', _source_seq=sequence[0]))
+        body = dict(row, _shim_instance=client.fixture_shim_instance,
+                    _source_lane='story', _source_seq=sequence[0])
+        for _ in range(3):
+            status, result = shim_request(client, 'POST', client._url(route), body)
+            # The real shim resends a retryable refusal (a briefly busy
+            # journal file) with the same source sequence; so does this one.
+            if not (status == 503 and isinstance(result, dict) and result.get('error_class') == 'retry'):
+                break
         responses.append((status, result))
         assert status == 200, result
 

@@ -52,6 +52,9 @@ def test_screen_input_confirmation_survives_mcp_and_cli_text(next_step, capsys):
 @pytest.mark.parametrize("mode", ["afm", "external"])
 def test_restored_line_is_a_decision_not_a_full_wait_timeout(running_bridge, mode, monkeypatch):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    # This fixture's shim runs no commands, so a wait's release of the hold
+    # could only time out; the release has its own tests (test_rollback_landing).
+    monkeypatch.setattr(handlers, '_release_rewind_hold', lambda ctx, deadline=None: None)
     from screen_snapshot_helpers import snapshot_pipeline
     from test_screen_snapshot_texts import tick
     from test_rewind_native_interactions import session as rollback_session

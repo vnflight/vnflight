@@ -179,8 +179,47 @@ def test_hidden_malformed_prompt_uses_empty_unverified_fallback(raw):
     assert p.events[0]['success'] is True
 
 
+def test_python2_native_byte_name_and_layer_are_owned(tmp_path):
+    """Run the actual draw guard with unicode_literals and native SDK byte strings."""
+    import ast
+    import subprocess
+    from python_runtime_helpers import python_script_command, sdk_python
+    from test_shim_static import function_node, parse_shim_python
+
+    guard = ast.unparse(function_node(parse_shim_python(), '_vnf_input_after_draw'))
+    probe = tmp_path / 'input_guard.py'
+    probe.write_text('# coding: utf-8\nfrom __future__ import unicode_literals\n' + guard + '''
+class Obj(object):
+    def __init__(self, **kw): self.__dict__.update(kw)
+class Screen(Obj): pass
+class Input(Obj): pass
+prompt = object()
+root = Screen(scope={'prompt':prompt}, widgets={'input':Input()})
+delivery = {'masked': False}
+scope = Obj(input_delivery=delivery, input_previous_screen=None,
+            input_prompt=prompt, request_id=None, publication_refused=True)
+_vnf_runtime = Obj(native_input_scope=scope)
+renpy = Obj(exports=Obj(current_interact_type=lambda: 'input', get_screen=lambda *a, **k: root),
+            display=Obj(screen=Obj(ScreenDisplayable=Screen), behavior=Obj(Input=Input)))
+_VNF_NATIVE_DICT_TYPE = dict
+_vnf_binding_instance_dict = vars
+_vnf_native_input_current = lambda scope: True
+_vnf_capture_input_privacy = lambda *args: None
+for sdk, request in ((str, unicode), (unicode, str), (str, str)):
+    root.screen_name, root.layer = (sdk('input'),), sdk('screens')
+    delivery.update(screen=request('input'), screen_layer=request('screens'))
+    scope.input_privacy_widget = None
+    _vnf_input_after_draw()
+    if scope.input_privacy_widget is not root.widgets['input']:
+        raise RuntimeError('input owner missed')
+''', encoding='utf-8')
+    subprocess.run(python_script_command(sdk_python('7.5.2'), probe),
+                   cwd=tmp_path, check=True, timeout=30)
+
+
 @pytest.mark.parametrize('problem', [
-    'wrong_name', 'wrong_layer', 'scope_prompt', 'old_screen', 'context', 'location', 'timeline'])
+    'wrong_name', 'wrong_layer', 'scope_prompt', 'old_screen', 'context', 'location', 'timeline',
+    'byte_name', 'byte_layer'])
 def test_unowned_input_does_not_publish_fallback_or_prevent_native_return(problem):
     p = fixture()
     def native(prompt, **kwargs):
@@ -190,6 +229,11 @@ def test_unowned_input_does_not_publish_fallback_or_prevent_native_return(proble
         owner.children = []  # Would use fallback if this were the owned screen.
         if problem == 'wrong_name': owner.screen_name = ('different_definition',)
         elif problem == 'wrong_layer': owner.layer = 'other'
+        elif problem == 'byte_name':
+            owner.screen_name = (scope.input_delivery['screen'].encode(),)
+            scope.input_delivery['screen'] = owner.screen_name[0]
+        elif problem == 'byte_layer':
+            owner.layer = scope.input_delivery['screen_layer'] = b'screens'
         elif problem == 'scope_prompt': owner.scope['prompt'] = 'different'
         elif problem == 'old_screen': scope.input_previous_screen = owner
         elif problem == 'context': p.r.game.context = lambda: NS(current=scope.poll_location)

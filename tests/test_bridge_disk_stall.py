@@ -220,9 +220,13 @@ def test_journal_path_stall_returns_retry_and_replay_does_not_duplicate(running_
     state.push_event(dict(type='command_result', command='act', nonce='stall-act',
                           success=True, execution_pending=False))
     from vnflight.jsonl_store import JsonlStore
+    sink_returned = threading.Event()
     def stall():
         entered.set()
-        assert release.wait(10)
+        try:
+            assert release.wait(20)
+        finally:
+            sink_returned.set()
     if sink == '_flush_log':
         stream = state._log_file
         class SlowLog:
@@ -256,10 +260,10 @@ def test_journal_path_stall_returns_retry_and_replay_does_not_duplicate(running_
     other=BridgeClient(client.bridge_url, credential=client.credential)
     try:
         assert entered.wait(2)
-        start=time.monotonic()
-        code,retry=post(2)
+        code,retry=post(5)
         assert code==503 and retry['error_class']=='retry'
-        assert time.monotonic()-start<2
+        # The retry must arrive while the disk write is still blocked.
+        assert not sink_returned.is_set()
         assert other._get('/status',timeout=1)[0]==200
         # Durable delivery may wait, but it must not own the command channel.
         assert exchange('/command', None, 1)[0] == 200

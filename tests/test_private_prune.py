@@ -102,3 +102,23 @@ def test_removed_ren_py_keeps_a_shipped_compiled_file_of_other_case(tmp_path, mo
     (source / "game/story_ren.py").unlink()
     isolation.materialize_plan(plan)
     assert (project / "game/Story.rpyc").read_bytes() == b"SHIPPED"
+
+
+@pytest.mark.parametrize("folder", ["saves", "saves_backup", "game/saves_backup", "SAVES_Backup"])
+def test_prune_keeps_every_player_save_folder_refresh_protects(tmp_path, monkeypatch, folder):
+    monkeypatch.setenv("VNFLIGHT_DATA_DIR", str(tmp_path / "data"))
+    _source, container, plan = setup(tmp_path, "MyGame", monkeypatch)
+    project = Path(plan["copy_project"])
+    primary = Path(plan["save_root"]) / "1-1-LT1.save"
+    primary.write_bytes(b"current")
+    backup = project / folder / "nested" / "1-1-LT1.save"
+    # Refresh and prune share one definition of the player's save folders.
+    assert isolation.is_player_save_path(backup.relative_to(project))
+    assert not isolation.refresh_may_manage(backup.relative_to(project).as_posix())
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(b"previous")
+    (project / "game/notes.txt").write_text("generated input")
+    execution.remove_private_storage(container, project_only=True)
+    assert primary.read_bytes() == b"current"
+    assert backup.read_bytes() == b"previous"
+    assert not (project / "game/notes.txt").exists()

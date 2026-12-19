@@ -91,10 +91,14 @@ def test_compiled_pre_signing_engine_does_not_refuse_unsigned_saves(tmp_path, su
     assert isolation.engine_save_signing(tmp_path) is True
 
 
-@pytest.mark.parametrize('command,store', [('steam://run/owned',True), ('goggalaxy://launch/owned',True), ('"C:/Owned game/Game.exe"',False)])
-def test_launch_identity_uses_exactly_one_channel(command, store):
+@pytest.mark.parametrize('command,store', [('steam://run/owned',True), ('goggalaxy://launch/owned',True), ('"{}/Owned game/Game.exe"',False)])
+def test_launch_identity_uses_exactly_one_channel(command, store, tmp_path):
     env={'VNFLIGHT_LAUNCH_ID':'owned','vnflight_slot_token':'private','PATH':'keep'}
     handoff = 'launch_file' if store else 'environment'
+    if not store:
+        (tmp_path/'Owned game').mkdir()
+        (tmp_path/'Owned game'/'Game.exe').touch()
+        command = command.format(tmp_path.as_posix())
     assert isolation.launch_channel(command, handoff=handoff)==dict(launch_file=store,environment=not store)
     result=isolation.launch_environment(command,env,handoff=handoff)
     assert result==({'PATH':'keep'} if store else env)
@@ -113,3 +117,69 @@ def test_store_spawn_strips_identity_added_after_planning(installation, tmp_path
     execution.execute_plan(plan,session,'store',spawn)
     assert observed==[{'PATH':'keep'}]
     assert not execution.list_claims()
+
+
+def _local_autosave(folder, name="auto-1-LT1.save", *, metadata=None, raw=None):
+    import hashlib
+    import json
+    path = folder / name
+    owner = hashlib.sha256(b"earlier-slot").hexdigest()[:32]
+    info = {"_vnf_owner": owner, "_renpy_version": [7, 2, 2, 491]}
+    info.update(metadata or {})
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("json", raw if raw is not None else json.dumps(info))
+        archive.writestr("log", b"never deserialize")
+    return path
+
+
+@pytest.mark.parametrize("name", [
+    "auto-2", "quick-1", "1-named_trip", "1-vnf" + "e"*32 + "_namedh_trip_" + "a"*32,
+    "1-vnf" + "e"*32 + "_n" + "f"*32])
+def test_pre_signing_mirror_from_an_earlier_slot_allows_plan_and_spawn(installation, tmp_path, name):
+    source = Path(installation("earlier-slot")["source_game_dir"])
+    mirror = _local_autosave(source / "saves", name + "-LT1.save")
+    before = mirror.read_bytes(), mirror.stat().st_mtime_ns
+    plan = installation("next")
+    session = LaunchSession(tmp_path / "session.json", "one")
+    started = []
+    execution.execute_plan(plan, session, "one", lambda *_: (started.append(True), "no process"))
+    assert started == [True]
+    assert (mirror.read_bytes(), mirror.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("bad", [
+    {"metadata": {"_vnf_owner": None}},
+    {"metadata": {"_vnf_owner": "bad"}},
+    {"metadata": {"_renpy_version": [7, 6, 0, 0]}},
+    {"metadata": {"_renpy_version": [True, 1, 0, 0]}},
+    {"raw": b"{"},
+    {"raw": b'{"_vnf_owner":null,"_vnf_owner":"' + b'a'*32 + b'","_renpy_version":[7,2,2,491]}'},
+    {"metadata": {"extra": "x" * 70000}},
+    {"name": "quick-1-LT1.save", "metadata": {"_vnf_owner": None}},
+    {"name": "1-named_trip-LT1.save", "metadata": {"_vnf_owner": None}},
+    {"name": "1-vnfabc_named_trip-LT1.save"},
+    {"name": "1-namedh_trip-LT1.save"},
+    {"name": "quick-0-LT1.save"},
+    {"name": "auto-copy-LT1.save"},
+])
+def test_one_tagged_mirror_never_excuses_a_second_unverified_file(installation, tmp_path, bad):
+    plan = installation("slot")
+    folder = Path(plan["source_game_dir"]) / "saves"
+    _local_autosave(folder, "auto-2-LT1.save")
+    other = _local_autosave(folder, **bad)
+    before = other.read_bytes(), other.stat().st_mtime_ns
+    with pytest.raises(CredentialError, match="unsigned_install_saves"):
+        installation("next")
+    session = LaunchSession(tmp_path / "session.json", "one")
+    with pytest.raises(CredentialError, match="unsigned_install_saves"):
+        execution.execute_plan(plan, session, "one", lambda *_: pytest.fail("unsafe spawn"))
+    assert (other.read_bytes(), other.stat().st_mtime_ns) == before
+
+
+def test_install_with_signing_support_still_protects_a_tagged_unsigned_file(installation):
+    root = Path(installation("slot")["source_game_dir"]).parent
+    _local_autosave(root / "game/saves")
+    (root / "renpy").mkdir()
+    (root / "renpy/savetoken.py").write_text("# owned engine shape marker")
+    with pytest.raises(CredentialError, match="unsigned_install_saves"):
+        installation("slot")

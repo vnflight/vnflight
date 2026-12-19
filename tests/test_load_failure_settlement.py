@@ -302,3 +302,89 @@ def test_failed_load_http_recovery_then_native_load_never_claims_the_old_slot(ag
     code, delivery = shim_request(peer, 'GET', peer._url('/command'))
     assert code == 200 and delivery['command']['nonce'] == fresh['command_nonce']
     assert delivery['command']['args'] == {'slot': '1-second'}
+
+
+@pytest.mark.parametrize("change", ["redirect", "replace", "renamed", "unchanged"])
+def test_load_receipt_belongs_to_the_requested_archive(tmp_path, change):
+    """Run the SDK load, including the read before token validation and before_load."""
+    import ast
+    import os
+    import threading
+    import zipfile
+    from test_shared_save_ownership import shared, TAG
+
+    ns, events, cache, original, _, _, _, delay = sdk_load("8.5.2", fails=False)
+    sdk = ns["renpy"]
+    shared(ns)
+    logs = {b"original": original, b"player": type(original)()}
+    root = Path(os.environ.get("VNFLIGHT_SDK_ROOT", Path(__file__).resolve().parents[2]))
+    base = root / "renpy-8.5.2-sdk" / "renpy"
+    def function(module, name, cls=None):
+        path = base / (module + ".py")
+        nodes = ast.parse(path.read_text(encoding="utf-8")).body
+        if cls:
+            nodes = next(node for node in nodes if getattr(node, "name", None) == cls).body
+        fn = next(node for node in nodes if getattr(node, "name", None) == name)
+        env = dict(renpy=sdk, location=getattr(sdk.loadsave, "location", None), slot_json=lambda _: {},
+                   disk_lock=threading.RLock(), zipfile=zipfile, json=json,
+                   loads=lambda data: ({}, logs[data]))
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), env)
+        result = env[name]
+        env["json"] = json
+        return result
+
+    class FileLocation:
+        def filename(self, slot):
+            return str(tmp_path / (slot + ".save"))
+        json = function("savelocation", "json", "FileLocation")
+        load = function("savelocation", "load", "FileLocation")
+
+    store = sdk.loadsave.location = FileLocation()
+    target = "1-checkpoint"
+    args = dict(slot=target, nonce="requested")
+    replacement = {}
+    if change == "renamed":
+        from vnflight.save_names import _save_slot_from_display_name
+        name = "Owned checkpoint"
+        args.update(name_derived=True, display_name=name, slot=_save_slot_from_display_name(name))
+        target = ns["_vnf_named_save_slots"](args["slot"], TAG, False)[1]
+        replacement = dict(_vnf_owner=TAG, _save_name="Changed")
+    for slot, metadata, data in [(target, dict(_vnf_owner=TAG, _save_name="Owned checkpoint"), b"original"),
+                                 ("1-other", replacement, b"player")]:
+        with zipfile.ZipFile(store.filename(slot), "w") as archive:
+            archive.writestr("json", json.dumps(metadata))
+            archive.writestr("log", data)
+    validated = []
+    sdk.savetoken = NS(check_load=lambda data, sig: validated.append(data) or True)
+    sdk.loadsave.list_slots = lambda: [target, "1-other"]
+    sdk.exports.load = function("loadsave", "load")
+    sdk.exports.has_label = lambda x: x == "_before_load"
+    def before_load(label):
+        assert label == "_before_load"
+        if change == "redirect" and len(validated) == 1:
+            sdk.exports.load("1-other")
+    sdk.exports.call_in_new_context = before_load
+    remember = ns["_vnf_remember_command_result"]
+    def sync_after_check(nonce, event):
+        if change in ("replace", "renamed") and Path(store.filename("1-other")).exists():
+            os.replace(store.filename("1-other"), store.filename(target))
+        remember(nonce, event)
+    ns["_vnf_remember_command_result"] = sync_after_check
+    try:
+        ns["_vnf_cmd_load"]("load", args)
+    except delay as exc:
+        with pytest.raises(sdk.game.RestartContext):
+            exc.perform_unfreeze()
+        ns["_vnf_after_load_callback"]()
+    assert cache, events
+    if change in ("replace", "renamed"):
+        assert not Path(store.filename("1-other")).exists()
+        assert not validated and sdk.game.log is not logs[b"player"]
+    elif change == "redirect":
+        assert validated == [b"original", b"player"] and sdk.game.log is logs[b"player"]
+        assert cache["requested"]["reason"] == "load_superseded"
+        assert not ns["_vnf_runtime"]._vnf_restore["command_nonce"]
+    else:
+        assert validated == [b"original"] and sdk.game.log is original
+    assert cache["requested"]["success"] is (change == "unchanged")
+    assert "load" not in vars(store)

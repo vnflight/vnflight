@@ -225,7 +225,7 @@ def test_only_shim_pacing_waits_for_a_shown_form(source, form):
         native.append(args)
         return 'native result'
     wrapped = ns['_vnf_wrap_paced_pause_event'](original)
-    held = source in ('shim_limit', 'external_instant') and form is not False
+    held = source in ('shim_limit', 'external_instant', 'fast_forward') and form is not False
     assert wrapped(widget, 'event', 0, 0, 6) == (None if held else 'native result')
     assert bool(native) is not held
     assert timeouts == ([.05] if held else [])

@@ -113,7 +113,7 @@ def fetch_mods_manifest(url, expected_sha256, destination, *, shim_path=None):
     """Fetch a complete verified snapshot into a new directory, without installing."""
     expected_sha256 = _mods_digest(expected_sha256)
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
         raise ValueError("Use an HTTPS manifest URL without embedded credentials")
     destination = Path(destination).absolute()
     if destination.exists():

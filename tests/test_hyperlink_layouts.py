@@ -13,12 +13,11 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_hyperlink_geometry import CONTRACT, sdk_geometry
-from test_shim_static import function_node, parse_shim_python
+from test_shim_static import shim_nodes
 
 
 def functions(ns, *names):
-    module = parse_shim_python()
-    selected = ast.Module(body=[function_node(module, name) for name in names], type_ignores=[])
+    selected = ast.Module(body=shim_nodes(*names), type_ignores=[])
     exec(compile(selected, '<actual shim functions>', 'exec'), ns)
 
 

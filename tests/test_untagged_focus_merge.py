@@ -210,10 +210,11 @@ ns = dict(
 ns["_vnf_is_sequence"] = lambda v: isinstance(v, (list, tuple))
 import traceback as _tb
 ns["_vnf_tb_module"] = _tb
-for name in ("_vnf_scrape_visible_screens", "_vnf_screen_input_snapshot",
+for name in ("_vnf_scrape_visible_screens", "_vnf_called_screen_owner", "_vnf_screen_input_snapshot",
              "_vnf_native_screen_displayable", "_vnf_screen_roots_above_modal",
              "_vnf_get_showing_screens", "_vnf_walk_action_screens", "_vnf_walk_screen", "_vnf_displayable_children",
              "_vnf_is_displayable", "_vnf_is_action_widget", "_vnf_button_subtree",
+             "_vnf_visual_input_masked", "_vnf_masked_form", "_vnf_action_descriptions", "_vnf_describe_screen_buttons",
              "_vnf_button_label", "_vnf_button_idle_image", "_vnf_choice_action_parts", "_vnf_choice_action_facts", "_vnf_control_flow_end",
              "_vnf_apply_screen_transforms", "_vnf_copy_transform_data",
              "_vnf_transform_drop_internal_screens", "_vnf_transform_drop_null_unlabelled",
@@ -224,7 +225,7 @@ ns["_vnf_screen_transforms"] = [(5, ns["_vnf_transform_drop_internal_screens"]),
                                 (10, ns["_vnf_transform_drop_null_unlabelled"]),
                                 (20, ns["_vnf_transform_drop_duplicate_texts"]),
                                 (25, ns["_vnf_transform_drop_duplicate_buttons"])]
-ns.update(_vnf_bi_id=id, _vnf_bi_type=type)
+ns.update(_vnf_bi_id=id, _vnf_bi_type=type, _vnf_bi_any=any)
 ns["_vnf_visual_observe_screens"] = lambda per_screen: None  # Visual capture is off here.
 ns["_vnf_runtime"].__dict__.update(action_binding_types={}, _vnf_last_shim_action_time=None, _vnf_last_scrape_time=None,
                                    _vnf_consecutive_unchanged_scrapes=0, _vnf_synthetic_input_req=None)

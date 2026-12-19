@@ -40,7 +40,7 @@ LABEL_TABLE = [
     # A looser match never begins inside a word (letters or digits).
     (["I walk into the forest.", "Leave"], "Rest", False),
     (["I stalk the deer.", "Leave"], "Talk", False),
-    (["I stalk the deer.", "Talk to Tulia"], "Talk", 1),
+    (["I stalk the deer.", "Talk to Maren"], "Talk", 1),
     (["Unrest in town", "Leave"], "rest", False),
     (["Unrest in town", "Rest a while"], "rest", 1),
     (["[map: Foggy Lake \u2014 45m, safe]", "Leave"], "Foggy Lake", 0),

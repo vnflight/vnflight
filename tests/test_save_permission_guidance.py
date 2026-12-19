@@ -67,3 +67,78 @@ def test_real_http_load_returns_permission_guidance_and_then_resumes(bridge, mon
     result = observe(observer, command, "handler")
     assert result["success"] and result["presentation_ready"]
     assert observer._pending_load is None
+
+
+@pytest.mark.parametrize("answer", ["restored", "failed"])
+def test_wait_does_not_report_a_load_handoff_as_a_restore(bridge, answer):
+    from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
+    peer = CounterPeer(bridge)
+    command = load_command(peer)
+    nonce = command["nonce"]
+    assert peer.client._post("/command", command)[0] == 200
+    assert shim(peer.client, "GET", "command")[1]["command"] == command
+    def send(kind, **fields):
+        assert shim(peer.client, "POST", "event", dict(type=kind, **fields))[0] == 200
+
+    send("context", context="game_menu", save_permission="trust_token", current_screen="confirm")
+    observer = fresh(peer)
+    assert observe(observer, command, "handler")["reason"] == "load_permission_required"
+    send("command_result", command="load", nonce=nonce, success=True, slot="1-owned",
+         execution_pending=answer == "failed", restore_id="restore")
+    send("narration", text="Permission requested.")
+    ctx = HandlerContext(observer)
+
+    def read():
+        result = handle_tool(ctx, "wait", {"timeout": .8})
+        return render_tool_result_text(result), result
+
+    text, result = read()
+    assert "Permission requested." in text
+    assert "succeeded" not in text and not result.get("command_results"), result
+    assert observer._pending_load["nonce"] == nonce
+    if answer == "failed":
+        send("command_result", command="load", nonce=nonce, success=False, error="Cancelled")
+        text, _ = read()
+        assert "failed" in text and "Cancelled" in text, text
+        assert observer._pending_load is None
+        assert "Cancelled" not in read()[0]
+    else:
+        send("context", context="in_game")
+        send("game_resumed", reason="load", restore_id="restore", command_nonce=nonce)
+        send("load_ready", restore_id="restore", command_nonce=nonce,
+             screen_content={}, game_state={}, pending_request=None)
+        restored = observe(observer, command, "handler")
+        assert restored["presentation_ready"], restored
+    assert nonce not in observer._command_receipt_watches
+
+
+def test_prior_load_success_is_not_announced_beside_the_next_trust_prompt(bridge):
+    from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
+    peer = CounterPeer(bridge)
+    observer = fresh(peer)
+    ctx = HandlerContext(observer)
+
+    def send(kind, **fields):
+        assert shim(peer.client, "POST", "event", dict(type=kind, **fields))[0] == 200
+
+    def request(nonce):
+        command = load_command(peer, nonce=nonce)
+        assert peer.client._post("/command", command)[0] == 200
+        assert shim(peer.client, "GET", "command")[1]["command"] == command
+        send("context", context="game_menu", save_permission="trust_token", current_screen="confirm")
+        assert observe(observer, command, "handler")["reason"] == "load_permission_required"
+        return command
+
+    first = request("first")
+    send("context", context="in_game")
+    ready(peer, first)
+    assert observer.state()["restoration"]["ready"]
+    # Ordinary observation can span a completed restore and another prompt.
+    # The first command must not manufacture a success for that read.
+    second = request("second")
+    send("narration", text="A new confirmation.")
+    result = handle_tool(ctx, "wait", {"timeout": 1})
+    text = render_tool_result_text(result)
+    assert "A new confirmation." in text
+    assert "[Late result] load" not in text and not result.get("command_results"), result
+    assert observer._pending_load["nonce"] == second["nonce"]

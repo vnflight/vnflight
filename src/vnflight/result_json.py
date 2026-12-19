@@ -77,7 +77,8 @@ ACTION_TOOLS = frozenset({
 # Tools that only read: "applied" would claim an action that never ran, so a
 # successful read carries no action_outcome (a refusal or failure keeps it).
 READ_ONLY_TOOLS = frozenset({
-    "state", "games", "saves", "transcript", "screenshot", "inspect", "progress", "save_scan"})
+    "state", "games", "saves", "transcript", "screenshot", "inspect", "progress", "save_scan",
+    "sections", "info"})
 
 # Tools with a wait argument: their friendly result always says whether a
 # wait ran (act(wait=false) -> wait.issued=false).
@@ -148,8 +149,7 @@ def recorded_status_line(result: Any) -> str | None:
     line, act and wait as their footer (``_footer``, which a render drops
     when the sampled stats disagree with the deltas it shows). A JSON render
     carries it only in its source data (``_data``) or, for state, as
-    ``_status_line`` (format.state_status_line: the summary, else the stats
-    and inventory line brief state text shows) or ``_stats_summary``. None
+    ``_status_line`` (format.state_status_line: the summary) or ``_stats_summary``. None
     when text shows no such line.
     """
     if not isinstance(result, dict) or result.get("surface_current") is False:
@@ -180,6 +180,22 @@ def recorded_ended_by(result: Any) -> str | None:
     return None
 
 
+def debug_wait_result(public: dict, result: Any) -> dict:
+    """Expose the poll exit separately from the composed reply's decision."""
+    if not isinstance(result, dict):
+        return public
+    reason = result.get("_wait_stop_reason")
+    ended = recorded_ended_by(result)
+    if not reason and not ended:
+        return public
+    out = dict(public)
+    if reason:
+        out["stop_reason"] = reason
+    if ended:
+        out["ended_by"] = ended
+    return out
+
+
 def _stop_meta(result: dict, outcome: Any, recorded: str | None) -> dict:
     """Why a wait returned (the wait tool's or an action's): the recorded reason, never wording."""
     if recorded == "game_ended" or result.get("stream_closed"):
@@ -188,7 +204,7 @@ def _stop_meta(result: dict, outcome: Any, recorded: str | None) -> dict:
         ended_by = "action_pending"
     elif recorded is not None:
         ended_by = recorded
-    elif result.get("pending") or result.get("controls"):
+    elif (result.get("pending") and not isinstance(result["pending"], bool)) or result.get("controls"):
         # A screen-only settle reads state, not the wait loop: no stop reason
         # was recorded, but a decision on screen is one.
         ended_by = "decision"
@@ -357,7 +373,12 @@ def friendly_json_result(name: str | None, public: Any, *, ended_by: str | None 
         else:
             del out["input_controls"]
     if isinstance(out.get("controls"), list):
-        out["controls"] = [_control_row(row) for row in out["controls"]]
+        # Keep the binding stable when an automatic hint flickers. Omit
+        # only the automatic choice from the public list of actions.
+        pending = out.get("pending")
+        automatic = isinstance(pending, dict) and pending.get("auto_advancing")
+        out["controls"] = [_control_row(row) for row in out["controls"]
+                           if not (automatic and isinstance(row, dict) and row.get("source") == "choice")]
     if isinstance(out.get("pending"), dict):
         out["pending"] = _pending_view(out["pending"], out.get("story"))
     if isinstance(out.get("status"), dict):

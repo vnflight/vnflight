@@ -18,9 +18,9 @@ def _game_state(label=TAKEN):
 
 def _composed(label=TAKEN):
     data = build_wait_data([
-        {'type': 'narration', 'text': 'She brings the rope back.', '_seq': 386},
+        {'type': 'narration', 'text': 'She returns the cable.', '_seq': 386},
         {'type': 'auto_skipped', 'label': TAKEN, '_seq': 387},
-        {'type': 'narration', 'text': 'It’s an ordinary rope made of hemp.', '_seq': 388},
+        {'type': 'narration', 'text': 'It’s a spare cable for the crane.', '_seq': 388},
     ])
     state = build_state_data({'game_state': _game_state(label), 'pending_request': None})
     data['pending'], data['_pending_raw'] = state['pending'], state['_pending_raw']
@@ -32,7 +32,7 @@ def _shown(data):
     return '\n'.join((out.get('text', ''), str(out.get('pending') or '')))
 
 
-def test_the_sample_reproduces_the_r21_scene_row():
+def test_the_sample_shows_an_auto_advancing_scene_row():
     data = _composed()
     assert data['_pending_raw']['_auto_advancing'] is True
     assert 'THE SCENE CONTINUES' in _shown(data)
@@ -69,15 +69,15 @@ def test_an_auto_continuing_row_has_no_number(monkeypatch):
 
 def test_a_bulleted_copy_of_the_label_is_not_a_description():
     from vnflight.format import choice_line_suffix
-    label = '[Proceed into the cabin.]'
+    label = '[Proceed into the depot.]'
     assert choice_line_suffix({'label': label, 'description': '• ' + label}, 1) == ''
     assert choice_line_suffix({'label': label, 'description': 'Costs a day'}, 1) == ' — Costs a day'
 
 
 STORY = [
-    {'type': 'narration', 'text': 'She brings the rope back.', '_seq': 386},
+    {'type': 'narration', 'text': 'She returns the cable.', '_seq': 386},
     {'type': 'auto_skipped', 'label': TAKEN, '_seq': 387},
-    {'type': 'narration', 'text': 'It’s an ordinary rope made of hemp.', '_seq': 388},
+    {'type': 'narration', 'text': 'It’s a spare cable for the crane.', '_seq': 388},
 ]
 
 
@@ -173,7 +173,7 @@ def _act_result_absorbing_the_take():
     return ctx, result
 
 
-def test_the_absorbed_take_reproduces_the_r23_act_result():
+def test_the_unfiltered_act_lists_the_taken_option_again():
     _, result = _act_result_absorbing_the_take()
     text = _rendered(result)
     assert 'only option, taken automatically: ' + TAKEN in text
@@ -222,7 +222,7 @@ def _flattened_act_result():
     return ctx, result
 
 
-def test_a_flattened_act_result_still_reproduces_the_r24_row():
+def test_a_flattened_act_keeps_both_the_taken_and_pending_rows():
     _, result = _flattened_act_result()
     text = _rendered(result)
     assert 'only option, taken automatically: ' + TAKEN in text

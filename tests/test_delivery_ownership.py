@@ -164,3 +164,22 @@ def test_explicit_wait_keeps_predecessor_fence_but_auto_wait_drains_it():
     assert ledger._claim_prefetched_action_events(2) == []
     assert ledger._claim_prefetched_action_events(2, include_unowned=True) == [older, current]
     assert ledger._prefetched_events == [newer, tail]
+
+
+def test_cli_preserves_source_positions_but_never_claims_an_unpositioned_correction():
+    from types import SimpleNamespace
+    from vnflight.cli import _restore_delivered_ledger, _persist_delivered_ledger
+    from vnflight.delivery_ownership import ActionDeliveryOwnership
+    session = ActionDeliveryOwnership()
+    saved = dict(ownership=[[1, 23, 0], [1, 23, -8], [1, 23, 8]])
+    state = SimpleNamespace(get_delivered_action_events=lambda k: saved,
+                            set_delivered_action_events=lambda k, row: saved.update(row))
+    _restore_delivered_ledger(session, state, "slot")
+    assert session._delivered_action_events == {(23, -8), (23, 8)}
+    # A receipt with no position does not erase the story it accompanied.
+    # Story was assigned a live sequence number before transaction capture.
+    assert session._action_event_was_delivered((23, 8), reset_generation=1)
+    assert not session._action_event_was_delivered((23, 0), reset_generation=1)
+    session._delivered_action_event_ownership.add((1, 23, 0))
+    _persist_delivered_ledger(session, state, "slot")
+    assert saved["ownership"] == [[1, 23, -8], [1, 23, 8]]

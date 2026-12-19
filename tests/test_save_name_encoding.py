@@ -11,7 +11,7 @@ from python_runtime_helpers import python_script_command
 
 from vnflight.handlers import HandlerContext, _save_slot_from_display_name, handle_save, handle_load
 from vnflight.save_scan import iter_save_files
-from test_shim_static import load_shim_functions, parse_shim_python
+from test_shim_static import _SAVE_STORE_HELPERS, load_shim_functions, parse_shim_python
 
 
 @pytest.mark.parametrize('name', ['Đường sắt', 'Đường sặt', '日本語', '🎮', 'Kelvin'])
@@ -115,6 +115,7 @@ def test_real_python2_save_location_roundtrip_and_overwrite(tmp_path, version, u
                              '_vnf_flow_command_refusal', '_vnf_in_engine_startup', '_vnf_refusal',
                              '_vnf_save_name_collision', '_vnf_save_path_fits',
                              '_vnf_verified_save', '_vnf_replace_save_file', '_vnf_create_save_file',
+                             '_vnf_save_destination', '_vnf_save_digest', '_vnf_save_version', '_vnf_pin_save_version', '_vnf_held_save_metadata', '_vnf_claim_save_file', '_vnf_shared_cycle',
                              '_vnf_apply_save_slot', '_vnf_validate_save_namespace',
                              '_vnf_compact_save_slot', '_vnf_escape_save_name',
                              '_vnf_unescape_save_name', '_vnf_save_backend_refusal',
@@ -123,9 +124,16 @@ def test_real_python2_save_location_roundtrip_and_overwrite(tmp_path, version, u
                              # Phase marker, slot naming, save locations.
                              '_vnf_command_phase', '_vnf_bare_number_slot', '_vnf_page_one_slot',
                              '_vnf_bare_quick_load_target', '_vnf_quick_load_slot',
-                             '_vnf_active_save_locations', '_vnf_file_save_locations'}) or
+                             '_vnf_active_save_locations', '_vnf_file_save_locations',
+                             '_vnf_game_save_locations', '_vnf_named_save_slots',
+                             # Whose saves a write replaces, and the quick save's plan.
+                             '_vnf_save_owner_kind', '_vnf_save_metadata_owner', '_vnf_save_copies',
+                             '_vnf_location_copy', '_vnf_quick_save_plan', '_vnf_quick_save_ambiguity', '_vnf_save_folder_ambiguity', '_vnf_file_name_text', '_vnf_file_name_folds', '_vnf_copies_owner',
+                             '_vnf_hidden_other_copies', '_vnf_hidden_refused_copy', '_vnf_other_save_error',
+                             '_vnf_quick_save_backend_refusal', '_vnf_engine_cycle_saves', *_SAVE_STORE_HELPERS}) or
                          (isinstance(node, ast.Assign) and any(
-                             isinstance(target, ast.Name) and target.id == '_vnf_flow_rules'
+                             isinstance(target, ast.Name) and target.id in (
+                                 '_vnf_flow_rules', '_VNF_NATIVE_OBJECT_TYPE')
                              for target in node.targets)))
     payload = tmp_path / 'save.json'
     payload.write_text(json.dumps(dict(source=source, names=names,
@@ -175,7 +183,7 @@ renpy.util = types.ModuleType(b'renpy.util')
 renpy.util.expose_directory = lambda path: None
 renpy.util.expose_file = lambda path: None
 renpy.version = 'owned SDK fixture'
-scope = dict(renpy=renpy, os=os, disk_lock=threading.RLock(), clear_slot=lambda slot: None,
+scope = dict(renpy=renpy, os=os, zipfile=zipfile, json=json, disk_lock=threading.RLock(), clear_slot=lambda slot: None,
              safe_rename=None, shutil=shutil, unicode=unicode)
 exec(extract(os.path.join(data['engine'], 'savelocation.py'), 'FileLocation'), scope)
 writer = dict(renpy=renpy, os=os, shutil=shutil, zipfile=zipfile)
@@ -196,7 +204,8 @@ class Box(object):
 class Loaded(Exception): pass
 def save(slot, extra_info):
     calls.append(slot)
-    record = writer['SaveRecord'](b'', extra_info, b'{}', b'owned frozen state')
+    payload = json.dumps({'_save_name': extra_info}).encode('utf-8')
+    record = writer['SaveRecord'](b'', extra_info, payload, b'owned frozen state')
     location.save(slot, record)
     metadata[slot] = {'_save_name': extra_info}
     location.scan()
@@ -214,7 +223,7 @@ renpy.loadsave = Box(location=location, list_slots=location.list,
                      slot_json=lambda slot: metadata[slot], save=save)
 renpy.exports.load = load
 ns = dict(renpy=renpy, _vnf_os=os, _vnf_sys_mod=sys, _vnf_text=unicode,
-          _VNF_NATIVE_DICT_TYPE=dict, _VNF_NATIVE_LIST_TYPE=list,
+          _VNF_NATIVE_DICT_TYPE=dict, _VNF_NATIVE_LIST_TYPE=list, _VNF_NATIVE_SET_TYPE=set,
           _vnf_log=lambda *args: None, _vnf_receipt=lambda **kw: kw,
           _vnf_client=Box(push_event=events.append, push_event_sync=events.append, reset_bridge=lambda **kw: None),
           _vnf_clear_active_request=lambda: None, _vnf_autoskip=Box(reset=lambda: None),
@@ -222,7 +231,9 @@ ns = dict(renpy=renpy, _vnf_os=os, _vnf_sys_mod=sys, _vnf_text=unicode,
           _vnf_uuid_module=Box(uuid4=lambda: 'loaded-' + str(len(loads))),
           _vnf_remember_command_result=lambda nonce, event: load_cache.update({nonce: dict(event)}),
           _vnf_is_load_success_exception=lambda exc: isinstance(exc, Loaded),
-          _VNF_CONTROL_EXCEPTIONS=())
+          _VNF_CONTROL_EXCEPTIONS=(),
+          _vnf_save_tag=lambda: None,  # An isolated store: no ownership checks.
+          _vnf_private_saves=lambda: False)
 exec(compile(data['source'], '<current-shim-save-load>', 'exec'), ns)
 # Launch-file JSON supplies Unicode namespace names on Python 2. Decode the
 # engine's byte savedir before joining, preserving the original on reset.

@@ -32,6 +32,36 @@ def test_adapter_metadata_is_text_on_every_published_surface(tmp_path, monkeypat
     assert f.reader.state()["game_state"]["interactions"]
 
 
+@pytest.mark.parametrize("collapse", ["closed", "never"])
+def test_section_collapse_default_travels_with_its_category(tmp_path, monkeypatch, collapse):
+    monkeypatch.chdir(tmp_path)
+    f = snapshot_pipeline()
+    def categorize(rows, context):
+        for row in rows:
+            row["_category"] = "owned_list"
+        return rows
+    f.ns["_vnf_action_transforms"].append((50, categorize))
+    ns = load_shim_functions("_vnf_register_button_category", namespace=f.ns)
+    assert ns["_vnf_register_button_category"]("owned_list", "OWNED", collapse=collapse) is True
+    assert ns["_vnf_register_button_category"]("plain", "PLAIN") is True
+    f.scrape("owned", button=True)
+    packets = [row for row in f.wire if row.get("type") in {"game_state", "screen_content"}]
+    assert packets
+    for packet in packets:
+        assert shim_payload_error(packet) is None, packet
+        assert packet["button_categories"]["owned_list"] == {
+            "header": "OWNED", "compact": False, "collapse": collapse}
+        # The default is not spelled out: existing payloads are unchanged.
+        assert packet["button_categories"]["plain"] == {"header": "PLAIN", "compact": False}
+
+
+def test_section_collapse_payload_rejects_unknown_values():
+    assert shim_payload_error({"type": "game_state", "button_categories": {
+        "owned": {"header": "OWNED", "compact": False, "collapse": "folded"}}})
+    assert shim_payload_error({"type": "game_state", "button_categories": {
+        "owned": {"header": "OWNED", "compact": False, "collapse": "closed"}}}) is None
+
+
 def test_content_rejected_frozen_receipt_cannot_claim_retry_will_repair_it(shim_client):
     state, sent = GameState(), []
     def post(path, payload, timeout=2):

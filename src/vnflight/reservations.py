@@ -21,10 +21,11 @@ PENDING_RESERVATION_SECONDS = 900
 
 
 class ReservationError(ValueError):
-    def __init__(self, status, code, *, outcome=None):
+    def __init__(self, status, code, *, outcome=None, detail=None):
         self.status = status
         self.code = code
         self.outcome = outcome
+        self.detail = detail  # Plain-language cause and remedy, where the code alone is not enough.
         super().__init__(code)
 
 
@@ -621,10 +622,18 @@ class ReservationAuthority:
             if method == "POST" and route == "/reservations":
                 self._require_launcher(role, token_hash)
                 return ReservationAccess("launcher", self.bridge_launch_id)
+            raw_bits = route.strip("/").split("/")
             try:
-                bits = [unquote(bit, errors="strict") for bit in route.strip("/").split("/")]
+                bits = [unquote(bit, errors="strict") for bit in raw_bits]
             except UnicodeError:
                 raise ReservationError(400, "invalid_route") from None
+            # The bridge routes on the raw path. Only the identity segment (a
+            # reservation id, a slot or game alias) may be percent-encoded; an
+            # encoded route word would be authorized (and gated) here as a
+            # route the bridge then does not know.
+            identity_at = 1 if bits[0] == "reservations" else 2 if bits[:2] == ["slots", "free"] else 0
+            if any(bit != raw for index, (bit, raw) in enumerate(zip(bits, raw_bits)) if index != identity_at):
+                raise ReservationError(400, "unknown_route")
             if bits[0] == "reservations" and (
                 (method == "GET" and len(bits) == 2)
                 or (method == "POST" and len(bits) == 3 and bits[2] in ("cancel", "cleanup"))

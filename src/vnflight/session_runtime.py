@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from urllib.parse import quote, urlsplit
 
 from .credentials import (
@@ -24,7 +24,8 @@ from .credentials import (
     session_credentials, session_lock, update_session, write_private_document, prune_session_lock,
     record_has_no_handoff, record_is_settled, SessionFormatError,
 )
-from .process_ownership import read_owned_process, owned_process_state, terminate_owned_process, adopt_spawned_process
+from .process_ownership import (read_owned_process, owned_process_state, terminate_owned_process,
+                                adopt_spawned_process, held_owned_process)
 from .shim_schema import SHIM_PROTOCOL_VERSION
 from .game_ids import game_identity_key
 from .archive_retention import archived_session_history_retired
@@ -307,6 +308,9 @@ def slow_start_message(slow, attached=True):
     from .reservations import PENDING_RESERVATION_SECONDS
     mcp = _TEXT_INTERFACE[0] == 'mcp'
     game = slow.get('game_id')
+    if slow.get('older_engine') and not slow.get('registered'):
+        from .client import ENGINE_FLOOR_MESSAGE
+        return "The game has not registered within {:g} s. {}".format(slow.get('timeout', 0), ENGINE_FLOOR_MESSAGE)
     if slow.get('registered'):
         text = 'The shim registered, but no initial state arrived within {:g} s; the game may still be starting.'
     elif slow.get('store'):
@@ -401,7 +405,9 @@ def probe_bridge(url, timeout=3):
     client = BridgeClient(url)
     code, status = client._request("GET", client.bridge_url + "/status", timeout=timeout,
                                    connect_probe=True)
-    if code == 0:
+    # Nothing listening is no bridge; once reply headers arrived something is
+    # listening, even if the body could not be read, and it is identified below.
+    if code == 0 and not (isinstance(status, dict) and status.get("reply_started")):
         return None
     if code != 200 or not isinstance(status, dict) or status.get("credential_model") != 1:
         vnflight_shaped = isinstance(status, dict) and (status.get("name") == "vnflight bridge" or any(
@@ -432,9 +438,11 @@ def _session_selection(document, selector):
             if value["status"] not in ("ended", "cancelled", "expired")]
     if selector is None:
         if len(live) > 1:
-            choices = ", ".join("{} (slot {})".format(r["game_id"], r["slot_id"])
-                                for _, r in live)
-            raise CredentialError("Multiple games in this session; use --slot: " + choices)
+            # A launch with no slot yet is selected by its launch identity.
+            choices = ", ".join("{} (slot {})".format(r["game_id"], r["slot_id"]) if r["slot_id"] is not None
+                                else "{} (pending launch {})".format(r["game_id"], key)
+                                for key, r in live)
+            raise CredentialError("Multiple games in this session; " + _selection_hint(several=True) + ": " + choices)
         active = document["active_reservation"]
         if live and active != live[0][0]:
             return live[0][0]
@@ -462,7 +470,18 @@ def _session_selection(document, selector):
             matches = matches[-1:]
         if len(matches) == 1:
             return matches[0]
-    raise CredentialError("No unique reservation in the selected session; use a game ID or --slot")
+    raise CredentialError("No unique reservation in the selected session; " + _selection_hint())
+
+
+def _selection_hint(several=False):
+    """How the reader names one game: MCP has no --slot; its stop takes game."""
+    from .format import _TEXT_INTERFACE, tool_ref
+    if _TEXT_INTERFACE[0] != "mcp":
+        return "use --slot" if several else "use a game ID or --slot"
+    if several:
+        # Only stop selects among games here; play binds the game it launched.
+        return "stop the games you are not playing with " + tool_ref("stop", game=Ellipsis)
+    return "name one game ID or slot number this session holds with game"
 
 
 def _registration_failure_message(record):
@@ -908,11 +927,15 @@ def open_session(*, bridge_url=None, session_file=None, principal=None, selector
         start_session_bridge(url, data_dir)
         status = probe_bridge(url)
     if status is None and not (allow_offline and supplied):
+        if principal == Principal.AGENT:
+            raise CredentialError("Bridge unavailable. Ask the operator to restore the bridge for this session.")
         raise CredentialError("Bridge unavailable. Start it or launch a game; for an old owned game, select its --session-file to clean up")
     current = CredentialBinding(url, status["bridge_launch_id"]) if status else None
     if document is not None:
         binding = CredentialBinding(url, document["bridge"]["bridge_launch_id"])
         if current is not None and current != binding and not allow_offline:
+            if principal == Principal.AGENT:
+                raise CredentialError("Bridge instance changed. Ask the operator for a session on the current bridge.")
             raise CredentialError("Bridge instance changed; clean the old owned game with --session-file " + str(Path(path).absolute()))
     else:
         binding = current
@@ -1275,6 +1298,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             diagnostic(message)
         return record['slot_id']
     owned = record.get("process")
+    launched_children = list(record.get("launched_children") or [])
     process_state = owned_process_state(owned) if owned else None
     status = probe_bridge(runtime.binding.bridge_url)
     matching = status is not None and status["bridge_launch_id"] == runtime.binding.bridge_launch_id
@@ -1382,7 +1406,10 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                     owned, process_state = registered, registered_state
                     if process_state == 'dead':
                         terminal = True
-                except (CredentialError, OSError):
+                except CredentialError as exc:
+                    # Keep the refusal's own remedy (an older bridge, another launch).
+                    cleanup_problem = str(exc).rstrip('.') + '; no local signal was sent.'
+                except OSError:
                     cleanup_problem = 'Registered game identity is uncertain; no local signal was sent.'
             progress["signalled"] = True  # It may reach the game even without an answer.
             # The bridge accepting the quit is not the game exiting: only a
@@ -1432,12 +1459,37 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # verified offline handoff carries the same audit.
         shared_abandoned = read_cleanup_handoff(runtime, identity, record, warnings)
         handoff_imported = bool(shared_abandoned)
+    running_launcher = (not cleanup_problem and owned is not None and owned is record.get("process")
+                        and record["status"] == "pending" and process_state == "alive")
+
+    def record_new_children(handle_held):
+        from .launch_execution import record_launcher_children
+        found = [child for child in record_launcher_children(runtime, identity, owned, handle_held=handle_held)
+                 if not any(child['pid'] == old['pid'] and child['created_at'] == old['created_at']
+                            for old in launched_children)]
+        launched_children.extend(found)
+        return found
     if cleanup_problem:
         pass  # Still release the authenticated reservation; retain every cleanup record.
-    elif owned:
-        progress["signalled"] = True
+    elif owned or launched_children:
         try:
-            terminated = terminate_owned_process(owned)
+            # The engine a launcher started is this launch's too: each exact
+            # identity recorded at launch is checked again before its signal.
+            with (held_owned_process(owned) if running_launcher else nullcontext(False)) as pinned:
+                if running_launcher:
+                    # Freeze a Linux launcher before listing its children.
+                    # Registered games keep their own children.
+                    record_new_children(False)
+                progress["signalled"] = True
+                outcomes = [terminate_owned_process(process)
+                            for process in ([owned] if owned else []) + launched_children]
+                if pinned and outcomes[0]:
+                    # The launcher could start the engine between the census
+                    # above and its own end. Ended now, it starts nothing
+                    # more, and the held PID still names only it: one more
+                    # census by parentage finds what it started meanwhile.
+                    outcomes += [terminate_owned_process(process) for process in record_new_children(True)]
+            terminated = all(outcomes)
         except OSError as exc:
             progress["os_error"] = (exc, "The game process could not be terminated", False)
             raise
@@ -1499,6 +1551,8 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             uncertain = True
         if uncertain:
             cleanup_problem = 'Installation cleanup is unconfirmed; the game may still be running.'
+            # The census still finds a game process: never "has probably exited".
+            progress["exited"] = False
             retain_body = {'operation': 'retain', 'basis': 'installation'}
     # Publish the obligation BEFORE releasing the reservation, so another
     # client cannot observe an empty bridge in between those operations.
@@ -1563,6 +1617,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         saved = document["reservations"][identity]
         saved["status"] = "ended"
         saved.pop("process", None)
+        saved.pop("launched_children", None)
         saved.pop("launch_file", None)
         saved.pop("cleanup_pending", None)
         saved.pop("exit_observation", None)
@@ -1578,6 +1633,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             # Slot release is the escape hatch. A best-effort cleanup check
             # cannot veto it. Keep ownership metadata (and the install claim)
             # until the possibly-running handoff can be cleaned up safely.
+            progress["exited"] = False  # Its census did not prove the exit.
             return retain_cleanup('Installation cleanup is unconfirmed.')
     if pending_seen:
         code, shared = slot_client._request('POST', runtime.binding.bridge_url + '/reservations/'
@@ -1866,13 +1922,20 @@ def prepare_session_launch(game_id, games_dir, connect_timeout=None, *, isolated
         _probe_launch_file_writable, _protocol_launch_url, discover_games, shim_report,
         _launch_file_game_dir, read_install_receipt, install_path_problem,
     )
+    game = next((game for game in discover_games(games_dir) if game["id"] == game_id), None)
+    command = game.get("launch_cmd") if game is not None else None
+    # A store URL with no isolated launch configured cannot get private
+    # saves: its save slot names whose saves these are in the shared folder.
+    owner_only = bool(isolated and command and not game.get("isolated_launch")
+                      and _protocol_launch_url(command) is not None)
+    if owner_only:
+        isolated = False
+    # A stale shim is reported first, as before: its fix is the actionable one.
     stale, shim_note = (None, None) if isolated else shim_report(game_id, games_dir)
     if stale:
         raise CredentialError(stale)
-    game = next((game for game in discover_games(games_dir) if game["id"] == game_id), None)
     if game is None:
         raise CredentialError("Game not found: " + game_id)
-    command = game.get("launch_cmd")
     if not command:
         raise CredentialError("Game has no configured launch command")
     if isolated:
@@ -1919,7 +1982,7 @@ def prepare_session_launch(game_id, games_dir, connect_timeout=None, *, isolated
                     handoff=(game.get('isolated_handoff') if isolated and game.get('isolated_launch')
                              else game.get('handoff')))
     return dict(game=game, command=command, timeout=timeout, root=root, install_root=install_root,
-                canonical=canonical, store_launch=store_launch, shim_note=shim_note)
+                canonical=canonical, store_launch=store_launch, shim_note=shim_note, owner_only=owner_only)
 
 
 def check_install_handoff(runtime, install_root, *, writing_launch_id=None):
@@ -1979,6 +2042,10 @@ def prepare_launch_options(prepared, bridge_url, *, save_slot=None, debug=None, 
     if save_slot is not None:
         from .credentials import validate_save_slot
         save_slot = validate_save_slot(save_slot)
+    save_owner = None
+    if prepared.get("owner_only"):
+        # Shared saves, owned by the named slot (prepare_session_launch).
+        save_owner, save_slot = save_slot, None
     game = prepared["game"]
     try:
         policy = resolve_operator_policy({}, game)
@@ -2004,7 +2071,7 @@ def prepare_launch_options(prepared, bridge_url, *, save_slot=None, debug=None, 
     prepared["move_host_pointer"] = pointer
     env = build_child_env(os.environ, kind="game", shim_token="preflight",
         game_launch_id="preflight", game_id=prepared['canonical'], bridge_url=bridge_url,
-        save_slot=save_slot, debug=effective_debug,
+        save_slot=save_slot, debug=effective_debug, save_owner=save_owner,
         debug_logs=game.get("debug_logs") or None, move_host_pointer=pointer, **policy)
     if 'VNFLIGHT_DEBUG_LOGS' in env:
         # Freeze the operator's config-relative path before a store client or
@@ -2145,6 +2212,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
                     'launch again.')
         launch_file, warning = _write_launch_file(install_root, runtime.binding.bridge_url,
             shim_token=shim_secret, game_id=canonical, save_slot=env.get('VNFLIGHT_SAVE_SLOT'), launch_id=identity,
+            save_owner=env.get('VNFLIGHT_SAVE_OWNER'),
             debug=effective_debug, debug_logs=env.get('VNFLIGHT_DEBUG_LOGS'),
             move_host_pointer=prepared.get("move_host_pointer"),
             strict_action_bindings=game.get("strict_action_bindings", False),
@@ -2166,9 +2234,13 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
             return
         if (isinstance(receipt, dict) and receipt.get("launch_id") == identity
                 and receipt.get("status") == "failed"):
-            raise CredentialError(_registration_failure_message(receipt))
+            raise abandon_registration(_registration_failure_message(receipt))
 
     native_protocol = store_launch and os.name == "nt"
+    # The launcher's spawn handle, held for this whole wait: its PID then
+    # names no other process, so the engine it starts is provably this
+    # launch's (capture_children).
+    held_launcher = []
     spawn_started = False
     nothing_spawned = False  # A spawn call that returned no process.
     def spawn(argv, child_env):
@@ -2187,11 +2259,72 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
             except (OSError, ValueError) as exc:
                 return None, str(exc)
         return _launch_subprocess(argv, cwd=str(root), log_file=str(log), environment=child_env,
-                                  enable_shim=not store_launch,
+                                  enable_shim=not store_launch, retain=held_launcher,
                                   # xdg-open/open hands off to an independent
                                   # store process. Its exit proves no game death.
                                   on_spawn=(None if store_launch else
                                       lambda record: record_plan_spawn(runtime, identity, record)))
+    def capture_children():
+        """Record the processes the launcher started while its handle is held.
+
+        A Ren'Py 6.99 renpy.exe starts the engine as its child and exits; a
+        game that never registers then runs on as that child, which stop
+        must be able to end. Only parentage proven under the held handle
+        counts; nothing is matched by name or folder.
+        """
+        if store_launch or not held_launcher:
+            return
+        process = runtime.refresh()['reservations'].get(identity, {}).get('process')
+        if process:
+            from .launch_execution import record_launcher_children
+            record_launcher_children(runtime, identity, process, handle_held=True)
+
+    def abandon_registration(message):
+        """The error for a launch that stops waiting for its registration.
+
+        The run outlives this call, and the launcher's handle is released
+        with it: whatever the launcher started is recorded for stop first.
+        """
+        if not claimed:
+            capture_children()
+        return CredentialError(message)
+
+    def launched_child_alive():
+        """Is a process the launcher started not yet proven gone?
+
+        It is this run's game, perhaps one that registers later: the
+        installation census may not look where it runs (a wrapper can start
+        an engine anywhere), so its silence must not end the run.
+        """
+        children = runtime.refresh()['reservations'].get(identity, {}).get('launched_children') or []
+        return any(owned_process_state(child) != 'dead' for child in children)
+
+    def launcher_run_ended():
+        """The launcher, everything it was seen to start, and the census are all gone."""
+        from .launch_execution import check_plan_cleanup
+        return not launched_child_alive() and check_plan_cleanup(runtime, identity)
+
+    def exited_before_registering():
+        """The launcher and the claim's runtime census were just seen dead.
+
+        Finish the cleanup a stop would do while that evidence is current: a
+        later stop re-runs the census from scratch, and a process row it
+        cannot read then (one started since) keeps it from ever confirming
+        the exit. Stop's own checks decide here too; nothing is assumed.
+        """
+        failed = 'Game exited before registering. Inspect its game log and ' + str(log)
+        try:
+            stop_reservation(runtime, identity, quit_wait=0, retained_raises=True, warnings=[])
+            saved = runtime.refresh()['reservations'][identity]
+        except (CredentialError, OSError):
+            saved = None
+        if saved is None or not (record_is_settled(saved) and record_has_no_handoff(saved)):
+            return False, failed + '; use stop to finish the recorded cleanup.', slot_id
+        if diagnostics is not None:
+            for key in ('partial_launch', 'slot_id', 'launch_id'):
+                diagnostics.pop(key, None)
+        return False, failed + '. Its reservation and installation claim were released.', None
+
     from .launch_execution import execute_plan, confirm_plan_process, record_plan_spawn
     try:
         pid, error = execute_plan(prepared['launch_plan'], runtime, identity, spawn, before_spawn=prepare_spawn)
@@ -2207,24 +2340,38 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
     started = time.monotonic()
     deadline = started + timeout
     claimed = False
+    registered = None
+    launcher_exit_seen = False
+    exited_after_claim = ('The game registered, then exited before sending its first state. Inspect its '
+                          'game log and ' + str(log) + '; use stop to finish the recorded cleanup.')
     while time.monotonic() < deadline:
         check_receipt()
         remaining = deadline - time.monotonic()
         code, status = client._request("GET", runtime.binding.bridge_url + "/reservations/" + identity,
                                        timeout=min(3, remaining))
         if code in (401, 403, 410):
-            raise CredentialError("Registration binding refused; saved cleanup record retained")
+            raise abandon_registration("Registration binding refused; saved cleanup record retained")
         if code == 200 and status["state"] == "claimed":
             claimed = True
-            from .launch_execution import registered_plan_process
-            reported, process_state = registered_plan_process(runtime, identity, status)
-            if process_state != 'alive':
-                raise CredentialError('Registered game has exited; saved cleanup record retained')
-            # Store/venv launchers may report a child PID. The matching shim claim,
-            # not a shared PID file or game-name match, identifies that process.
-            runtime.mutate(lambda document: document["reservations"][identity].update(process=reported))
-            confirm_plan_process(runtime, identity, reported)
-            runtime.mutate(lambda document: document["reservations"][identity].update(status="claimed"))
+            if registered is None:
+                from .launch_execution import registered_plan_process
+                try:
+                    reported, process_state = registered_plan_process(runtime, identity, status)
+                    if process_state != 'alive':
+                        raise CredentialError(exited_after_claim)
+                except Exception:
+                    capture_children()
+                    raise
+                # Store/venv launchers may report a child PID. The matching shim claim,
+                # not a shared PID file or game-name match, identifies that process.
+                # Recorded once: later polls only wait for the first state.
+                runtime.mutate(lambda document: document["reservations"][identity].update(process=reported))
+                confirm_plan_process(runtime, identity, reported)
+                runtime.mutate(lambda document: document["reservations"][identity].update(status="claimed"))
+                registered = reported
+            elif owned_process_state(registered) == 'dead':
+                deadline = time.monotonic()  # The deadline path reports it, with the game log.
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
@@ -2233,7 +2380,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
             if live and (live.get("event_counter", 0) > 0 or live.get("context")):
                 break
         elif code == 200 and status["state"] in ("ended", "cancelled", "expired"):
-            raise CredentialError("Reservation ended during startup: " + status["state"])
+            raise abandon_registration("Reservation ended during startup: " + status["state"])
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             continue
@@ -2241,33 +2388,38 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
             timeout=min(1, remaining))
         check_receipt()
         if rejection and not rejection.get("transient"):
-            raise CredentialError(_registration_failure_message(rejection))
+            raise abandon_registration(_registration_failure_message(rejection))
         if not claimed and not store_launch:
             # A Ren'Py launcher can exit after creating its runtime child. Only
             # the same conservative claim census used by stop proves absence.
             record = runtime.refresh()['reservations'].get(identity, {})
             process = record.get('process')
             if process and owned_process_state(process) == 'dead':
-                from .launch_execution import check_plan_cleanup
-                if check_plan_cleanup(runtime, identity):
-                    return False, ('Game exited before registering. Inspect its game log and '
-                                   + str(log) + '; use stop to finish the recorded cleanup.'), slot_id
+                if not launcher_exit_seen:
+                    # Its children exist by now: a launcher starts them before exiting.
+                    launcher_exit_seen = True
+                    capture_children()
+                if launcher_run_ended():
+                    return exited_before_registering()
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
     else:
         check_receipt()
         if diagnostics is not None:
             diagnostics["connect_failed_after_s"] = round(time.monotonic() - started, 3)
+        if not claimed:
+            # The run outlives this call: whatever the launcher started is
+            # recorded for stop while its handle is still held.
+            capture_children()
         record = runtime.refresh()['reservations'].get(identity, {})
         process = record.get('process')
         if claimed and process and owned_process_state(process) == 'dead':
-            return False, ('The game registered, then exited before sending its first state. Inspect its '
-                           'game log and ' + str(log) + '; use stop to finish the recorded cleanup.'), slot_id
+            return False, exited_after_claim, slot_id
         if not claimed and not store_launch and process and owned_process_state(process) == 'dead':
-            from .launch_execution import check_plan_cleanup
-            if check_plan_cleanup(runtime, identity):
-                return False, ('Game exited before registering. Inspect its game log and '
-                               + str(log) + '; use stop to finish the recorded cleanup.'), slot_id
-        if not claimed and not save_slot:
+            if launcher_run_ended():
+                return exited_before_registering()
+        # An isolated launch's shim is checked in its private plan; a
+        # shared one, a store save slot's included, uses the installed shim.
+        if not claimed and not (save_slot and not prepared.get("owner_only")):
             from .lib import shim_report
             stale, _ = shim_report(game_id, games_dir)
             if stale:
@@ -2280,6 +2432,16 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
         # that may still be starting.
         slow = dict(slot_id=slot_id, timeout=timeout, registered=claimed, game_id=game_id,
                     store=bool(store_launch and not claimed))
+        if not claimed and install_root:
+            from .launch_isolation import engine_versions
+            try:
+                versions = engine_versions(install_root)
+            except (OSError, ValueError):
+                versions = []
+            if versions and max(versions) < (6, 99):
+                slow["older_engine"] = True
+                # A later CLI process reads this reservation by launch id.
+                runtime.mutate(lambda doc: doc["reservations"].get(identity, {}).update(older_engine=True))
         if diagnostics is not None:
             diagnostics['slow_start'] = slow
         message = slow_start_message(slow)
@@ -2322,4 +2484,9 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
             return False, "Game connected, but launch-mode setup failed: " + message, slot_id
     if diagnostics is not None:
         diagnostics.pop('partial_launch', None)
-    return True, "Launched '{}' (slot {}){}".format(game_id, slot_id, "\n" + shim_note if shim_note else ""), slot_id
+    notes = [shim_note] if shim_note else []
+    if prepared.get("owner_only") and save_slot:
+        # Asked for a save slot, got shared saves: say so at once.
+        notes.append("A store launch cannot be isolated: saves and the game's other player data stay "
+                     "shared; its saves are marked as save slot '{}'.".format(save_slot))
+    return True, "Launched '{}' (slot {}){}".format(game_id, slot_id, "".join("\n" + note for note in notes)), slot_id

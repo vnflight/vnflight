@@ -23,6 +23,18 @@ def test_rewind_hold_does_not_send_pending_decisions_to_advance(kind, verb, fmt,
     assert "restored line" not in guidance
 
 
+def test_a_held_line_points_past_a_screen_the_reply_cannot_read(monkeypatch):
+    """A rewind can land on a page the game draws itself (LLTQ's defeat page,
+    several rollback steps long): the guidance names the screenshot and the
+    saves instead of promising a restored line."""
+    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    data = build_state_data(dict(status="waiting",
+        game_state=dict(playback_status=dict(pause_reason="held_for_advance"))))
+    guidance = format_state_text(data, fmt="json")["pacing_guidance"]
+    assert "advance()" in guidance and "screenshot()" in guidance and "load()" in guidance
+    assert "restored line" not in guidance
+
+
 def test_ambiguous_digit_lists_numbered_choice_and_literal_label():
     rows = [dict(number=1, label="Leave town", id="choice:leave"),
             dict(number=4, label="1", id="keypad:one")]

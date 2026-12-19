@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_legacy_transport_workers import fixture
-from test_shim_static import function_node, parse_shim_python
+from test_shim_static import shim_nodes
 from test_transport_recovery import shim_client  # noqa: F401 - shared real client fixture
 from vnflight.bridge import GameState
 
@@ -55,7 +55,7 @@ def test_refused_menu_withdraws_both_action_projections_and_does_not_auto_resync
             f.p.screens['nvl'].children[0].action = Return(0)
             menu['frame']['called_screen'] = dict(screen='nvl', layer=None)
         elif shape == 'legacy_raw':
-            observer = function_node(parse_shim_python(), '_vnf_observe_legacy_menu')
+            observer = shim_nodes('_vnf_observe_legacy_menu')[0]
             exec(compile(ast.Module(body=[observer], type_ignores=[]), '<legacy observer>', 'exec'), f.ns)
             f.ns['_vnf_observe_legacy_menu'](items, location=f.p.contexts[-1].current)
             assert menu['frame']['legacy_rendered']
@@ -79,6 +79,7 @@ def test_refused_menu_withdraws_both_action_projections_and_does_not_auto_resync
                 assert [row['label'] for row in controls] == ['Unrelated HUD']
                 assert data['game_state']['choices'] == []
                 assert data['game_state']['choice_request_id'] is None
+                assert data['game_state']['publication_refused'] is True
                 assert not any(row.get('source') == 'choice' for row in data['game_state']['interactions'])
         assert not [row for row in f.wire[start:] if row.get('command') == 'resync']
         f.ns['_vnf_cmd_resync']('resync', {'nonce': 'explicit-retry'})
@@ -122,8 +123,7 @@ def publication_fixture(client, kind="choice"):
              "_vnf_transform_input_prompt", "_vnf_resume_parent_menu", "_vnf_input_field_key",
              "_vnf_input_screen_still_filled", "_vnf_screen_input_eligible",
              "_vnf_periodic_vis_check", "_vnf_choice_action_parts")
-    tree = parse_shim_python()
-    exec(compile(ast.Module(body=[function_node(tree, name) for name in names], type_ignores=[]),
+    exec(compile(ast.Module(body=shim_nodes(*names), type_ignores=[]),
                  "<actual publication callers>", "exec"), ns)
     return NS(ns=ns, cfg=cfg, runtime=runtime, activate=activate, clock=clock,
               context=context, queued=queued, claims=claims, holds=holds, starts=starts,
@@ -405,7 +405,8 @@ def test_failed_parent_resume_does_not_install_an_unusable_request(shim_client):
     p.runtime._vnf_menu_wrapper_active = True
     outer = dict(wrapper_active=True, context=p.context, serial=p.runtime.active_menu_serial,
                  menu=menu, autoskip=dict(p.ns["_vnf_autoskip"].__dict__), shim_resolved=False,
-                 interactions=[], pipeline_shared={})
+                 pipeline_shared={}, surface=dict(interactions=[], aliases={}, raw_refs={},
+                                                  decision_points={}, binding_rows=None))
     p.runtime.suspended_menus = [(outer, p.runtime.timeline_serial)]
     p.ns["_vnf_current_menu_context"][0] = None
     p.ns["_vnf_resume_parent_menu"]()
@@ -471,10 +472,9 @@ def test_actual_partial_scrape_cannot_renew_a_refused_field(shim_client):
     f.ns["_vnf_client"] = wire.client
     wire.client._cfg = f.ns["vnf_player"]
     wire.client_ns.update(_vnf_runtime=f.ns["_vnf_runtime"], renpy=f.ns["renpy"])
-    tree = parse_shim_python()
     names = ("_vnf_refresh_screen_inputs", "_vnf_input_field_key", "_vnf_input_screen_still_filled",
              "_vnf_screen_input_eligible", "_vnf_transform_input_prompt")
-    exec(compile(ast.Module(body=[function_node(tree, name) for name in names], type_ignores=[]),
+    exec(compile(ast.Module(body=shim_nodes(*names), type_ignores=[]),
                  "<actual field discovery>", "exec"), f.ns)
     f.ns["_vnf_called_screen_owner"] = lambda **kw: None
     f.ns["vnf_player"].input_prompt_transform = lambda *args: "\ud800"

@@ -58,6 +58,7 @@ BRIDGE_ERROR_RULES = {
         "slot_capacity_exhausted", "claim_effect_unavailable", "free_effect_unavailable",
         "archive_metadata_capacity", "override_audit_unavailable", "reservation_not_claimed",
         "no_registered_game", "unclaimed_shim_instance", "shim_transport_retrying",
+        "registration_connection_closed",
         "shim_transport_degraded",
         "credential_overloaded", "bridge_overloaded",
     )},
@@ -79,6 +80,7 @@ BRIDGE_ERROR_RULES = {
         "reservation_retired", "foreign_reservation", "reservation_credential_required",
         "shim_credential_required", "route_role_forbidden",
         "already_claimed", "reservation_ended", "game_identity_conflict", "process_identity_conflict",
+        "registration_process_unverified",
         "archive_requires_old_bridge", "archive_credential_conflict", "archive_binding_conflict",
         "retired_or_unscoped_route", "registration_binding_conflict", "ambiguous_game_alias",
         "historical_credential_required", "transaction_binding_conflict", "result_unavailable",
@@ -252,6 +254,12 @@ def drag_result_error(payload: dict, *, readback=False) -> str | None:
 SHIM_OPERATION_LOCK_TIMEOUT = 1.0
 SHIM_COMMAND_POLL_MARGIN = 1.0
 
+# The shim's built-in commands of kind "read" (_VNF_BUILTIN_COMMANDS in
+# vnflight.rpy): they change nothing, so a late receipt corrects nothing.
+SHIM_READ_COMMANDS = frozenset({
+    "saves", "inspect", "get_defaults", "get_stats", "progress", "dump_tree", "screenshot",
+})
+
 
 # These refusals prove that the attempted write was not applied. Consumers
 # may retry the same payload; arbitrary 5xx replies do not prove that outcome.
@@ -313,8 +321,8 @@ ACTION_REASON_CATEGORIES = {
         "quit_in_progress",
         "request_publication_refused", "save_alias_collision", "save_backend_unverifiable",
         "save_blocked_in_replay", "save_case_collision", "save_disabled", "save_exists",
-        "save_path_too_long", "stale_interaction", "start_label_not_permitted",
-        "start_label_unavailable", "timed_decision_changed", "timeline_superseded",
+        "save_not_own", "save_path_too_long", "stale_interaction", "start_label_not_permitted",
+        "start_label_unavailable", "timed_decision_changed", "timeline_superseded", "generation_superseded",
         "title_context_nested", "unknown_command", "unsupported_operation",
         "unsupported_save_slot_encoding", "advance_frame_unavailable", "confirmation_unavailable",
         # advance refusals
@@ -326,6 +334,7 @@ ACTION_REASON_CATEGORIES = {
         "invalid_drag_target", "operation_unavailable", "pointer_owned",
         # rewind, replay and skip refusals
         "context_blocks_rollback", "menu_blocks_rollback", "no_checkpoint_yet", "no_roll_forward",
+        "rewind_to_choice_unsupported", "no_earlier_choice", "fewer_earlier_choices",
         "replay_choice_unavailable", "replay_skips_choice_setup", "rollback_disabled_by_game",
         "screen_blocks_rollback", "screen_blocks_rollforward", "screen_blocks_skip",
         "screen_command_unverified", "skip_unseen_text", "skipping_disabled_by_game",
@@ -341,7 +350,7 @@ ACTION_REASON_CATEGORIES = {
         "unknown_key_routing", "unknown_key_configuration", "unknown_key_prelude",
         "slider_scope_changed", "slider_frame_unavailable", "slider_unavailable", "pointer_in_use",
         "unsupported_bar", "insensitive_bar", "unknown_value_owner", "unsupported_value_provider",
-        "protected_or_unknown_destination", "unsupported_adjustment_callback",
+        "protected_destination", "protected_or_unknown_destination", "unsupported_adjustment_callback",
         "unsupported_value_configuration", "unsupported_adjustment_range",
         "unsupported_slider_callback", "unproven_slider_callback",
         # A key route the live check no longer proves (_vnf_key_consumer).
@@ -369,7 +378,7 @@ ACTION_REASON_CATEGORIES = {
         "load_interrupted", "load_declined", "start_not_completed", "context_jump_unsafe",
         "native_action_interrupted",
         # A drag that stopped after admission; its receipt states what ran.
-        "drag_control_flow", "drag_callback_exception", "drag_grab_lost", "pointer_taken_over",
+        "drag_control_flow", "drag_callback_exception", "drag_external_link_returned", "drag_grab_lost", "pointer_taken_over",
         "drag_screen_blocked", "drag_widget_changed", "drag_endpoint_changed", "drag_group_unavailable",
         "drag_event_route_unproven", "drag_pointer_route_unproven", "drag_owner_unavailable",
         "drag_geometry_unavailable", "drag_has_no_role", "insensitive_drag_group",
@@ -514,6 +523,9 @@ def shim_payload_error(payload: dict) -> str | None:
         return "awaited_screens must be a list of screen names."
     if payload.get("interaction_serial") is not None and type(payload["interaction_serial"]) is not int:
         return "interaction_serial must be a number."
+    if "_text_follows" in payload and not (
+            type(payload["_text_follows"]) in (int, float) and 0 < payload["_text_follows"] <= 5):
+        return "_text_follows must be seconds above 0 and at most 5."
     if "type" in payload and not isinstance(payload["type"], str):
         return "type must be text."
     if payload.get("type") == "notification" and not isinstance(payload.get("text"), str):
@@ -674,7 +686,7 @@ def shim_payload_error(payload: dict) -> str | None:
         if key in payload and (not isinstance(payload[key], list)
                 or not all(isinstance(value, str) for value in payload[key])):
             return f"{key} must be a list of text."
-    for key in ("stats", "button_categories", "screen_names", "overlay_texts_by_screen", "modal_texts_by_screen", "overlay_generations"):
+    for key in ("stats", "button_categories", "info_blocks", "screen_names", "overlay_texts_by_screen", "modal_texts_by_screen", "overlay_generations"):
         if key in payload and not isinstance(payload[key], dict):
             return f"{key} must be an object."
     for key, metadata in (payload.get("button_categories") or {}).items():
@@ -682,11 +694,26 @@ def shim_payload_error(payload: dict) -> str | None:
                 or not isinstance(metadata.get("header", key), str)
                 or not isinstance(metadata.get("compact", False), bool)):
             return "button_categories entries require a text header and boolean compact."
+        if metadata.get("collapse", "open") not in ("open", "closed", "never"):
+            return "button_categories collapse must be open, closed or never."
+    for key, metadata in (payload.get("info_blocks") or {}).items():
+        if (not isinstance(metadata, dict) or not isinstance(metadata.get("header"), str)
+                or not isinstance(metadata.get("parent", ""), str)
+                or type(metadata.get("order", 0)) is not int
+                or not isinstance(metadata.get("keys", []), list)
+                or not all(isinstance(value, str) for value in metadata.get("keys", []))
+                or not isinstance(metadata.get("labels", {}), dict)
+                or not all(isinstance(value, str) for value in metadata.get("labels", {}).values())):
+            return "info_blocks entries require a text header, text keys and text labels."
+        if metadata.get("collapse", "open") not in ("open", "closed"):
+            return "info_blocks collapse must be open or closed."
     for key in ("overlay_texts_by_screen", "modal_texts_by_screen"):
         for texts in (payload.get(key) or {}).values():
             if not isinstance(texts, list) or not all(isinstance(value, str) for value in texts):
                 return f"{key} entries must be lists of text."
-    for key in ("game_state", "pending_request"):
+    # A load_ready or back receipt carries the restored frame; its screen is
+    # applied as current, so it gets the same row checks as a posted one.
+    for key in ("game_state", "pending_request", "screen_content"):
         nested = payload.get(key)
         if nested is not None:
             if not isinstance(nested, dict):

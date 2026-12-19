@@ -14,6 +14,8 @@ def test_markup_conversion_stays_at_named_raw_text_intakes():
                '_vnf_character_callback', '_vnf_nvl_row_display_name', '_vnf_alt_speaker_name', '_vnf_character_display_name_state', '_vnf_nvl_entry_event', '_vnf_observe_visual',
                '_clean_label', '_vnf_input_wrapper', '_vnf_extract_widget_label', '_vnf_player_visible_text',
                '_vnf_layer_caption_text', '_vnf_author_text_string', '_vnf_holds_text_input', '_vnf_author_text'}  # Rendered Text.text still holds markup, but has already been substituted.
+    # A menu row's label is raw intake, also when read through the engine's tag filter.
+    allowed.add('_vnf_menu_label_forms')
     # Native Text.text likewise retains markup after the engine substitutes it.
     # An unverified fallback instead strips tags from the original raw prompt;
     # neither intake evaluates interpolation again.
@@ -21,8 +23,7 @@ def test_markup_conversion_stays_at_named_raw_text_intakes():
     # Character attributes are raw markup, read before the engine decorates a
     # line. Qualify the nested hook so unrelated functions named before cannot
     # acquire permission to convert already-rendered text.
-    allowed_scopes = {('_vnf_wrap_character_text', 'before'),
-                      ('_vnf_match_menu_rows', 'plain_label')}
+    allowed_scopes = {('_vnf_wrap_character_text', 'before')}
     stack = []
     for line in (Path(__file__).resolve().parents[1]/'vnflight.rpy').read_text(encoding='utf-8').splitlines():
         if not line.strip() or line.lstrip().startswith('#'):

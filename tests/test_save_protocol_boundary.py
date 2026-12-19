@@ -64,6 +64,71 @@ def test_confirmed_nonce_retry_reads_old_receipt_without_save_post(monkeypatch):
     assert result == receipt
 
 
+@pytest.mark.parametrize("generic", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_withdrawing_shared_permission_cannot_resend_a_lost_save(monkeypatch, generic, shared):
+    client = BridgeClient("http://127.0.0.1:1")
+    ctx = HandlerContext(client=client)
+    posts = []
+    monkeypatch.setattr(client, "_get", lambda path, **kw: (200,
+        {"shim_protocol_version": SHIM_PROTOCOL_VERSION} if path == "/status" else {
+            "transcript": [], "instance_id": "owned", "reset_generation": 0, "command_replay_epoch": 0}))
+
+    def post(path, body, **kwargs):
+        posts.append((path, body))
+        if len(posts) == 1:
+            return 0, {"error": "Lost before admission"}
+        if path == "/command-result":
+            return 409, dict(reason="command_not_received", accepted=False,
+                             retry_safe=True, mutation_may_have_applied=False)
+        return 200, dict(command_result=dict(command="save", nonce=body["nonce"], success=True))
+
+    def save(**args):
+        if generic:
+            return handle_command(ctx, dict(name="save", args=args))
+        return handle_save(ctx, args)
+
+    monkeypatch.setattr(client, "_post", post)
+    first = save(slot="1-1", other=shared, overwrite=True)
+    assert first["acceptance_unknown"]
+    nonce = first["command_nonce"]
+    assert save(command_nonce=nonce, overwrite=None)["reason"] == "invalid_save_arguments"
+    assert len(posts) == 1
+    result = save(command_nonce=nonce, other=False)
+    if shared:
+        assert result["reason"] == "command_retry_payload_mismatch" and len(posts) == 1, result
+        result = save(command_nonce=nonce)
+    assert result["success"], result
+    assert [path for path, _ in posts] == ["/command", "/command-result", "/command"]
+    assert posts[0] == posts[-1]
+
+
+def test_save_receipt_miss_cannot_resubmit_without_a_protocol_check(monkeypatch):
+    client = BridgeClient("http://127.0.0.1:1")
+    posts = []
+    def get(path, **kw):
+        if path == "/status":
+            if posts:
+                return 503, {"error": "busy"}
+            return 200, {"shim_protocol_version": SHIM_PROTOCOL_VERSION}
+        return 200, {"instance_id": "owned", "reset_generation": 0, "command_replay_epoch": 0}
+
+    def post(path, body, **kw):
+        posts.append(path)
+        if path == "/command-result":
+            return 409, dict(reason="command_not_received", accepted=False,
+                             retry_safe=True, mutation_may_have_applied=False)
+        return 0, {"error": "Lost before admission"}
+
+    monkeypatch.setattr(client, "_get", get)
+    monkeypatch.setattr(client, "_post", post)
+    ctx = HandlerContext(client=client)
+    first = handle_save(ctx, {"slot": "1-1", "overwrite": True})
+    observed = handle_save(ctx, {"command_nonce": first["command_nonce"]})
+    assert observed["reason"] == "command_not_received"
+    assert posts == ["/command", "/command-result"]
+
+
 @pytest.mark.parametrize('prior_attempt_here', [False, True])
 def test_unverified_save_continuation_does_not_deny_prior_effect(monkeypatch, prior_attempt_here):
     client = BridgeClient('http://127.0.0.1:1')
@@ -100,11 +165,12 @@ def test_protocol_probe_spends_submission_budget(monkeypatch):
     client = BridgeClient('http://127.0.0.1:1')
     clock = [100.0]
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-    def status(**kw):
+    def status(path, **kw):
+        assert path == '/status'
         assert kw['timeout'] == 0.25
         clock[0] += 0.3
-        return {'shim_protocol_version': SHIM_PROTOCOL_VERSION}
-    monkeypatch.setattr(client, 'status', status)
+        return 200, {'shim_protocol_version': SHIM_PROTOCOL_VERSION}
+    monkeypatch.setattr(client, '_get', status)
     monkeypatch.setattr(client, '_post', lambda *a, **kw: pytest.fail('Save after deadline'))
     result = client._send_command('save', timeout=0.25)
     assert not result.ok and result.response['reason'] == 'transport_timeout_before_submission'

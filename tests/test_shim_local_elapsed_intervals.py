@@ -1,6 +1,7 @@
 """Wall corrections do not change local pacing, retry or watchdog budgets."""
 import builtins
 import json
+import threading
 from types import SimpleNamespace as NS
 
 import pytest
@@ -27,7 +28,9 @@ def test_registration_has_one_elapsed_budget_and_a_stable_epoch_receipt(origin, 
         raise OSError('still starting')
     config = NS(enabled=True, shim_token='fixture-token', _launch_file={'launch_id': 'fixture'})
     client = NS(_cfg=config, game_id='fixture', _source_id='same-shim', _predecessors=[],
-                slot_id=None, _admin_url=lambda path: path, _auth_headers=lambda: {})
+                slot_id=None, _outbox_condition=threading.Condition(),
+                _screenshot_outbox_condition=threading.Condition(),
+                _admin_url=lambda path: path, _auth_headers=lambda: {})
     ns = load_shim_functions('assign_slot', namespace={
         '__import__': lambda name, *a, **kw: clock if name == 'time' else builtins.__import__(name, *a, **kw),
         '_VNF_HAS_URLLIB': True, '_VNFLIGHT_SHIM_PROTOCOL_VERSION': SHIM_PROTOCOL_VERSION,

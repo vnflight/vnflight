@@ -70,8 +70,7 @@ def test_stop_never_adopts_successor_of_registered_pid(running_bridge, tmp_path,
     # Production acquires this lock before creating or updating a claim. It
     # also creates the private claim directory under a normal POSIX umask.
     with claims.session_lock(claims._claim_lock()):
-        claims._write_claim(claim_path, dict(version=1, owner=claims._claim_owner(runtime, identity),
-            adoption_roots=[str(Path(captured['executable']).parent)]))
+        claims._write_claim(claim_path, dict(version=1, owner=claims._claim_owner(runtime, identity)))
     def forget(doc):
         record = doc['reservations'][identity]
         record.pop('process', None)
@@ -388,7 +387,7 @@ def test_stop_missing_registered_pid_releases_slot_but_never_guesses_kill_author
         assert running_bridge.slots.get(record['slot_id']) is None
 
 
-@pytest.mark.parametrize("failure", ["foreign_runtime", "unreadable_claim"])
+@pytest.mark.parametrize("failure", ["unknown_claim", "unreadable_claim"])
 def test_stop_uncertain_registered_child_retains_claim_after_releasing_slot(
         running_bridge, tmp_path, sleepers, monkeypatch, failure):
     from vnflight import session_runtime, launch_execution
@@ -412,7 +411,9 @@ def test_stop_uncertain_registered_child_retains_claim_after_releasing_slot(
                             lambda *a, **kw: pytest.fail("uncertain handoff must retain its install claim"))
     warnings = []
     assert stop_reservation(runtime, identity, quit_wait=0, warnings=warnings) == record['slot_id']
-    assert len(warnings) == 1 and "identity is uncertain" in warnings[0]
+    # A refusal keeps its own reason (here the claim's unknown format).
+    expected = "claim format is unknown" if failure == "unknown_claim" else "identity is uncertain"
+    assert len(warnings) == 1 and expected in warnings[0] and "no local signal was sent" in warnings[0]
     assert runtime.selected()[1] == dict(before, status='ended', cleanup_pending=True, stop_requested=True)
     assert claim.read_text() == '{"owned": "cleanup proof must survive"}'
     assert owner.poll() is None and child.poll() is None
@@ -821,3 +822,15 @@ def bridge_venv(tmp_path_factory):
     root = tmp_path_factory.mktemp('bridge-venv')
     venv.EnvBuilder(with_pip=False).create(root)
     return root
+
+
+@pytest.mark.parametrize("bridge", [None, {"bridge_launch_id": "replacement"}])
+def test_agent_session_recovery_names_an_available_next_step(running_bridge, tmp_path, monkeypatch, bridge):
+    from vnflight import session_runtime
+    client = provision(running_bridge, "owner")
+    environment = agent_environment(client, tmp_path / "agent", {})
+    monkeypatch.setattr(session_runtime, "probe_bridge", lambda _: bridge)
+    with pytest.raises(CredentialError) as error:
+        open_session(environment=environment, principal="agent")
+    assert "--session-file" not in str(error.value)
+    assert "operator" in str(error.value)

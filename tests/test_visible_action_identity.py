@@ -11,7 +11,7 @@ def resolve(data, output, number):
     call = h._ActCall(params={}, target=number, act_deadline=1e18)
     call.is_numeric, call.idx, call.target_str = True, number, str(number)
     call.pre_data, call.pre_state_result = data, output
-    call.read_controls = fmt.presented_controls(data, output)
+    call.table.controls = fmt.presented_controls(data, output)
     error = h._resolve_act_target(NS(client=NS(instance_id=None)), call)
     return error, call
 

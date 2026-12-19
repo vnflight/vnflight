@@ -1144,7 +1144,7 @@ def test_cmd_input_auto_confirms_adapter_confirm_screen(monkeypatch):
     monkeypatch.setattr(handlers, "handle_wait", fake_wait)
 
     args = Namespace(
-        text=["Tatius"],
+        text=["Nadia"],
         wait=True,
         timeout=120,
         json=False,
@@ -1152,9 +1152,9 @@ def test_cmd_input_auto_confirms_adapter_confirm_screen(monkeypatch):
     )
 
     assert cli.cmd_input(args, FakeClientState()) == 0
-    assert ("input_text", "Tatius") in session.calls
+    assert ("input_text", "Nadia") in session.calls
     assert ("command", ("after_input_text", {
-        "text": "Tatius", "_deadline": ANY,
+        "text": "Nadia", "_deadline": ANY,
         "_fresh_nonce": "input-hook-input-attempt-0",
     })) in session.calls
     assert len([call for call in session.calls if call[0] == "command"]) == 1

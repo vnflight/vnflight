@@ -835,3 +835,39 @@ def test_release_observes_final_dragging_and_dragged_even_with_shared_callable()
     ns['_vnf_drag_observe_run'](callback,[source],target)
     assert [row['name'] for row in operation['callbacks']]==['dragging','dragged']
     assert len(calls)==2 and operation['callback_status']=='complete'
+
+
+@pytest.mark.parametrize("name,key", [("event", "drag_event"),
+                                     ("get_best_drop", "get_best_drop"),
+                                     ("get_drop_at", "get_drop_at")])
+def test_drag_method_ownership_follows_exact_installed_reload_delegate(name, key):
+    class Drag:
+        pass
+    class DragGroup:
+        pass
+    def original(self, *args):
+        pytest.fail("ownership must not execute a method")
+    cls = Drag if key == "drag_event" else DragGroup
+    runtime = NS()
+    ns = load_shim_functions("_vnf_drag_methods_native", "_vnf_reload_delegate",
+        "_vnf_key_function", "_vnf_key_same_function", "_vnf_key_class_attr",
+        "_vnf_binding_instance_dict", namespace={"_vnf_runtime": runtime,
+            "renpy": NS(display=NS(behavior=NS(Button=type("Button", (), {})),
+                                   dragdrop=NS(Drag=Drag, DragGroup=DragGroup)))})
+    def wrapper(*args):
+        pytest.fail("ownership must not call the wrapper")
+    ns["_vnf_drag_native_event"] = ns["_vnf_drag_get_best_drop"] = ns["_vnf_drag_get_drop_at"] = wrapper
+    fingerprint = ns["_vnf_key_function"]
+    runtime.drag_methods = {id(cls): (cls, {name: (original, fingerprint(original), ())})}
+    delegate = ns["_vnf_reload_delegate"](wrapper, original)
+    runtime.drag_hooks = ((key, cls, name, delegate),)
+    runtime.drag_hook_fingerprints = (fingerprint(delegate),)
+    runtime.drag_originals = {key: original}
+    setattr(cls, name, delegate)
+    assert ns["_vnf_drag_methods_native"](cls())
+    setattr(cls, name, ns["_vnf_reload_delegate"](wrapper, original))
+    assert not ns["_vnf_drag_methods_native"](cls())
+    setattr(cls, name, delegate)
+    widget = cls()
+    setattr(widget, name, delegate)
+    assert not ns["_vnf_drag_methods_native"](widget)

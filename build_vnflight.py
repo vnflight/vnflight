@@ -145,13 +145,15 @@ MODULE_ORDER = [
     "archive_retention.py", # Retired observations and owned journal retention.
     "diagnostics.py",   # Non-blocking bridge diagnostic output.
     "drag_history.py", # Indexed replay evidence, committed before drag submission.
-    "shown_decision.py", # The decision a reader last saw, saved with its continuation.
+    "presented_table.py", # What a reply delivered: its numbered table, evidence and persisted form.
     "client.py",    # BridgeClient — HTTP bridge communication.
     "setting_types.py", # Declared setting receipt types, independent of prior values.
     "lib.py",       # Reusable utilities — game discovery, config, process management.
     "refusal_log.py", # Core evidence for refused or uncertain actions.
     "input_contract.py", # Public input privacy and completion projections.
     "format.py",
+    "sections.py", # Collapsible screen sections in act replies.
+    "info.py",     # The info tool: read-only game information blocks.
     "overlay_presentation.py", # Stateful overlay/screen-text presentation ledger.
     "reader_continuation.py", # MCP narration/delivery position across process restarts.
     "presentation_lane.py", # Serialized presentation ownership for public calls.

@@ -351,3 +351,17 @@ def test_legacy_quick_menu_inside_nvl_and_input_screens_is_chrome(screen, label,
     # By screen and action, never by label alone: a game's own nvl choice stays.
     assert not item_is_default_focus_chrome(dict(row, actions=["Jump"]))
     assert not item_is_default_focus_chrome(dict(row, screen="say_window"))
+
+
+def test_newer_title_projection_ignores_stale_control_availability():
+    from vnflight.format import build_state_data
+
+    start = dict(screen="menu", label="Start", actions=["Start"])
+    for unavailable in (dict(hidden=True), dict(is_caption=True), dict(disabled=True)):
+        stale = dict(start, id="old", source="button", type="topic", display_label="Start", **unavailable)
+        raw = dict(status="running", context=dict(context="in_game"),
+                   game_state=dict(_seq=1, interactions=[stale]),
+                   screen=dict(_seq=2, main_menu=True, screens=["menu"], buttons=[start]))
+        data = build_state_data(raw)
+        assert [row["label"] for row in data.get("buttons", []) if not item_is_disabled(row)] == ["Start"]
+        assert data["buttons"][0].get("id") != "old"

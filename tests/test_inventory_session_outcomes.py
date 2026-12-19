@@ -74,3 +74,70 @@ def test_stop_only_detaches_a_successful_matching_receipt(monkeypatch, identity,
     result = handlers.handle_stop(ctx, dict(game="fixture"))
     assert result["ok"] is ok
     assert bool(detached) == (ok and identity == "bound")
+
+
+def test_stop_with_a_misspelled_selector_stops_nothing():
+    # stop(game_id=...) once fell through to stopping the bound game.
+    from types import SimpleNamespace as NS
+    from vnflight import handlers
+    ctx = handlers.HandlerContext(NS(bridge_url='http://127.0.0.1:9', slot_prefix='/bound'))
+    calls = []
+    ctx.hooks.run_cli = lambda *args, **kwargs: calls.append(args) or {}
+    for params in ({'game_id': 'other'}, {'slot': '2'}):
+        result = handlers.handle_stop(ctx, params)
+        assert result['reason'] == 'invalid_arguments' and not calls
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize('tool,args', [('act', {'target': 'Go'}), ('adjust', {'target': 'Volume', 'value': 1}),
+                                        ('drag', {'source': 'a', 'target': 'b'})])
+@_pytest.mark.parametrize('key,value', [('timeout', float('inf')), ('result_timeout', float('nan')),
+                                        ('timeout', -1)])
+def test_an_unbounded_timeout_refuses_before_the_game_is_touched(tool, args, key, value):
+    # timeout=inf once ran the action in the game and then reported "not sent".
+    from unittest.mock import MagicMock
+    from vnflight import handlers
+
+    client = MagicMock()
+    result = handlers._dispatch_tool(handlers.HandlerContext(client), tool, dict(args, **{key: value}))
+    assert result['reason'] == 'invalid_timeout'
+    sent = [name for name, _a, _k in client.method_calls
+            if any(word in name for word in ('request', 'command', 'act', 'adjust', 'drag', 'wait'))]
+    assert sent == []
+
+
+def test_an_auto_skip_recovery_without_its_value_is_refused_not_read():
+    # Run as a read-only query it reported an unconfirmed change as nothing applied.
+    from unittest.mock import MagicMock
+    from vnflight import handlers
+    client = MagicMock()
+    result = handlers.handle_auto_skip(handlers.HandlerContext(client), {'command_nonce': 'n1'})
+    assert result['reason'] == 'invalid_arguments' and 'same command_nonce' in result['error']
+    assert not [name for name, _a, _k in client.method_calls if 'command' in name or 'request' in name]
+
+
+def _stop_call(arguments):
+    import jsonschema
+    from types import SimpleNamespace as NS
+    from vnflight import handlers, mcp
+    schema = next(tool["parameters"] for tool in mcp._TOOLS if tool["name"] == "stop")
+    jsonschema.validate(arguments, schema)
+    calls = []
+    ctx = handlers.HandlerContext(NS(slot_prefix="/bound", bridge_url=None))
+    ctx.hooks.run_cli = lambda *args, **kwargs: calls.append(args) or {"ok": True}
+    handlers.handle_stop(ctx, mcp.normalize_tool_arguments(arguments))
+    return calls
+
+
+def test_stop_selectors_empty_omitted_named_and_format():
+    import jsonschema
+    # Only an omitted selector means the bound game.
+    assert _stop_call({"game": ""}) == []
+    assert _stop_call({})[0][-2:] == ("--", "bound")
+    assert _stop_call({"game": "other"})[0][-2:] == ("--", "other")
+    # The documented per-call format is accepted; a misspelled selector is not.
+    assert _stop_call({"game": "other", "format": "json"})[0][-2:] == ("--", "other")
+    with _pytest.raises(jsonschema.ValidationError):
+        _stop_call({"game_id": "other"})

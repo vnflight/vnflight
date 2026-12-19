@@ -26,11 +26,19 @@ from .delivery_ownership import (_VISIBLE_STORY_EVENT_TYPES, _DECISION_EVENT_TYP
                                  row_shown_in_story_order)
 from .decision import DecisionRef, decision_still_valid
 from .save_names import _save_slot_from_display_name
-from .action_surface import line_awaits_click, line_held_by_playback, request_decision_id
+from .action_surface import auto_reading_line, line_awaits_click, line_held_by_playback, playback_shortcut, request_decision_id, selectable_row
 from .shim_schema import ADJUSTMENT_RESULT_FIELDS, DRAG_RESULT_FIELDS, EXTERNAL_LINK_RESULT_FIELDS, TIMER_RESULT_FIELDS, transport_health
 from .presentation import (presentation_value, presentation_snapshot, presentation_decision,
                            set_presentation, copy_presentation, clear_presentation)
+from .presented_table import (_pending_request_id, _formatted_pending_labels, _displayed_pending_labels,
+    _COMPOSING_ACT_RESPONSE, _COMPOSING_PUBLIC_RESPONSE, AWAITING_SUCCESSOR,
+                              HeldRead, KEEP_BINDING, UNBOUND_NUMBERS_GUIDANCE, clear_binding, mark_epoch,
+                              private_read, publish, PresentedTable, read_table, rendered_binding,
+                              reply_kind, retry_number, same_row, sections_table, set_binding, shown_fence,
+                              shown_target_current, table_record, unbound_menu_labels)
 
+import contextlib
+import functools
 import hashlib
 import inspect
 import json
@@ -52,11 +60,13 @@ from .act_settle import (
     _ACT_SETTLE_HANDBACK_POLL_CHUNK_SECONDS,
     _ACT_SETTLE_POLL_CHUNK_SECONDS,
     _ACT_SETTLE_QUIET_SECONDS,
+    ACT_STORY_PAUSE_SECONDS,
     _ACT_SETTLE_STORY_HANDBACK,
     act_story_handback_hint,
+    note_wait_again,
     _ACT_STORY_HANDBACK_SECONDS,
     CALL_BUDGET_SECONDS,
-    WAIT_IDLE_SECONDS,
+    WAIT_IDLE_SECONDS, STORY_CAP_SECONDS, STORY_READ_SECONDS, STORY_COMPOSITION_SECONDS,
     story_handback_seconds,
     _STORY_ENTRY_LABELS,
     _ActSettleEvidence,
@@ -69,7 +79,7 @@ from .act_settle import (
 from .client import (
     _save_preflight_refusal,
     _command_observation_unavailable,
-    RESERVATION_PENDING_MESSAGE,
+    unclaimed_reservation_error,
     actionable_state_snapshot,
     actionable_snapshots_equivalent,
     drain_stale_pending_request,
@@ -89,12 +99,17 @@ from .presentation import (
     render_sections,
     section_identities,
     merge_story_rows,
+    is_story_progress,
     public_story_rows,
 )
 from .format import (
+    DECISION_FIELDS,
+    SCREEN_FIELDS,
     build_wait_data,
     _inventory_unchanged_snapshot,
     _is_restored_inventory,
+    automatic_scene_hint,
+    discovery_wait_suffix,
     names_tool,
     tool_ref,
     format_wait_text,
@@ -110,13 +125,13 @@ from .format import (
     _normalize_interaction_disabled,
     resolve_with_shown_choices,
     choice_label_for_display,
+    pending_interaction_label,
     pending_numbered_choice_count,
     numbered_button_count,
     _declared_modal_overlay_tags,
     modal_overlay_panel_name,
     _is_suppressed_pending_choice,
     _normalize_label,
-    _raw_pending_labels,
     _pending_from_choice_interactions,
 )
 from .overlay_presentation import (
@@ -136,6 +151,7 @@ from .overlay_presentation import (
     _merge_story_render_sections_by_bridge_sequence,
     _order_overlay_deliveries_by_sections,
     _overlay_delivery_records,
+    _render_overlay_deliveries,
     _passive_overlay_delta,
     _passive_overlay_rows,
     _passive_overlay_rows_by_screen,
@@ -165,14 +181,6 @@ from .settle import (
 
 
 _TRANSIENT_ACT_RECOVERY_WAIT_CAP = 10
-_STORY_TRANSITION_DRAIN_HARD_CAP_SECONDS = 90.0
-_STORY_TRANSITION_DRAIN_IDLE_SECONDS = 30.0
-# How long an act without an explicit timeout keeps draining the story after
-# its click before handing back (always within the act's call budget and the
-# settle policy). In Slay the Princess testing at 30 s, 8 of 203 acts handed back on the
-# last voiced line with the menu 0-2 s away. Cost: an act with nothing more
-# coming can return up to 10 s later than before.
-_STORY_TRANSITION_DRAIN_DEFAULT_SECONDS = 40.0
 _STORY_TRANSITION_DRAIN_CHUNK_SECONDS = 8.0
 
 # Transaction metadata is ADDITIVE (spec criterion 4): the wait formatter owns
@@ -383,9 +391,11 @@ def _normalize_terminal_act_result(result: dict) -> None:
             result.update(execution_applied=True, click_executed=True,
                           observation_unconfirmed=True, outcome_confirmed=False, retry_safe=False)
             result["error"] = transaction.get("error")
+            # The click ran; only its result went unobserved. Retrying would
+            # run it twice, and the story that follows shows what it did.
             result["message"] = (
-                "The click executed; its rendered result is unconfirmed. "
-                "Read the current state before acting again; do not repeat this click.")
+                "The click ran; its result was not observed directly. Do not repeat it; "
+                "read the story with {}.".format(tool_ref("wait")))
 
 
 def _transaction_from_result(result: dict) -> dict:
@@ -418,7 +428,7 @@ class GameClient(Protocol):
         deadline: float | None = None,
         request_id: str | None = None,
     ) -> dict: ...
-    def screenshot(self) -> str | None: ...
+    def screenshot(self, *, timeout: float = 10.0, marks: bool = True) -> str | None: ...
     def state(self) -> dict: ...
     def transcript(self, last: int = 20) -> list[dict] | None: ...
     def command(self, name: str, **kwargs: Any) -> dict: ...
@@ -571,7 +581,7 @@ class HandlerContext:
     # Non-zero while handle_act composes. Its internal settle waits render
     # candidate output that may never reach the caller, so they must not
     # rewrite the numeric binding; the composed act response is bound once,
-    # by _bind_returned_pending. See _remember_rendered_decision.
+    # by _bind_returned_pending. See presented_table.publish (kind "read").
 
     def __post_init__(self) -> None:
         register = getattr(self.client, "on_binding_reset", None)
@@ -617,6 +627,11 @@ def _reconcile_applied_timeline_jump(
     ctx.overlay.timeline_source_sequences = {}
     client = ctx.client
     if detach_slot:
+        # A detached reservation no longer owns any command recovery.
+        # Same-slot loads, including their outstanding receipt, stay intact.
+        reset = getattr(client, "reset_binding", None)
+        if callable(reset):
+            reset()
         client.cursor = 0
     client._last_poll_pending = None
     if detach_slot:
@@ -707,6 +722,7 @@ def _observe_timeline_boundaries(
     preserve_action_nonce: str | None = None,
     preserve_action_nonces: set[str] | None = None,
     preserve_action_id: object = None,
+    observed_state: dict | None = None,
 ) -> None:
     """Reset timeline-local ledgers once for each fresh lifecycle marker."""
     latest_boundary = _latest_fresh_timeline_boundary(ctx, events)
@@ -746,18 +762,41 @@ def _observe_timeline_boundaries(
     # A command wait can already have fetched the new timeline, advancing the
     # stream cursor past it. Discarding that buffer would lose the story for
     # good. Bridge positions distinguish it from the abandoned timeline.
+    # Unread story fetched before a rollback or restart marker is kept as
+    # well: the game showed it first, and a wait reading the same rows in one
+    # batch prints them ahead of the marker. A load abandons that story; its
+    # lines are counted for the usual skip notice, never dropped silently.
     boundary_seq = latest_boundary.get("_seq")
+    is_load = (latest_boundary.get("type") == "game_resumed"
+               and latest_boundary.get("reason") == "load")
     from .format import ENDING_ROW_TYPE, LIFECYCLE_ROW_TYPES
-    ActionDeliveryOwnership._retain_held_events(ctx.client, [
-        event for event in getattr(ctx.client, "_prefetched_events", ())
-        if isinstance(event, dict) and (
+    held = [event for event in getattr(ctx.client, "_prefetched_events", ())
+            if isinstance(event, dict)]
+    kept = [
+        event for event in held
+        if (
             # Endings and lifecycle facts are history, never stale presentation.
-            event.get("type") == ENDING_ROW_TYPE or event.get("type") in LIFECYCLE_ROW_TYPES
+            event.get("type") in (ENDING_ROW_TYPE, "game_started")
+            or event.get("type") in LIFECYCLE_ROW_TYPES
+            or (not is_load and event.get("type") in _VISIBLE_STORY_EVENT_TYPES)
             or (type(boundary_seq) is int
                 and type(event.get("_seq")) is int and event["_seq"] >= boundary_seq))
-    ])
+    ]
+    note_abandoned = getattr(ctx.client, "_note_abandoned_unread", None)
+    if callable(note_abandoned):
+        kept_ids = {id(event) for event in kept}
+        note_abandoned([event for event in held if id(event) not in kept_ids])
+    ActionDeliveryOwnership._retain_held_events(ctx.client, kept)
+    # A fresh CLI context may encounter the start marker again after the
+    # caller has already seen that very game's controls.
+    prior = table_record(ctx.client)
+    same_start = bool(latest_boundary.get("type") == "game_started"
+                      and observed_state and prior and prior.get("decision") and prior.get("snapshot")
+                      and prior["decision"] == observed_state.get("decision")
+                      and prior.get("snapshot") == actionable_state_snapshot(observed_state))
     _reset_timeline_context(
         ctx,
+        preserve_number_table=same_start,
         clear_client_prefetch=False,
         clear_client_action_delivery=False,
         preserve_client_action_nonce=boundary_owner_nonce,
@@ -1063,6 +1102,10 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     if str(rendered.get("text") or "").strip() == "(no new events)":
         rendered.pop("text", None)
     if state == "settled":
+        if (rendered.get("_title_boundary") and rendered.get("buttons")
+                and transaction.get("settled_by") == "native_choice_screen_successor"):
+            rendered["brief"] = _title_wait_hint()
+            return
         disabled_only = _disabled_options_state(rendered)
         if disabled_only:
             # The game is waiting on a menu it shows greyed out (as at
@@ -1109,48 +1152,106 @@ def _ensure_withheld_decision_hint(rendered: dict) -> None:
     rendered["warning"] = _withheld_decision_hint()
 
 
-def _handback_story_event_is_displayable(event: dict) -> bool:
-    """Does this row carry story a reader would see?
+class _StoryWindow:
+    """Track story arrivals separately from screen and status refreshes."""
 
-    ``screen_content`` is emitted for every re-render, including button-only
-    frames with no text at all -- those are UI churn, not a story still
-    arriving, and counting them would let an idle panel hold the hand-back
-    clock alive.  Rows that DO carry text are exactly the NVL/terminal lines
-    that make up most of Echoes' bursts, which is why the plain
-    narration/dialogue pair was too narrow.
-    """
-    event_type = event.get("type")
-    if event_type not in ("screen_text", "screen_content"):
-        return True
-    texts = event.get("texts")
-    if isinstance(texts, (list, tuple)):
-        return any(str(text or "").strip() for text in texts)
-    return bool(str(event.get("text") or "").strip())
+    def __init__(self, since, seconds, idle_seconds):
+        self.started = since
+        self.seconds = seconds
+        self.idle_seconds = idle_seconds
+        self.last_activity = time.monotonic()
+        self.last_story = None
+        self._screen_lines = {}
+        self._panels = {}
+
+    def new_story(self, event):
+        """Clock evidence only. Always deliver the original, unfiltered batch."""
+        if event.get("late_delivery"):
+            return False
+        if event.get("type") not in ("screen_text", "screen_content"):
+            # Repeated dialogue is still story.
+            return True
+        # Both event kinds can echo the same panel. Only new lines on it
+        # extend the read. A clock or count changing in place is
+        # not another line. Keep this history across nested reads.
+        # A terminal panel carries the bridge's exact added rows. Its
+        # cumulative snapshot can contain entirely old story.
+        texts = event.get("passive_overlay_delta", event.get("texts"))
+        if not isinstance(texts, (list, tuple)):
+            texts = (event.get("text"),)
+        panel = event.get("overlay_texts")
+        fresh = False
+        if isinstance(panel, (list, tuple)) and "passive_overlay_delta" in event:
+            # Even identical lines can be distinct occurrences. Count
+            # actual additions, but not a counter replacing its own row.
+            owner = tuple(str(tag) for tag in event.get("overlay_screens") or event.get("screens") or ())
+            previous = self._panels.get(owner, ())
+            retained = len(panel) - len(texts)
+            # Rolling logs drop the oldest rows as they append new ones.
+            # Require actual movement, not an unchanged heading over a ticker.
+            scrolled = (0 < retained < len(previous)
+                        and previous[-retained:] == tuple(panel[:retained])
+                        and previous[:retained] != previous[-retained:])
+            fresh = (len(panel) > len(previous) or scrolled) and any(
+                str(line or "").strip() for line in texts)
+            if owner not in self._panels and len(self._panels) >= 32:
+                self._panels.pop(next(iter(self._panels)))
+            self._panels[owner] = tuple(panel)
+        for line in texts:
+            text = str(line or "").strip()
+            if text:
+                key = re.sub(r"\d+", "#", text)
+                if key not in self._screen_lines:
+                    if len(self._screen_lines) >= 1024:
+                        self._screen_lines.pop(next(iter(self._screen_lines)))
+                    self._screen_lines[key] = None
+                    fresh = True
+        return fresh
+
+    def observe(self, now):
+        if self.started is None:
+            self.started = now
+        self.last_story = self.last_activity = now
+
+    def idle_remaining(self, now):
+        return max(0.0, self.last_activity + self.idle_seconds - now)
+
+    def idle(self, now):
+        return self.idle_seconds is not None and not self.idle_remaining(now)
+
+    def capped(self, now):
+        return self.started is not None and now - self.started >= self.seconds
+
+    @property
+    def deadline(self):
+        return min(self.started + self.seconds, self.last_activity + self.idle_seconds)
+
+
+# One clock per public call, including ordinary reads nested inside a scoped
+# read. A concurrent call on the same client must never extend this clock.
+_STORY_READ = ContextVar("story_read", default=None)
 
 
 class _WaitStoryHandback:
-    """Bound a plain wait() the way the settle policy bounds an act.
-
-    ``act()`` hands a still-running story back after
-    ``_ACT_STORY_HANDBACK_SECONDS`` rather than holding the tool call open for
-    a scene with no end in sight.  ``wait()`` had no such rule, so once the
-    act settle stopped absorbing long openings the block simply moved: a
-    multi-agent test run recorded 41 of 150 waits in a 55-61 s cluster (an
-    earlier run: 0 of 114), most
-    returning no menu and forcing the agent to wait again.
-
-    It rides ``BridgeClient.wait``'s existing caller-driven early exit -- a
-    truthy ``on_events`` return, checked on the idle tick too -- so it invents
-    no second abort path and leaves min_wait, the settle re-fetch and the
-    foreign-action boundary exactly as they were.  Nothing is consumed early:
-    what the wait rendered is returned, and the caller's next wait() continues
-    from the same cursor.
-    """
+    """Deliver batches to the caller first, then test story and decision boundaries."""
 
     _STORY_EVENT_TYPES = (
         "narration", "dialogue", "notification", "auto_skipped", "screen_text",
         "screen_content",
     )
+    caption_probe: str | None = None
+
+    def caption_received(self, pending):
+        if not self.caption_probe:
+            return False
+        # A long passage can publish its old question and a stat update
+        # while the lone button still has its provisional binding. Keep
+        # reading through those rows within the original caption budget.
+        if not self._armed or (self.caption_probe == "first" and self._saw_story):
+            return True
+        return bool(isinstance(pending, dict) and pending.get("id")
+                    and pending["id"] not in self._answered_requests and not pending.get("_auto_advancing"))
+
     _DECISION_EVENT_TYPES = (
         "choice_request", "input_request", "left_to_title",
         "process_exiting", "process_gone", "reservation_ended",
@@ -1163,23 +1264,24 @@ class _WaitStoryHandback:
         armed: bool,
         since: float | None = None,
         idle_seconds: float | None = None,
+        answered_requests: tuple = (),
     ) -> None:
+        self._answered_requests = answered_requests
         self._inner = inner
-        self._seconds = seconds
         self._armed = armed
-        # Inactivity: a caller's wait() expects new output within this long
-        # of its start or of the last line, and returns when none comes.
-        self._idle_seconds = idle_seconds
-        self._last_activity_at = time.monotonic()
+        self.window = _STORY_READ.get() or _StoryWindow(since, seconds, idle_seconds)
+        self._saw_story = False
         self.idle_fired = False
-        # The bound is wall time from the call's issue, not "N seconds of
-        # story after the first line": anchoring it to the first line made
-        # the observed hand-back the sum of the receipt's own settle time and
-        # the constant (median 32 s against 20).  A caller that
-        # cannot name its issue time falls back to the old anchor.
-        self._first_story_at = since
-        self._last_story_at = None
         self.fired = False
+
+    def poll_budget(self, remaining):
+        if self.caption_probe:
+            return remaining
+        if self._armed and self.window.idle_seconds is not None:
+            until = self.window.deadline if self._saw_story else (
+                self.window.last_activity + self.window.idle_seconds)
+            return min(remaining, max(.1, until - time.monotonic()))
+        return remaining
 
     def __call__(self, batch):
         if self._inner is not None:
@@ -1189,51 +1291,92 @@ class _WaitStoryHandback:
         if not self._armed:
             return None
         now = time.monotonic()
+        spent = {row.get("request_id") or row.get("id") for row in batch or ()
+                 if isinstance(row, dict) and row.get("type") in (
+                     "choice_resolved", "choice_withdrawn", "request_resolved", "input_resolved")}
         for event in batch or ():
             if not isinstance(event, dict):
                 continue
             event_type = event.get("type")
-            if event_type in self._DECISION_EVENT_TYPES:
+            if event_type in ("choice_request", "input_request") and any(
+                key and (key in self._answered_requests or key in spent)
+                for key in (event.get("id"), event.get("logical_request_id"))
+            ):
+                # A snapshot can present a prompt before its stream row.
+                # The answer already consumed that decision.
+                continue
+            if event_type in self._DECISION_EVENT_TYPES and not event.get("_auto_advancing"):
                 # A decision or an ending ends the wait on its own terms.
                 self._armed = False
                 return None
             if event_type in self._STORY_EVENT_TYPES:
-                if not _handback_story_event_is_displayable(event):
+                if not self.window.new_story(event):
                     continue
-                if self._first_story_at is None:
-                    self._first_story_at = now
-                self._last_story_at = now
-                self._last_activity_at = now
-        if self._idle_seconds is not None and now - self._last_activity_at >= self._idle_seconds:
-            self.idle_fired = True
+                self._saw_story = True
+                self.window.observe(now)
+        if self.caption_probe:
+            # The client checks caption_received after delivering the batch.
+            # The probe has its own short bound, even at the idle edge.
+            return None
+        if self.window.idle(now):
+            self.idle_fired = self.window.last_story is None
+            self.fired = not self.idle_fired
             return True
-        if self._first_story_at is None:
-            return None
-        if self._last_story_at is None:
-            # Anchored to the issue time, so the clock can be past due before
-            # a single line has arrived.  Silence is not a story to hand back.
-            return None
-        if now - self._first_story_at < self._seconds:
-            return None
-        if now - (self._last_story_at or now) > _ACT_SETTLE_QUIET_SECONDS:
-            # The burst ended; let the wait finish on its own boundary.
+        if not self.window.capped(now) or not self._saw_story:
             return None
         self.fired = True
         return True
 
 
 def _timeout_argument_error(params):
-    value = params.get("timeout")
-    if value is None:
-        return None
     import math
-    try:
-        valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
-    except OverflowError:
-        valid = False
-    if not valid:
-        return refusal("invalid_timeout", "timeout must be a finite nonnegative number.")
+    for key in ("timeout", "result_timeout"):
+        value = params.get(key)
+        if value is None:
+            continue
+        try:
+            valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+        except OverflowError:
+            valid = False
+        if not valid:
+            return refusal("invalid_timeout", "{} must be a finite nonnegative number.".format(key))
     return None
+
+
+def _act_advances_rewind(result: dict) -> bool:
+    """An intercepted link or an unrelated HUD edit leaves the landing held."""
+    receipt = result.get("transaction") or result
+    if any(row.get("click_executed") is False or row.get("execution_applied") is False
+           for row in (receipt, result)):
+        return False
+    if (receipt.get("resolved_as", result.get("resolved_as")) != "button"
+            or receipt.get("interaction_type", result.get("interaction_type")) in ("choice", "topic")
+            or receipt.get("story_entry") or result.get("story_entry")):
+        return True
+    # The final state read can replace _data while keeping the ordered
+    # story sections. Compare only positions in the same shim stream.
+    source = receipt.get("_applied_source_id") or result.get("_applied_source_id")
+    boundary = receipt.get("_applied_source_seq") or result.get("_applied_source_seq")
+    if not source or type(boundary) is not int:
+        return False
+    prefix = f"source:{source}:"
+    def later(keys):
+        for key in keys:
+            if isinstance(key, str) and key.startswith(prefix):
+                seq = key[len(prefix):].split(":", 1)[0]
+                if seq.isdecimal() and int(seq) > boundary:
+                    return True
+        return False
+
+    for shown in (result, result.get("wait") or {}):
+        # Structured replies carry the delivered rows without a text render plan.
+        for row in shown.get("_story_rows") or ():
+            if is_story_progress(row) and later(row.get("_occurrence_ids") or (row.get("_occurrence_id"),)):
+                return True
+        for section in _story_render_sections(shown):
+            if section.get("_story_progress") and later(section.get("occurrence_ids") or ()):
+                return True
+    return False
 
 
 def _act_receipt_did_not_run(transaction) -> bool:
@@ -1288,69 +1431,50 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             max(0.0, float(timeout)),
             max(0.0, float(result_deadline) - time.monotonic()),
         )
-    caller_deadline = (
-        float(result_deadline)
-        if isinstance(result_deadline, (int, float))
-        else wait_started_at + max(0.0, float(timeout))
-    )
+    caller_deadline = wait_started_at + max(0.0, float(timeout))
+    wait_deadline = None
+    if params.get("_public_wait") and not params.get("action_nonce"):
+        # The caller's wait resumes a rewind's held pacing, inside its own
+        # budget: an expired or zero-timeout wait changes nothing.
+        wait_deadline = caller_deadline
+        _release_rewind_hold(ctx, min(wait_deadline, wait_started_at + 2.0))
     on_events = _preemptible_on_events(
         ctx, params.get("_on_events") or ctx.hooks.on_event)
-    # A plain, caller-owned wait long enough to outlast the handback window
-    # gets the same rule act() has.  The act's internal settle waits run in
-    # chunks far shorter than the window and are governed by the settle
-    # policy's own handback, so this never arms for them.
-    #
-    # The ACT's own scoped receipt drain is the exception, and it is the
-    # reason a multi-agent test run still had 56 acts at the 60 s deadline: a choice
-    # resolution's receipt only settles on a successor request, a game end,
-    # or 15 s of attributed silence (bridge
-    # _ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE), so an unbroken burst
-    # kept _wait_action_transaction polling for the WHOLE act budget and the
-    # settle observer -- built after it returns -- never ran at all.  The act
-    # asks for the hand-back explicitly; nothing else scoped gets it.
+    window = _STORY_READ.get()
     _act_handback = bool(params.get("_act_story_handback"))
-    _handback_since = params.get("_handback_since")
-    # One story window for act() and a caller's wait(), capped by the call's
-    # own budget (act_settle.story_handback_seconds); internal waits keep the
-    # short floor.  Only a caller's wait() has the inactivity return.
-    _idle_seconds = None
-    if isinstance(params.get("_handback_seconds"), (int, float)):
-        _handback_seconds = float(params["_handback_seconds"])
-    elif params.get("_public_wait") and not _act_handback and not isinstance(_handback_since, (int, float)):
-        _handback_seconds = story_handback_seconds(timeout, _story_window(ctx))
-        _idle_seconds = WAIT_IDLE_SECONDS
-    else:
+    _handback_since = params.get("_handback_since", wait_started_at)
+    _handback_seconds = params.get("_handback_seconds")
+    if window is not None:
+        _handback_since = window.started
+        _handback_seconds = window.seconds
+    elif not isinstance(_handback_seconds, (float, int)):
         _handback_seconds = story_handback_seconds(None)
-    if not isinstance(_handback_since, (int, float)):
-        _handback_since = wait_started_at
-    _handback_since = float(_handback_since)
-    try:
-        # Does the due time fall inside THIS call?  With the clock anchored to
-        # the issue time that is the honest test; for a plain wait (anchor ==
-        # its own start) it is the old "timeout > window".
-        _handback_fits = (
-            _handback_since + _handback_seconds
-            < wait_started_at + float(timeout)
-        )
-    except (TypeError, ValueError):
-        _handback_fits = False
+    _idle_seconds = window.idle_seconds if window else None
     story_handback = _WaitStoryHandback(
         on_events,
         seconds=_handback_seconds,
-        armed=(
+        armed=(window is not None or (
             (params.get("action_nonce") is None or _act_handback)
             and not params.get("_ordinary_only")
-            and _handback_fits
-        ),
+            and _handback_since + _handback_seconds < wait_started_at + float(timeout))),
         since=_handback_since,
         idle_seconds=_idle_seconds,
+        answered_requests=params.get("_answered_requests", ()),
     )
+    story_handback.caption_probe = params.get("_caption_probe")
     min_wait = params.get("_min_wait", 0)
+    if wait_deadline is not None:
+        timeout = max(0.0, wait_deadline - time.monotonic())
+    if window is not None:
+        # Even a disarmed clock (a decision was seen) needs time to bind it.
+        timeout = min(timeout, max(0.0, window.started + STORY_READ_SECONDS - time.monotonic()))
     wait_kwargs = {
         "timeout": timeout,
         "on_events": story_handback,
         "min_wait": min_wait,
     }
+    if isinstance(params.get("_input_boundary"), tuple):
+        wait_kwargs["input_boundary"] = params["_input_boundary"]
     if params.get("action_nonce") is not None:
         wait_kwargs["action_nonce"] = params["action_nonce"]
         if params.get("_pre_action_drain") or params.get("_act_story_handback"):
@@ -1364,30 +1488,38 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
         wait_kwargs["ordinary_only"] = True
         if params.get("_ordinary_action_id") is not None:
             wait_kwargs["ordinary_action_id"] = params["_ordinary_action_id"]
+    # A rewind's reply reads on through its landing's frame (stream position).
+    deliver_through = params.get("_deliver_through")
+    if type(deliver_through) is int:
+        wait_kwargs["deliver_through"] = deliver_through
+        poll_serial_at_start = getattr(ctx.client, "_state_poll_serial", 0)
     # The client can auto-select a persisted --no-wait operation and retire
     # it during this call. Remember ownership before that terminal drain.
     active_at_wait_start = set(getattr(ctx.client, "_active_action_nonces", ()) or ())
     # Only the caller's own wait() may return early at the decision it was
     # already shown; an act's settle waits read on.
     public = bool(params.get("_public_wait"))
-    if public:
+    # wait() retires completed nonces before returning their transactions.
+    receipt_numbers = dict(getattr(ctx.client, "_action_numbers_by_nonce", {})) if public else {}
+    caller_wait = public and not params.get("action_nonce")
+    if caller_wait:
         ctx.client._caller_wait = True
     try:
         result = ctx.client.wait(**wait_kwargs)
     finally:
-        if public:
+        if caller_wait:
             ctx.client._caller_wait = False
     transaction = getattr(result, "transaction", None)
     _release_unrun_act_mark(ctx, transaction)
     if (isinstance(transaction, dict)
-            and transaction.get("reason") == "reservation_pending"
+            and transaction.get("reason") in ("reservation_pending", "unsupported_engine")
             and not result.events):
-        return {"ok": False, "error": RESERVATION_PENDING_MESSAGE,
-                "text": RESERVATION_PENDING_MESSAGE, "reason": "reservation_pending",
-                "http_status": 409, "retry_safe": True,
-                "_data": {"status": "starting", "error": RESERVATION_PENDING_MESSAGE}}
+        return _unclaimed_reservation_result(ctx.client)
     raw_stream_closed = bool(getattr(result, "stream_closed", False))
-    outage_after_story = getattr(result, "stop_reason", None) == "bridge_unavailable"
+    # Rows were read, then a read failed (the bridge stopped answering, or the
+    # story could not be read): the rows are delivered, no decision follows them.
+    read_stopped_by = getattr(result, "stop_reason", None)
+    outage_after_story = read_stopped_by in ("bridge_unavailable", "story_read_failed")
     observation_unavailable = bool(outage_after_story or (isinstance(transaction, dict)
         and transaction.get("transaction_state") == "read_unavailable"))
     foreign_action_boundary = bool(
@@ -1498,14 +1630,21 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
     # A plain wait may receive the bridge's most recently settled transaction
     # as diagnostic context.  That receipt belongs to an earlier act and must
     # not leak into an unrelated Back/state cycle. Explicitly scoped waits
-    # and native-input completions owned at entry retain their receipts.
+    # and completions owned at entry retain their receipts.
     raw_transaction = getattr(result, "transaction", None)
     transaction = _transaction_view(raw_transaction)
+    owned_action = (caller_wait and transaction
+                    and transaction.get("action_nonce") in active_at_wait_start)
+    owned_click = (owned_action and transaction.get("resolved_as") == "button"
+                   and transaction.get("click_executed") is True)
+    owned_choice = (owned_action and transaction.get("resolved_as") == "choice"
+                    and _receipt_renderable(transaction))
     if (
         params.get("action_nonce") is None
         and transaction
         and transaction.get("transaction_state") == "settled"
         and transaction.get("settled_by") != "external_link_returned"
+        and not (owned_click or owned_choice)
         and not (transaction.get("operation") in {"adjust", "drag"}
                  and transaction.get("action_nonce") in active_at_wait_start)
     ):
@@ -1669,13 +1808,8 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
         status="waiting_for_input" if effective_pending else "running",
         context=lifecycle_context,
     )
-    # Polling already read one authoritative /state. Keep its complete value
-    # when a later composition read is unavailable, but only for that surface.
-    cached = getattr(ctx.client, "last_presentation", {})
-    observed = actionable_state_snapshot(dict(game_state=gs or {}, pending_request=effective_pending,
-                                              screen=screen or {}, context=lifecycle_context))
-    if isinstance(cached, dict) and cached.get("snapshot") == observed:
-        set_presentation(current, snapshot=observed, decision=cached.get("decision"))
+    _bind_current_decision(ctx, current, gs=gs, pending=effective_pending, screen=screen,
+                           context=lifecycle_context)
     _reconcile_status_stats_with_current(
         data, current, events=getattr(result, "events", None), game_state=gs)
     _clear_stale_screen_text_for_current_decision(
@@ -1707,10 +1841,12 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
     if data.get("_closure_pending"):
         out["closure_note"] = _closure_note(ctx)
     out["_delivered_output"] = delivered_output
+    if "deliver_through" in wait_kwargs:
+        out["_delivered_through"] = ctx.client.delivered_through(deliver_through, poll_serial_at_start)
     out["_title_boundary"] = title_boundary
     out["_foreign_action_boundary"] = foreign_action_boundary
     if delivered_overlays:
-        out[_OVERLAY_DELIVERIES_KEY] = delivered_overlays
+        out[_OVERLAY_DELIVERIES_KEY] = _render_overlay_deliveries(delivered_overlays, fmt)
     _merge_passive_overlay_text(
         ctx,
         out,
@@ -1724,7 +1860,10 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
     # navigation. Make them available before deciding to drain more story.
     out["_data"] = data
     if (
-        params.get("action_nonce") is not None
+        (params.get("action_nonce") is not None or (
+            owned_click and len(active_at_wait_start) == 1 and _owned_passage_continues(out)
+            and not out.get("error") and not out.get("unread_story")
+            and not out.get("pending") and not _rendered_game_controls(out)))
         and not params.get("_return_on_admission")
         and transaction
         and transaction.get("transaction_state") == "settled"
@@ -1748,22 +1887,22 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
     # Tail draining can promote a successor decision with its own binding.
     # Do not overwrite it with the pre-drain snapshot.
     if transaction:
+        number = receipt_numbers.get(transaction.get("action_nonce"))
+        if number and _receipt_renderable(transaction):
+            _with_act_receipt_number(out, number, "act")
         _ensure_transaction_recovery_guidance(out)
     _ensure_empty_scoped_wait_receipt(out, params)
     if withheld_decision:
         _ensure_withheld_decision_hint(out)
-    _remember_delivered_actionable_screen(
-        ctx,
-        out,
-        screen,
-        record_presentation=not params.get("_suppress_details", False),
-    )
-    _remember_rendered_decision(ctx, out)
+    _present_read(ctx, out, screen, record_presentation=not params.get("_suppress_details", False))
     story_continues = False
     if (
         (story_handback.fired
          or (auto_taken_row_dropped and not _has_actionable_rendered_state(out)))
         and not out.get("pending")
+        # A game's own selectable controls (a category of buttons, no menu
+        # request, compact ones answered by label) are a decision too.
+        and not _rendered_game_controls(out)
         and not out.get("stream_closed")
         and not out.get("_title_boundary")
     ):
@@ -1772,6 +1911,7 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
         # decision after all -- the caller has something to act on and needs
         # no invitation to wait again.
         _mark_act_story_continues(out)
+        _plain_settling_continuation(ctx, params, out)
         out.pop("_interrupted", None)
         story_continues = True
     elif story_handback.fired or story_handback.idle_fired:
@@ -1795,6 +1935,9 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
         and gs is not None
         and (lifecycle_state or {}).get("status", "running") == "running"
         and not _story_tail_has_boundary(out)
+        # A printed automatic choice already explains the next step.
+        # An idle note here could survive after the take arrives.
+        and not (out.get("pending") and _pending_auto_advancing(out))
         and not _rendered_game_controls(out)
         and not _rendered_has_story_text(out)
         and not out.get("warning")
@@ -1807,46 +1950,114 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
         # A menu shown entirely greyed out waits for another control; waiting
         # again brings nothing (four calls at a Roadwarden nest).
         disabled_only = _disabled_options_state(out)
-        out["warning"] = ("Nothing more is coming. " + _all_options_disabled_hint(disabled_only)
-                          if disabled_only else
-                          _advance_hint() if _line_awaits_click(out) else
-                          "No new dialogue or decision yet; call {} to continue.".format(tool_ref("wait")))
+        if disabled_only or _line_awaits_click(out):
+            out["warning"] = (_all_options_disabled_hint(disabled_only)
+                              if disabled_only else _advance_hint())
+        elif params.get("_after_input"):
+            # Let the input reply supply its receipt and one instruction.
+            # Navigation alone may still stop a looping CLI wait below.
+            out["_input_idle"] = True
+        else:
+            note_wait_again(out, "No new dialogue or decision yet; call {} to continue.".format(
+                tool_ref("wait")), replace=True)
     if (out.get("_title_boundary") and not out.get("pending") and not out.get("stream_closed")
+            and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")
             and not out.get("error") and params.get("action_nonce") is None):
-        # The title waits for one of its controls; advance() refuses there
-        # and waiting brings nothing.
-        start = next((str(b.get("label")) for b in (screen or {}).get("buttons") or ()
-                      if isinstance(b, dict) and b.get("label") and not item_is_disabled(b)
-                      and any(str(a) == "Start" for a in b.get("actions") or ())), None)
-        out["warning"] = ("The game is at its title screen and waits for one of its controls; "
-                          + ("use {} to begin.".format(tool_ref("act", target=start)) if start else
-                             "use {} on one of them.".format(tool_ref("act"))))
+        _add_title_guidance(out, data, screen.get("buttons"))
+    if read_stopped_by:
+        out["_wait_stop_reason"] = getattr(result, "stop_detail", None) or read_stopped_by
     if "_ended_by" not in out:
         # Why this wait stopped, as the loop recorded it (a story hand-back
         # by _mark_act_story_continues, the rest by client.wait's
-        # stop_reason). Unrecorded stays unsaid. Internal: friendly JSON
-        # reads it; the debug envelope never shows it.
-        stop_reason = getattr(result, "stop_reason", None)
+        # stop_reason). Unrecorded stays unsaid.
+        # A continuing action can carry the focus toolbar through the
+        # whole read. Its playback shortcuts did not end the passage.
+        toolbar_at_deadline = (read_stopped_by == "deadline" and _rendered_has_script_story(out)
+                               and _only_menu_shortcut(out, toolbar=True))
         ended_by = (
             "game_ended" if out.get("stream_closed")
             else "interrupted" if out.get("_interrupted")
-            else "decision" if out.get("pending") or _has_actionable_rendered_state(out)
-            else "held_line" if stop_reason == "held_line"
+            else "decision" if out.get("pending") or (
+                not toolbar_at_deadline and _has_actionable_rendered_state(out))
+            else "held_line" if read_stopped_by == "held_line"
             else "idle" if story_handback.idle_fired
-            else "deadline" if stop_reason == "deadline"
+            else "deadline" if read_stopped_by == "deadline"
             else None)
         if ended_by is not None:
             out["_ended_by"] = ended_by
+    # The poll can hit its deadline between event callbacks. A plain read
+    # has no act receipt or success flag. Look for an unfinished passage
+    # even if a navigation bar made the frame look actionable.
+    if (public and read_stopped_by == "deadline" and not out.get("_title_boundary")
+            and not out.get("warning") and not out.get("pacing_guidance")
+            and not out.get("closure_note") and not out.get("_interrupted")
+            and not observation_unavailable and not out.get("_foreign_action_boundary")):
+        if caller_wait and not transaction:
+            _mark_story_continuation(out, wait_deadline=True)
+        else:
+            _mark_story_only_act_result_continues(out)
     if outage_after_story:
+        from .client import story_read_failure_text
         from .presentation_lane import bridge_outage_message
-        outage = bridge_outage_message(ctx, lead="The story above was read; then the bridge")
+        failure = getattr(result, "read_failure", None) or {}
+        outage = (story_read_failure_text(failure, bool(failure.get("decision_withheld")), after_story=True)
+                  + ". Call {} again.".format(tool_ref("wait"))
+                  if read_stopped_by == "story_read_failed" else
+                  bridge_outage_message(ctx, lead="The story above was read; then the bridge"))
         out["warning"] = (out["warning"] + " " + outage) if out.get("warning") else outage
         out["_outage_reported"] = True
     _surface_transport_suspension(out, getattr(ctx.client, "_transport_status", None))
     if params.get("_include_events"):
         out["_diagnostic_events"] = list(result.events)
     return out
+
+
+_TITLE_WAIT_PREFIX = "The game is at its title screen and waits for one of its controls; "
+
+
+def _title_wait_hint(start=None):
+    action = "use {} to begin.".format(start) if start else "use {} on one of them.".format(tool_ref("act"))
+    return _TITLE_WAIT_PREFIX + action
+
+
+def _add_title_guidance(out, data, buttons):
+    # The title waits for one of its controls; advance() refuses there
+    # and waiting brings nothing.
+    buttons = [b for b in buttons or () if isinstance(b, dict)]
+    start = next((b for b in buttons if b.get("label") and not item_is_disabled(b)
+                  and "Start" in (b.get("actions") or ())), None)
+    if start:
+        from .target_matching import match_control_label
+        label = str(start["label"])
+        interactions = data.get("_decision_interactions") or data.get("_interactions") or []
+        matched = match_control_label(label, interactions)[0] if interactions else start
+        if (not label.strip().isdigit() and match_control_label(label, buttons)[0] is start
+                and matched and matched.get("id") == start.get("id")):
+            out["warning"] = _title_wait_hint(tool_ref("act", target=label))
+        elif start.get("id"):
+            # Only the final reply knows which numbers survived folding.
+            out["_title_start_id"] = start["id"]
+    if not out.get("warning"):
+        out["warning"] = _title_wait_hint()
+
+
+def _number_title_hint(ctx, result, epoch):
+    """Suggest only a number that this reply actually published for Start."""
+    key = result.pop("_title_start_id", None)
+    if not key or result.get("warning") != _title_wait_hint():
+        return
+    from .target_matching import digit_label_conflicts
+    with ctx._presentation_owner_lock:
+        if ctx._presentation_lane_epoch != epoch:
+            return
+        table = read_table(ctx.client)
+    matches = [row for row in table.controls or () if row.get("id") == key]
+    if len(matches) != 1 or matches[0].get("number") is None:
+        return
+    target = str(matches[0]["number"])
+    options = {"by": "number"} if digit_label_conflicts(target, table.digit_candidates()) else {}
+    result["warning"] = _title_wait_hint(tool_ref("act", target=target, **options))
 
 
 def _surface_transport_suspension(out: dict, transport: Any) -> None:
@@ -2031,9 +2242,15 @@ def _merge_late_transcript_events(
     point, but formatting should still include immediately-following story
     events that are already in the transcript. Return true when an earlier
     prefetched ownership boundary also requires withholding that decision.
+
+    A screen of buttons the wait returned as its decision gets the same
+    pickup: a line the game says with it (a menu screen's question) can be
+    recorded just after the screen's controls, and belongs above them.
     """
     pending = getattr(result, "pending", None)
-    if not pending:
+    screen_decision = bool(not pending and getattr(result, "stop_reason", None) == "decision"
+                           and has_actionable_screen_buttons(getattr(result, "screen", None)))
+    if not pending and not screen_decision:
         return
     events = getattr(result, "events", None)
     if not isinstance(events, list):
@@ -2055,6 +2272,11 @@ def _merge_late_transcript_events(
         ),
         default=0,
     )
+    cursor = getattr(ctx.client, "cursor", None)
+    if last_seq <= 0 and (screen_decision or pending) and type(cursor) is int:
+        # The screen's lead-up was read by earlier calls: rows past the read
+        # position are the ones still to come.
+        last_seq = cursor
     if last_seq <= 0:
         return
     remaining = deadline - time.monotonic() if deadline is not None else 3.0
@@ -2106,6 +2328,13 @@ def _merge_late_transcript_events(
             break
         if event.get("type") in story_types:
             late.append(event)
+        elif (event.get("type") not in _PREFETCH_BOOKKEEPING_EVENT_TYPES
+              and row_shown_in_story_order(event)):
+            # A row the reader sees that this pickup leaves for the next wait
+            # (a notification, screen text): the lines after it must not jump
+            # ahead of it. Stat and inventory deltas set no order (they are
+            # reconciled against live state), as for the prefetch fence.
+            break
     prefix = []
     if late:
         claim_prefix = getattr(
@@ -2247,28 +2476,29 @@ def _replace_stale_pending_from_state(
         max(0.0, float(deadline) - time.monotonic())
         if isinstance(deadline, (int, float)) else 3.0
     )
-    if remaining <= 0:
+    raw = {}
+    if remaining > 0:
+        try:
+            raw = _call_with_timeout(ctx.client.state, min(3.0, remaining)) or {}
+        except Exception:
+            raw = {}
+    if raw and _mark_closing_from_state(ctx, data, raw):
         return
-    try:
-        raw = _call_with_timeout(ctx.client.state, min(3.0, remaining)) or {}
-    except Exception:
-        return
-    if not raw:
-        # Empty response = state unavailable, not "no pending" — an
-        # unreachable bridge must not eat a real decision point.
-        return
-    if _mark_closing_from_state(ctx, data, raw):
-        return
-    if not _decision_prefix_delivered(ctx, raw):
+    # An empty response is state unavailable, not "no pending": an unreachable
+    # bridge must not eat a real decision point. Without it, the decision is
+    # still checked against the story this client holds. (A cursor below the
+    # decision proves nothing here: the rows between may all be invisible, and
+    # no read follows to settle it. wait() itself reads up to a decision.)
+    if not _decision_prefix_delivered(ctx, raw or {"pending_request": data.get("_pending_raw") or {}}):
         # Withhold every decision surface, as _withhold_unread_decision does.
-        for key in ("pending", "_pending_raw", "buttons", "input_controls",
-                    "_interactions", "_decision_interactions", "_screen_texts",
-                    "_hidden_menu", "timed_choice"):
+        for key in _WITHHELD_DECISION_FIELDS:
             data.pop(key, None)
         clear_presentation(data)
         # The decision's own story is still unread: say so, rather than the
         # "no new dialogue or decision" a bare empty result would earn.
         data["unread_story"] = True
+        return
+    if not raw:
         return
     state_data = _build_decision_state_data(raw)
     state_id = _pending_id_from_data(state_data)
@@ -2329,6 +2559,28 @@ def _replace_stale_pending_from_state(
     if acted_id and state_id == acted_id:
         return
     _merge_decision_data(data, state_data, replace_pending=True)
+
+
+def _bind_current_decision(ctx: HandlerContext, current: dict, *, gs, pending, screen, context) -> None:
+    """Give a composed decision the binding of the read that observed it.
+
+    The client keeps the presentation of its last (non-private) state read;
+    it binds this decision only when that read observed this same surface.
+    """
+    cached = getattr(ctx.client, "last_presentation", {})
+    observed = actionable_state_snapshot(dict(game_state=gs or {}, pending_request=pending,
+                                              screen=screen or {}, context=context))
+    if isinstance(cached, dict) and cached.get("snapshot") == observed:
+        set_presentation(current, snapshot=observed, decision=cached.get("decision"))
+
+
+def _present_read(ctx: HandlerContext, out: dict, screen, *, record_presentation: bool = True) -> None:
+    """Publish what a read reply shows: its numbers then name its controls."""
+    # An adopted tail wait already recorded its screen. The outer read's
+    # screen sample can still be the old HUD.
+    if "wait" not in out:
+        _remember_delivered_actionable_screen(ctx, out, screen, record_presentation=record_presentation)
+    publish(ctx, out, kind="read")
 
 
 def _merge_current_decision(
@@ -2399,13 +2651,15 @@ def _story_row_delivered(ctx: HandlerContext, row: dict, generation=None) -> boo
     fetched but not shown, so they are never delivered. Read only.
     """
     seq = int(row.get("_seq", 0) or 0)
+    if seq in (getattr(getattr(ctx, "overlay", None), "transcript_rescued_seqs", ()) or ()):
+        # Shown outside the stream (a transcript rescue, a rewind's landing):
+        # a held copy of it is dropped when read, never shown again.
+        return True
     held = getattr(ctx.client, "_prefetched_events", None) or ()
     if any(isinstance(event, dict) and int(event.get("_seq", 0) or 0) == seq for event in held):
         return False
     cursor = getattr(ctx.client, "cursor", None)
     if type(cursor) is int and 0 < seq <= cursor:
-        return True
-    if seq in (getattr(getattr(ctx, "overlay", None), "transcript_rescued_seqs", ()) or ()):
         return True
     was_delivered = getattr(ctx.client, "_action_event_was_delivered", None)
     try:
@@ -2475,13 +2729,15 @@ def _decision_prefix_delivered(ctx: HandlerContext, raw: dict, *, story_only: bo
                    for e in held + unread if isinstance(e, dict))
 
 
+# The decision surface and the screen text that leads to it.
+_WITHHELD_DECISION_FIELDS = DECISION_FIELDS + ("_screen_texts",)
+
+
 def _withhold_unread_decision(ctx: HandlerContext, raw: dict, data: dict) -> None:
     """Observations must not expose controls ahead of their undelivered story."""
     if _decision_prefix_delivered(ctx, raw):
         return
-    for key in ("pending", "_pending_raw", "buttons", "input_controls",
-                "_interactions", "_decision_interactions", "_screen_texts",
-                "_hidden_menu", "timed_choice"):
+    for key in _WITHHELD_DECISION_FIELDS:
         data.pop(key, None)
     clear_presentation(data)
     data.update(unread_story=True, status="unread_story", _effective_status="unread_story")
@@ -2896,30 +3152,27 @@ def _merge_decision_data(
     # Observed pacing belongs to this current sample, never to a prior wait.
     data.pop("playback_status", None)
     data.pop("timed_choice", None)
+    data.pop("_ended_choice_request_id", None)
+    data.pop("_live_prompt_screens", None)
+    data.pop("_title_controls", None)
+    data.pop("_sole_option_auto_advancing", None)  # Like the timer: this sample only.
     data.pop("input_controls", None)
-    for key in (
-        "pending",
-        "_pending_raw",
-        "buttons",
-        # These exact rows supply the selected binding proof when the final
-        # wait response publishes its numbered controls. The surface snapshot
-        # deliberately omits revisions; copying it alone loses that proof.
-        "_interactions",
-        "input_controls",
+    # The decision surface (DECISION_FIELDS): its interaction rows supply
+    # the selected binding proof when the final wait response publishes its
+    # numbered controls (the surface snapshot deliberately omits revisions;
+    # copying it alone loses that proof).
+    for key in DECISION_FIELDS + (
         "playback_status",
-        "timed_choice",
         # The bridge's current (unresolved) anomaly latch, so a wait that
         # began after the crash was first streamed still renders it while
         # the exception screen is up. Streamed and latched copies of the
         # same anomaly render as one line.
         "anomalies",
-        "_button_categories",
         "_overlay_active",
         "_overlay_snapshot_identity",
         "_overlay_panel",
         "_modal_overlay_screens",
         "_modal_overlay_panel",
-        "_hidden_menu",
         "_screen_texts",
         "_screen_text_owners",
         "_title_boundary",
@@ -2962,8 +3215,7 @@ def _merged_delivery_gaps(result: dict, wait_result: dict) -> list[dict]:
     return delivery_gaps
 
 
-_LIVE_SURFACE_KEYS = ("pending", "_pending_raw", "buttons", "_interactions", "_button_categories",
-                      "timed_choice", "input_controls", "unread_story", "playback_status")
+_LIVE_SURFACE_KEYS = DECISION_FIELDS + ("unread_story", "playback_status")
 
 
 def _strip_live_surface(data: dict) -> None:
@@ -3261,6 +3513,7 @@ def _adopt_render(result: dict, wait_result: dict, *, merge_status: bool = True)
         "command_result_note",
         "overlay_note",
         "buttons",
+        "_buttons_categorized",
         "controls",
         "brief",
         "stream_closed",
@@ -3276,6 +3529,8 @@ def _adopt_render(result: dict, wait_result: dict, *, merge_status: bool = True)
         _SCREEN_TEXT_BEFORE_STORY_KEY,
         _STORY_RENDER_SECTIONS_KEY,
     )
+    # The newer render's screen is adopted whole (format.SCREEN_FIELDS).
+    keys += tuple(key for key in SCREEN_FIELDS if key not in keys)
     delivery_gaps = _merged_delivery_gaps(result, wait_result)
     command_results = _merged_command_results(result, wait_result)
     # A status rendered from consumed stat/inventory deltas is delivered
@@ -3736,7 +3991,7 @@ def _float_param(
 
 
 def _story_transition_drain_deadline(
-        params: dict, default: float = _STORY_TRANSITION_DRAIN_DEFAULT_SECONDS) -> float:
+        params: dict, default: float = STORY_CAP_SECONDS) -> float:
     followup_timeout = params.get("timeout", default)
     try:
         followup_timeout = float(followup_timeout)
@@ -3746,7 +4001,7 @@ def _story_transition_drain_deadline(
         params,
         "_story_transition_hard_timeout",
         "story_transition_hard_timeout",
-        default=_STORY_TRANSITION_DRAIN_HARD_CAP_SECONDS,
+        default=STORY_CAP_SECONDS,
     )
     deadline = time.monotonic() + min(
         max(0.1, followup_timeout),
@@ -3763,14 +4018,12 @@ def _story_transition_idle_deadline(params: dict, hard_deadline: float) -> float
         params,
         "_story_transition_idle_timeout",
         "story_transition_idle_timeout",
-        default=_STORY_TRANSITION_DRAIN_IDLE_SECONDS,
+        default=WAIT_IDLE_SECONDS,
     )
     if idle_seconds <= 0:
         return hard_deadline
-    return min(
-        hard_deadline,
-        time.monotonic() + idle_seconds,
-    )
+    window = _STORY_READ.get()
+    return min(hard_deadline, window.deadline if window else time.monotonic() + idle_seconds)
 
 
 def _story_transition_wait_params(
@@ -3937,6 +4190,10 @@ class _ActSettleObserver:
         self._last_sample_at = 0.0
         self._story_seen_at: float | None = None
         self._story_signature: tuple | None = None
+        # When this act's own script story (dialogue/narration) last changed;
+        # a later frame without story is still the same pause.
+        self._script_story_at: float | None = None
+        self._script_story_signature: str | None = None
         self._settled_story_since: float | None = None
         self.verdict = _ACT_SETTLE_CONTINUE
         self.positive = False
@@ -4064,15 +4321,19 @@ class _ActSettleObserver:
             bridge_settled=self._settled,
             navigation_completed=self._navigation_completed,
             post_action_sample=self._sample_is_post_action(now),
-            decision=(bool(rendered.get("pending")) and not auto_advancing and (
-                not pending_id or pending_id not in self._stale_request_ids
-            )) or _button_decision_successor(rendered, self._pre_rendered, self.pre_surface_left)
-            # The bridge's successor counts once its controls reach this
-            # reply: a scoped read can return the passage before the menu
-            # Same labels as the answered menu still count.
-            or (self._successor_settled and not auto_advancing
-                and pending_id not in self._stale_request_ids
-                and _rendered_successor_controls(rendered)),
+            # One rule for an automatic option: while the game takes a sole
+            # option by itself, nothing on screen (a changed button panel
+            # included) is the act's decision.
+            decision=not auto_advancing and (
+                (bool(rendered.get("pending")) and (
+                    not pending_id or pending_id not in self._stale_request_ids))
+                or _button_decision_successor(rendered, self._pre_rendered, self.pre_surface_left)
+                # The bridge's successor counts once its controls reach this
+                # reply: a scoped read can return the passage before the menu
+                # Same labels as the answered menu still count.
+                or (self._successor_settled
+                    and pending_id not in self._stale_request_ids
+                    and _rendered_successor_controls(rendered))),
             auto_advancing=auto_advancing,
             surface_changed=_rendered_surface_left_pre_act_screen(
                 rendered, self._pre_surface_sig, game_menu=self.pre_game_menu),
@@ -4091,6 +4352,31 @@ class _ActSettleObserver:
             story_entry=self._story_entry,
             rescrape_expected=self._rescrape_expected,
             empty_probe_pending=self._empty_probe_rounds > 0,
+        )
+        evidence.text_follows = _rendered_text_follows(self._ctx.client, rendered, now)
+        # The act's own story went quiet with nothing to answer: a pause
+        # inside the act, not its end (ACT_STORY_PAUSE_SECONDS).
+        # Timed from the last NEW script line only: screen text that keeps
+        # changing (a terminal's ticking readout) must not extend the pause.
+        if _rendered_has_script_story(rendered):
+            # Screen text is folded into the story list as narration too.
+            script = repr([item for item in (rendered.get("_data") or {}).get("story") or ()
+                           if isinstance(item, dict) and item.get("type") in ("dialogue", "narration")
+                           and item.get("source") != "screen_text"])
+            if script != self._script_story_signature:
+                self._script_story_signature = script
+                self._script_story_at = now
+        evidence.story_pausing = bool(
+            evidence.action_applied
+            and (not story_flowing or _automatic_passage_frame(rendered))
+            and self._script_story_at is not None
+            and now - self._script_story_at <= ACT_STORY_PAUSE_SECONDS
+            and not (evidence.decision or evidence.terminal or evidence.story_boundary
+                     or evidence.pending_surface or _rendered_game_controls(rendered)
+                     or _rendered_new_controls(rendered, self._pre_rendered)
+                     # A line held for a click ends it even on a frame
+                     # that does not repeat the line itself.
+                     or _line_awaits_click(rendered))
         )
         if evidence.action_applied and evidence.story_flowing:
             if self._settled_story_since is None:
@@ -4237,7 +4523,9 @@ def _settle_act_until_verdict(
     while time.monotonic() < deadline:
         if _stop_failed_or_preempted_act(ctx, result):
             return current
-        if time.monotonic() - last_output >= WAIT_IDLE_SECONDS:
+        window = _STORY_READ.get()
+        handback = window.deadline if window else last_output + WAIT_IDLE_SECONDS
+        if time.monotonic() >= handback:
             break
         chunk = min(
             (
@@ -4245,7 +4533,7 @@ def _settle_act_until_verdict(
                 if settle.handback_clock_running
                 else _ACT_SETTLE_POLL_CHUNK_SECONDS
             ),
-            max(0.1, deadline - time.monotonic()),
+            max(0.1, min(deadline, handback) - time.monotonic()),
         )
         if getattr(settle, "quiet_poll", False):
             # As in the drains: one quiet window decides, not a 5 s poll.
@@ -4354,6 +4642,7 @@ def _drain_story_entry_wait_after_action(
             if adopted:
                 current = followup_result
                 current_sig = followup_sig
+            if adopted or _STORY_READ.get() is not None:
                 idle_deadline = _story_transition_idle_deadline(params, deadline)
             if followup_actionable and not _rendered_has_story_text(followup_result):
                 break
@@ -4371,6 +4660,14 @@ def _drain_story_entry_wait_after_action(
 
 
 
+def _delivered_rollback_hold(rendered: dict) -> bool:
+    data = rendered.get("_data") or {}
+    status = _playback_status(rendered)
+    return (isinstance(status, dict) and status.get("pause_reason") == "held_for_advance"
+            and any(row.get("type") == "game_resumed" and row.get("reason") == "rollback"
+                    for row in rendered.get("lifecycle") or data.get("lifecycle") or ()))
+
+
 def _story_tail_has_boundary(
     rendered: dict,
     *,
@@ -4381,14 +4678,20 @@ def _story_tail_has_boundary(
         rendered_ended(rendered)
         or rendered.get("_title_boundary")
         or rendered.get("_foreign_action_boundary")
+        or _delivered_rollback_hold(rendered)
     ):
         return True
     # A modal panel's navigation is its decision; elsewhere an unnumbered
     # HUD row (info, compact navigation) persists across lines and is none.
     data = rendered.get("_data") or {}
     modal = bool(data.get("_overlay_active") or data.get("_modal_overlay_screens"))
-    return ((_has_actionable_rendered_state(rendered) if modal else _rendered_numbered_controls(rendered))
-            or _line_held_for_click(rendered))
+    if _line_held_for_click(rendered):
+        return True
+    if modal:
+        return _has_actionable_rendered_state(rendered)
+    if _pending_auto_advancing(rendered):
+        return False
+    return _rendered_numbered_controls(rendered) or _rendered_game_controls(rendered, compact_only=True)
 
 
 def wait_reached_stop(result: dict) -> bool:
@@ -4406,7 +4709,63 @@ def wait_reached_stop(result: dict) -> bool:
                        ("pending", "buttons", "stream_closed", "error", "_title_boundary")))
 
 
-def _rendered_game_controls(rendered: dict) -> bool:
+def _automatic_passage_frame(rendered: dict) -> bool:
+    """An advancing line, including a redraw beside a lone menu shortcut."""
+    status = _playback_status(rendered)
+    if auto_reading_line(status):
+        return True
+    # During a page redraw Ren'Py briefly clears line_awaits_click before
+    # auto-forward starts timing the next line. A new menu, pause or called
+    # screen still ends the passage. Check the actual action, not the label.
+    return (isinstance(status, dict) and status.get("line_awaits_click") is False
+            and bool(status.get("native_afm_enabled")) and not status.get("pause_reason")
+            and _only_menu_shortcut(rendered))
+
+
+def _owned_passage_continues(rendered: dict) -> bool:
+    if _automatic_passage_frame(rendered):
+        return True
+    # Between say statements the shim can be advancing with no line on
+    # screen. Require script evidence from the owned read in that gap.
+    status = _playback_status(rendered)
+    return (isinstance(status, dict) and status.get("auto_advance_requested")
+            and status.get("line_awaits_click") is False and not status.get("pause_reason")
+            and _rendered_has_script_story(rendered))
+
+
+def _only_menu_shortcut(rendered: dict, *, include_navigation=False, toolbar=False) -> bool:
+    data = rendered.get("_data") or {}
+    if any(data.get(k) for k in ("_live_prompt_screens", "_overlay_active",
+                                 "_modal_overlay_screens", "timed_choice", "pending")):
+        return False
+    rows = [r for r in data.get("_interactions") or () if isinstance(r, dict) and selectable_row(r)]
+    if toolbar:
+        return bool(rows) and all(row.get("source") == "button" and playback_shortcut(row) for row in rows)
+    return (len(rows) == 1 and rows[0].get("source") == "button"
+            and not rows[0].get("modal") and rows[0].get("action_names") == ["ShowMenu"]
+            and (rows[0].get("screen") == "_focus_list"
+                 or (include_navigation and rows[0].get("type") == "nav")))
+
+
+def _completed_image_click(transaction: dict, result: dict) -> bool:
+    label = (transaction.get("resolved_label") or transaction.get("label")
+             or result.get("resolved_label") or result.get("label"))
+    return (transaction.get("resolved_as") == "button"
+            and transaction.get("transaction_state") == "settled"
+            and transaction.get("click_executed") is True
+            and str(label).startswith("[image button, "))
+
+
+def _before_first_line(rendered: dict) -> bool:
+    # Between a map closing and the first say, native AFM may not have
+    # started. The lone ShowMenu shortcut is still only navigation.
+    return (_only_menu_shortcut(rendered, include_navigation=True)
+            and not _story_tail_has_boundary(rendered)
+            and not _rendered_has_story_text(rendered)
+            and not any(rendered.get(key) for key in ("error", "pending", "_outage_reported", "unread_story")))
+
+
+def _rendered_game_controls(rendered: dict, *, compact_only: bool = False) -> bool:
     """Does the reply list buttons beyond persistent navigation and HUD info?
 
     A compact game category (a map's destinations, a week menu) is answered
@@ -4414,26 +4773,126 @@ def _rendered_game_controls(rendered: dict) -> bool:
     act's story hand-back and a wait's "nothing new" note.
     """
     data = rendered.get("_data") or {}
-    return bool(rendered.get("buttons") or data.get("buttons")) and not _only_navigation_buttons(data)
-
-
-def _only_navigation_buttons(data: dict) -> bool:
-    """Are the projected buttons only persistent navigation or HUD info?"""
-    from .format import categorize_buttons_indexed
-    buttons = data.get("buttons")
-    if not isinstance(buttons, list) or not buttons:
+    from .format import categorize_buttons_indexed, get_category_meta, has_selectable_prompt_button
+    if "buttons" not in data:
+        return not compact_only and bool(rendered.get("buttons"))
+    enabled = [row for row in data.get("buttons") or ()
+               if isinstance(row, dict) and selectable_row(row)]
+    if not enabled:
         return False
+    if not compact_only and has_selectable_prompt_button(dict(data, buttons=enabled)):
+        return True
     try:
-        categories = set(categorize_buttons_indexed(buttons))
+        categories = set(categorize_buttons_indexed(enabled))
+        if compact_only or auto_reading_line(_playback_status(rendered)):
+            # An unowned compact sidebar beside an actively advancing say
+            # line is not the next map. An awaited panel is still a decision.
+            meta, _ = get_category_meta(data.get("_button_categories"))
+            game = categories - {"navigation", "info"}
+            compact = {cat for cat in game if cat in meta and meta[cat][2]}
+            if (compact and compact == game and auto_reading_line(_playback_status(rendered))
+                    and not has_selectable_prompt_button(dict(data, buttons=enabled))):
+                return False
+            if compact_only:
+                return bool(compact)
     except Exception:
+        return not compact_only
+    if not categories or categories - {"navigation", "info"}:
+        return True
+    if len(enabled) == 1:
+        if enabled[0].get("screen") == "_focus_list" and _automatic_passage_frame(rendered):
+            return False
+        # A game's own toolbar can carry the same ShowMenu shortcut.
+        # Keep a lone Return or an awaited control as a real answer.
+        if (_rendered_has_script_story(rendered)
+                and _only_menu_shortcut(rendered, include_navigation=True)):
+            return False
+    # A splash or notice can offer a single navigation action, without
+    # a modal flag. Exclude persistent quick controls and passive labels.
+    return (len(enabled) == 1 and enabled[0].get("screen") not in (None, "", "quick_menu", "hud")
+            and bool(enabled[0].get("label")) and "navigation" in categories)
+
+
+def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:
+    """Does *rendered* offer something to operate that the pre-act screen did not?
+
+    An operable input control (bar, slider, drag, text field) or an enabled
+    button whose label the pre-act screen did not show. Navigation and HUD
+    buttons (a quick menu that appears once story plays) do not count,
+    unless one is the screen's only button: a called screen's lone
+    "Continue". Buttons present before the act do not count either.
+    """
+    def parts(render):
+        if not isinstance(render, dict):
+            return [], []
+        data = render.get("_data") if isinstance(render.get("_data"), dict) else {}
+        buttons = list(render.get("buttons") or []) + list(data.get("buttons") or [])
+        controls = list(render.get("input_controls") or []) + list(data.get("input_controls") or [])
+        return [b for b in buttons if isinstance(b, dict)], controls
+
+    buttons, controls = parts(rendered)
+    if any(isinstance(row, dict) and row.get("operations") for row in controls):
+        return True
+    enabled = [b for b in buttons if b.get("label") and selectable_row(b)]
+    labels = {_normalize_label(str(b["label"])) for b in enabled}
+    categories = {}
+    try:
+        from .format import categorize_buttons_indexed
+        for category, rows in categorize_buttons_indexed(enabled).items():
+            for row in rows:
+                categories[_normalize_label(str(row.get("label") or ""))] = category
+    except Exception:
+        pass
+    before = {_normalize_label(str(b.get("label") or "")) for b in parts(pre_rendered)[0] if selectable_row(b)}
+    for b in enabled:
+        label = _normalize_label(str(b["label"]))
+        if label in before:
+            continue
+        category = b.get("_category") or categories.get(label)
+        # Ren'Py's quick menu is chrome even with one button enabled; a lone
+        # navigation button elsewhere is a called screen's own answer.
+        if category in ("navigation", "info") and (
+                len(labels) > 1 or b.get("screen") == "quick_menu"
+                or (b.get("screen") == "_focus_list" and _automatic_passage_frame(rendered))):
+            continue
+        return True
+    return False
+
+
+def _rendered_text_follows(client: Any, rendered: dict, now: float | None = None) -> bool:
+    """Is this reply's surface one whose declared text is still on its way?
+
+    The marker comes from the game_state the reply was composed from; the
+    client keeps the hold's clock, shared with its wait loop, so the bound
+    is counted once per surface (act_settle.TEXT_FOLLOWS_MAX_SECONDS).
+    """
+    data = rendered.get("_data") or {}
+    marker = rendered.get("_text_follows") or data.get("_text_follows")
+    if not isinstance(marker, dict) or rendered_ended(rendered):
         return False
-    return bool(categories) and categories <= {"navigation", "info"}
+    state = getattr(client, "__dict__", None)
+    if not isinstance(state, dict):
+        return False
+    from .act_settle import text_follows_remaining
+    seen = state.setdefault("_text_follows_seen", {})
+    return text_follows_remaining(marker, seen, time.monotonic() if now is None else now) > 0
 
 
 def _pending_auto_advancing(rendered: dict) -> bool:
-    """Is the rendered pending a sole option the game takes by itself?"""
-    raw = rendered.get("_pending_raw") or (rendered.get("_data") or {}).get("_pending_raw")
-    return bool(rendered.get("pending") or (rendered.get("_data") or {}).get("pending")) and (
+    """Is a sole option the game takes by itself what this reply shows?
+
+    Either the rendered pending carries the flag, or (with no request
+    published at all) the game state does, beside the game's own controls.
+    """
+    data = rendered.get("_data") or {}
+    raw = data.get("_pending_raw") or rendered.get("_pending_raw")
+    if isinstance(raw, dict) and raw.get("type") == "choice_request":
+        # A current published request supersedes a request-less preview.
+        # Only the request's own resolver can still be taking its choice.
+        return raw.get("_auto_advancing") is True and bool(rendered.get("pending") or data.get("pending"))
+    if rendered.get("_sole_option_auto_advancing") is True or data.get("_sole_option_auto_advancing") is True:
+        return True
+    return bool(rendered.get("pending") or data.get("pending")) and (
         isinstance(raw, dict) and raw.get("_auto_advancing") is True)
 
 
@@ -4528,6 +4987,7 @@ def _drain_story_gap_after_choice_action(
         if adopted:
             current = followup_result
             current_sig = followup_sig
+        if adopted or _STORY_READ.get() is not None:
             idle_deadline = _story_transition_idle_deadline(params, deadline)
         if empty_probe_rounds:
             if _meaningful_rendered_output(followup_result) or followup_boundary:
@@ -4538,7 +4998,7 @@ def _drain_story_gap_after_choice_action(
                     # Two ordinary wait chunks give an action up to sixteen
                     # seconds to publish its first presentation. Repeated
                     # immediate empty responses must not spin through the
-                    # entire 30-second story-transition idle window.
+                    # entire story-transition idle window.
                     break
         if settle is not None:
             settle.note_empty_probe(
@@ -4653,8 +5113,9 @@ def render_tool_result_text(result: dict) -> str:
         }}
         if consumed:
             result["status"] = consumed
-        sections.append("Recovered observation; this is not the current screen. "
-                        "{} before choosing another action.".format(tool_ref("state", verb="Call")))
+        # What to do next depends on the server's tools and on what the
+        # recovery still owes: the recovery notice above this says it.
+        sections.append("Recovered observation; this is not the current screen.")
     transport = result.get("transport")
     if isinstance(transport, dict) and transport_health(transport)["visible"]:
         sections.append("Transport: " + transport_health(transport)["message"])
@@ -4689,9 +5150,14 @@ def render_tool_result_text(result: dict) -> str:
     warning = result.get("warning")
     # The story hand-back hint follows the story it hands back: above it,
     # agents read "No choice yet" below the story as "nothing happened".
-    handback_note = (warning if isinstance(warning, str) and warning.startswith("No choice yet")
-                     else None)
-    if warning and handback_note is None:
+    handback_note = (warning if isinstance(warning, str) and warning.startswith((
+        "No choice yet", "Every listed option is disabled", "The last action is still finishing",
+        "The action ran; more story may still follow.", "The transaction is still settling.",
+        "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
+        "The choice resolved, but its successor menu is still settling.",
+        "The successor menu is visible, but the prior action is still settling.")) else None)
+    title_hint = isinstance(warning, str) and warning.startswith(_TITLE_WAIT_PREFIX)
+    if warning and handback_note is None and not title_hint:
         # A warning is guidance for a normal condition ("story is still
         # arriving"); the alarm glyph stays reserved for game errors.
         sections.append("Note: " + render_game_text(warning))
@@ -4729,10 +5195,6 @@ def render_tool_result_text(result: dict) -> str:
         sections.append(result["binding_guidance"])
     if isinstance(result.get("retry_note"), str):
         sections.append(result["retry_note"])
-    if isinstance(result.get("pacing_guidance"), str):
-        sections.append(result["pacing_guidance"])
-    if isinstance(result.get("timer_guidance"), str):
-        sections.append(result["timer_guidance"])
     transaction = result.get("transaction")
     transaction = transaction if isinstance(transaction, dict) else result
     from .presentation import split_sections_at_sequence
@@ -4753,8 +5215,14 @@ def render_tool_result_text(result: dict) -> str:
                 str(number) + ": " if type(number) is int and number > 0 else "", render_game_label(label)))
     if isinstance(result.get("input_guidance"), str):
         sections.append(result["input_guidance"])
+    ended_while_typing = result.get("ended_while_typing") and result.get("confirmed")
+    if ended_while_typing:
+        sections.append("The game ended the input during typing. Acceptance is unknown.")
+    elif result.get("text_altered") is True and result.get("masked") and result.get("confirmed"):
+        sections.append("The game accepted a different value from the hidden text you submitted.")
     accepted_value, typed = result.get("value"), result.get("submitted_text")
-    if (_input_resolved_by_agent(result) and isinstance(accepted_value, str) and isinstance(typed, str)
+    if (not ended_while_typing and _input_resolved_by_agent(result)
+            and isinstance(accepted_value, str) and isinstance(typed, str)
             and accepted_value != typed and result.get("masked") is not True):
         # The game's allow/exclude/length filters kept something else.
         sections.append("The game accepted: " + json.dumps(render_game_label(accepted_value), ensure_ascii=False))
@@ -4846,7 +5314,8 @@ def render_tool_result_text(result: dict) -> str:
                 nonce = result.get("action_nonce") or transaction.get("action_nonce")
                 continuation = (tool_ref("wait", action_nonce=nonce, phrase=False)
                                 if isinstance(nonce, str) and nonce else tool_ref("wait", phrase=False))
-                sections.append('Action accepted; execution is not yet confirmed. Continue with ' + continuation + '.')
+                if warning != _unconfirmed_submission_warning(nonce):
+                    sections.append('Action accepted; execution is not yet confirmed. Continue with ' + continuation + '.')
     # The default operator policy is silent in text (driver view, Nov 2
     # 2026); JSON always carries it. Only a non-default choice the agent
     # must know about is named: strict bindings explain refusals, and
@@ -4889,16 +5358,28 @@ def render_tool_result_text(result: dict) -> str:
             _SCREEN_TEXT_BEFORE_STORY_KEY
         ) else ("text", "screen_text")
     for key in (
-        *story_keys, "status", "pending", "overlay_note", "buttons", "brief",
+        *story_keys, "status", "_guidance", "rewind_history", "pending", "overlay_note", "buttons", "brief",
     ):
+        if key == "_guidance":
+            if title_hint:
+                sections.append("Note: " + render_game_text(warning))
+            # Pause and timer hints follow the action's result and the story,
+            # beside the decision they describe.
+            for name in ("pacing_guidance", "timer_guidance"):
+                guidance = result.get(name)
+                if isinstance(guidance, str):
+                    sections.append("Note: " + guidance if guidance == act_story_handback_hint() else guidance)
+            continue
         val = result.get(key)
         if key == "text" and isinstance(val, str):
+            if result.get("reason") in ("reservation_pending", "unsupported_engine") and val == err:
+                continue  # This is the same diagnostic as the error above.
             val = dedupe_echoed_lines(val, selected_label=receipt_label, at_choice=at_choice)
         if val and isinstance(val, str):
             # An admission acknowledgement is obsolete once the operation has
             # finished. Keep the final receipt and any uncertainty warning.
             if (key == "status" and val in {"accepted", "submitted"}
-                    and transaction.get("transaction_state") in {"settled", "failed", "rejected"}):
+                    and transaction.get("transaction_state") in {"accepted", "settled", "failed", "rejected"}):
                 continue
             if key == "status" and val == "ended" and result.get("stream_closed"):
                 continue
@@ -4907,7 +5388,7 @@ def render_tool_result_text(result: dict) -> str:
             if (key == "status" and val == "resolved" and result.get("input_nonce")
                     and _input_resolved_by_agent(result)):
                 # An input outcome's receipt reads as the input's own line.
-                if "Submitted." in sections:
+                if ended_while_typing or "Submitted." in sections:
                     continue
                 val = "Submitted."
             # ``(no new events)`` is a fallback sentinel, not an event. If
@@ -4917,6 +5398,10 @@ def render_tool_result_text(result: dict) -> str:
             # the same sentinel.
             if val.strip() == "(no new events)":
                 continue
+            if key == "status" and re.fullmatch(r"[a-z][a-z_]*", val):
+                # A lifecycle or receipt word ("playing", "accepted") is a
+                # fact about the game, never a bare line among the story.
+                val = "status: " + val
             # Choice rendering includes categorized trailing actions inside
             # the pending block. A late state merge can also retain the same
             # formatted button block as a top-level section; render it once,
@@ -4943,8 +5428,10 @@ def render_tool_result_text(result: dict) -> str:
         # story of its own; say what it did instead of "(no new events)".
         if isinstance(result.get("message"), str) and result["message"].strip():
             sections.append(render_game_text(result["message"]))
-        if result.get("command") in {"rewind", "replay", "advance"}:
-            sections.append("Call {} to read the story from where it landed.".format(tool_ref("wait")))
+        if result.get("command") == "rewind":
+            sections.append(rewind_landing_unread_note())
+        elif result.get("command") in {"replay", "advance"}:
+            sections.append(story_landed_note())
     footer = result.get("_footer")
     if footer and isinstance(footer, str):
         sections.append(footer)
@@ -5092,6 +5579,46 @@ def _button_action_is_screen_only(result: dict) -> bool:
     if "Hide" in action_names:
         return True
     return any(str(action).startswith("Hide screen=") for action in action_strs)
+
+
+def _button_runs_start_action(result: dict, pre_rendered: dict | None, *,
+                              button_context: bool = False, target: object = None,
+                              actions: frozenset = frozenset({"Start"})) -> bool:
+    """Does the clicked button run Ren'Py's Start(), whatever its label says?
+
+    The label list below only knows the common English wordings; a game's
+    "Start game" or "Begin" ran as navigation and handed back the opening's
+    first line. The title-screen hint reads the same action name. *actions*
+    names the actions asked about (_STORY_ENTRY_ACTIONS adds a load).
+    """
+    # A receipt still in flight carries neither resolution nor label yet; the
+    # act's own button context and requested target stand in for them.
+    resolved = result.get("resolved_as")
+    if resolved != "button" and not (resolved is None and button_context):
+        return False
+    if any(str(a) in actions for a in (result.get("actions") or result.get("action_names") or ())):
+        return True
+    label = str(result.get("label") or result.get("matched")
+                or (target if isinstance(target, str) else "") or "").strip()
+    if not label or not isinstance(pre_rendered, dict):
+        return False
+    # The rendered buttons keep only labels; the interaction rows beside them
+    # keep each control's action names.
+    data = pre_rendered.get("_data") if isinstance(pre_rendered.get("_data"), dict) else {}
+    rows = [row for key in ("buttons", "_interactions")
+            for row in list(pre_rendered.get(key) or []) + list(data.get(key) or [])
+            if isinstance(row, dict)]
+    # Compared as act's target matching does ("start game" names "Start Game").
+    wanted = _normalize_label(label)
+    return any(_normalize_label(str(row.get("display_label") or row.get("label") or "")) == wanted
+               and any(str(a) in actions for a in (row.get("action_names") or row.get("actions") or ()))
+               for row in rows)
+
+
+# Buttons whose click runs script into the story: Start(), and a load (the
+# Yes of the game's own load prompt, a slot on its load page) whose reply
+# reads the loaded story as Start's reads the opening.
+_STORY_ENTRY_ACTIONS = frozenset({"Start", "FileLoad"})
 
 
 def _button_action_is_story_entry(result: dict) -> bool:
@@ -5929,15 +6456,21 @@ def _retry_failed_act_after_resync(
     if str(target).strip().isdigit():
         # A number can be retried only when the rendered controls still have
         # the same order and labels after resync.
-        fresh = handle_state(ctx, {"format": "text", "_transport_deadline": deadline})
+        if deadline is not None and time.monotonic() >= deadline:
+            return {**result, "_resync_failed": "result timeout expired"}
+        with private_read(ctx.client):
+            fresh = handle_state(ctx, {"_result_deadline": deadline, "_private_read": True,
+                                       "brief": False, "_suppress_details": True})
+
         def controls(rendered):
-            rendered = rendered or {}
-            pending_value = rendered.get("pending")
-            if isinstance(pending_value, dict):
-                pending_value = pending_value.get("choices")
-            return (pending_value,
-                    rendered.get("buttons"), rendered.get("interactions"))
-        if not pre_rendered or controls(pre_rendered) != controls(fresh):
+            # Compare the same allocator's rows in every output format.
+            # A resync may rotate the request id but never the visible numbers.
+            from .format import PresentedSurface
+            data = (rendered or {}).get("_data") or {}
+            return PresentedSurface(data).rows
+
+        before = controls(pre_rendered)
+        if not before or before != controls(fresh):
             return {**result, "_resync_failed": "Action surface changed; inspect state before retrying"}
 
     try:
@@ -6055,32 +6588,6 @@ def _state_signature(rendered: dict) -> tuple:
     return rendered_state_signature(rendered)
 
 
-def _pending_request_id(rendered: dict | None) -> str | None:
-    """Return the raw/current pending id from rendered handler output."""
-    rendered = rendered or {}
-    data = rendered.get("_data") or {}
-    raw = data.get("_pending_raw") or rendered.get("_pending_raw") or {}
-    pending = data.get("pending") or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    if not isinstance(pending, dict):
-        pending = {}
-    return raw.get("id") or pending.get("id")
-
-
-def _formatted_pending_labels(rendered: dict | None) -> list[str]:
-    """Extract the numbered labels the text response actually exposed."""
-    pending = (rendered or {}).get("pending")
-    if not isinstance(pending, str):
-        return []
-    labels = []
-    for line in pending.splitlines():
-        number, separator, label = line.strip().partition(":")
-        if separator and number.isdigit() and label.strip():
-            labels.append(_normalize_label(label.strip()))
-    return labels
-
-
 def _build_decision_state_data(raw: dict) -> dict:
     """Build rendered decision data with its exact actionable fingerprint."""
     restoration = raw.get("restoration") or {}
@@ -6092,6 +6599,13 @@ def _build_decision_state_data(raw: dict) -> dict:
     return data
 
 
+def _drop_nested_screen(result: dict) -> None:
+    # Friendly JSON can otherwise promote the discarded menu from wait.
+    if isinstance(result.get("wait"), dict):
+        from .presented_table import without_screen
+        result["wait"] = without_screen(result["wait"])
+
+
 def _bind_returned_pending(
     ctx: HandlerContext,
     rendered: dict | None,
@@ -6100,18 +6614,17 @@ def _bind_returned_pending(
     acted_request_id: str | None = None,
 ) -> None:
     """Bind numeric acts to the pending request actually returned to caller."""
-    screen_binding = _rendered_decision_binding(rendered)
+    screen_binding = rendered_binding(rendered)
     if (screen_binding is not None and screen_binding[0] is None
             and isinstance(screen_binding[2], dict)):
         # call-screen Return controls have no choice_request id. Their
         # concrete screen snapshot is the capability, and must replace the
         # preceding menu just as a named successor request would.
-        (ctx.client.last_request_id, ctx.client.last_choices,
-         ctx.client.last_actionable_snapshot) = screen_binding
-        _remember_rendered_epoch(ctx)
+        set_binding(ctx.client, *screen_binding)
+        mark_epoch(ctx.client)
         return
-    if _rendered_decision_binding(rendered) is not None:
-        _remember_rendered_epoch(ctx)
+    if rendered_binding(rendered) is not None:
+        mark_epoch(ctx.client)
     original_binding = (
         getattr(ctx.client, "last_request_id", None),
         getattr(ctx.client, "last_choices", None),
@@ -6195,6 +6708,7 @@ def _bind_returned_pending(
         # copy of that old menu. Never let the stale menu become the numeric
         # binding for the caller's next act: keep the story and require one
         # fresh observation to discover the real successor.
+        _drop_nested_screen(rendered)
         rendered.pop("pending", None)
         rendered.pop("buttons", None)
         rendered.pop("_pending_raw", None)
@@ -6211,65 +6725,44 @@ def _bind_returned_pending(
             if isinstance(transaction, dict) else None
         ) or rendered.get("action_nonce")
         continuation = _wait_ref(nonce)
-        rendered["warning"] = (
+        note_wait_again(rendered,
             "The choice resolved, but its successor menu is still settling. "
-            f"Call {continuation} before acting again."
-        )
+            f"Call {continuation} before acting again.", replace=True)
         rendered["_stale_pending_suppressed"] = True
-        ctx.client.last_request_id = (
-            "__resolved_choice_waiting_for_successor__"
-        )
-        ctx.client.last_choices = None
-        ctx.client.last_actionable_snapshot = None
+        clear_binding(ctx.client, AWAITING_SUCCESSOR)
         return
     returned_snapshot = None
     if binding is None and not visible_labels:
         return
     if binding is not None:
         request_id, raw, snapshot = binding
-        ctx.client.last_request_id = request_id
-        if isinstance(raw.get("choices"), list):
-            choices = raw["choices"]
-            ctx.client.last_choices = [
-                item.get("label", "") if isinstance(item, dict) else item
-                for item in choices
-            ]
         returned_snapshot = snapshot if isinstance(snapshot, dict) else None
         # Provenance belongs to this returned request. A prior request's
         # cached action identity must never fill a missing snapshot here.
-        ctx.client.last_actionable_snapshot = returned_snapshot
+        # Choices without a list keep the earlier ones.
+        set_binding(ctx.client, request_id, [
+            item.get("label", "") if isinstance(item, dict) else item
+            for item in raw["choices"]
+        ] if isinstance(raw.get("choices"), list) else KEEP_BINDING, returned_snapshot)
 
     # Some composed act responses promote only the formatted pending block:
     # their private raw metadata can still describe the consumed menu even
-    # though the caller visibly received its successor. Reconcile when the
-    # bridge's live menu exactly matches the numbered labels returned to the
-    # caller and either the actionable snapshots agree OR the response itself
-    # proves its private metadata is stale (its raw labels differ from the
-    # labels it rendered). The latter is safe without comparing snapshots:
-    # one atomic /state read supplies both the exact live request and its
-    # actionable projection. Same-label menus with different actions remain
-    # fail-closed because their visible/private labels do not prove drift.
+    # though the caller visibly received its successor. Repair only from
+    # one atomic state read with the same visible answers and no unread
+    # lead-up. Never publish the read itself as another observation.
     if visible_labels and (deadline is None or time.monotonic() < deadline):
-        previous_binding = (
-            ctx.client.last_request_id,
-            ctx.client.last_choices,
-            ctx.client.last_actionable_snapshot,
-        )
         try:
             remaining = (
                 3.0 if deadline is None else max(0.0, deadline - time.monotonic())
             )
-            live_state = _call_with_timeout(
-                ctx.client.state, min(3.0, remaining)
-            ) or {}
+            with private_read(ctx.client):
+                live_state = _call_with_timeout(
+                    ctx.client.state, min(3.0, remaining)
+                ) or {}
         except Exception:
             live_state = {}
         if deadline is not None and time.monotonic() >= deadline:
-            (
-                ctx.client.last_request_id,
-                ctx.client.last_choices,
-                ctx.client.last_actionable_snapshot,
-            ) = original_binding
+            set_binding(ctx.client, *original_binding)
             return
         live_pending = (
             live_state.get("pending_request")
@@ -6297,28 +6790,23 @@ def _bind_returned_pending(
             and returned_labels
             and returned_labels != visible_labels
         )
-        if (
-            visible_labels == live_labels
-            and (
-                actionable_snapshots_equivalent(
-                    returned_snapshot, live_snapshot,
-                )
-                or response_proves_stale_metadata
-            )
-        ):
+        # Identical answers and unchanged HUD controls cannot identify
+        # the question. Keep the returned request unless this is its own
+        # resync or different visible answers prove the metadata stale.
+        same_request = (binding is not None and
+                        (raw.get("logical_request_id") or request_id) ==
+                        (live_pending.get("logical_request_id") or live_pending.get("id")))
+        if (visible_labels == live_labels
+                and (response_proves_stale_metadata or
+                     (same_request and actionable_snapshots_equivalent(returned_snapshot, live_snapshot)))
+                and _decision_prefix_delivered(ctx, live_state)):
             if live_pending.get("id"):
                 _adopt_live_decision(ctx, rendered, live_state, live_pending,
                                      live_choices, live_snapshot)
                 return
-        # BridgeClient.pending() remembers what it fetched. A mismatch means
-        # the visible response and live decision cannot safely be joined, so
-        # restore the conservative binding instead of moving onto an unseen
-        # menu.
-        (
-            ctx.client.last_request_id,
-            ctx.client.last_choices,
-            ctx.client.last_actionable_snapshot,
-        ) = previous_binding
+        # A mismatch: the visible response and the live decision cannot
+        # safely be joined, so the binding stays on what the reply showed.
+        # (The read itself never moves it.)
 
 
 def _adopt_live_decision(ctx, rendered, live_state, live_pending, live_choices, live_snapshot) -> None:
@@ -6327,10 +6815,8 @@ def _adopt_live_decision(ctx, rendered, live_state, live_pending, live_choices, 
     The caller has proven that this read's request renders exactly the
     numbered labels the response shows.
     """
-    ctx.client.last_request_id = live_pending.get("id")
-    ctx.client.last_choices = live_choices
-    if live_snapshot is not None:
-        ctx.client.last_actionable_snapshot = live_snapshot
+    set_binding(ctx.client, live_pending.get("id"), live_choices,
+                live_snapshot if live_snapshot is not None else KEEP_BINDING)
     # Repair the response boundary too, not just the client's
     # cache. Downstream composition and diagnostics should see the
     # same request that supplied the visible numbered menu.
@@ -6361,26 +6847,6 @@ def _adopt_live_decision(ctx, rendered, live_state, live_pending, live_choices, 
 _UNNAMED_MENU_READ_MIN_SECONDS = 0.25
 
 
-def _unnamed_numbered_labels(rendered) -> list[str]:
-    """The numbered rows a reply presents for a menu with no request identity.
-
-    Read from the structured pending rows, so text and JSON replies follow
-    one rule whether or not screen buttons are shown beside the menu. Empty
-    when the reply's own presentation already binds its rows.
-    """
-    if not isinstance(rendered, dict):
-        return []
-    data = rendered.get("_data") if isinstance(rendered.get("_data"), dict) else {}
-    raw = data.get("_pending_raw") or rendered.get("_pending_raw") or {}
-    if (not isinstance(raw, dict) or raw.get("id") or not raw.get("choices")
-            or not (data.get("pending") or rendered.get("pending"))):
-        return []
-    binding = _rendered_decision_binding(rendered)
-    if binding is not None and _presentation_candidate(binding, rendered) is not None:
-        return []
-    return _displayed_pending_labels(raw)
-
-
 def _bind_unnamed_rendered_menu(ctx, rendered, params, *, expected_epoch=None) -> bool:
     """Name a numbered menu that a response rebuilt from live screen rows.
 
@@ -6400,7 +6866,7 @@ def _bind_unnamed_rendered_menu(ctx, rendered, params, *, expected_epoch=None) -
     response, as a state() call would bind them. Otherwise nothing changes
     and the publish step says the numbers need a fresh read.
     """
-    visible = _unnamed_numbered_labels(rendered)
+    visible = unbound_menu_labels(rendered)
     if not visible:
         return False
     data = rendered.get("_data") if isinstance(rendered.get("_data"), dict) else {}
@@ -6415,9 +6881,6 @@ def _bind_unnamed_rendered_menu(ctx, rendered, params, *, expected_epoch=None) -
     remaining = min(deadlines) - time.monotonic() if deadlines else 3.0
     if remaining < _UNNAMED_MENU_READ_MIN_SECONDS:
         return False
-    cached = (getattr(ctx.client, "last_request_id", None), getattr(ctx.client, "last_choices", None),
-              getattr(ctx.client, "last_actionable_snapshot", None))
-    adopted = False
     try:
         live_state = _call_with_timeout(ctx.client.state, min(3.0, remaining)) or {}
         live_pending = live_state.get("pending_request") or live_state.get("pending") or {}
@@ -6441,225 +6904,10 @@ def _bind_unnamed_rendered_menu(ctx, rendered, params, *, expected_epoch=None) -
             if expected_epoch is not None and expected_epoch != ctx._presentation_lane_epoch:
                 return False
             _adopt_live_decision(ctx, rendered, live_state, live_pending, live_choices, live_snapshot)
-            adopted = True
+            return True
     except Exception:
+        # The read never moves the binding: an unbound response leaves it.
         return False
-    finally:
-        if not adopted and (expected_epoch is None or expected_epoch == ctx._presentation_lane_epoch):
-            # The read may refresh the client's cached request; an unbound
-            # response must not move it.
-            (ctx.client.last_request_id, ctx.client.last_choices,
-             ctx.client.last_actionable_snapshot) = cached
-    return adopted
-
-
-def _displayed_pending_labels(pending: dict | None) -> list[str]:
-    """The numbered lines a pending request renders as, normalized.
-
-    The text shows each enabled label with its decoration (annotation,
-    selected marker) and leaves captions and disabled rows unnumbered;
-    rebuild those lines with the formatter's own rule so they compare with
-    ``_formatted_pending_labels``.
-    """
-    from .format import _is_suppressed_pending_choice, choice_line_suffix
-    if not isinstance(pending, dict):
-        return []
-    shown = []
-    for position, choice in enumerate(pending.get("choices") or [], 1):
-        if not isinstance(choice, dict):
-            if str(choice or "").strip():
-                shown.append(_normalize_label(str(choice).strip()))
-            continue
-        if (choice.get("caption") or choice.get("is_caption") or choice.get("disabled")
-                or choice.get("is_disabled") or _is_suppressed_pending_choice(choice)):
-            continue
-        label = str(choice.get("label") or "").strip()
-        if label:
-            shown.append(_normalize_label(label + choice_line_suffix(
-                choice, choice.get("index", position))))
-    return shown
-
-
-def _rendered_screen_choice_binding(rendered: dict | None) -> tuple | None:
-    """Prove an unnamed screen menu from the snapshot that rendered it.
-
-    Labels alone cannot authorize a number: retain all action targets and
-    require the snapshot's own projection to reproduce the visible list.
-    A named request (including a stale, consumed one) is handled separately.
-    """
-    if not isinstance(rendered, dict) or not rendered.get("pending"):
-        return None
-    data = rendered.get("_data") or {}
-    raw = data.get("_pending_raw") or rendered.get("_pending_raw") or {}
-    snapshot = presentation_snapshot(data) or presentation_snapshot(rendered)
-    if (not isinstance(raw, dict) or raw.get("id")
-            or not isinstance(snapshot, dict) or snapshot.get("request_type")):
-        return None
-    interactions = (snapshot.get("screen") or {}).get("interactions") or []
-    if any(item.get("type") == "choice" and item.get("source") not in ("button", "screen")
-           for item in interactions if isinstance(item, dict)):
-        return None
-    if not actionable_snapshots_equivalent(snapshot, snapshot):
-        return None
-    # The actionable projection omits the presentation-only category. Here
-    # the rendered pending block already establishes that these choice-typed
-    # controls were presented as choices, so reconstruct that classification.
-    projected = _pending_from_choice_interactions([
-        dict(item, category="choices") for item in interactions
-        if isinstance(item, dict) and item.get("type") == "choice"
-    ])
-    labels = _formatted_pending_labels(rendered)
-    if not projected or not labels or _raw_pending_labels(projected) != _raw_pending_labels(raw):
-        return None
-    if _displayed_pending_labels(raw) != labels:
-        return None
-    return None, list(raw.get("choices") or []), snapshot
-
-
-def _rendered_decision_binding(rendered: dict | None) -> tuple | None:
-    """The decision a response actually put in front of its caller.
-
-    Returns ``(request_id, choices, snapshot)`` for a response that rendered a
-    pending decision block whose request can be named, or None.  A decision
-    synthesized from ordinary menu interactions carries ``id: ""`` and must
-    be reconciled with the bridge's own request first. Screen Return controls
-    have no request identity; their concrete snapshot proves the binding via
-    ``_rendered_screen_choice_binding`` instead.
-    """
-    if not isinstance(rendered, dict):
-        return None
-    screen_binding = _rendered_screen_choice_binding(rendered)
-    if screen_binding is not None:
-        return screen_binding
-    if not rendered.get("pending") and not rendered.get("buttons"):
-        return None
-    request_id = _pending_request_id(rendered)
-    if not request_id and not rendered.get("buttons"):
-        return None
-    data = rendered.get("_data")
-    if not isinstance(data, dict):
-        data = {}
-    raw = data.get("_pending_raw") or rendered.get("_pending_raw") or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    choices = raw.get("choices")
-    snapshot = (
-        presentation_snapshot(data)
-        or presentation_snapshot(rendered)
-    )
-    return (
-        request_id,
-        list(choices) if isinstance(choices, list) else None,
-        snapshot if isinstance(snapshot, dict) else None,
-    )
-
-
-def _remember_rendered_decision(
-    ctx: HandlerContext,
-    rendered: dict | None,
-) -> None:
-    """Bind numeric acts to the decision THIS response rendered.
-
-    ``act N`` is a reply to the last numbered list the caller SAW, so every
-    response that shows one has to record it.  Before this, only ``handle_act``
-    reconciled its own response (``_bind_returned_pending``); ``wait`` and
-    ``state`` relied on whatever ``BridgeClient._remember_pending`` happened to
-    cache during their internal reads.  That cache is not a render receipt: it
-    only moves when a read observes a pending, so a menu that reached the agent
-    on a path where no read did — an unseen successor still absent from
-    ``/state``, a failed composition read, a menu composed from live
-    ``game_state`` rows — left the binding on the PREVIOUS menu.  In one Echoes
-    run, two waits after the CONVERGENCE.DAT menu resolved,
-    the successor was rendered from live choice interactions and the binding
-    still named the consumed request, so the numeric guard refused ``act('3')``
-    with the OLD menu in ``rendered_choices`` and the new one in
-    ``current_choices``.  The identical retry was accepted.
-
-    All three fields move together: a partial update would compare a fresh id
-    against a stale snapshot.  Absent choices/snapshot record as None, which
-    keeps the guard fail-closed rather than blessing an unrelated surface.
-    """
-    if _COMPOSING_ACT_RESPONSE.get():
-        # handle_act's internal settle waits render candidate output that may
-        # never reach the caller.  Its composed response is bound once, at the
-        # end, by _bind_returned_pending.
-        return
-    binding = _rendered_decision_binding(rendered)
-    if binding is None:
-        return
-    request_id, choices, snapshot = binding
-    if request_id and request_id == getattr(ctx.client, "_acted_request_id", None):
-        # A request this client already answered is not a decision the caller
-        # can reply to, whatever a lagging render still shows.
-        return
-    ctx.client.last_request_id = request_id
-    ctx.client.last_choices = choices
-    ctx.client.last_actionable_snapshot = snapshot
-    _publish_decision_binding(ctx, binding, rendered)
-    _remember_rendered_epoch(ctx)
-
-
-UNBOUND_NUMBERS_GUIDANCE = ("These numbers are not confirmed for the current menu. "
-                            "{} before choosing by number.")
-
-
-def _note_unbound_numbers(rendered: dict) -> None:
-    """The reply shows numbers that grant nothing: say so rather than leave
-    them looking answerable."""
-    note = UNBOUND_NUMBERS_GUIDANCE.format(tool_ref("state", verb="Read"))
-    existing = rendered.get("binding_guidance")
-    if not (isinstance(existing, str) and note in existing):
-        rendered["binding_guidance"] = " ".join(filter(None, (
-            existing if isinstance(existing, str) else None, note)))
-
-
-def _publish_decision_binding(ctx, binding, rendered=None, *, expected_epoch=None,
-                              defer_timed_ack=False):
-    """One writer for the numeric capability returned in a visible response.
-
-    ``defer_timed_ack``: earlier rows are still queued ahead of this reply's
-    decision, so a held timed decision is not acknowledged here; the read
-    that delivers those rows first acknowledges it.
-    """
-    if _COMPOSING_PUBLIC_RESPONSE.get():
-        return
-    if expected_epoch is not None and expected_epoch != ctx._presentation_lane_epoch:
-        return
-    timed = rendered.get('timed_choice') if isinstance(rendered, dict) else None
-    if (isinstance(timed, dict) and timed.get('mode') == 'real_time'
-            and timed.get('start') == 'observed' and timed.get('held')
-            and not timed.get('observed')):
-        observed = getattr(ctx.client, 'observe_timed_choice', None)
-        submitted = not defer_timed_ack and callable(observed) and observed(timed)
-        rendered['timed_choice'] = dict(timed, observation_submitted=bool(submitted))
-        timed_note = (
-            'This is a timed decision. The countdown starts when the game receives '
-            'this response\'s delivery acknowledgment.' if submitted else
-            'This timed decision\'s countdown has not started: earlier story is still '
-            'queued. Call wait to read it; the countdown starts once the decision is '
-            'shown after that story.' if defer_timed_ack else
-            'The timer was held at this sample. Delivery acknowledgment is unconfirmed; '
-            'read state to check its countdown.')
-        # Keep non-timer guidance the formatter gave (e.g. fixed rollback: use
-        # replay()); the formatter's own timed sentence is superseded.
-        existing = rendered.get('pacing_guidance')
-        keep = existing and 'timer' not in existing.lower()
-        rendered['pacing_guidance'] = (existing + ' ' + timed_note) if keep else timed_note
-    if binding is not None:
-        candidate = _presentation_candidate(binding, rendered)
-        if candidate is None and isinstance(rendered, dict) and (
-                _formatted_pending_labels(rendered) or _unnamed_numbered_labels(rendered)):
-            _note_unbound_numbers(rendered)
-        # A lifecycle takeover can occur while the response is being composed.
-        # Never replace its new capability with an abandoned response's table.
-        with ctx._presentation_owner_lock:
-            if expected_epoch is None or expected_epoch == ctx._presentation_lane_epoch:
-                ctx.client.presented_decision = candidate
-                # Which action the reader had sent when this was shown: a
-                # later one may have answered it (client._decision_already_shown).
-                ctx.client._presented_action_serial = getattr(ctx.client, "_action_serial", 0)
-                if isinstance(candidate, dict) and isinstance(candidate.get("decision"), dict):
-                    ctx.client.last_shown_decision = candidate["decision"]
 
 
 def decision_seq(result) -> int | None:
@@ -6750,38 +6998,6 @@ def _show_queued_story_before_decision(ctx, params, result):
     return result, queued_rows_precede_decision(ctx.client, upper)
 
 
-QUEUED_STORY_HINT = "Earlier story is queued; call wait to read it before choosing."
-
-
-def withhold_decision_behind_queued_rows(result: dict) -> dict:
-    """The reply without its decision: earlier rows must be read first.
-
-    Shared by MCP and CLI act replies. The outcome and story stay; the
-    controls, menu and their binding do not, so nothing can be chosen ahead
-    of the queued rows (an earlier undelivered decision included). A timed
-    decision is not acknowledged; the wait that shows it after those rows
-    does that.
-    """
-    def without_decision(value):
-        value = dict(value)
-        clear_presentation(value)
-        for key in ("pending", "buttons", "interactions", "choices", "controls",
-                    "_pending_raw", "_footer"):
-            if key == "pending" and isinstance(value.get(key), bool):
-                continue  # Transaction acceptance, not a rendered menu.
-            value.pop(key, None)
-        for key in ("wait", "_data"):
-            if isinstance(value.get(key), dict):
-                value[key] = without_decision(value[key])
-        return value
-
-    result = without_decision(result)
-    result["story_continues"] = True
-    if QUEUED_STORY_HINT not in (result.get("warning") or ""):
-        result["warning"] = " ".join(filter(None, (result.get("warning"), QUEUED_STORY_HINT)))
-    return result
-
-
 def _story_window(ctx: HandlerContext) -> float | None:
     """The story window for this session's act()/wait() calls.
 
@@ -6791,15 +7007,26 @@ def _story_window(ctx: HandlerContext) -> float | None:
     None keeps the built-in default.
     """
     from .act_settle import clamp_story_window
-    if ctx.story_window is not None:
+    if getattr(ctx, "story_window", None) is not None:
         return ctx.story_window
     if os.environ.get("VNFLIGHT_STORY_WINDOW_SECONDS"):
         return None  # The module default already reflects it.
+    for value in _configured_values(ctx, "story_window_seconds"):
+        window = clamp_story_window(value)
+        if window is not None:
+            return window
+    return None
+
+
+def _configured_values(ctx: HandlerContext, key: str) -> list:
+    """The game's own vnflight.json value for ``key``, then the top-level one."""
     try:
-        config = ctx.config if ctx.config is not None else (
-            _load_config(ctx.games_dir) if ctx.games_dir is not None else _load_config()) or {}
+        config = getattr(ctx, "config", None)
+        games_dir = getattr(ctx, "games_dir", None)
+        if config is None:
+            config = (_load_config(games_dir) if games_dir is not None else _load_config()) or {}
     except Exception:
-        return None
+        return []
     game = None
     try:
         client = ctx.client
@@ -6811,38 +7038,9 @@ def _story_window(ctx: HandlerContext) -> float | None:
     # their own case.
     from .game_ids import game_identity_key
     games = config.get("games") or {}
-    game_config = next((row for key, row in games.items() if isinstance(row, dict)
-                        and game_identity_key(key) == game_identity_key(game)), {}) if game else {}
-    for value in (game_config.get("story_window_seconds"), config.get("story_window_seconds")):
-        window = clamp_story_window(value)
-        if window is not None:
-            return window
-    return None
-
-
-def _presentation_candidate(binding, rendered) -> dict | None:
-    """The numeric capability a rendered response presents (not published)."""
-    import copy
-    from .format import presented_controls
-    request_id, choices, snapshot = binding
-    data = (rendered or {}).get("_data") or {}
-    value = presentation_value(data)
-    if not (isinstance(value.get("decision"), dict) and isinstance(value.get("snapshot"), dict)):
-        return None
-    interactions = data.get("_decision_interactions", data.get("_interactions")) or []
-    return copy.deepcopy(dict(
-        request_id=request_id, choices=choices, snapshot=snapshot,
-        decision=value["decision"],
-        # A request-only ordinal is not observed native binding evidence.
-        interactions=[row for row in interactions if not row.get("_request_only")],
-        controls=presented_controls(data, rendered or {})))
-
-
-def _remember_rendered_epoch(ctx: HandlerContext) -> None:
-    if getattr(ctx.client, "instance_id", None) is not None:
-        ctx.client.last_rendered_epoch = (
-            ctx.client.instance_id,
-            getattr(ctx.client, "_instance_reset_generation", None))
+    game_config = next((row for name, row in games.items() if isinstance(row, dict)
+                        and game_identity_key(name) == game_identity_key(game)), {}) if game else {}
+    return [game_config.get(key), config.get(key)]
 
 
 def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
@@ -6907,13 +7105,17 @@ def _mark_story_only_act_result_continues(result: dict) -> None:
     * an ending, or any rendered decision (pending or buttons), which IS
       something to answer.
     """
-    if result.get("story_continues"):
+    if (not _result_succeeded(result) or result.get("result_timeout_reached")
+            or result.get("_scene_unchanged")):
         return
-    if result.get("error") or not _result_succeeded(result):
+    _mark_story_continuation(result)
+
+
+def _mark_story_continuation(result: dict, *, wait_deadline: bool = False) -> None:
+    """Give unfinished story a next step, respecting the delivered decision."""
+    if result.get("story_continues") or result.get("error"):
         return
-    if result.get("result_timeout_reached") or result.get("_scene_unchanged"):
-        return
-    if result.get("stream_closed"):
+    if result.get("stream_closed") or _delivered_rollback_hold(result):
         return
     data = result.get("_data")
     data = data if isinstance(data, dict) else {}
@@ -6935,11 +7137,12 @@ def _mark_story_only_act_result_continues(result: dict) -> None:
     if not _rendered_has_story_text(result):
         return
     if _line_awaits_click(result):
-        # The game waits on the delivered line. Auto-advance off is usually
-        # deliberate, so the act stays quiet; a wait() that finds nothing new
-        # names advance instead (owner decision).
+        # An act on manual pacing stays quiet. A wait that ran out of
+        # time names the step that can actually move this line.
+        if wait_deadline:
+            result["pacing_guidance"] = _advance_hint()
         return
-    _mark_act_story_continues(result)
+    _mark_act_story_continues(result, ended_by="deadline" if wait_deadline else "story_window")
 
 
 def finalize_act_presentation(
@@ -6966,7 +7169,7 @@ def finalize_act_presentation(
     same reason: it runs before the deferred-resolution hook, which may
     replace the result dict this pass would then be shaping.
     """
-    if actionable_decision:
+    if actionable_decision and result.get("_ended_by") != "story_window" and _successor_shown(result):
         _clear_settling_warning_for_actionable_decision(result)
     # Before the recovery guidance, exactly like the settle layer's own
     # hand-back: naming wait() here is what suppresses the redundant second
@@ -7050,6 +7253,45 @@ def _note_superseded_action(ctx, params, result) -> None:
     result["warning"] = note + (" " + previous if isinstance(previous, str) and previous else "")
 
 
+_TIMEOUT_WARNINGS = (
+    "Available output is shown", "The action settled, but observation reached",
+    "The action was accepted, but its result is still settling.",
+)
+
+
+def _choose_wait_guidance(result: dict) -> None:
+    """Prefer a scoped recovery step, then a firm wait, over a discovery hint."""
+    def directs(field):
+        text = result.get(field)
+        return isinstance(text, str) and names_tool(text, "wait")
+
+    pending = result.get("pending")
+    scene = (isinstance(pending, str) and pending.endswith(automatic_scene_hint())
+             and _pending_auto_advancing(result))
+    retry = result.get("reason") == "previous_action_pending" and directs("error")
+    if directs("warning") and (retry or scene or directs("pacing_guidance")):
+        warning = result["warning"]
+        if warning.startswith(_TIMEOUT_WARNINGS) and directs("pacing_guidance"):
+            # Preserve the uncertainty. The more specific instruction to
+            # read the decision's lead-up is enough for the next step.
+            result["warning"] = warning.partition(" Call ")[0]
+        elif retry or warning in (act_story_handback_hint(), _plain_wait_hint()):
+            result.pop("warning")
+            result.pop("_wait_again_notes", None)
+        elif directs("pacing_guidance") and act_story_handback_hint() in warning:
+            result["warning"] = warning.replace(act_story_handback_hint(), "").strip()
+    if scene and (retry or directs("warning") or directs("pacing_guidance")):
+        result["pending"] = pending[:-len(automatic_scene_hint())].rstrip()
+    guidance = result.get("input_guidance")
+    if (isinstance(guidance, str) and guidance.endswith(discovery_wait_suffix())
+            and (retry or scene or directs("warning") or directs("pacing_guidance"))):
+        result["input_guidance"] = guidance[:-len(discovery_wait_suffix())] + "."
+
+
+def _plain_wait_hint() -> str:
+    return "The last action is still finishing; call {} to continue.".format(tool_ref("wait"))
+
+
 def _plain_settling_continuation(ctx, params, result) -> None:
     """Say wait() when a plain wait continues exactly this settling action.
 
@@ -7064,14 +7306,6 @@ def _plain_settling_continuation(ctx, params, result) -> None:
     transaction = result.get("transaction") if isinstance(result.get("transaction"), dict) else {}
     nonce = transaction.get("action_nonce") or result.get("action_nonce")
     active = list(getattr(getattr(ctx, "client", None), "_active_action_nonces", None) or ())
-    if (nonce and active[:1] == [nonce] and isinstance(warning, str)
-            and warning == _unconfirmed_submission_warning(nonce)):
-        # act(wait=false): a plain wait drains this same action (F-5). The
-        # nonce form stays: a recovered or refused reply may be read later.
-        result["warning"] = ("The action was submitted, but execution is not confirmed. "
-                             "Call {} (or {}) before acting again.".format(
-                                 tool_ref("wait"), _wait_ref(nonce)))
-        return
     if not (nonce and isinstance(warning, str) and warning in (
             _settling_warning(nonce), _applied_settling_warning(nonce, True),
             _applied_settling_warning(nonce, False))):
@@ -7084,9 +7318,31 @@ def _plain_settling_continuation(ctx, params, result) -> None:
     if active[:1] == [nonce]:
         # "No choice yet" only when nothing is on screen to choose: with choices
         # shown, agents read the old "more story may follow" as a contradiction.
-        result["warning"] = ("The last action is still finishing; call {} to continue.".format(tool_ref("wait"))
-                             if result.get("pending") or result.get("buttons")
-                             else act_story_handback_hint())
+        note_wait_again(result, (_plain_wait_hint()
+                                 if _successor_shown(result)
+                                 else act_story_handback_hint()), replace=True)
+
+
+def _successor_shown(result: dict) -> bool:
+    """A current binding for persistent navigation is not a new decision."""
+    decision = result.get("pending")
+    if decision and decision is not True:  # True is the transaction flag.
+        return True
+    buttons = result.get("buttons")
+    if not buttons:
+        return False
+    if "buttons" in (result.get("_data") or {}):
+        return _rendered_game_controls(result)
+    # Some composed replies retain only formatted sections.
+    categories = result.get("_buttons_categorized")
+    if categories is None and isinstance(buttons, dict):
+        categories = buttons
+    if categories is not None:
+        return any(cat not in ("navigation", "info") for cat in categories)
+    headings = re.findall(r"(?im)^\s*--- (.+?) ---\s*$", str(buttons))
+    if headings:
+        return any(name.upper() not in ("NAVIGATION", "INFO") for name in headings)
+    return not re.match(r"(?i)^\s*(navigation|info)\s*:", str(buttons))
 
 
 def _ensure_transaction_recovery_guidance(result: dict) -> None:
@@ -7102,6 +7358,7 @@ def _ensure_transaction_recovery_guidance(result: dict) -> None:
             ).format(tool_ref("state", verb="Read"))
         else:
             result["warning"] = unresolvable_action_guidance()
+        _surface_external_link_uncertainty(result)
         return
     transaction = result.get("transaction")
     if not isinstance(transaction, dict):
@@ -7130,11 +7387,11 @@ def _ensure_transaction_recovery_guidance(result: dict) -> None:
         return
     nonce = transaction.get("action_nonce") or result.get("action_nonce")
     if state == "applied" and not result.get("result_timeout_reached"):
-        decision = result.get("pending")  # True is the transaction flag, not a decision
-        result["warning"] = _applied_settling_warning(
-            nonce, bool(decision and decision is not True or result.get("buttons")))
+        shown = _successor_shown(result)
+        note_wait_again(result, _applied_settling_warning(
+            nonce, result.get("_ended_by") != "story_window" and shown and not _pending_auto_advancing(result)), replace=True)
         return
-    result["warning"] = _settling_warning(nonce)
+    note_wait_again(result, _settling_warning(nonce), replace=True)
 
 
 def _drain_stale_pending_followup(
@@ -7165,7 +7422,7 @@ def _drain_stale_pending_followup(
     if not fresh_id or fresh_id == old_id:
         return None
     try:
-        ctx.client._last_poll_pending = fresh
+        ctx.client._remember_pending(fresh)
     except Exception:
         pass
 
@@ -7217,7 +7474,7 @@ def _drain_same_pending_after_choice(
     if not fresh_id or fresh_id == old_id:
         return None
     try:
-        ctx.client._last_poll_pending = fresh
+        ctx.client._remember_pending(fresh)
     except Exception:
         pass
 
@@ -7301,11 +7558,10 @@ def _has_actionable_rendered_state(rendered: dict) -> bool:
             return True
         return any(
             not _is_suppressed_pending_choice(c)
-            and not c.get("disabled")
-            and not c.get("caption")
+            and selectable_row(c)
             for c in pending.get("choices", []))
     for button in data.get("buttons") or []:
-        if button.get("disabled"):
+        if not selectable_row(button):
             continue
         screen = button.get("screen", "")
         if screen not in ("quick_menu", "menu"):
@@ -7322,12 +7578,36 @@ def _rendered_successor_controls(rendered: dict) -> bool:
     hidden, caption, info, disabled or compact (HUD counter, navigation,
     map link) row is not one. A pending input or other non-menu request is.
     """
-    from .format import interaction_is_numbered_control
+    from .format import PresentedSurface, _button_display_label, interaction_is_numbered_control
     if _rendered_numbered_controls(rendered):
         return True
     data = rendered.get("_data") or {}
-    return any(interaction_is_numbered_control(row, data.get("_button_categories"))
-               for row in data.get("_decision_interactions") or ())
+    # A row of the reply's own buttons is numbered as the renderer numbers
+    # that button (its category: a HUD counter is info, a map link
+    # navigation), whether or not this reply drew it again. The row is
+    # paired with its button as the renderer pairs them (by id, else by
+    # screen and label), and the button with the surface rows by same_row.
+    buttons = [b for b in data.get("buttons") or () if isinstance(b, dict)]
+    numbered = [row for section, _cat, row in PresentedSurface(data).rows
+                if section == "buttons"] if buttons else []
+
+    def paired_button(row):
+        if not isinstance(row, dict) or row.get("source") != "button":
+            return None
+        if row.get("id") is not None:
+            matches = [b for b in buttons if b.get("id") == row.get("id")]
+        else:
+            key = (row.get("screen", ""), _button_display_label(row))
+            matches = [b for b in buttons if b.get("id") is None
+                       and (b.get("screen", ""), _button_display_label(b)) == key]
+        return matches[0] if len(matches) == 1 else None
+
+    def numbered_control(row):
+        button = paired_button(row)
+        if button is not None:
+            return any(same_row(button, shown) for shown in numbered)
+        return interaction_is_numbered_control(row, data.get("_button_categories"))
+    return any(numbered_control(row) for row in data.get("_decision_interactions") or ())
 
 
 def _rendered_numbered_controls(rendered: dict) -> bool:
@@ -7589,7 +7869,8 @@ def _wait_for_rendered_state_change(
         timeout=timeout,
         settle_delay=settle_delay,
         poll_interval=0.3,
-        accept=_has_actionable_rendered_state if prefer_actionable else None,
+        accept=lambda value: not _rendered_text_follows(ctx.client, value)
+        and (not prefer_actionable or _has_actionable_rendered_state(value)),
         interrupted=interrupted,
     )
     if was_interrupted or _act_interrupt_requested(ctx):
@@ -7756,7 +8037,6 @@ def _settle_wait_after_action(
     act_deadline = params.get("_result_deadline")
     if not isinstance(act_deadline, (int, float)):
         act_deadline = time.monotonic() + remaining
-    # The same story window as a caller's wait(), within this act's budget.
     handback_seconds = story_handback_seconds(act_deadline - issued_at, _story_window(ctx))
     wait_params = {
         "timeout": remaining,
@@ -7769,6 +8049,7 @@ def _settle_wait_after_action(
         # early, which is exactly the button-only population a test run saw
         # hand back while every numeric story choice ran to 60 s.
         "_act_story_handback": True,
+        "_answered_requests": (acted_request_id, pre_pending_id),
         "_handback_since": issued_at,
     }
     if isinstance(params.get("_result_deadline"), (int, float)):
@@ -7801,11 +8082,55 @@ def _settle_wait_after_action(
             # Scheduling is not native execution proof. Recovery advances
             # must not run while the original choice may still be queued.
             return
-        if _click_render_receipt_completed(scoped_transaction):
+        completed_button = (_click_render_receipt_completed(scoped_transaction)
+                            and not _button_action_is_story_entry(result))
+        # A map can disappear before the first say. Give a navigation-only
+        # redraw one ordinary read, however this image click settled.
+        if (_completed_image_click(scoped_transaction, result)
+                and _before_first_line(wait_result)
+                and not _rendered_text_follows(ctx.client, wait_result)):
+            if _act_interrupt_requested(ctx):
+                result["_interrupted"] = True
+                return
+            grace = _remaining_story_pause(params)
+            if grace > 0.1:
+                probe = handle_wait(ctx, {
+                    "timeout": grace, "_result_deadline": act_deadline,
+                    "_ordinary_only": True, "_ordinary_action_id": scoped_transaction.get("action_id"),
+                    "format": params.get("format", ctx.output_format),
+                })
+                _merge_newer_render(result, probe, keep_story=True, adopt_state=not probe.get("error"))
+                if probe.get("_interrupted") or probe.get("error"):
+                    if probe.get("_interrupted"):
+                        result["_interrupted"] = True
+                    return
+                wait_result = probe
+            if _before_first_line(wait_result):
+                note_wait_again(result, act_story_handback_hint())
+                return
+        if (completed_button
+                # The click's frame can already contain the first script
+                # line. Let the ordinary story drain own the rest, just
+                # as it does after selecting a menu row.
+                and not (_automatic_passage_frame(wait_result)
+                         and _rendered_has_script_story(wait_result)
+                         and not _story_tail_has_boundary(wait_result))
+                # A declared surface's text follows its frame: the settle
+                # below reads on for it, within the hold.
+                and not _rendered_text_follows(ctx.client, wait_result)):
             # The owned post-click frame already passed bridge quiet
             # settlement and this scoped drain's observation floor. Its labels
             # need not differ; do not spend another budget waiting for that.
+            # A story entry (Start, a load) owns what its click starts: the
+            # click's own frame settles before that story arrives.
             return
+    if (acted_request_id and (wait_result.get("_data") or {}).get("_ended_choice_request_id") == acted_request_id
+            and scoped_transaction and scoped_transaction.get("transaction_state") in ("applied", "settled")
+            and not _rendered_has_story_text(wait_result)):
+        # Our native menu ended, but the game still publishes the pre-click
+        # frame. Further idle reads cannot show a successor until it redraws.
+        note_wait_again(result, "The choice was taken. Call {} for the game's next screen.".format(tool_ref("wait")))
+        return
     if wait_result.get("story_continues"):
         # The scoped drain hit the hand-back bound with the story still
         # arriving.  Everything below this point exists to FIND a successor
@@ -7894,7 +8219,12 @@ def _settle_wait_after_action(
         result["_interrupted"] = True
         return
     if settle.story_handback:
-        _mark_act_story_continues(result)
+        if _rendered_game_controls(result):
+            # A shortcut beside advancing dialogue is neither a successor
+            # menu nor grounds for "No choice yet". The same clock expired.
+            result["_ended_by"] = "story_window"
+        else:
+            _mark_act_story_continues(result)
     wait_repeats_pre_action_screen = (
         not button_context
         and pre_visible_sig is not None
@@ -7949,6 +8279,9 @@ def _settle_wait_after_action(
         not button_context
         and bool(wait_result.get("pending"))
         and not _rendered_has_story_text(wait_result)
+        # An input prompt already asks for an answer. Probing for more
+        # story here costs another idle poll on every menu-to-input act.
+        and ((wait_result.get("_data") or {}).get("_pending_raw") or {}).get("type") != "input_request"
         # The bridge already proved this no-request-id map is a new ordered
         # choice surface. No narration is required before presenting it.
         # Keep the legacy probe for unresolved/reissued native menus.
@@ -7962,7 +8295,11 @@ def _settle_wait_after_action(
             and settle.positive
         )
     )
-    if wait_has_empty_pending_after_choice:
+    # A map without a request ID still needs the final unread-prefix
+    # check. Spending the entire act budget probing for more story
+    # leaves no way to confirm that its controls can be shown.
+    reserve = STORY_COMPOSITION_SECONDS if not wait_pending_id and isinstance(act_deadline, (int, float)) else 0.0
+    if wait_has_empty_pending_after_choice and (not reserve or act_deadline - time.monotonic() > reserve):
         followup_timeout = params.get("timeout", 8)
         try:
             followup_timeout = min(float(followup_timeout), 30.0)
@@ -7975,7 +8312,7 @@ def _settle_wait_after_action(
             "_min_wait": 1,
         }
         if isinstance(params.get("_result_deadline"), (int, float)):
-            followup_params["_result_deadline"] = params["_result_deadline"]
+            followup_params["_result_deadline"] = params["_result_deadline"] - reserve
         if "format" in params:
             followup_params["format"] = params["format"]
         followup_result = handle_wait(ctx, followup_params)
@@ -8100,7 +8437,8 @@ def _settle_wait_after_action(
                    or (wait_result.get("_data") or {}).get("_pending_raw") or {})
     settle_proven = settle.positive and not (
         (wait_pending_id and wait_pending_id in {pre_pending_id, acted_request_id})
-        or (isinstance(raw_pending, dict) and raw_pending.get("_auto_advancing") is True))
+        or (isinstance(raw_pending, dict) and raw_pending.get("_auto_advancing") is True)
+        or _pending_auto_advancing(wait_result))
     if not settle_proven and (
         wait_has_stale_button_shell
         or wait_has_unverified_story_pending
@@ -8303,11 +8641,7 @@ def _settle_wait_after_action(
                     "settling. Call {} before acting again.".format(tool_ref("wait"))
                 )
                 result["_stale_pending_suppressed"] = True
-                ctx.client.last_request_id = (
-                    "__resolved_choice_waiting_for_successor__"
-                )
-                ctx.client.last_choices = None
-                ctx.client.last_actionable_snapshot = None
+                clear_binding(ctx.client, AWAITING_SUCCESSOR)
     result_pending_id = _pending_request_id(result)
     result_still_pre_action_choice = (
         not button_context
@@ -8365,11 +8699,7 @@ def _settle_wait_after_action(
                 "settling. Call {} before acting again.".format(tool_ref("wait"))
             )
             result["_stale_pending_suppressed"] = True
-            ctx.client.last_request_id = (
-                "__resolved_choice_waiting_for_successor__"
-            )
-            ctx.client.last_choices = None
-            ctx.client.last_actionable_snapshot = None
+            clear_binding(ctx.client, AWAITING_SUCCESSOR)
     stale_wait_ids = {
         pending_id for pending_id in (
             pre_pending_id,
@@ -8568,9 +8898,16 @@ def _mark_act_result_timeout(
     result["result_timeout_reached"] = True
     if transaction and not presentation_only_timeout:
         transaction["admission_pending"] = True
-        if actionable_decision:
-            transaction["successor_actionable"] = True
     if actionable_decision:
+        # Keep the verified shortcuts in the reply without claiming that
+        # a menu has arrived. Unverified controls still fall through below.
+        if not _successor_shown(result):
+            nonce = (transaction or {}).get("action_nonce") or result.get("action_nonce")
+            if state == "applied" and _rendered_has_story_text(result):
+                result.setdefault("warning", _applied_settling_warning(nonce, False))
+            return
+        if transaction:
+            transaction["successor_actionable"] = True
         result.setdefault(
             "warning",
             "The successor menu is visible, but the prior action is still "
@@ -8594,7 +8931,15 @@ def _mark_act_result_timeout(
             data.pop("_pending_raw", None)
             clear_presentation(data)
         result["_stale_pending_suppressed"] = True
-        if presentation_only_timeout and _rendered_has_story_text(result):
+        window = _STORY_READ.get()
+        if window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
+            result.setdefault("warning", (
+                "Available output is shown. Call {} to continue the story."
+                if presentation_only_timeout else
+                "Available output is shown; transaction confirmation is still settling. "
+                "Call {} to continue the story and check the action's outcome."
+            ).format(tool_ref("wait")))
+        elif presentation_only_timeout and _rendered_has_story_text(result):
             result.setdefault(
                 "warning",
                 "Available output is shown, but observation reached the "
@@ -8685,7 +9030,7 @@ def _await_act_admission(
         return
     if transaction is not None and transaction.get("admission_open"):
         return
-    if result.get("story_continues"):
+    if result.get("story_continues") or result.get("_ended_by") == "story_window":
         # The act deliberately handed a still-running story back.  Its
         # transaction is applied and, by construction, still emitting, so the
         # admission gate provably will not open inside the cap -- spending it
@@ -8767,6 +9112,10 @@ def _settle_after_successful_act(
         result["wait"] = receipt
         _merge_newer_render(result, receipt, keep_story=True)
         return
+    if _button_runs_start_action(result, settle_ctx.pre_rendered,
+                                 button_context=settle_ctx.button_context, target=params.get("target"),
+                                 actions=_STORY_ENTRY_ACTIONS):
+        result["_story_entry"] = True
     # Default to wait path (captures narration after Jump/Call buttons like
     # topics, shop items, dialogue exits).  Only use state path for buttons
     # that are purely screen-level (ShowMenu, Hide, FileSave; no script
@@ -8800,6 +9149,7 @@ def _settle_after_successful_act(
                 rendered_action_surface_signature(settle_ctx.pre_rendered)
                 if settle_ctx.pre_rendered is not None else None),
         )
+    _read_caption_at_story_window(ctx, result, params)
     passive_screen = _refresh_missing_screen_text_from_state(
         ctx,
         result,
@@ -8820,8 +9170,180 @@ def _settle_after_successful_act(
         pre_act_seq=settle_ctx.pre_act_seq,
         deadline=params.get("_result_deadline"),
     )
+    _withhold_act_decision_behind_unread_story(ctx, result, params)
     _drain_trailing_story_before_decision(ctx, result, params)
     _drop_auto_taken_from_act_result(ctx, result)
+    _note_story_left_open(result)
+
+
+def _remaining_story_pause(params):
+    """First-line reads share the passage's remaining idle allowance."""
+    window = _STORY_READ.get()
+    idle = window.idle_remaining(time.monotonic()) if window else WAIT_IDLE_SECONDS
+    return _remaining_act_result_timeout(params, idle)
+
+
+def _read_caption_at_story_window(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """A lone new button can beat its question to the act hand-back.
+
+    Give this action one last scoped read before the next click. This saves an
+    extra round trip without ever admitting a click past unread output.
+    """
+    window = _STORY_READ.get()
+    # Settling can replace the last story frame with a screen-only sample.
+    # The call's clock still knows whether the passage actually began.
+    # When the initial peek timed out, settlement already has the receipt
+    # but its resolution is promoted to the act reply only after this read.
+    resolved_as = result.get("resolved_as")
+    receipt = result.get("transaction")
+    if (resolved_as is None and isinstance(receipt, dict)
+            and receipt.get("action_nonce") == result.get("action_nonce")
+            and receipt.get("transaction_state") in ("applied", "settled")):
+        resolved_as = receipt.get("resolved_as")
+    after_choice = (result.get("initial_request_id") and resolved_as == "choice"
+                    and (_result_carries_script_story(result)
+                         or (window is not None and window.last_story is not None)))
+    if ((result.get("_ended_by") != "story_window" and not after_choice) or result.get("story_continues")
+            or result.get("pending") or result.get("error") or result.get("_interrupted")
+            or result.get("_title_boundary") or rendered_ended(result)
+            or not result.get("action_nonce") or result.get("transaction_state") not in ("applied", "settled")):
+        return
+    buttons = [row for row in result.get("controls") or ()
+               if isinstance(row, dict) and row.get("number") is not None]
+    if len(buttons) != 1 or buttons[0].get("source") != "button":
+        return
+    from .act_settle import TEXT_FOLLOWS_MAX_SECONDS
+    # It is the arrival of the button that starts this short hold, even
+    # at the story idle edge. It never extends the call or the read cap.
+    # A late line restarts the silence timer, but does not make a long
+    # passage a quick transition. Keep the caption allowance in that case.
+    long_passage = (window is not None and window.started is not None
+                    and window.idle_seconds is not None
+                    and time.monotonic() - window.started >= window.idle_seconds - TEXT_FOLLOWS_MAX_SECONDS)
+    full_grace = long_passage or result.get("_ended_by") == "story_window"
+    grace = _remaining_act_result_timeout(params, TEXT_FOLLOWS_MAX_SECONDS if full_grace else 1.0)
+    if grace < 0.2:
+        return
+    if _act_interrupt_requested(ctx):
+        result["_interrupted"] = True
+        return
+    # Once settled the caption may be ordinary story, outside the
+    # receipt. Read only this action and its ordinary continuation.
+    lane = ({"_ordinary_only": True, "_ordinary_action_id": result["action_id"]}
+            if result.get("transaction_state") == "settled" and result.get("action_id")
+            else {"action_nonce": result["action_nonce"]})
+    tail = handle_wait(ctx, {
+        "_min_wait": grace,
+        "_caption_probe": "follow" if long_passage else "first",
+        "_answered_requests": (result.get("initial_request_id"),),
+        **lane, "timeout": grace,
+        "_result_deadline": params.get("_result_deadline"),
+        "_return_on_admission": True, "_pre_action_drain": True,
+        "format": params.get("format", ctx.output_format),
+    })
+    _merge_newer_render(result, tail, keep_story=True, adopt_state=not tail.get("error"))
+    if tail.get("_interrupted"):
+        result["_interrupted"] = True
+
+
+def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """An act reply shows a decision only after its lead-up, as wait's does.
+
+    The act's settle can end on a screen of controls while a line the game
+    says with it is still unread (Long Live the Queen's weekend question,
+    recorded after the screen's options). A decision whose position the
+    stream has read up to needs no check. Otherwise one private read checks
+    it as state() would. When unread story precedes it, or the check cannot
+    be made (no budget left, the read times out or fails), the reply keeps
+    the click's outcome and withholds the decision, pointing to wait(); the
+    trailing-story read below then reads on to deliver the story and the
+    decision in order when the budget allows. Fail closed, never open.
+    """
+    if result.get("unread_story") or result.get("error"):
+        return
+    if not (result.get("pending") or _reply_offers_controls(result)):
+        return
+    pending_raw = result.get("_pending_raw") or (result.get("_data") or {}).get("_pending_raw")
+    read_through = getattr(ctx.client, "_decision_read_through", None)
+    if (isinstance(pending_raw, dict) and type(pending_raw.get("_seq")) is int and callable(read_through)
+            and read_through(pending_raw)
+            and _decision_prefix_delivered(ctx, {"pending_request": pending_raw})):
+        return  # The stream read everything before this decision.
+    deadline = params.get("_result_deadline")
+    remaining = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 2.0
+    raw = None
+    if remaining > 0.05:
+        try:
+            with private_read(ctx.client):
+                raw = _call_with_timeout(ctx.client.state, min(2.0, max(0.05, remaining / 2.0)))
+        except Exception:
+            raw = None
+    checked = isinstance(raw, dict) and bool(raw)
+    if checked and _decision_prefix_delivered(ctx, raw):
+        return
+    from .format import BUTTON_BLOCK_FIELDS, _attach_playback_status
+    shortcut_only = _only_menu_shortcut(result) or (
+        not result.get("pending") and _rendered_has_script_story(result)
+        and _only_menu_shortcut(result, toolbar=True))
+    _drop_nested_screen(result)
+    for view in (result, result.get("_data") if isinstance(result.get("_data"), dict) else {}):
+        for key in _WITHHELD_DECISION_FIELDS + BUTTON_BLOCK_FIELDS:
+            view.pop(key, None)
+        clear_presentation(view)
+    result["_data"] = dict(result.get("_data") or {}, unread_story=True)
+    result["controls"] = []
+    result.update(_attach_playback_status({}, {"unread_story": True}))
+    if shortcut_only:
+        # Withhold the toolbar just as conservatively, without promising
+        # a menu on the next read.
+        result["pacing_guidance"] = act_story_handback_hint()
+    elif not checked:
+        result["pacing_guidance"] = (
+            "There may be unread story before the current decision; it could not be checked. "
+            "Call {} to read it and receive the controls in order.".format(tool_ref("wait")))
+
+
+def _reply_offers_controls(result: dict) -> bool:
+    """Does the reply show something the agent can act on: a decision, a
+    button row, or an enabled control?"""
+    if result.get("pending") or (isinstance(result.get("buttons"), str) and result["buttons"].strip()):
+        return True
+    return any(isinstance(control, dict) and not control.get("disabled")
+               for control in result.get("controls") or ())
+
+
+def _note_story_left_open(result: dict) -> None:
+    """A settled act whose reply shows nothing to act on says what comes
+    next: wait() (as a story hand-back does), or advance() for a line held
+    for a click. The game's own load prompt ("Yes") answered only "Clicked
+    Yes".
+
+    A reply that shows controls (a title, a week menu, a HUD) is a screen
+    the agent acts on: no note. An act still running or unconfirmed gets
+    its own guidance later; an end, an error or a note that already names
+    wait or advance is left alone.
+    """
+    transaction = result.get("transaction") if isinstance(result.get("transaction"), dict) else {}
+    if transaction.get("transaction_state", result.get("transaction_state")) != "settled":
+        return
+    if (result.get("story_continues") or result.get("error") or result.get("pending")
+            or result.get("stream_closed") or result.get("_title_boundary")
+            or rendered_ended(result) or result.get("_interrupted") or _delivered_rollback_hold(result)):
+        return
+    warning = result.get("warning") if isinstance(result.get("warning"), str) else ""
+    if names_tool(warning, "wait") or names_tool(warning, "advance"):
+        return
+    # A state-only refresh can also pick up the shortcut after the
+    # scoped read. Do not let it invite an advance past unread lines.
+    if _completed_image_click(transaction or result, result) and _before_first_line(result):
+        _mark_act_story_continues(result)
+        return
+    if _reply_offers_controls(result) or _has_actionable_rendered_state(result):
+        return
+    if _line_awaits_click(result):
+        result["warning"] = "{} {}".format(warning, _advance_hint()).strip()
+        return
+    _mark_act_story_continues(result)
 
 
 def _drain_trailing_story_before_decision(ctx: HandlerContext, result: dict, params: dict) -> None:
@@ -8834,6 +9356,10 @@ def _drain_trailing_story_before_decision(ctx: HandlerContext, result: dict, par
     tail and the decision together, in story order.
     """
     nested = result.get("wait") if isinstance(result.get("wait"), dict) else {}
+    # At the story window the next wait owns the unread tail. Spending
+    # another grace period here could print a menu below "No choice yet".
+    if result.get("story_continues") or result.get("_ended_by") == "story_window":
+        return
     if not (result.get("unread_story") or nested.get("unread_story")):
         return
     deadline = params.get("_result_deadline")
@@ -8846,7 +9372,11 @@ def _drain_trailing_story_before_decision(ctx: HandlerContext, result: dict, par
     # Ordinary lane only, bound to this action: the tail must never select or
     # absorb another active action. Half the remaining budget at most, so the
     # act's own deadline keeps room for rendering.
-    tail_params = {"timeout": min(3.0, remaining / 2.0),
+    # A completed navigation has already returned from its non-story
+    # action. Give the panel one second to redraw. A late tail still has
+    # to pass the same unread-story check or the agent needs one wait.
+    grace = 1.0 if navigation_receipt_completed(prior_transaction or result.get("transaction")) else 3.0
+    tail_params = {"timeout": min(grace, remaining / 2.0),
                    "_result_deadline": deadline,
                    "_ordinary_only": True,
                    "format": params.get("format", ctx.output_format)}
@@ -8933,6 +9463,16 @@ def _refresh_missing_screen_text_from_state(
         )
         if passive_overlay:
             return screen
+        # A timed NVL preview is not a bare decision. The shim publishes
+        # the menu caption as narration when the automatic option finishes.
+        # Leave it to that stream rather than copying the provisional screen
+        # and trying to deduplicate legitimate identical lines afterwards.
+        if (_pending_auto_advancing(result) and not screen.get("overlay_active")
+                and not screen.get("modal_screens") and any(
+                    isinstance(row, dict) and row.get("screen") in ("nvl", "nvl_choice", "choice")
+                    and row.get("type") == "choice"
+                    for row in screen.get("interactions") or ())):
+            return
         current_screen_presentation = _ordinary_screen_presentation_signature(
             screen)
         if (
@@ -9025,9 +9565,8 @@ class _ActCall:
     read_request_id: Any = None
     read_choices: Any = None
     read_actionable_snapshot: Any = None
-    read_controls: Any = None
-    read_interactions: Any = None
-    read_decision: dict | None = None
+    # The table the caller was shown (presented_table.read_table).
+    table: PresentedTable = field(default_factory=PresentedTable)
     # What the game shows now, read once before acting.
     pre_state_result: dict | None = None
     pre_state_sig: tuple | None = None
@@ -9075,35 +9614,22 @@ def _read_pre_act_surface(ctx: HandlerContext, call: _ActCall) -> dict | None:
     # bare truthiness test would wrongly read as True. See _coerce_bool.
     call.do_wait = _coerce_bool(params.get("wait"), ctx.act_wait)
 
-    # The id of the request this client last RENDERED to its caller —
-    # the previous wait/state/choices output (persisted across CLI
-    # invocations, in-memory for MCP).  Captured BEFORE our own state
-    # fetch below refreshes it: this is the binding for "act N is a
-    # reply to the numbered list you last saw".
-    call.read_request_id = getattr(ctx.client, "last_request_id", None)
-    # The choices the caller last RENDERED, captured before our state fetch
-    # below overwrites them.  Lets the staleness guard tell a bare request-id
+    # The table this client last PRESENTED to its caller (persisted across
+    # CLI invocations, in-memory for MCP), read BEFORE our own state fetch
+    # below: "act N" replies to the numbered list the caller last saw. Its
+    # request id and choices let the staleness guard tell a bare request-id
     # rotation (same menu re-emitted) from a genuine decision-point change.
-    call.read_choices = getattr(ctx.client, "last_choices", None)
-    call.read_actionable_snapshot = getattr(
-        ctx.client, "last_actionable_snapshot", None,
-    )
     # An auto-retry carries its own frozen target table (verified equivalent
     # to the one the agent was shown); it never reads or replaces the
     # published binding.
-    frozen = call.params.get("_retry_presented")
-    presented = (frozen if isinstance(frozen, dict)
-                 else getattr(ctx.client, "presented_decision", None) or {})
+    presented = call.table = read_table(ctx.client, frozen=call.params.get("_retry_presented"))
     if getattr(ctx.client, "reservation_ended", False):
         return _reservation_ended_refusal(ctx)
-    call.read_request_id = presented.get("request_id")
-    call.read_choices = presented.get("choices")
-    call.read_actionable_snapshot = presented.get("snapshot")
-    call.read_controls = presented.get("controls")
-    call.read_interactions = presented.get("interactions")
-    call.read_decision = presented.get("decision")
+    call.read_request_id = presented.request_id
+    call.read_choices = presented.choices
+    call.read_actionable_snapshot = presented.snapshot
     if call.is_numeric or call.operation == "drag":
-        call.expected_decision = presented.get("decision")
+        call.expected_decision = presented.decision
 
     if (call.is_numeric or call.operation == "drag") and getattr(ctx.client, "instance_id", None) is not None:
         call.expected_epoch = getattr(ctx.client, "last_rendered_epoch", None) or (
@@ -9143,6 +9669,10 @@ def _read_pre_act_surface(ctx: HandlerContext, call: _ActCall) -> dict | None:
                        "answer it. Answer with {}.".format(
                            str(pending_now.get("prompt") or "a text prompt"),
                            tool_ref("input_text", "your text", invocation=True)))
+    restoration = read_now.get("_restoration") or {}
+    if restoration.get("restore_id") and not restoration.get("ready"):
+        return refusal("load_presentation_pending",
+                       "Did not act: the restored frame is not ready. Observe the pending load or read state again.")
     if (call.is_numeric or call.operation == "drag") and not presented:
         if ((call.pre_state_result or {}).get("_data") or {}).get("unread_story"):
             return refusal("unread_story",
@@ -9151,19 +9681,20 @@ def _read_pre_act_surface(ctx: HandlerContext, call: _ActCall) -> dict | None:
         current_epoch = (getattr(ctx.client, "instance_id", None),
                          getattr(ctx.client, "_instance_reset_generation", None))
         if rendered_epoch is not None and tuple(rendered_epoch) != current_epoch:
+            if restoration.get("restore_id") and rendered_epoch and rendered_epoch[0] == current_epoch[0]:
+                return refusal("stale_numbered_surface",
+                               "Did not act: the displayed numbers belong to an earlier game timeline. Read state and choose again.")
             return refusal("stale_game_instance",
                            "Did not act: the displayed controls belong to an earlier game timeline. Read state and choose again.")
         return refusal("numbered_surface_not_presented",
                        "Did not act: no numbered controls have been presented. Read state and choose again.")
-    restoration = ((call.pre_state_result or {}).get("_data") or {}).get("_restoration") or {}
-    if restoration.get("restore_id") and not restoration.get("ready"):
-        return refusal("load_presentation_pending",
-                       "Did not act: the restored frame is not ready. Observe the pending load or read state again.")
     _timed_out = _act_preflight_timeout_result(params)
     if _timed_out is not None:
         return _timed_out
+    # What this act's own state read just observed (a read cache; the
+    # decision the caller was shown is the table read above).
     call.pre_actionable_snapshot = getattr(
-        ctx.client, "last_actionable_snapshot", None,
+        ctx.client, "observed_actionable_snapshot", None,
     )
     if call.operation == "drag":
         # A fresh CLI context can observe an already-delivered Start boundary
@@ -9244,9 +9775,10 @@ def _read_pre_act_surface(ctx: HandlerContext, call: _ActCall) -> dict | None:
     call.starts_timeline = (
         call.operation == "act"
         and _pre_lifecycle.get("context") in {"main_menu", "menu"}
-        and _normalize_label(_timeline_action_label) in {
-            "start", "new game", "newgame",
-        }
+        and (_normalize_label(_timeline_action_label) in {"start", "new game", "newgame"}
+             # Any title button running Start(), whatever its label.
+             or _button_runs_start_action({}, call.pre_state_result, button_context=True,
+                                          target=_timeline_action_label))
     )
     if call.starts_timeline:
         call.old_timeline_held = tuple(getattr(ctx.client, "_prefetched_events", ()) or ())
@@ -9308,14 +9840,14 @@ def _resolve_drag_pair(ctx: HandlerContext, call: _ActCall) -> dict | None:
     if not decision_still_valid(DecisionRef.from_binding(call.expected_decision, numbered=True),
             presentation_decision(call.pre_data), presentation_only=True):
         return refuse("stale_numbered_surface", "Did not drag: the displayed choices changed. Read state again.")
-    shown = call.read_controls or []
+    shown = call.table.controls or []
     current = presented_controls(call.pre_data, call.pre_state_result or {})
     live = call.pre_data.get("_interactions") or []
     endpoints = []
     for selector, role in ((call.params["source"], "drag_source"), (call.params["drop_target"], "drop_target")):
         mode = _act_target_mode(call.params)
         if mode == "auto":
-            conflict = _digit_target_refusal(selector, shown, "drag")
+            conflict = _digit_target_refusal(selector, call.table.digit_candidates(), "drag")
             if conflict is not None:
                 return conflict
         numeric = selector.isascii() and selector.isdigit() and mode != "label"
@@ -9329,7 +9861,7 @@ def _resolve_drag_pair(ctx: HandlerContext, call: _ActCall) -> dict | None:
                           "Did not drag: each endpoint must uniquely name a displayed control.")
         row = rows[0]
         now = [item for item in current if item.get("id") == row.get("id")]
-        before = [item for item in (call.read_interactions or []) if item.get("id") == row.get("id")]
+        before = [item for item in (call.table.interactions or []) if item.get("id") == row.get("id")]
         matched = [item for item in live if item.get("id") == row.get("id")]
         if (len(now) != 1 or len(before) != 1 or len(matched) != 1
                 or any(now[0].get(k) != row.get(k) for k in ("number", "id", "label", "source"))
@@ -9360,6 +9892,10 @@ def _act_target_mode(params):
 
 
 def _act_target_mode_error(params, target_keys=("target",)):
+    if "action_nonce" in params and (not isinstance(params["action_nonce"], str)
+                                     or not params["action_nonce"].strip()):
+        return refusal("invalid_arguments", "action_nonce must be a non-empty string when supplied.",
+                       accepted=False, submission_attempted=False)
     mode = params.get("by")
     if mode not in (None, "", "auto", "number", "label"):
         return refusal("invalid_argument", 'by must be "auto", "number" or "label".')
@@ -9402,11 +9938,20 @@ def _digit_target_refusal(target, controls, tool="act"):
     if not conflicts:
         return None
     numbered = [row for row in controls or [] if row.get("number") == int(target)]
+    if not numbered and all(row.get("number") is None for row in conflicts):
+        message = ("Repeat the {} with {}.".format(tool, by("label")) if len(conflicts) == 1
+                   else "Several controls share that label. Use a unique displayed control ID.")
+        return refusal("ambiguous_digit_target",
+                       "Target {!r} is a label without a displayed number. {}".format(str(target), message),
+                       ambiguous_controls=[{key: row.get(key) for key in ("number", "id", "label")}
+                                           for row in conflicts])
     alternatives_rows = numbered + conflicts
     def alternative(row):
         ways = []
         if row.get("number") is not None:
             ways.append("number {} with {}".format(row["number"], by("number")))
+        elif len(conflicts) == 1 and row is conflicts[0]:
+            ways.append("label {!r} with {}".format(row["label"], by("label")))
         # A digit-only id goes down the same numeric path, so only a real id helps.
         if row.get("id") is not None and not str(row["id"]).isdigit():
             ways.append("id {!r}".format(row["id"]))
@@ -9458,6 +10003,13 @@ def _act_sameness() -> str:
     return "raw" if value == "raw" else "seen"
 
 
+def _numbered_screen_choice(data: dict, control: dict) -> bool:
+    # Screen choices are displayed in the pending list but still target a
+    # native button. They have no menu request to pin an ordinal to.
+    return control.get("source") == "choice" and bool(
+        (data.get("_pending_raw") or {}).get("_screen_choices"))
+
+
 def _seen_numbered_follow(call: _ActCall) -> dict | bool | None:
     """Prove a number against the shown table; follow its control if it moved.
 
@@ -9470,7 +10022,7 @@ def _seen_numbered_follow(call: _ActCall) -> dict | bool | None:
     """
     from .format import presented_controls
     current_decision = presentation_decision(call.pre_data)
-    shown = call.read_controls
+    shown = call.table.controls
     if not isinstance(call.expected_decision, dict) or not isinstance(current_decision, dict) or not shown:
         return None
     # Everything but the raw surface digest must still match.
@@ -9521,16 +10073,19 @@ def _seen_numbered_follow(call: _ActCall) -> dict | bool | None:
             if control.get("id"):
                 return it.get("id") == control.get("id")
             # The resolver's own choice-label projection (below).
-            return choice_label_for_display(it.get("display_label")) == control.get("label")
+            return pending_interaction_label(it) == control.get("label")
+        from .format import _interaction_is_story_choice_candidate
+        screen_choice = _numbered_screen_choice(call.pre_data, control)
         return [it for it in rows or () if isinstance(it, dict)
                 and same(it) and not it.get("_request_only")
-                and (it.get("source") == "choice") == is_choice]
-    before = recorded(call.read_interactions, row)
+                and (_interaction_is_story_choice_candidate(it) if screen_choice
+                     else (it.get("source") == "choice") == is_choice)]
+    before = recorded(call.table.interactions, row)
     after = recorded(call.pre_data.get("_decision_interactions", call.pre_data.get("_interactions")), now_row)
     if (len(before) != 1 or len(after) != 1
             or interaction_fingerprint(before[0]) != interaction_fingerprint(after[0])):
         return None
-    if row.get("source") != "choice":
+    if before[0].get("source") != "choice":
         # The chosen control's own occurrence, as a label/id act checks it: a
         # control that disappeared and came back is a new occurrence.
         # Choices are pinned by their request id.
@@ -9544,6 +10099,54 @@ def _seen_numbered_follow(call: _ActCall) -> dict | bool | None:
     return True
 
 
+def _shown_partial_target(table, matched: dict) -> bool:
+    """Check the printed row as well as the resolver's native fingerprint."""
+    from .format import _interaction_is_story_choice_candidate, _pending_choice_id
+    if (matched.get("source") == "button" and matched.get("id")
+            and _pending_choice_id(matched) is None and _interaction_is_story_choice_candidate(matched)):
+        # Promoted focus-list buttons lose their private id and marker in
+        # the pending list. Modal panels can keep the id. Require positive
+        # delivery evidence and a single visible row in either case.
+        label = pending_interaction_label(matched)
+        return table.delivers(matched) is True and sum(
+            1 for row in table.controls or () if row.get("label") == label
+            and (row.get("id") == matched.get("id")
+                 or (row.get("source") == "choice" and not row.get("id")))) == 1
+    is_choice = matched.get("source") == "choice" or (
+        not matched.get("source") and matched.get("type") == "choice")
+    return any(row.get("id") == matched.get("id")
+               and row.get("label") == choice_label_for_display(matched.get("display_label"))
+               and (row.get("source") == "choice") == is_choice
+               for row in table.controls or ())
+
+
+def _available_navigation_hint(call, interactions):
+    """Suggest enabled navigation labels the agent saw and can still use."""
+    shown = {(row.get("id"), row.get("display_label")) for row in call.table.interactions or ()}
+    labels = [render_game_label(row["display_label"]) for row in interactions
+              if row.get("display_label") and selectable_row(row)
+              and (row.get("id"), row["display_label"]) in shown
+              and (row.get("type") == "nav" or row.get("category") == "navigation")]
+    return " Available navigation includes {}.".format(", ".join(labels[:5])) if labels else ""
+
+
+def _information_stem_refusal(call, matched, interactions):
+    """A word stem in a status sentence does not name a disabled control."""
+    from .action_surface import presentation_information
+    from .target_matching import control_label_key, control_label_match_kind
+    if not presentation_information(matched):
+        return None
+    label = control_label_key(matched.get("display_label") or matched.get("label"), exact=True)
+    target = control_label_key(call.target_str, exact=True)
+    # Preserve the disabled reason for complete words and annotated shop rows.
+    if not target or control_label_match_kind(label, target, True) not in (2, 3):
+        return None
+    hint = _available_navigation_hint(call, interactions)
+    return refusal("target_not_visible",
+                   "Did not act: {!r} is not a visible control.{} Call {} for the current options.".format(
+                       call.target_str, hint, tool_ref("state")), _target_not_visible_at_act=True)
+
+
 def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
     """Map the target onto a concrete control, or refuse.
 
@@ -9554,7 +10157,7 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
     """
     params = call.params
     if call.is_numeric and call.by == "auto":
-        conflict = _digit_target_refusal(call.target_str, call.read_controls, call.operation)
+        conflict = _digit_target_refusal(call.target_str, call.table.digit_candidates(), call.operation)
         if conflict is not None:
             return conflict
     if call.is_numeric and _act_sameness() == "seen":
@@ -9619,11 +10222,16 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
                 "ok": False, "execution_applied": False, "delivery": DELIVERY_NOT_SENT, "error": "Did not act: nothing is numbered. Read state again."}
         # Older persisted checkpoints have no projection. Real clients must
         # refresh instead of reconstructing what a previous caller saw.
-        shown = call.read_controls
+        shown = call.table.controls
         if shown is None:
             return {"ok": False, "reason": "numbered_surface_not_presented",
                     "error": "Read state again before choosing a number."}
         matches = [row for row in shown if row.get("number") == call.idx]
+        if not matches:
+            from .presented_table import closed_section_refusal
+            closed = call.table.closed_entry(number=call.idx)
+            if closed is not None:
+                return closed_section_refusal(closed, str(call.idx))
         if len(matches) != 1:
             return {"ok": False, "error": "Index {} is out of range: {} option(s) displayed; disabled controls have no number. Read state again.".format(call.idx, len(shown))}
         row = matches[0]
@@ -9646,13 +10254,20 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
         # identities used for labels, including request-published buttons.
         interactions = call.pre_data.get("_decision_interactions",
                                          call.pre_data.get("_interactions")) or []
-        candidates = [it for it in interactions if
-            (it.get("source") == "choice" or (it.get("source") != "button" and it.get("type") == "choice")) == (row["source"] == "choice")]
+        screen_choice = _numbered_screen_choice(call.pre_data, row)
+        if screen_choice:
+            from .format import _interaction_is_story_choice_candidate
+            candidates = [it for it in interactions if _interaction_is_story_choice_candidate(it)]
+        else:
+            candidates = [it for it in interactions if
+                (it.get("source") == "choice" or (it.get("source") != "button" and it.get("type") == "choice")) == (row["source"] == "choice")]
         matching = [it for it in candidates if
             (it.get("id") == row["id"] if row.get("id") else
-             (choice_label_for_display(it.get("display_label")) if row["source"] == "choice"
+             (pending_interaction_label(it) if row["source"] == "choice"
               else it.get("display_label")) == row.get("label"))]
-        if row["source"] == "choice" and not row.get("id"):
+        if row["source"] == "choice" and not row.get("id") and not screen_choice:
+            # Synthetic screen buttons have independent interaction indices.
+            # Only a native menu pins duplicate labels to an ordinal.
             # The presented choice ordinal is the shim's enabled-choice
             # ordinal. It distinguishes equal labels inside this already
             # verified menu; it is never a fallback for unpresented numbers.
@@ -9668,7 +10283,7 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
             # An ID proves which resolver row we found, not that it was the row
             # the agent saw. Preserve the display boundary (including the empty
             # choice placeholder) and refuse mismatched request/interaction data.
-            shown_label = choice_label_for_display(matched.get("display_label"))
+            shown_label = pending_interaction_label(matched)
             if shown_label != row.get("label"):
                 return refusal("numbered_identity_mismatch",
                                "Did not act: the displayed choice does not match its interaction. Read state again.",
@@ -9680,7 +10295,7 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
             return {"ok": False, "_unmapped_numbered_button": True,
                     "error": "Numbered button has no unambiguous interaction identity. Read state again."}
         identity = (matched or {}).get("id") or row.get("id")
-        direct_choice = (row["source"] == "choice" and matched
+        direct_choice = (row["source"] == "choice" and matched and not screen_choice
                          and matched.get("index") == call.idx
                          and not matched.get("disabled"))
         if not direct_choice and (identity or row["source"] == "button"
@@ -9693,8 +10308,10 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
             call.idx = None
         if matched:
             from .client import interaction_fingerprint
-            previous = [it for it in (call.read_interactions or [])
-                        if it.get("id") == matched.get("id")
+            # The shown row by recorded identity: its id, else its label
+            # within its section (two id-less rows are not one row).
+            previous = [it for it in (call.table.interactions or [])
+                        if isinstance(it, dict) and same_row(it, matched)
                         and it.get("source") == matched.get("source")]
             if len(previous) == 1:
                 expected = interaction_fingerprint(previous[0])
@@ -9738,16 +10355,19 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
                                "Did not act: the current decision could not be read. Read state and try again.")
             from .decision import decision_interactions
             interactions = _normalize_interaction_disabled(decision_interactions(state))
-            hidden_choice_labels = _hidden_choice_labels(call.pre_state_result)
+            # A panel can open between initial presentation and this binding read.
+            # Resolve only against the surface that will authorize the click.
+            live = {"_data": build_state_data(state)}
+            covered = _modal_overlay_hidden_label_refusal(call.target_str, live)
+            if covered is not None:
+                return covered
+            hidden_choice_labels = _hidden_choice_labels(live)
             resolve = _label_only_match if call.by == "label" else _resolve_label_interaction
             # One resolution: rows answer to their ids and printed numbered
             # lines whole, and to the labels and annotated forms the agent
             # read, partially. by="label" names labels only, never a number.
-            try:
-                printed = (None if call.by == "label"
-                           else (build_state_data(state).get("pending") or {}).get("choices"))
-            except Exception:
-                printed = None
+            printed = (None if call.by == "label"
+                       else (live["_data"].get("pending") or {}).get("choices"))
             match = resolve_with_shown_choices(resolve, call.target_str, interactions,
                                                _pending_choice_items(state), hidden_choice_labels,
                                                printed=printed)
@@ -9758,8 +10378,14 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
                 # independently (Echoes' KIT/toolkit shape once resolved
                 # differently on each side of that seam).
                 return _ambiguous_act_target_refusal(
-                    call.target_str, match.ambiguous, call.read_controls)
+                    call.target_str, match.ambiguous, call.table.controls)
             matched = match.matched
+            if matched and not exact_match and not selectable_row(matched):
+                unavailable = _information_stem_refusal(call, matched, interactions)
+                if unavailable:
+                    return unavailable
+            if matched and isinstance(params.get("_retry_match"), dict):
+                params["_retry_match"].update(matched)
             # An exact label acts on the live decision by design (it names
             # its target; tests: test_decision_false_refusals,
             # test_exact_labels_and_ids_keep_live_resolution). It must not
@@ -9773,10 +10399,9 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
             # shown survives the presentation being cleared (instance change,
             # lane takeover, CLI withholding); a label act made without
             # any read still resolves live.
-            shown = ((getattr(ctx.client, "presented_decision", None) or {}).get("decision")
-                     or getattr(ctx.client, "last_shown_decision", None))
+            shown = shown_fence(ctx.client)
             if (isinstance(shown, dict) and isinstance(matched, dict)
-                    and not _shown_target_current(shown, state.get("decision"), matched)
+                    and not shown_target_current(shown, state.get("decision"), matched)
                     and not _decision_prefix_delivered(ctx, state, story_only=True)):
                 return refusal("unread_story",
                                "Did not act: unread story came before this option appeared. "
@@ -9785,27 +10410,36 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
             if operation_refusal is not None:
                 return operation_refusal
             call.expected_decision = state.get('decision')
+            if matched and not exact_match and call.table.closed_sections:
+                # An abbreviation presumes the reader saw the row; an exact
+                # label or id names its target and keeps live resolution.
+                from .presented_table import closed_section_refusal
+                closed = call.table.closed_entry(row=matched)
+                if closed is not None:
+                    return closed_section_refusal(closed, repr(str(call.target).strip()))
             if matched and not exact_match:
                 from .client import interaction_fingerprint
                 expected = interaction_fingerprint(matched)
-                previous = resolve(str(call.target).strip(), call.read_interactions or [])
+                previous = resolve_with_shown_choices(
+                    resolve, str(call.target).strip(), call.table.interactions or [], [])
                 same_decision = decision_still_valid(
-                    DecisionRef.from_binding(call.read_decision), call.expected_decision)
+                    DecisionRef.from_binding(call.table.decision), call.expected_decision)
+                if same_decision and call.table.delivers(matched) is not None:
+                    # The table's decision may hold rows the reader was not
+                    # shown (a folded section, a sections reply's private
+                    # read): an abbreviation needs its own row delivered.
+                    same_decision = call.table.delivers(matched)
                 # A stable selected row may survive unrelated surface changes,
                 # but the earlier target must have meant that same visible row.
-                same_row = (previous.matched is not None
+                same_shown_row = (previous.matched is not None
                     and interaction_fingerprint(previous.matched) == expected
-                    and any(row.get("id") == matched.get("id")
-                            and row.get("label") == choice_label_for_display(matched.get("display_label"))
-                            and (row.get("source") == "choice") == (
-                                matched.get("source") == "choice" or (
-                                    not matched.get("source") and matched.get("type") == "choice"))
-                            for row in call.read_controls or [])
+                    and _shown_partial_target(call.table, matched)
                     and decision_still_valid(
-                        DecisionRef.from_binding(call.read_decision, target=expected),
+                        DecisionRef.from_binding(call.table.decision, target=expected),
                         call.expected_decision, interactions=interactions))
-                if not same_decision and not same_row:
-                    if not call.read_decision and not call.read_controls:
+                if not same_decision and not same_shown_row:
+                    if (not call.table.decision and not call.table.controls
+                            and not getattr(ctx.client, "last_shown_decision", None)):
                         # Nothing was shown to this caller yet, so nothing
                         # "changed": say what a partial label needs.
                         return refusal("unread_partial_label",
@@ -9813,11 +10447,11 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
                                        "been read yet to show which control it means. {} first, "
                                        "or send the full label.".format(
                                            str(call.target).strip(), tool_ref("state", verb="Read")))
-                    change = _describe_decision_change(call.read_decision, call.expected_decision)
+                    change = _describe_decision_change(call.table.decision, call.expected_decision)
                     return refusal("stale_presented_surface",
                                    "Did not act: the displayed choices changed. Read state again.",
                                    stale_details={"change": change})
-                call.expected_decision = call.read_decision
+                call.expected_decision = call.table.decision
             if matched and not matched.get("_request_only"):
                 from .client import interaction_fingerprint
                 call.expected_interaction = interaction_fingerprint(matched)
@@ -9847,18 +10481,24 @@ def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
                 # explains WHY the target is not on the surface, and that it
                 # is one CLOSE away rather than gone.
                 panel_refusal = _modal_overlay_hidden_label_refusal(
-                    call.target_str, call.pre_state_result, unresolved=True,
+                    call.target_str, live, unresolved=True,
                 )
                 if panel_refusal is not None:
                     return panel_refusal
-                note = _open_panel_note(call.pre_state_result)
+                picker = "menu" in (call.pre_data.get("_live_prompt_screens") or ())
+                note = _open_panel_note(call.pre_state_result) if interactions and not picker else ""
                 if note:
                     note += (" Use its controls, or close it ({}) first if the target is "
                              "outside it.".format(tool_ref("back")))
+                guidance = " Call {} and act on a visible option.".format(tool_ref("state"))
+                if not interactions:
+                    guidance = " No controls are visible yet. {} to check again.".format(
+                        tool_ref("wait", verb="call"))
+                elif not note:
+                    guidance = _available_navigation_hint(call, interactions) or guidance
                 return refusal("target_not_visible",
                                "Did not act - target {!r} is not in the rendered "
-                               "choices or controls.{} Call {} and act on a "
-                               "visible option.".format(call.target_str, note, tool_ref("state")),
+                               "choices or controls.{}{}".format(call.target_str, note, guidance),
                                _target_not_visible_at_act=True)
             # Request-published rows are already included by decision_interactions.
             # Never forward unmatched text for a second independent resolution.
@@ -10285,10 +10925,12 @@ def _settle_drag_after_submission(ctx: HandlerContext, call: _ActCall, result: d
                 error="The drag's release was not confirmed. Read state; do not repeat this operation.")
     elif result.get("transaction_state") in {"failed", "rejected"}:
         result.update(success=False, ok=False)
-    elif call.do_wait and nonce:
-        result.update(observation_unconfirmed=True, retry_safe=False,
-            warning="Drag outcome is still pending. Continue with {}; do not submit another drag.".format(
-                _wait_ref(nonce)))
+    elif nonce:
+        if call.do_wait:
+            result.update(observation_unconfirmed=True, retry_safe=False)
+        # Without waiting too: the reply names the wait that observes it.
+        result.update(warning="Drag outcome is still pending. Continue with {}; do not submit another drag.".format(
+            _wait_ref(nonce)))
     return result
 
 
@@ -10369,6 +11011,32 @@ def _settle_act_after_submission(ctx: HandlerContext, call: _ActCall, result: di
                     ctx.client._unconfirmed_act_mark = (
                         result.get("action_nonce"), acted_id, previous_acted_id)
 
+    # The agent's next story-moving action ends a rewind's hold, as its next
+    # wait does. A control the act leaves behind (a restored screen) may not
+    # release it in the game. The act owns exactly the hold it was admitted
+    # on, released once its execution is confirmed: never before, and never
+    # a newer rewind's hold.
+    pre_status = _playback_status(call.pre_state_result or {})
+    admitted_hold = (pre_status.get("rewind_hold") if call.operation == "act" and isinstance(pre_status, dict)
+                     and type(pre_status.get("rewind_hold")) is int else None)
+
+    def release_admitted_hold():
+        nonlocal admitted_hold
+        if (admitted_hold is None or not _result_succeeded(result)
+                or result.get("transaction_state") not in {"applied", "settled"}):
+            return False
+        if not _act_advances_rewind(result):
+            return False
+        hold, admitted_hold = admitted_hold, None
+        # A short command, bounded by the call's transport budget: the
+        # settle that confirmed the act may have used the result budget.
+        limit = (float(call.transport_deadline) if isinstance(call.transport_deadline, (int, float))
+                 else call.act_deadline)
+        return _release_rewind_hold(ctx, min(limit, time.monotonic() + 2.0), hold=hold)
+
+    # Confirmed already: the reply then reads on at the agent's pacing.
+    release_admitted_hold()
+
     # Follow up with wait() or state() if requested.
     if call.do_wait and _result_succeeded(result) and "wait" not in result:
         resolved_as = (
@@ -10427,6 +11095,12 @@ def _settle_act_after_submission(ctx: HandlerContext, call: _ActCall, result: di
                     result[key] = transaction[key]
             if "pending" in transaction:
                 result["transaction_pending"] = transaction["pending"]
+        # Confirmed only by the settle: release the admitted hold now, and
+        # the reply no longer claims it.
+        if release_admitted_hold():
+            for shown in (result, result.get("wait")):
+                if isinstance(shown, dict):
+                    shown.pop("pacing_guidance", None)
         # act(wait=True) returns only once a follow-up act would be admitted —
         # or says that it would not.  See _await_act_admission.
         # Settle composition can already expose the successor menu while its
@@ -10444,6 +11118,11 @@ def _settle_act_after_submission(ctx: HandlerContext, call: _ActCall, result: di
             acted_request_id=call.consumed_request_id,
         )
         _await_act_admission(ctx, result, deadline=call.act_deadline)
+        # A long opening transition can exhaust the quiet window while
+        # Start is still applied. Admission can then settle it without
+        # delivering the first line. Leave that line for the next wait.
+        if result.get("_story_entry") and not _rendered_has_story_text(result):
+            _note_story_left_open(result)
         if time.monotonic() >= call.act_deadline:
             _mark_act_result_timeout(
                 result,
@@ -10534,6 +11213,9 @@ def _drain_previous_action_before_act(ctx: HandlerContext, call: _ActCall) -> di
         return None
     previous["ok"] = False
     previous["_act_not_submitted"] = True
+    if _pending_auto_advancing(previous) and not previous.get("error"):
+        previous["error"] = "Did not submit the requested action: the previous action has output to read first."
+        return previous
     previous["error"] = (
         "Did not submit the requested action: the previous action has output "
         "to read first. Read this response, then choose from the current controls."
@@ -10561,12 +11243,12 @@ def _annotate_binding_support_refusal(result: dict, call: _ActCall) -> dict:
     original_number = (int(original_target)
                        if original_target.isascii() and original_target.isdigit() else None)
     if selected is None and original_number is not None:
-        shown = [row for row in (call.read_controls or [])
+        shown = [row for row in (call.table.controls or [])
                  if row.get("number") == original_number and row.get("source") == "button"]
         if len(shown) == 1:
             # Presentation snapshots omit binding fields; use the caller's
             # original canonical rows, captured before our refresh.
-            rows = call.read_interactions or []
+            rows = call.table.interactions or []
             matches = [row for row in rows if row.get("source") == "button"
                        and row.get("index") == shown[0].get("index")
                        and ("id" not in row or row.get("id") == shown[0].get("id"))
@@ -10583,13 +11265,136 @@ def _annotate_binding_support_refusal(result: dict, call: _ActCall) -> dict:
     return result
 
 
+def _private_state_read(ctx: HandlerContext, fmt: str):
+    """A state read that delivers nothing to the reader.
+
+    Like act's preflight it publishes no numbered table, and it records no
+    screen body or screen as delivered (``_private_read``). Timeline
+    boundaries it observes (a load, a rollback, a new instance) still take
+    effect: they describe the game, not what the reader was shown.
+    """
+    # The client's own read caches (last request, choices, actionable
+    # snapshot and presentation) are what was rendered to the reader; a
+    # private read leaves them, while it still observes the game instance.
+    try:
+        with private_read(ctx.client):
+            return handle_state(ctx, {"brief": False, "_suppress_details": True, "format": fmt,
+                                      "_private_read": True})
+    except Exception:
+        return None
+
+
+def handle_sections(ctx: HandlerContext, params: dict) -> dict:
+    """sections(show=, open=, close=): a read of the current screen's sections.
+
+    show lists a section's current rows with their screen numbers, which the
+    next numeric act may use; open also makes later replies show it in
+    full, close makes them fold it. Nothing is clicked. Names resolve against
+    the screen a private state read shows now (sections.show_sections); only
+    the rows the reply shows count as delivered.
+    """
+    from .format import presented_controls
+    from .sections import section_arguments, show_sections
+    requested, invalid = section_arguments(params)
+    if invalid is not None:
+        return refusal("invalid_arguments", invalid)
+    if not requested:
+        return refusal("invalid_arguments", "Name a section to show, open or close.")
+    fmt = params.get("format", ctx.output_format)
+    # Quiet replies omit NAVIGATION and INFO; a section asked for by name is
+    # still on the screen, so the private read sees every section.
+    fresh = _private_state_read(ctx, "text" if fmt == "quiet" else fmt)
+    data = fresh.get("_data") if isinstance(fresh, dict) else None
+    if not isinstance(data, dict) or fresh.get("error") or data.get("_state_unavailable"):
+        return refusal("state_unavailable", "The screen could not be read; nothing was shown or changed.")
+    if data.get("unread_story"):
+        return refusal("unread_story",
+                       "Unread story comes before this screen; nothing was shown or changed. "
+                       "Call {} to read it first.".format(tool_ref("wait")))
+    result = show_sections(ctx.client, fresh, requested, fmt)
+    shown = result.pop("_sections_shown", None)
+    unshown = result.pop("_sections_unshown", None) or []
+    if shown:
+        table = sections_table(ctx, fresh, shown, unshown)
+        result["_sections_table"] = table
+        numbers = {number for values in shown.values() for number in values}
+        if table is None:
+            # The rows keep their numbers as text shows them, but no table
+            # grants them: say what does. The next screen reply lists these
+            # sections in full once, so that read grants them.
+            from .sections import _section_game, section_view
+            section_view(ctx.client)["reveal"].setdefault(_section_game(ctx.client), {}).update(
+                {cat: True for cat in shown})
+            if numbers:
+                result["binding_guidance"] = UNBOUND_NUMBERS_GUIDANCE.format(tool_ref("state", verb="Read"))
+        else:
+            result["controls"] = [row for row in presented_controls(data, fresh)
+                                  if row.get("section") == "buttons" and row.get("number") in numbers]
+    return result
+
+
+def _unread_story_ahead(ctx: HandlerContext, raw: dict) -> bool:
+    """Story the reader has not been delivered is waiting: any unread row
+    shown in story order, or a decision whose lead-up was not delivered,
+    or unread rows this read no longer holds (a capped read or a trimmed
+    transcript): the stream reports them first, menu or not."""
+    if not _decision_prefix_delivered(ctx, raw):
+        return True
+    cursor = getattr(ctx.client, "cursor", None)
+    if type(cursor) is not int:
+        return False
+    unread_gap = getattr(ctx.client, "unread_transcript_gap", None)
+    if callable(unread_gap) and unread_gap(raw)[0]:
+        return True
+    held = list(getattr(ctx.client, "_prefetched_events", ()) or ())
+    unread = [e for e in raw.get("transcript", ())
+              if isinstance(e, dict) and int(e.get("_seq", 0) or 0) > cursor
+              and not e.get("restored_snapshot")
+              and not _story_row_delivered(ctx, e, raw.get("reset_generation"))]
+    return any(isinstance(e, dict) and row_shown_in_story_order(e) for e in held + unread)
+
+
+def handle_info(ctx: HandlerContext, params: dict) -> dict:
+    """info(node=None): the game's read-only information, as blocks.
+
+    One state read that delivers and records nothing: the client's read
+    caches stay as they were (as for the sections tool's private read), no
+    numbered table is published, no fold preference changes. While story
+    the reader has not been delivered waits, it refuses: the stats would
+    run ahead of the story that changes them.
+    """
+    from .format import run_info
+    from .info import build_info_tree, info_arguments, render_info
+    node, invalid = info_arguments(params)
+    if invalid is not None:
+        return refusal("invalid_arguments", invalid)
+    fmt = params.get("format", ctx.output_format)
+    with private_read(ctx.client):
+        raw, refused = _read_raw_state(ctx, 3.0)
+    if refused is not None:
+        return refused
+    if not isinstance(raw, dict) or not raw:
+        return refusal("state_unavailable", "The game could not be read; nothing was shown.")
+    if raw.get("reservation_ended") or raw.get("status") == "ended":
+        return refusal("info_unavailable", "The game has ended; there is no game information to show.")
+    run = run_info(raw)
+    if run is None:
+        if raw.get("status") == "starting":
+            return refusal("info_unavailable", "Game information becomes available once play begins.")
+        return refusal("info_unavailable",
+                       "There is no game information at the title screen; start or load a game first.")
+    if _unread_story_ahead(ctx, raw):
+        return refusal("unread_story", "Unread story comes first; {} to read it.".format(
+            tool_ref("wait", verb="call")))
+    return render_info(build_info_tree(run), node, "json" if fmt in ("json", "debug") else "text")
+
+
 def handle_act(ctx: HandlerContext, params: dict) -> dict:
     invalid = _act_target_mode_error(params)
     if invalid is not None:
         return invalid
     result = _act_with_auto_retry(ctx, params)
-    if not _COMPOSING_ACT_RESPONSE.get():
-        _publish_decision_binding(ctx, _rendered_decision_binding(result), result)
+    publish(ctx, result, kind="act")
     return result
 
 
@@ -10707,137 +11512,6 @@ def _act_retryable_refusal(result: object) -> str | None:
     return None
 
 
-_DECISION_IDENTITY_FIELDS = ("instance_id", "reset_generation", "epoch", "timeline_serial",
-                             "shim_instance", "interaction_owner")
-
-
-def _decisions_equivalent(shown: object, current: object) -> bool:
-    """Same game identity and button occurrences (table equality is separate).
-
-    Identity (instance, reset, epoch, timeline, shim, owner) and occurrences
-    must be equal. The complete ordered table is compared by
-    _tables_equivalent; the bounded diagnostic surface_rows are never a
-    correctness proof (two swapped rows past their bound would compare equal).
-    """
-    if not isinstance(shown, dict) or not isinstance(current, dict):
-        return False
-    if any(shown.get(key) != current.get(key) for key in _DECISION_IDENTITY_FIELDS):
-        return False
-    return shown.get("target_occurrences") == current.get("target_occurrences")
-
-
-def _shown_target_current(shown: dict, current: object, row: dict) -> bool:
-    """The live row is the same occurrence the shown decision held."""
-    from .decision import decision_target_key
-    if not isinstance(current, dict):
-        return False
-    if any(shown.get(key) != current.get(key) for key in _DECISION_IDENTITY_FIELDS):
-        return False
-    if ((row.get("source") == "choice" or row.get("_request_only"))
-            and shown.get("request_id") != current.get("request_id")):
-        return False  # A choice is pinned by its request.
-    key = decision_target_key(row)
-    shown_occurrences = shown.get("target_occurrences") or {}
-    return key in shown_occurrences and shown_occurrences[key] == (
-        current.get("target_occurrences") or {}).get(key)
-
-
-def _canonical_interaction(row: dict) -> tuple:
-    from .decision import interaction_fingerprint
-    fingerprint = interaction_fingerprint(row)
-    fingerprint.pop("id", None)  # volatile across re-registration
-    return tuple(sorted((key, json.dumps(value, sort_keys=True, default=str))
-                        for key, value in fingerprint.items()))
-
-
-def _tables_equivalent(shown: dict, frozen: dict, number: int) -> bool:
-    """Complete ordered control tables match, and the selected row is the same.
-
-    Every numbered control (number, label, source, section) and every
-    interaction's fingerprint (target, binding revision; ids excluded) must
-    match in order, with no length cap. The agent's selected number must
-    name a row whose own interaction fingerprint is identical in both.
-    """
-    def controls(table):
-        return [(row.get("number"), row.get("label"), row.get("source"), row.get("section"))
-                for row in table.get("controls") or [] if isinstance(row, dict)]
-    def interactions(table):
-        return [_canonical_interaction(row) for row in table.get("interactions") or []
-                if isinstance(row, dict) and not row.get("_request_only")]
-    if controls(shown) != controls(frozen) or interactions(shown) != interactions(frozen):
-        return False
-    def selected(table):
-        row = next((row for row in table.get("controls") or []
-                    if isinstance(row, dict) and row.get("number") == number), None)
-        if row is None:
-            return None
-        target = next((item for item in table.get("interactions") or []
-                       if isinstance(item, dict) and row.get("id") is not None and item.get("id") == row.get("id")),
-                      None)
-        return (row.get("label"), row.get("source"),
-                _canonical_interaction(target) if target is not None else None)
-    before, after = selected(shown), selected(frozen)
-    return before is not None and before == after
-
-
-def _act_retry_rebind(ctx: HandlerContext, deadline: float, shown: dict, number: int):
-    """Privately re-read state; return a frozen equivalent table, or None.
-
-    None means the retry must not run: no shown table, story arrived, the
-    game identity or occurrences changed, or the complete ordered control
-    table (and the selected row) differs from the one the agent was shown.
-    The published binding is never read or replaced here.
-    """
-    if not isinstance(shown, dict) or not isinstance(shown.get("decision"), dict):
-        return None
-    # Private: a state read inside an act composition records nothing as
-    # presented, exactly like the act's own preflight.
-    token = _COMPOSING_ACT_RESPONSE.set(_COMPOSING_ACT_RESPONSE.get() + 1)
-    try:
-        fresh = handle_state(ctx, {"brief": False, "_suppress_details": True,
-                                   "_result_deadline": deadline})
-    except Exception:
-        return None
-    finally:
-        _COMPOSING_ACT_RESPONSE.reset(token)
-    if not isinstance(fresh, dict) or fresh.get("error") or fresh.get("unread_story"):
-        return None
-    data = fresh.get("_data") if isinstance(fresh.get("_data"), dict) else {}
-    current = presentation_decision(data) or presentation_decision(fresh)
-    binding = _rendered_decision_binding(fresh)
-    if binding is None or not _decisions_equivalent(shown["decision"], current):
-        return None
-    # A choice is pinned by its request, as in _shown_target_current: a menu
-    # re-registered with the same rows is a menu the agent never saw.
-    if (any(isinstance(row, dict) and (row.get("source") == "choice" or row.get("_request_only"))
-            for key in ("controls", "interactions") for row in shown.get(key) or [])
-            and shown["decision"].get("request_id") != current.get("request_id")):
-        return None
-    frozen = _presentation_candidate(binding, fresh)
-    if frozen is None or not _tables_equivalent(shown, frozen, number):
-        return None
-    return frozen
-
-
-def _act_retry_number(target, by, shown: dict) -> int | None:
-    """The shown table's number for the agent's target, or None.
-
-    The retry always submits a number pinned to the frozen table, so a label
-    can never be re-resolved on a newer menu. A label must name exactly one
-    shown row.
-    """
-    controls = [row for row in (shown.get("controls") or []) if isinstance(row, dict)]
-    text = str(target).strip()
-    if by != "label" and text.isascii() and text.isdigit():
-        number = int(text)
-        return number if any(row.get("number") == number for row in controls) else None
-    if by == "number":
-        return None
-    matches = [row.get("number") for row in controls
-               if type(row.get("number")) is int and row.get("label") == text]
-    return matches[0] if len(matches) == 1 else None
-
-
 def _act_attempt_record(result: dict, reason: str | None, outcome: str) -> dict:
     transaction = result.get("transaction") if isinstance(result.get("transaction"), dict) else {}
     detail = (transaction.get("defer_reason") or result.get("defer_reason")
@@ -10869,11 +11543,12 @@ def _act_with_auto_retry(ctx: HandlerContext, params: dict) -> dict:
         if isinstance(params.get(key), (int, float)):
             deadline = min(deadline, float(params[key]))
     # The table the agent was shown, before attempt 1 can change anything.
-    shown_table = getattr(ctx.client, "presented_decision", None)
+    shown_table = table_record(ctx.client)
     shown_table = shown_table if isinstance(shown_table, dict) else {}
     attempt_params = dict(params, _result_deadline=deadline)
     attempt_params.pop("auto_retry", None)
-    result = _handle_act_composed(ctx, attempt_params)
+    resolved = {}
+    result = _handle_act_composed(ctx, dict(attempt_params, _retry_match=resolved))
     attempts = []
     for _ in range(min(limit, 2)):
         reason = _act_retryable_refusal(result)
@@ -10887,8 +11562,9 @@ def _act_with_auto_retry(ctx: HandlerContext, params: dict) -> dict:
                 or deadline - time.monotonic() < _ACT_RETRY_MIN_REMAINING_S):
             attempts[-1]["retry"] = "skipped"
             break
-        number = _act_retry_number(params.get("target"), _act_target_mode(params), shown_table)
-        frozen = _act_retry_rebind(ctx, deadline, shown_table, number) if number is not None else None
+        from .presented_table import retry_rebind
+        number = retry_number(params.get("target"), _act_target_mode(params), shown_table, resolved)
+        frozen = retry_rebind(ctx, deadline, shown_table, number) if number is not None else None
         if frozen is None:
             attempts[-1]["retry"] = "skipped"
             attempts[-1]["skip"] = ("target not unique in the shown table" if number is None
@@ -10950,8 +11626,7 @@ def handle_drag(ctx: HandlerContext, params: dict) -> dict:
     normalized = dict(params, source=selectors[0], target=selectors[0], drop_target=selectors[1])
     result = _handle_act_composed(ctx, normalized, operation="drag")
     result.setdefault("operation", "drag")
-    if not _COMPOSING_ACT_RESPONSE.get():
-        _publish_decision_binding(ctx, _rendered_decision_binding(result), result)
+    publish(ctx, result, kind="act")
     return result
 
 
@@ -10971,8 +11646,7 @@ def handle_adjust(ctx: HandlerContext, params: dict) -> dict:
     result = _handle_act_composed(ctx, params, operation="adjust")
     result.setdefault("operation", "adjust")
     result.setdefault("requested_value", value)
-    if not _COMPOSING_ACT_RESPONSE.get():
-        _publish_decision_binding(ctx, _rendered_decision_binding(result), result)
+    publish(ctx, result, kind="act")
     return result
 
 
@@ -10996,11 +11670,14 @@ def _handle_act_composed(ctx: HandlerContext, params: dict, *, operation: str = 
         # definitive receipt (which clears the client's uncertain record) can
         # settle that nonce. Do not invent "did not act" from an unreadable
         # screen, an expired local deadline, or a refused replacement payload.
+        # The bridge's deduplicated receipt for this nonce is that evidence,
+        # an applied one too (the click ran; its next screen may still be
+        # settling, and the reply says to wait for it).
         from .action_outcome import action_verdict
         definitive = (isinstance(result, dict)
             and result.get('action_nonce') == prior_nonce
             and (result.get('transaction_state') in {'settled', 'failed', 'rejected'}
-                 or action_verdict(result).kind == 'pending')
+                 or action_verdict(result).kind in ('pending', 'applied'))
             and result.get('deduplicated') is True)
         if (submission.command is None and prior_uncertain and not definitive
                 and action_requires_observation(ctx.client, prior_nonce)):
@@ -11249,7 +11926,7 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
             acted_request_id=call.consumed_request_id,
         )
         _stop_bridge_unreachable_act(ctx, result)
-        return _with_act_receipt_number(_annotate_binding_support_refusal(finalize_act_presentation(
+        result = _with_act_receipt_number(_annotate_binding_support_refusal(finalize_act_presentation(
             result,
             actionable_decision=_returned_decision_is_actionable(
                 ctx,
@@ -11257,6 +11934,14 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
                 call.read_request_id or call.pre_pending_id,
             ),
         ), call), target, operation, call.by)
+        # Keep the caller's number for a split act/wait. The engine's index
+        # and the next menu's number can both differ from the displayed one.
+        nonce = result.get("action_nonce")
+        numbers = getattr(ctx.client, "_action_numbers_by_nonce", None)
+        if (numbers is not None and result.get("presented_number") and not result.get("deduplicated")
+                and nonce in ctx.client._active_action_nonces):
+            numbers[nonce] = result["presented_number"]
+        return result
     except Exception as exc:
         from .action_outcome import ACTION_SUBMISSION
         ACTION_SUBMISSION.get().result = call.result
@@ -11373,6 +12058,29 @@ def _with_input_guidance(result: dict) -> dict:
     return result
 
 
+def _input_prompt_preflight(ctx: HandlerContext, deadline: Any) -> tuple[bool, str | None]:
+    """(withheld, seen_id) for the live prompt.
+
+    ``withheld``: a prompt is live, but the story leading to it is not
+    delivered yet. ``seen_id``: the text prompt this check passed, so the
+    text goes to that prompt and never to one that replaced it meanwhile.
+    """
+    timeout = 3.0
+    if isinstance(deadline, (int, float)):
+        timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+    try:
+        with private_read(ctx.client):
+            raw = _call_with_timeout(ctx.client.state, timeout)
+    except Exception:
+        return False, None  # The input call reads the prompt itself and reports.
+    if not isinstance(raw, dict) or not isinstance(raw.get("pending_request"), dict):
+        return False, None
+    pending = raw["pending_request"]
+    seen_id = pending.get("id") if pending.get("type") == "input_request" else None
+    return (not _decision_prefix_delivered(ctx, raw),
+            seen_id if isinstance(seen_id, str) and seen_id else None)
+
+
 def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
     """Type text for an input prompt."""
     invalid = _timeout_argument_error(params)
@@ -11393,6 +12101,17 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
             "pass it only to retry a pending input with the request_id that input returned.")
     do_wait = _coerce_bool(params.get("wait"), True)
     transport_deadline = params.get("_transport_deadline")
+    end = _reply_deadline(params)
+    if end is not None:
+        transport_deadline = min(end, transport_deadline) if transport_deadline is not None else end
+    withheld, seen_request_id = (_input_prompt_preflight(ctx, transport_deadline)
+                                 if request_id is None else (False, None))
+    if withheld:
+        # The current prompt is the one state() shows; while its lead-up is
+        # unread, state withholds it, so typing must not answer it either.
+        return refusal("unread_story",
+                       "Did not type: unread story comes first. Call {} before answering.".format(
+                           tool_ref("wait")))
     hook_payload = {"text": text, "wait": do_wait}
     if isinstance(transport_deadline, (int, float)):
         hook_payload["_transport_deadline"] = transport_deadline
@@ -11415,6 +12134,10 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
         input_kwargs["deadline"] = transport_deadline
     if request_id:
         input_kwargs["request_id"] = request_id
+    if request_id is None and "expected_request_id" in input_parameters:
+        # An empty expectation allows an existing pinned continuation to be
+        # observed, but cannot authorize a fresh submission after a failed read.
+        input_kwargs["expected_request_id"] = seen_request_id or ""
     if "wait" in input_parameters:
         # Native confirmation is distinct from reading subsequent story.
         input_kwargs["wait"] = do_wait or params.get("_confirm_input") is True
@@ -11422,25 +12145,62 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
         input_kwargs["timeout"] = 5.0
     if "timeout" in input_parameters and params.get("timeout") is not None:
         input_kwargs["timeout"] = max(0.0, float(params["timeout"]))
+    # Both submission and the adapter hook can prefetch the successor's
+    # story and advance the cursor before the internal wait begins.
+    capture = getattr(ctx.client, "screen_decision_boundary", None)
+    boundary = capture() if do_wait and callable(capture) else None
     result = _with_input_guidance(input_method(text, **input_kwargs))
     native_confirmed = result.get("confirmed") is True and _result_succeeded(result)
     fresh_outcome = native_confirmed and not result.get("_input_outcome_replayed")
-    if fresh_outcome and _input_resolved_by_agent(result) and not result.get("masked"):
-        _run_after_input_text_hook(
-            ctx, result, result.get("value", text), deadline=transport_deadline)
+    if (fresh_outcome and _input_resolved_by_agent(result)
+            and not result.get("masked") and not result.get("ended_while_typing")):
+        with private_read(ctx.client):
+            _run_after_input_text_hook(
+                ctx, result, result.get("value", text), deadline=transport_deadline)
     if do_wait and fresh_outcome and "wait" not in result:
         wait_params: dict[str, Any] = {
             "format": params.get("format", ctx.output_format),
             "_min_wait": 5.0,
+            "_after_input": True,
+            "_answered_requests": (result.get("request_id"),),
+            "timeout": STORY_CAP_SECONDS,
         }
-        if "timeout" in params:
+        if params.get("timeout") is not None:
             wait_params["timeout"] = params["timeout"]
         if isinstance(transport_deadline, (int, float)):
             wait_params["_result_deadline"] = transport_deadline
+        if boundary is not None:
+            wait_params["_input_boundary"] = boundary
         wait_result = handle_wait(ctx, wait_params)
+        idle_after_input = wait_result.pop("_input_idle", False)
         result["wait"] = wait_result
         _clear_input_confirm_alarm_after_progress(result, wait_result)
         _merge_newer_render(result, wait_result, keep_story=False)
+        if (wait_result.get("_outage_reported")
+                or wait_result.get("transaction_state") == "read_unavailable"
+                or wait_result.get("reason") == "bridge_unavailable"):
+            # The input already succeeded. Only the subsequent read failed.
+            detail = ("The bridge denied access. Restore access first. "
+                      if wait_result.get("reason") == "access_denied" else
+                      "The bridge could not finish reading the story. ")
+            note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
+                detail, tool_ref("wait", verb="Call"))
+            result["warning"] = " ".join(filter(None, (result.get("warning"), note)))
+            result["_outage_reported"] = True
+        elif not wait_result.get("_interrupted"):
+            if (_input_resolved_by_agent(result)
+                    and not result.get("auto_confirm_unconfirmed") and not result.get("auto_confirm_error")
+                    and (idle_after_input or not wait_reached_stop(wait_result))
+                    and not _consumed_delivery(wait_result)):
+                # The empty follow-up replaced the prompt's status. Keep its
+                # confirmed receipt even when the caller's read budget expired.
+                if result.get("input_nonce"):
+                    result["status"] = "resolved"
+                if not result.get("warning") and not result.get("pacing_guidance"):
+                    note_wait_again(result, act_story_handback_hint())
+            _mark_story_only_act_result_continues(result)
+            if wait_result.get("_ended_by"):
+                result["_ended_by"] = wait_result["_ended_by"]
     return result
 
 
@@ -11803,7 +12563,8 @@ def handle_screenshot(ctx: HandlerContext, params: dict) -> dict:
             timeout = min(timeout, max(0.0, deadline - time.monotonic()))
     if timeout <= 0:
         return refusal("screenshot_deadline_expired", "No screenshot: the call's time budget expired.")
-    img = _call_with_timeout(ctx.client.screenshot, timeout)
+    img = (_call_with_timeout(ctx.client.screenshot, timeout) if params.get("marks", True)
+           else ctx.client.screenshot(timeout=timeout, marks=False))
     if not img:
         # Name the cause, as the CLI does: bridge down, paused
         # delivery, a busy reservation or a failed capture in the game.
@@ -11834,6 +12595,41 @@ def _bridge_unavailable_reply(**fields):
     return bridge_outage_refusal(**fields)
 
 
+def _unclaimed_reservation_result(client):
+    error = unclaimed_reservation_error(client)
+    return dict(error, ok=False, text=error["error"],
+                _data={"status": "starting", "error": error["error"]})
+
+
+def _read_raw_state(ctx: HandlerContext, timeout: float):
+    """One /state read: ``(raw, None)``, or ``(None, reply)`` with the reply
+    every reader of the state gives when the read was refused (reservation
+    pending, ended or not authorized, bridge unreachable, a read error).
+    A falsy ``raw`` with no reply means nobody answered."""
+    raw = _call_with_timeout(ctx.client.state, timeout)
+    refused = getattr(ctx.client, "last_http_status", None)
+    if (not raw and refused == 409
+            and getattr(ctx.client, "last_http_error", None) == "reservation_not_claimed"):
+        return None, dict(_unclaimed_reservation_result(ctx.client), _state_unavailable=True)
+    if not raw and refused in (401, 403, 410):
+        ended = refused == 410
+        message = ("This reservation has ended; use its owner session for cleanup." if ended else
+                   "This session is not authorized for the reservation. Provision the correct session.")
+        return None, {"ok": False, "error": message, "text": message,
+                      "reason": "reservation_ended" if ended else "access_denied", "http_status": refused,
+                      "_state_unavailable": True, "_data": {"status": "unavailable", "error": message}}
+    read_error = getattr(ctx.client, "state_error", None)
+    if not raw and isinstance(read_error, dict):
+        if read_error.get("http_status") == 0:
+            return None, _bridge_unavailable_reply(
+                _state_unavailable=True, _data={"status": "unavailable", "_state_unavailable": True},
+                detail=read_error.get("error"))
+        return None, dict(read_error, text=read_error.get("message") or read_error["error"],
+                          _state_unavailable=True, _data={"status": "unavailable",
+                              "error": read_error["error"], "_state_unavailable": True})
+    return raw, None
+
+
 def handle_state(ctx: HandlerContext, params: dict) -> dict:
     """Check the current game state."""
     brief = params.get("brief", True)
@@ -11841,29 +12637,9 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
     state_timeout = 3.0
     if isinstance(deadline, (int, float)):
         state_timeout = max(0.0, min(3.0, deadline - time.monotonic()))
-    raw = _call_with_timeout(ctx.client.state, state_timeout)
-    refused = getattr(ctx.client, "last_http_status", None)
-    if (not raw and refused == 409
-            and getattr(ctx.client, "last_http_error", None) == "reservation_not_claimed"):
-        return {"ok": False, "error": RESERVATION_PENDING_MESSAGE, "text": RESERVATION_PENDING_MESSAGE,
-                "reason": "reservation_pending", "http_status": 409, "retry_safe": True,
-                "_state_unavailable": True, "_data": {"status": "starting", "error": RESERVATION_PENDING_MESSAGE}}
-    if not raw and refused in (401, 403, 410):
-        ended = refused == 410
-        message = ("This reservation has ended; use its owner session for cleanup." if ended else
-                   "This session is not authorized for the reservation. Provision the correct session.")
-        return {"ok": False, "error": message, "text": message,
-                "reason": "reservation_ended" if ended else "access_denied", "http_status": refused,
-                "_state_unavailable": True, "_data": {"status": "unavailable", "error": message}}
-    read_error = getattr(ctx.client, "state_error", None)
-    if not raw and isinstance(read_error, dict):
-        if read_error.get("http_status") == 0:
-            return _bridge_unavailable_reply(
-                _state_unavailable=True, _data={"status": "unavailable", "_state_unavailable": True},
-                detail=read_error.get("error"))
-        return dict(read_error, text=read_error.get("message") or read_error["error"],
-                    _state_unavailable=True, _data={"status": "unavailable",
-                        "error": read_error["error"], "_state_unavailable": True})
+    raw, refused_reply = _read_raw_state(ctx, state_timeout)
+    if refused_reply is not None:
+        return refused_reply
     # A falsy read means nobody answered (bridge down, or no game bound).
     # Remember that: an empty state and "no state" render the same, but
     # an act must not blame "narration in progress" for a dead bridge.
@@ -11877,6 +12653,7 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
     _observe_timeline_boundaries(
         ctx,
         transcript,
+        observed_state=raw,
         preserve_action_nonce=preserve_action_nonce,
         preserve_action_nonces=preserve_action_nonces,
         preserve_action_id=preserve_action_id,
@@ -11891,6 +12668,12 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
     # promoted into an act result; if it exposes a numbered successor menu it
     # must carry that menu's exact actionable fingerprint, not merely labels.
     data = _build_decision_state_data(raw)
+    if data.get("_text_follows") and transcript:
+        # A question can arrive after the marked frame without a redraw.
+        # Observe the same snapshot as wait, without consuming its story.
+        hold = getattr(ctx.client, "text_follows_hold", None)
+        if callable(hold):
+            hold(raw.get("game_state"), transcript)
     page_texts = _main_menu_page_texts(
         ctx, screen, deadline, raw.get("game_state") if isinstance(raw, dict) else None)
     if page_texts:
@@ -11898,9 +12681,6 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
         # only the lines that changed since the last scrape.
         data["_screen_texts"] = page_texts
         data.pop("_screen_text_owners", None)
-    if params.get("_show_stats") is False:
-        for key in ("stats", "inventory", "_stats_summary"):
-            data.pop(key, None)
     if state_unavailable:
         data["_state_unavailable"] = True
 
@@ -11926,11 +12706,16 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
         anomalies=ctx.anomaly_visibility,
     )
     out["_data"] = data
+    if _rendered_text_follows(ctx.client, out) and not data.get("unread_story"):
+        note_wait_again(out, "This screen's text is still arriving. Call {} to read it.".format(tool_ref("wait")))
+    elif data.get("_ended_choice_request_id") and not data.get("unread_story"):
+        note_wait_again(out, "The previous menu has ended. Call {} for the game's next screen.".format(tool_ref("wait")))
     if out.get("stream_closed") and _closing_lines_unread(ctx, raw):
         # State is a snapshot; wait drains the final lines.
         out["closure_note"] = _closure_note(ctx)
-    _remember_delivered_actionable_screen(ctx, out, screen)
-    _remember_rendered_decision(ctx, out)
+    if not params.get("_private_read"):
+        _remember_delivered_actionable_screen(ctx, out, screen)
+        publish(ctx, out, kind="read")
     if (data.get("_restoration") or {}).get("restore_id") and not data["_restoration"].get("ready"):
         # Only while the restored frame is pending; a ready one is the screen.
         out["restoration"] = data["_restoration"]
@@ -12348,7 +13133,7 @@ def handle_back(ctx: HandlerContext, params: dict) -> dict:
         current["_data"] = data
         _merge_newer_render(result, current, keep_story=False)
         _remember_delivered_actionable_screen(ctx, result, raw["screen"])
-        _remember_rendered_decision(ctx, result)
+        publish(ctx, result, kind="read")
     return result
 
 
@@ -12596,14 +13381,32 @@ def _handle_story_navigation_command(
         unread = _undelivered_story_count(ctx)
     if ctx.hooks.before_action:
         ctx.hooks.before_action(tool_name, dict(params or {}))
-    result = _run_transport_bounded_command(ctx, command_name, params)
+    extra = {}
+    if command_name == "rewind" and (params or {}).get("to"):
+        extra["to"] = params["to"]
+        if "count" in params:
+            extra["count"] = params["count"]
+    result = _run_transport_bounded_command(ctx, command_name, params, **extra)
     if unread and isinstance(result, dict) and result.get("success") is True:
         result["unread_story"] = True
-        result.setdefault("warning", "{} story line(s) were waiting to be delivered when you called {}; "
-            "it moved from the game's current position, which is past what you have received. Call "
-            "{} to read them and see where it landed.".format(unread, tool_name, tool_ref("wait")))
+        if command_name == "rewind":
+            # The reply reads its own landing, and a wait would resume the
+            # game's pacing, not read those lines: say only that it was ahead.
+            result.setdefault("warning", "{} story line(s) were waiting to be delivered when you "
+                "called {}; it moved from the game's current position, which was past what you "
+                "had received.".format(unread, tool_name))
+        else:
+            result.setdefault("warning", "{} story line(s) were waiting to be delivered when you called {}; "
+                "it moved from the game's current position, which is past what you have received. Call "
+                "{} to read them and see where it landed.".format(unread, tool_name, tool_ref("wait")))
     result = _recover_advance_menu_race(
         ctx, result, params, command_name=command_name)
+    if command_name == "rewind":
+        result = _read_rewind_landing(ctx, result, params)
+        if unread and isinstance(result, dict) and result.get("success") is True:
+            # The landing read's render clears the flag; the game was still
+            # ahead of the reader when the rewind was asked.
+            result["unread_story"] = True
     if (
         isinstance(result, dict)
         and result.get("nonce")
@@ -12622,6 +13425,468 @@ def _handle_story_navigation_command(
     return result
 
 
+REWIND_LANDING_TIMEOUT = 5.0
+
+
+def _release_rewind_hold(ctx: HandlerContext, deadline: float | None = None, *,
+                         hold: int | None = None) -> bool:
+    """A caller's wait, or an act that ran, after a rewind resumes the game's pacing.
+
+    The landing holds auto-advance, auto-forward and single-choice auto-skip
+    so a rewind reads, and repeats, from where it landed. The rewind's own
+    landing read keeps the hold; the agent's next wait or applied act lets
+    them run again if they were on. Only the hold this call saw is released
+    (a newer rewind's stays), and only before ``deadline``. ``hold`` names
+    the one serial the caller may release (an act's: the hold it was
+    admitted on); another hold is left alone. True once it was released.
+    """
+    def held_serial(until: float):
+        # The bridge's cached state, not a game round trip: a CLI call is a
+        # new process without the last poll's view. A private read: it
+        # delivers nothing to the caller.
+        remaining = until - time.monotonic()
+        if remaining <= 0 or cancellation_requested():
+            return None
+        with private_read(ctx.client):
+            raw = _call_with_timeout(ctx.client.state, remaining)
+        status = ((raw.get("game_state") or {}).get("playback_status")
+                  if isinstance(raw, dict) else None)
+        if not isinstance(status, dict) or status.get("pause_reason") != "held_for_advance":
+            return None
+        return status.get("rewind_hold")
+
+    if deadline is None:
+        deadline = time.monotonic() + 2.0
+    try:
+        serial = held_serial(deadline)
+        if serial is None or (hold is not None and serial != hold):
+            return False  # Not held, a hold without a name, or another rewind's hold.
+        released = _run_transport_bounded_command(
+            ctx, "release_rewind_hold", {"_transport_deadline": deadline}, hold=serial)
+        if not (isinstance(released, dict) and released.get("released")):
+            return False  # Still held: advance() continues, and the reply says so.
+        # The wait must not return on the held sample published before the
+        # release: give the next published state a moment to show it.
+        until = min(deadline, time.monotonic() + 1.5)
+        while held_serial(until) == serial:
+            time.sleep(min(0.05, max(0.0, until - time.monotonic())))
+        return True
+    except Exception:
+        return False
+
+
+def _reply_deadline(params: dict) -> float | None:
+    """The earliest of the caller's result and response deadlines, or None."""
+    deadlines = [(params or {}).get(key) for key in ("_result_deadline", "_response_deadline")]
+    deadlines = [value for value in deadlines if isinstance(value, (int, float))]
+    return min(deadlines) if deadlines else None
+
+
+def _read_rewind_landing(ctx: HandlerContext, result: dict, params: dict) -> dict:
+    """An applied rewind's reply shows where it landed.
+
+    The bridge keeps each rewind's landing on its command, as the game showed
+    it: the rolled-back notice, the page up to the frame held for that rewind,
+    and that frame's hold. Every reply about this rewind is rendered from that
+    record, never from what the game shows now, so the same nonce always
+    describes the same landing. The original reply waits for it within its
+    budget and delivers its rows; a read back by command_nonce delivers
+    nothing. Without a record (not kept in time, evicted, or abandoned: the
+    hold was released or another rollback came first) the receipt stands and
+    its reply points to state().
+    """
+    from .action_outcome import action_outcome
+    if not isinstance(result, dict) or action_outcome(result) != "applied":
+        return result
+    nonce = result.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        return result
+    deadline = _reply_deadline(params)
+    if (params or {}).get("command_nonce"):
+        until = time.monotonic() + 2.0
+        if deadline is not None:
+            until = min(until, deadline - 0.5)
+        landing = _kept_rewind_landing(ctx, nonce, until)
+        if landing is None or landing.get("abandoned"):
+            return result
+        return _render_rewind_landing(ctx, result, nonce, landing, params, original=False)
+    timeout = REWIND_LANDING_TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic() - 0.5)
+    if timeout <= 0:
+        return result
+    until = time.monotonic() + timeout
+    while True:
+        landing = _kept_rewind_landing(ctx, nonce, until)
+        if landing is not None:
+            if landing.get("abandoned"):
+                return result
+            return _deliver_rewind_landing(ctx, result, nonce, landing, params)
+        if time.monotonic() >= until or cancellation_requested():
+            return result
+        time.sleep(min(0.05, max(0.0, until - time.monotonic())))
+
+
+def _deliver_rewind_landing(ctx: HandlerContext, result: dict, nonce: str, landing: dict,
+                            params: dict) -> dict:
+    """The original reply: one wait delivers, from the reader's position.
+
+    The wait delivers in stream order whatever the reader has not read
+    (story from before the rewind, the rolled-back notice, the landing, its
+    status rows, a later screen under the same hold) and binds the controls
+    it may offer. It reads on until it has delivered the stream through the
+    landing's frame (a rolled-back notice read early is not the landing),
+    within the caller's deadline. It does not release the hold. What the
+    rewind did (its hold, whether it came back, its cursor) is the kept
+    landing's.
+    """
+    from .action_outcome import action_outcome
+    # What the rewind did is known now; the read below adds what it can.
+    _state_landing_outcome(result, landing)
+    outcome_guidance = result.get("pacing_guidance")
+    # The read gets its own budget: waiting for the kept landing (a slow or
+    # loaded game) must not leave it too little time to deliver the landing.
+    read_until = time.monotonic() + REWIND_LANDING_TIMEOUT
+    deadline = _reply_deadline(params)
+    if deadline is not None:
+        read_until = min(read_until, deadline - 0.5)
+    if read_until <= time.monotonic():
+        return result  # What the rewind did stands; state() shows the screen.
+    wait_params = {"timeout": read_until - time.monotonic(), "_result_deadline": read_until}
+    if type(landing.get("frame_seq")) is int:
+        wait_params["_deliver_through"] = landing["frame_seq"]
+    if "format" in params:
+        wait_params["format"] = params["format"]
+    # Every row the read hands over, so none is lost if the reply cannot
+    # use the read: they go back to the next wait().
+    consumed = []
+    hook = ctx.hooks.on_event
+
+    def on_events(batch):
+        consumed.extend(event for event in batch if isinstance(event, dict))
+        return hook(batch) if hook else None
+
+    wait_params["_on_events"] = on_events
+    try:
+        waited = handle_wait(ctx, wait_params)
+    except Exception:
+        from .client import preserve_prefetched_events
+        preserve_prefetched_events(ctx.client, consumed)
+        return result
+    if not isinstance(waited, dict):
+        from .client import preserve_prefetched_events
+        preserve_prefetched_events(ctx.client, consumed)
+        return result
+    # An earlier act's verdict the read drained is that act's, told on its
+    # own line; it does not decide what the rewind's read delivered.
+    waited = _split_earlier_action(result, waited)
+    ended = False
+    if action_outcome(waited) in ("refused", "unconfirmed", "failed"):
+        ended = "reservation_ended" in (waited.get("reason"), (waited.get("transaction") or {}).get("reason"))
+        if ended:
+            # The game is gone: what the rewind did is history, not a hold.
+            _drop_landing_hold(result, landing)
+            if isinstance(waited.get("error"), str):
+                result.setdefault("warning", waited["error"])
+            if not (consumed or waited.get("_delivered_output")):
+                return result
+        elif not (consumed or waited.get("_delivered_output")):
+            return result  # Nothing read: what the rewind did stands; state() shows the screen.
+        # The read failed after it consumed story (an outage): what it read
+        # is delivered, and the landing is not claimed as shown.
+        waited = {key: value for key, value in waited.items() if key not in _ACTION_VERDICT_KEYS}
+        waited["_delivered_through"] = False
+    result["wait"] = waited
+    _merge_newer_render(result, waited, keep_story=False)
+    if ended or _landing_screen_gone(waited, landing):
+        # The read reached a closure or the title: its rows say so, and no
+        # hold is left to describe.
+        for rendered in (result, waited):
+            _drop_landing_hold(rendered, landing)
+    elif waited.get("_delivered_through") is False:
+        # The read stopped (deadline, outage) before the landing: what it
+        # delivered stands (it may end before the rolled-back notice, so it
+        # is not where the game is), with what the rewind did and state()
+        # for the screen. wait() would release the hold.
+        kept = landing.get("status") if isinstance(landing.get("status"), dict) else {}
+        stopped = ("The game rolled back; this reply stopped before showing where it landed. "
+                   "Call {} for the current screen.".format(tool_ref("state")))
+        if kept.get("rewind_returned") is True:
+            stopped = "This rewind came back to where it started. " + stopped
+        for rendered in (result, waited):
+            rendered.pop("unread_story", None)
+            rendered["playback_status"] = dict(kept)
+            rendered["pacing_guidance"] = stopped
+    else:
+        _apply_landing_status(result, landing, nonce, outcome_guidance)
+    _attach_landing_cursor(result, landing)
+    return result
+
+
+# What a drained act's verdict puts on a wait's reply.
+_ACTION_VERDICT_KEYS = frozenset(_TRANSACTION_PROMOTED_KEYS) | {
+    "transaction", "error", "ok", "success", "reason", "recovery_required", "outcome_unconfirmed",
+    "retry_safe", "transaction_pending", "warning", "http_status"}
+
+
+def _split_earlier_action(result: dict, waited: dict) -> dict:
+    """Move an earlier act's verdict off the rewind's read, onto its own line.
+
+    The read may first drain an act sent before the rewind (wait=False).
+    Its refusal or failure is that act's outcome: the reply says it once,
+    and the read's story and screen are delivered as for any other read.
+    """
+    from .action_outcome import action_outcome
+    transaction = waited.get("transaction")
+    if not (isinstance(transaction, dict) and transaction.get("action_nonce")):
+        return waited
+    kind = action_outcome(dict(transaction, transaction=transaction))
+    if kind not in ("refused", "failed", "unconfirmed"):
+        return waited
+    error = transaction.get("error") or waited.get("error")
+    said = {"refused": "was refused", "failed": "failed",
+            "unconfirmed": "has an unconfirmed outcome"}[kind]
+    note = "Your earlier action (action_nonce {}) {}{}".format(
+        transaction["action_nonce"], said,
+        ": " + render_game_text(error) if isinstance(error, str) and error else ".")
+    if not note.endswith("."):
+        note += "."
+    result["earlier_action"] = dict(transaction)
+    warning = result.get("warning")
+    result["warning"] = note + (" " + warning if isinstance(warning, str) and warning else "")
+    return {key: value for key, value in waited.items() if key not in _ACTION_VERDICT_KEYS}
+
+
+# Rows after a landing that end its screen: the title, the game closing, or
+# another rollback or load (game_resumed).
+_LANDING_ENDING_ROWS = ("left_to_title", "process_exiting", "process_gone", "reservation_ended",
+                        "game_resumed")
+# What a hold puts on a playback status.
+_LANDING_HOLD_KEYS = ("rewind_hold", "rewind_nonce", "rewind_returned", "called_screen")
+
+
+def _landing_screen_gone(waited: dict, landing: dict) -> bool:
+    """The read shows the landing's screen is gone: the stream closed, the
+    game left to its title, or a later lifecycle row (another rollback, a
+    load) came after the landing's own rolled-back notice."""
+    data = waited.get("_data") if isinstance(waited.get("_data"), dict) else {}
+    if any(waited.get(key) or data.get(key)
+           for key in ("stream_closed", "_closure_pending", "reservation_ended", "_title_boundary")):
+        return True
+    rows = landing.get("rows") or ()
+    notice = rows[0].get("_seq") if rows and isinstance(rows[0], dict) else None
+    for row in waited.get("lifecycle") or data.get("lifecycle") or ():
+        if not isinstance(row, dict) or row.get("type") not in _LANDING_ENDING_ROWS:
+            continue
+        seq = row.get("seq")
+        if type(seq) is int and type(notice) is int:
+            if seq > notice:
+                return True
+        elif row.get("type") != "game_resumed":
+            return True
+    return False
+
+
+def _drop_landing_hold(rendered: dict, landing: dict) -> None:
+    """Keep what the rewind did as history; the hold is no longer the game's.
+
+    The status keeps the screen's own fields without the hold, and the
+    guidance is what that status says, after the fact that this rewind came
+    back to where it started, when it did (that screen's hints are gone
+    with it).
+    """
+    from .format import _attach_playback_status
+    if not isinstance(rendered, dict):
+        return
+    kept = landing.get("status") if isinstance(landing.get("status"), dict) else {}
+    data = rendered.get("_data") if isinstance(rendered.get("_data"), dict) else {}
+    current = data.get("playback_status")
+    if not isinstance(current, dict):
+        current = rendered.get("playback_status") if isinstance(rendered.get("playback_status"), dict) else {}
+    status = {key: value for key, value in current.items() if key not in _LANDING_HOLD_KEYS}
+    if status.get("pause_reason") in ("held_for_advance", "fixed_rollback"):
+        status.pop("pause_reason")
+    observed = _attach_playback_status({}, dict(data, playback_status=status, unread_story=False))
+    guidance = observed.get("pacing_guidance")
+    if kept.get("rewind_returned") is True:
+        returned = "This rewind came back to where it started."
+        guidance = " ".join(part for part in (returned, guidance) if part)
+    rendered.pop("unread_story", None)
+    if status:
+        rendered["playback_status"] = status
+    else:
+        rendered.pop("playback_status", None)
+    if guidance:
+        rendered["pacing_guidance"] = guidance
+    else:
+        rendered.pop("pacing_guidance", None)
+    if data:
+        rendered["_data"] = dict(data, playback_status=status)
+
+
+def _landing_on_request(landing: dict) -> str | None:
+    """Where a request-bound landing is, for guidance that names a usable step."""
+    kind = landing.get("pending_type")
+    if kind in ("choice", "choice_request"):
+        return "The rewind landed on a menu. Call {} for its controls.".format(tool_ref("state"))
+    if kind in ("input", "input_request"):
+        return "The rewind landed on an input prompt. Call {} to see it.".format(tool_ref("state"))
+    return None
+
+
+def _state_landing_outcome(result: dict, landing: dict) -> None:
+    """Put what the kept landing says the rewind did on the reply.
+
+    Its hold or return and its cursor, before any read of the screen: if
+    that read fails, the reply still says what the rewind did and points to
+    state() for the screen. A landing on a menu or an input prompt names it:
+    advance() does not answer either.
+    """
+    from .format import _attach_playback_status
+    kept = landing.get("status") if isinstance(landing.get("status"), dict) else {}
+    if kept.get("rewind_returned") is True:
+        result["_rewind_returned"] = True
+    result["playback_status"] = dict(kept)
+    guidance = _attach_playback_status({}, dict(playback_status=dict(kept))).get("pacing_guidance")
+    on_request = _landing_on_request(landing)
+    if on_request is not None:
+        returned = guidance if kept.get("rewind_returned") is True else None
+        result["pacing_guidance"] = (returned + " " + on_request) if returned else on_request
+    else:
+        screen = "Call {} for the current screen.".format(tool_ref("state"))
+        result["pacing_guidance"] = (guidance + " " + screen) if guidance else screen
+    _attach_landing_cursor(result, landing)
+
+
+def _apply_landing_status(result: dict, landing: dict, nonce: str, outcome_guidance: str | None) -> None:
+    """What the rewind did is the kept landing's; the screen's own pacing stays.
+
+    While the game still holds this rewind's landing, the kept hold names
+    it. When the screen has moved on (the hold was released, another rewind
+    landed), the current screen's guidance stands, without another rewind's
+    return, and this rewind's own return is still said first. A read that
+    could not see the screen's status keeps what the rewind did and points
+    to state() (outcome_guidance).
+    """
+    from .format import _attach_playback_status
+    kept = landing.get("status") if isinstance(landing.get("status"), dict) else {}
+    if kept.get("rewind_returned") is True:
+        result["_rewind_returned"] = True
+    for rendered in (result, result.get("wait")):
+        if not isinstance(rendered, dict):
+            continue
+        data = dict(rendered.get("_data") or {})
+        current = data.get("playback_status") if isinstance(data.get("playback_status"), dict) else {}
+        if not current:
+            # An empty or degraded read: the screen's status is unknown.
+            rendered["playback_status"] = dict(kept)
+            rendered["pacing_guidance"] = outcome_guidance
+            if isinstance(rendered.get("_data"), dict):
+                rendered["_data"] = dict(rendered["_data"], playback_status=dict(kept))
+            continue
+        if current.get("rewind_nonce") == nonce:
+            status = dict(kept)
+        else:
+            status = {key: value for key, value in current.items() if key != "rewind_returned"}
+        data["playback_status"] = status
+        observed = _attach_playback_status({}, data)
+        if data.get("unread_story") and current.get("rewind_nonce") == nonce:
+            # More story under this same hold: the hold is still said.
+            held = _attach_playback_status({}, dict(data, unread_story=False)).get("pacing_guidance")
+            if held:
+                observed["pacing_guidance"] = held + " " + observed["pacing_guidance"]
+        if kept.get("rewind_returned") is True and current.get("rewind_nonce") != nonce:
+            returned = _attach_playback_status({}, dict(playback_status=dict(kept))).get("pacing_guidance")
+            if returned:
+                observed["pacing_guidance"] = " ".join(
+                    part for part in (returned, observed.get("pacing_guidance")) if part)
+        for key in ("playback_status", "pacing_guidance"):
+            if key in observed:
+                rendered[key] = observed[key]
+            else:
+                rendered.pop(key, None)
+        if isinstance(rendered.get("_data"), dict):
+            rendered["_data"] = dict(rendered["_data"], playback_status=status)
+
+
+def _attach_landing_cursor(result: dict, landing: dict) -> None:
+    from .format import _TEXT_INTERFACE
+    rows = [row for row in landing.get("rows") or () if isinstance(row, dict)]
+    # Only MCP transcript pages around a cursor; the CLI history command does not.
+    if rows and _TEXT_INTERFACE[0] == "mcp":
+        result["rewind_history"] = "Story before this point: {}.".format(
+            tool_ref("transcript", before=_transcript_event_cursor(rows[0])))
+
+
+def _kept_rewind_landing(ctx: HandlerContext, nonce: str, until: float) -> dict | None:
+    """The bridge's record of this rewind's landing, or its abandoned mark
+    (a private receipt read)."""
+    remaining = until - time.monotonic()
+    read = getattr(ctx.client, "rewind_landing", None)
+    if remaining <= 0 or read is None:
+        return None
+    try:
+        with private_read(ctx.client):
+            landing = _call_with_timeout(functools.partial(read, nonce), remaining)
+    except Exception:
+        return None
+    if isinstance(landing, dict) and landing.get("abandoned") is True:
+        return landing  # No landing will be kept for this rewind.
+    if not (isinstance(landing, dict) and isinstance(landing.get("rows"), list) and landing["rows"]
+            and isinstance(landing["rows"][0], dict)):
+        return None
+    return landing
+
+
+def _render_rewind_landing(ctx: HandlerContext, result: dict, nonce: str, landing: dict, params: dict,
+                           *, original: bool = False) -> dict:
+    """A rewind read back by its nonce: the kept landing, delivering nothing.
+
+    No controls and no binding: the game may have moved on since.
+    """
+    from .format import _TEXT_INTERFACE
+    from .result_json import handler_format
+    rows = [dict(row) for row in landing["rows"] if isinstance(row, dict)]
+    data = build_wait_data(rows, None, False)
+    status = landing.get("status") if isinstance(landing.get("status"), dict) else {}
+    data["playback_status"] = dict(status)
+    rendered = format_wait_text(data, fmt=handler_format(params.get("format", ctx.output_format)))
+    rendered["_data"] = data
+    if landing.get("pending_type") in ("choice", "choice_request"):
+        # The menu is not part of the kept page: say where it landed.
+        menu = "This rewind landed on a restored menu, held for inspection."
+        returned = rendered.get("pacing_guidance") if status.get("rewind_returned") is True else None
+        rendered["pacing_guidance"] = (returned + " " + menu) if returned else menu
+    result["wait"] = rendered
+    _merge_newer_render(result, rendered, keep_story=False)
+    _attach_landing_cursor(result, landing)
+    result.setdefault("warning", "This is where this rewind landed when it ran; the game may have "
+                      "moved on since. Call {} for the current screen.".format(tool_ref("state")))
+    if landing.get("truncated"):
+        # The bridge keeps a bounded start of each landing; the original
+        # reply read the whole page from the stream. Never silently fewer.
+        omitted = ("This landing was longer than the record kept for it: the lines after the last "
+                   "one shown here, up to the screen it landed on, are omitted.")
+        if _TEXT_INTERFACE[0] == "mcp":
+            omitted += " Read them with {}.".format(
+                tool_ref("transcript", after=_transcript_event_cursor(rows[-1])))
+        result["warning"] = omitted + " " + result["warning"]
+    return result
+
+
+def story_landed_note() -> str:
+    """What an applied replay or advance says: it moved the story, wait reads it."""
+    return "Call {} to read the story from where it landed.".format(tool_ref("wait"))
+
+
+def rewind_landing_unread_note() -> str:
+    """What to do when a rewind's reply could not read its landing.
+
+    The landing is held, so wait() would resume the game's pacing.
+    """
+    return "Call {} to see where it landed.".format(tool_ref("state"))
+
+
 def _undelivered_story_count(ctx: HandlerContext) -> int:
     """Story rows waiting for delivery (held, or retained past delivery).
 
@@ -12632,7 +13897,9 @@ def _undelivered_story_count(ctx: HandlerContext) -> int:
     if type(getattr(ctx.client, "cursor", None)) is not int:
         return 0  # Legacy clients without stream coordinates.
     try:
-        state = ctx.client.state()
+        # A count, not delivery: this read shows the reader nothing.
+        with private_read(ctx.client):
+            state = ctx.client.state()
     except Exception:
         state = None
     rows = {}
@@ -12694,9 +13961,6 @@ def _recover_advance_menu_race(
             "pending_request": cached_pending,
         }
         data = _build_decision_state_data(raw)
-        cached_snapshot = getattr(
-            ctx.client, "last_actionable_snapshot", None,
-        )
         cached = getattr(ctx.client, "last_presentation", {})
         if (isinstance(cached, dict) and isinstance(cached.get("decision"), dict)
                 and cached["decision"].get("request_id") == request_decision_id(cached_pending)):
@@ -12748,7 +14012,7 @@ def _recover_advance_menu_race(
     # only the live decision that caused it so the next numeric act is bound to
     # the authoritative request rather than forcing a separate state() call.
     _merge_newer_render(result, current, keep_story=False)
-    _remember_rendered_decision(ctx, result)
+    publish(ctx, result, kind="read")
     disabled_only = _disabled_options_state(current) if result.get("reason") == "choice_active" else None
     if disabled_only:
         # "Use act()" alone sent the agent back to the greyed-out options.
@@ -12827,13 +14091,58 @@ def handle_advance(ctx: HandlerContext, params: dict) -> dict:
 
 
 def handle_rewind(ctx: HandlerContext, params: dict) -> dict:
-    """Move one normal Ren'Py rollback/checkpoint backward."""
-    return _handle_story_navigation_command(
+    """Move one normal Ren'Py rollback/checkpoint backward, or to the last choice."""
+    to = (params or {}).get("to")
+    if to not in (None, "choice"):
+        return refusal("invalid_arguments", 'The to argument of rewind accepts only "choice".')
+    counted = "count" in (params or {})
+    count = params["count"] if counted else 1
+    if type(count) is not int or count < 1 or (counted and to != "choice"):
+        return refusal("invalid_arguments",
+                       'count is a whole number of choices, 1 or more, used with to="choice".')
+    result = _handle_story_navigation_command(
         ctx,
         params,
         tool_name="rewind",
         command_name="rewind",
     )
+    from .action_outcome import action_outcome
+    from .format import _TEXT_INTERFACE
+    reachable = result.get("reachable") if isinstance(result, dict) else None
+    if (isinstance(result, dict) and result.get("reason") == "fewer_earlier_choices"
+            and type(reachable) is int and reachable > 0):
+        # In the caller's own syntax: the CLI takes the count after --to-choice.
+        retry = (tool_ref("rewind", to="choice", count=reachable) if _TEXT_INTERFACE[0] == "mcp"
+                 else "the CLI `rewind --to-choice {}` command".format(reachable))
+        result["error"] = "{} Use {} to go back to the earliest of them.".format(
+            str(result.get("error") or "").rstrip(), retry)
+    if isinstance(result, dict) and action_outcome(result) == "applied":
+        message = _rewind_outcome_message(result, params, to, count)
+        if message:
+            result.setdefault("message", message)
+    return result
+
+
+def _rewind_outcome_message(result: dict, params: dict, to, count: int) -> str | None:
+    """The headline naming how far an applied rewind went, or None.
+
+    Every applied rewind names its outcome: with several rewinds sent
+    together, the landing story is delivered by whichever reply reads it.
+    A rewind that came back to where it started went nowhere, and its
+    landing says so instead. A reply read back by command_nonce reports an
+    earlier call, whose distance these arguments do not tell.
+    """
+    if result.get("_rewind_returned") is True:
+        return None
+    for rendered in (result.get("wait"), result):
+        status = _playback_status(rendered) if isinstance(rendered, dict) else None
+        if isinstance(status, dict) and status.get("rewind_returned") is True:
+            return None
+    if (params or {}).get("command_nonce"):
+        return "Rewound."
+    if to != "choice":
+        return "Rewound one step."
+    return "Rewound to the last choice you made." if count == 1 else "Rewound {} choices back.".format(count)
 
 
 def handle_replay(ctx: HandlerContext, params: dict) -> dict:
@@ -12851,18 +14160,27 @@ def handle_save(ctx: HandlerContext, params: dict) -> dict:
     refused = _validate_slot_command_arguments(params, 'save')
     if refused is not None:
         return refused
-    if params.get('name') is not None and not isinstance(params['name'], str):
+    if 'name' in params and not isinstance(params['name'], str):
         return _slot_argument_refusal("save", "Save name must be text. Nothing was saved.")
     if isinstance(params.get('name'), str) and not params['name'].strip():
         # A blank name is not a bare (quick) save, which rotates quick saves.
         return _slot_argument_refusal(
             "save", "Save name must not be blank; omit name for a quick save. Nothing was saved.")
     overwrite = params.get("overwrite")
-    if overwrite is not None and not isinstance(overwrite, bool):
+    if "overwrite" in params and not isinstance(overwrite, bool):
         return _slot_argument_refusal("save", "overwrite must be a boolean. Nothing was saved.")
     kwargs = {"overwrite": overwrite} if overwrite is not None else {}
+    if "other" in params and not isinstance(params["other"], bool):
+        return _slot_argument_refusal("save", "other must be a boolean. Nothing was saved.")
+    if params.get("other") is True:
+        # Shared saves: replacing the player's or another vnflight slot's, by choice.
+        kwargs["other"] = True
     slot = params.get("slot")
     display_name = params.get("name")
+    if (params.get("other") is False and params.get("command_nonce")
+            and not slot and not display_name and overwrite is None):
+        # A nonce alone can resend a lost save, including its overwrite permission.
+        kwargs["other"] = False
     if isinstance(slot, str) and slot.startswith("_") and not slot.startswith("_vnf_dbg_"):
         # Engine-internal slots ("_reload-N") start with "_" and saves never
         # lists them: an agent save there would be hidden or clobber one.
@@ -12916,18 +14234,21 @@ def _validate_load_arguments(params: Any, *, internal: bool = True) -> dict | No
             return _slot_argument_refusal("load", "Use either slot or name, not both. Nothing was loaded.")
         if not isinstance(params["name"], str) or not params["name"].strip():
             return _slot_argument_refusal("load", "Load name must be non-empty text. Nothing was loaded.")
+    if "other" in params and not isinstance(params["other"], bool):
+        return _slot_argument_refusal("load", "other must be a boolean. Nothing was loaded.")
     return None
 
 
 def _validate_slot_command_arguments(params: Any, command: str, *, internal: bool = True) -> dict | None:
     # An unsupported selector must not silently become "load latest". The
-    # frontend owns these bookkeeping keys; none is a game-side load argument.
-    allowed = {"slot", "name", "command_nonce", "format"}
+    # frontend owns its underscore bookkeeping keys (deadlines, the reply
+    # format); MCP drops any a caller sends, so none is a game-side argument.
+    # A raw command's own args (internal=False) may carry none of them.
+    allowed = {"slot", "name", "other", "command_nonce", "format"}
     if command == 'save':
-        allowed.update({'name', 'overwrite'})
-    if internal:
-        allowed.update({"_transport_deadline", "_result_deadline", "_response_deadline"})
-    unknown = (sorted(str(key) for key in params if key not in allowed)
+        allowed.add('overwrite')
+    unknown = (sorted(str(key) for key in params if key not in allowed
+                      and not (internal and str(key).startswith("_")))
                if isinstance(params, dict) else None)
     if unknown == []:
         return _validate_slot_argument(params, command)
@@ -12949,11 +14270,18 @@ def handle_load(ctx: HandlerContext, params: dict) -> dict:
     if "name" in params:
         slot = _save_slot_from_display_name(params["name"])
         named = {"name_derived": True, "display_name": params["name"]}
+    if params.get("other") is True:
+        # Shared saves: the player's or another vnflight slot's, loaded by choice.
+        named["other"] = True
+    elif params.get("other") is False and params.get("command_nonce") and not slot:
+        # A nonce can redeliver a lost submission. Keep an explicit refusal
+        # of shared-save permission until the client rules out such a send.
+        named["other"] = False
     if "slot" in params or "name" in params:
         result = _run_transport_bounded_command(
             ctx, "load", params, slot=slot, **named)
     else:
-        result = _run_transport_bounded_command(ctx, "load", params)
+        result = _run_transport_bounded_command(ctx, "load", params, **named)
     # _result_succeeded counts an unknown acceptance as success; an
     # unconfirmed load must not reconcile as a completed timeline jump
     # A resumed nonce whose budget or
@@ -12962,16 +14290,21 @@ def handle_load(ctx: HandlerContext, params: dict) -> dict:
     unknown = action_outcome(result) in {"pending", "unconfirmed"}
     if not unknown and result.get("reason") == "transport_timeout_before_submission":
         return result
+    if result.pop("_load_observed", False):
+        return result
     if not unknown and _result_succeeded(result):
         restored_state = result.pop("_load_state", None)
         reconcile = getattr(ctx.client, "reconcile_after_load", None)
         if callable(reconcile):
             reconcile(result)
         _reconcile_applied_timeline_jump(ctx)
-        if isinstance(restored_state, dict):
+        if (isinstance(restored_state, dict) or result.get("left_before_ready")
+                or result.get("left_after_ready")):
             # Rows collected between the authoritative begin and ready frame
             # belong before its decision. Deliver these occurrences once;
             # static screen context must not stand in for consuming them.
+            # A load the game left before its first frame (a return to the
+            # title) has no frame: its rows tell what the game did next.
             take_held = getattr(ctx.client, "_take_held_events", None)
             # Unread story the load dropped is reported here, as for a load
             # the game made itself: one notice, counted before the
@@ -12985,6 +14318,7 @@ def handle_load(ctx: HandlerContext, params: dict) -> dict:
                 fresh = format_wait_text(build_wait_data(fresh_events, None, False),
                                          fmt=params.get("format", ctx.output_format))
                 _merge_newer_render(result, fresh, keep_story=True)
+        if isinstance(restored_state, dict):
             # This is the exact atomic frame that proved readiness. Rendering
             # another state read could silently bind a later, unseen menu.
             data = _build_decision_state_data(restored_state)
@@ -13007,7 +14341,10 @@ def handle_load(ctx: HandlerContext, params: dict) -> dict:
                                          anomalies=ctx.anomaly_visibility, footer_only=True)
             restored["_data"] = data
             _merge_newer_render(result, restored, keep_story=True)
-            _remember_rendered_decision(ctx, result)
+            publish(ctx, result, kind="read")
+            # As state and back do: a custom-screen decision this reply
+            # shows lets the next wait confirm that same screen promptly.
+            _remember_delivered_actionable_screen(ctx, result, restored_state.get("screen"))
     elif unknown:
         # The old menu/automatic transaction is no longer safe to act on, but
         # uncertainty is not permission to discard unread story. A later
@@ -13022,6 +14359,11 @@ def handle_load(ctx: HandlerContext, params: dict) -> dict:
 def handle_auto_skip(ctx: HandlerContext, params: dict) -> dict:
     """Toggle auto-skip for single-choice menus."""
     enabled = params.get("enabled")
+    if enabled is None and params.get("command_nonce"):
+        # A recovery repeats the original call. Run as a read-only query, it
+        # would report an unconfirmed change as nothing applied.
+        return refusal("invalid_arguments", "Did not run: recover an unconfirmed auto_skip by repeating "
+                       "the same call, with its enabled value and the same command_nonce.")
     if enabled is None:
         # Query mode is implemented by the shim's "set" command when value
         # is omitted; there is no generic "get" command.
@@ -13100,7 +14442,9 @@ def _run_cli(ctx: HandlerContext, *args: str, timeout: float = 90,
     import os
     import subprocess
     base_cmd, cwd = _cli_invocation()
-    cmd = base_cmd + list(args)
+    from .format import _TEXT_INTERFACE
+    # The child's errors reach this server's reader: word them for it.
+    cmd = base_cmd + ["--text-interface", _TEXT_INTERFACE[0]] + list(args)
     try:
         result = subprocess.run(
             # The child prints UTF-8 (PYTHONIOENCODING below); decoding
@@ -13180,7 +14524,7 @@ def handle_launch(ctx: HandlerContext, params: dict) -> dict:
                            "Requested launch timeout exceeds the remaining synchronous transport window.")
         # The private MCP replaces its selected game. Validate with the same
         # local preflight as CLI launch before surrendering that live process.
-        from .session_runtime import prepare_session_launch, prepare_launch_options
+        from .session_runtime import check_install_handoff, prepare_session_launch, prepare_launch_options
         from .credentials import CredentialError
         try:
             runtime = getattr(ctx.client, "session_runtime", None)
@@ -13190,13 +14534,19 @@ def handle_launch(ctx: HandlerContext, params: dict) -> dict:
             prepare_launch_options(prepared, ctx.client.bridge_url,
                 save_slot=params.get("save_slot"), debug=params.get("debug"),
                 isolation_root=runtime.data_dir)
+            # Launch checks again after stop. An existing refusal must not
+            # cost the user the game currently bound to this session.
+            check_install_handoff(runtime, prepared.get("install_root"))
         except (CredentialError, OSError, ValueError, TypeError) as exc:
             return refusal("launch_preflight_failed", str(exc))
         if startup_reserve > _LAUNCH_SETUP_RESERVE_S:
             # The readiness probe already failed. Preserve the current game
             # and binding; replacing it cannot repair a dead private bridge.
             return _bridge_unavailable_reply()
-        stop_result = handle_stop(ctx, params)
+        # Stop the bound game: only the call's internal deadlines pass on,
+        # not the launch's own arguments.
+        stop_result = handle_stop(ctx, {key: value for key, value in params.items()
+                                        if str(key).startswith("_")})
         from .action_outcome import action_verdict
         stop_kind = action_verdict(stop_result).kind
         cleanup_unconfirmed = isinstance(stop_result, dict) and stop_result.get("cleanup_unconfirmed") is True
@@ -13480,11 +14830,46 @@ def _bridge_args(ctx: HandlerContext) -> list[str]:
     return []
 
 
+def _unconfirmed_launch_identity(ctx: HandlerContext) -> str | None:
+    """The session's selected launch whose reservation was never confirmed.
+
+    It has no slot to bind, so a bare stop() names it by its launch identity.
+    """
+    runtime = getattr(ctx.client, "session_runtime", None)
+    try:
+        document = runtime.refresh() if runtime is not None else None
+    except Exception:
+        return None
+    if not isinstance(document, dict):
+        return None
+    identity = document.get("active_reservation")
+    record = (document.get("reservations") or {}).get(identity) if isinstance(identity, str) else None
+    if isinstance(record, dict) and record.get("slot_id") is None and record.get("status") == "pending":
+        return identity
+    return None
+
+
 def handle_stop(ctx: HandlerContext, params: dict) -> dict:
     """Stop a running game."""
+    # A misspelled selector (game_id=, slot=) must not fall through to
+    # stopping the bound game.
+    unknown = sorted(key for key in params
+                     if not str(key).startswith("_") and key not in ("game", "format"))
+    if unknown:
+        return refusal("invalid_arguments", "Did not stop anything: unknown argument {}; name the game "
+                       "or slot with game.".format(", ".join(repr(key) for key in unknown)))
     game = params.get("game")
+    if "game" in params and not (isinstance(game, str) and game.strip()):
+        # Only an omitted selector means the bound game; an empty one is a
+        # mistake, not a choice.
+        return refusal("invalid_arguments", "Did not stop anything: game is empty; name a game or slot, "
+                       "or omit game to stop the bound one.")
     if not game:
-        game = getattr(ctx.client, "slot_prefix", "").strip("/")
+        game = getattr(ctx.client, "slot_prefix", "").strip("/") or _unconfirmed_launch_identity(ctx)
+        if not game and params.get("_attach_error"):
+            # The session's selection could not be bound (several games, an
+            # unreadable session): its reason names what is there to stop.
+            return refusal("stop_target_unresolved", "Did not stop anything: " + str(params["_attach_error"]))
         if not game:
             return refusal("no_game_bound", "No game bound; specify a game or slot to stop.")
     cmd_args = ["--yes", "--json", *_bridge_args(ctx), "stop"]
@@ -13796,20 +15181,22 @@ def handle_command(ctx: HandlerContext, params: dict) -> dict:
         return refusal("invalid_arguments", "Command args must be an object.")
     args = dict(args) if isinstance(args, dict) else {}
     args.pop("_deadline", None)
-    if name in {"save", "load"}:
-        # Raw CLI/MCP commands must use the same timeline bookkeeping as
-        # their named equivalents, including unconfirmed-load preservation.
-        forwarded = dict(args)
-        for key in ("command_nonce", "_transport_deadline"):
-            if key in params:
-                forwarded[key] = params[key]
-        return (handle_save if name == "save" else handle_load)(ctx, forwarded)
     reserved = sorted(key for key in args
                       if key in {"self", "ctx", "params", "command_name", "cmd_name"} or str(key).startswith("_"))
     if reserved:
         return refusal("invalid_arguments",
                        "Command argument name(s) reserved by vnflight: {}".format(", ".join(reserved)),
                        command=name)
+    if name in {"save", "load", "rewind"}:
+        # Raw commands share the named handler's timeline and delivery rules.
+        # Only the outer call selects the format that the frontend will render.
+        forwarded = dict(args)
+        forwarded.pop("format", None)
+        for key, value in params.items():
+            if key in ("command_nonce", "format") or str(key).startswith("_"):
+                forwarded[key] = value
+        handler = {"save": handle_save, "load": handle_load, "rewind": handle_rewind}[name]
+        return handler(ctx, forwarded)
     return _run_transport_bounded_command(ctx, name, params, **args)
 
 
@@ -13887,6 +15274,15 @@ def _save_time_text(value) -> str:
         return ""
 
 
+def _other_copies_note(owner) -> str:
+    """A slot whose shown save is yours, but an older copy in another save folder is not."""
+    whose = {"player": "the player's", "slot": "another vnflight slot's"}.get(owner)
+    if whose is None:
+        return ""
+    return " (an older copy in another save folder is {}; {} replaces it too)".format(
+        whose, tool_ref("save", slot=..., overwrite=True, other=True, phrase=False))
+
+
 def handle_saves(ctx: HandlerContext, params: dict) -> dict:
     """List bounded metadata from the game's current save namespace."""
     offset, limit = params.get("offset", 0), params.get("limit", 50)
@@ -13904,21 +15300,40 @@ def handle_saves(ctx: HandlerContext, params: dict) -> dict:
                        or not isinstance(row.get("name", ""), str) for row in rows)):
             return dict(success=False, read_only=True, reason="invalid_save_list",
                         error="The save-list reply could not be read.", _tool_error=True)
-        lines = ["Save slots (pass slot to load):"]
         quick_load = result.get("quick_load_slot")
-        marker = " (newest quick save: {} without slot loads it)".format(tool_ref("load"))
-        lines.extend("{} — {}{}{}".format(json.dumps(row["slot"], ensure_ascii=False),
-                                          render_game_label(row.get("name") or "(unnamed)"),
-                                          _save_time_text(row.get("time")),
-                                          marker if row.get("quick_load") is True else "")
-                     for row in rows)
+        # A shared save store lists this slot's saves, then other vnflight
+        # slots', then the player's; an isolated one has no such split.
+        shared = type(result.get("own_total")) is int
+        load_other = tool_ref("load", slot=..., other=True, phrase=False)
+        headings = {"own": "Your saves (pass slot to load):",
+                    "slot": "Other vnflight slots' saves (load one with {}):".format(load_other),
+                    "player": "The player's saves (load one with {}):".format(load_other)}
+        quick_other = shared and result.get("quick_load_owner") not in (None, "own")
+        # A load without slot loads the newest quick save; another's needs other.
+        bare_load = tool_ref("load", other=True) if quick_other else tool_ref("load")
+        marker = " (newest quick save: {} without slot loads it)".format(bare_load)
+        lines = [] if shared else ["Save slots (pass slot to load):"]
+        if shared and offset == 0:
+            lines.append(headings["own"])
+            if result["own_total"] == 0:
+                lines.append("(none yet)")
+        group = "own" if shared and offset == 0 else None
+        for row in rows:
+            if shared and row.get("owner") in headings and row["owner"] != group:
+                group = row["owner"]
+                lines.append(headings[group])
+            lines.append("{} — {}{}{}{}".format(json.dumps(row["slot"], ensure_ascii=False),
+                                                render_game_label(row.get("name") or "(unnamed)"),
+                                                _save_time_text(row.get("time")),
+                                                marker if row.get("quick_load") is True else "",
+                                                _other_copies_note(row.get("other_copies"))))
         if not rows:
             lines.append("(no saves on this page)")
         if isinstance(quick_load, str) and quick_load and not any(
                 row.get("quick_load") is True for row in rows):
             # The slot a bare load picks, also when another page lists it.
             lines.append("Without a slot, {} loads the newest quick save, {}.".format(
-                tool_ref("load"), json.dumps(quick_load, ensure_ascii=False)))
+                bare_load, json.dumps(quick_load, ensure_ascii=False)))
         if result.get("next_offset") is not None:
             lines.append("More saves: next page at offset {}.".format(result["next_offset"]))
         result = dict(result, text="\n".join(lines))
@@ -13935,6 +15350,8 @@ def handle_save_scan(ctx: HandlerContext, params: dict) -> dict:
         from pathlib import Path
     except Exception as exc:
         return refusal("save_scan_unavailable", f"save scan unavailable: {exc}")
+    if not isinstance(path, str) or path.replace("\\", "/").startswith(("//", "/??/")):
+        return refusal("invalid_arguments", "Provide a local save folder without a network or device prefix.")
     root = Path(path).expanduser()
     recursive = bool(params.get("recursive", False))
     return bounded_save_scan(root, recursive)
@@ -13964,6 +15381,8 @@ _HANDLERS: dict[str, Callable[[HandlerContext, dict], dict]] = {
     "load": handle_load,
     "auto_skip": handle_auto_skip,
     "set_act_wait": handle_set_act_wait,
+    "sections": handle_sections,
+    "info": handle_info,
     # Lifecycle.
     "launch": handle_launch,
     "stop": handle_stop,
@@ -13978,13 +15397,22 @@ _HANDLERS: dict[str, Callable[[HandlerContext, dict], dict]] = {
 }
 
 
-_COMPOSING_ACT_RESPONSE: ContextVar[int] = ContextVar("vnflight_composing_act", default=0)
-_COMPOSING_PUBLIC_RESPONSE: ContextVar[int] = ContextVar("vnflight_composing_response", default=0)
-
-
 def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check=None) -> dict:
     """Dispatch one public tool call under a presentation ownership scope."""
     from .action_outcome import finalize_action_result
+    if isinstance(params, dict):
+        fmt = params.get("format")
+        if fmt is None:
+            fmt = getattr(ctx, "output_format", "text")
+        # Handlers compose text, quiet or json (debug is json's full
+        # envelope). Any other value would deliver rows no reply renders.
+        from .result_json import handler_format
+        normalized = handler_format(fmt)
+        if normalized not in ("text", "quiet", "json"):
+            return finalize_action_result(refusal(
+                "invalid_argument", "Invalid format; use text, quiet, json or debug.", _tool_error=True))
+        if "format" in params or normalized != fmt:
+            params = dict(params, format=normalized)
     result = _dispatch_tool(ctx, name, params, admission_check=admission_check)
     if name in ("act", "wait", "advance", "back", "back_all", "load"):
         _name_menu_page_controls(ctx, result)
@@ -14047,7 +15475,9 @@ def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
         return
     if code != 200 or not isinstance(raw, dict) or (raw.get("context") or {}).get("context") != "game_menu":
         return
-    result["warning"] = warning.replace(hint, _game_menu_page_note()).strip()
+    note = _game_menu_page_note()
+    # The page's own note may already be there: say it once.
+    result["warning"] = " ".join(warning.replace(hint, "" if note in warning else note).split())
 
 
 _REFUSAL_LOG_TOOLS = frozenset({"act", "drag", "adjust", "input_text"})
@@ -14086,7 +15516,9 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
     invalid = _command_nonce_argument_error(params)
     if invalid is not None:
         return invalid
-    if name in {'wait', 'input_text'}:
+    # Checked before anything is sent: an act with timeout=inf once ran in
+    # the game and then reported itself as not sent.
+    if name in {'wait', 'input_text', 'act', 'adjust', 'drag'}:
         invalid = _timeout_argument_error(params)
         if invalid is not None:
             return invalid
@@ -14094,17 +15526,32 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
                               or not isinstance(params.get('args', {}), dict)):
         return refusal('invalid_arguments', 'Command requires a nonempty name and object args.')
     if name == 'command' and params['name'] in {'save', 'load'}:
+        # The named tool's integer-to-text selector rule (save(slot=3) is "3").
+        raw_args = params.get('args', {})
+        selectors = [key for key in _INTEGER_SELECTOR_ARGUMENTS.get(params['name'], ())
+                     if type(raw_args.get(key)) is int]
+        if selectors:
+            params = dict(params, args=dict(raw_args, **{key: str(raw_args[key]) for key in selectors}))
         invalid = _validate_slot_command_arguments(params.get('args', {}), params['name'], internal=False)
         if invalid is not None:
             return invalid
     handler = _HANDLERS.get(name)
     if not handler:
         return refusal("unknown_tool", f"Unknown tool: {name}")
-    if name == 'wait' and params.get('action_nonce') is None:
-        # The caller's own read of the story: the full call budget, the shared
-        # story window and the inactivity return; internal waits keep theirs.
+    if name == 'state':
+        # One reply shape: the screen and the status line. ``brief`` is a
+        # composition option of internal state reads, not the tool's.
+        params = {key: value for key, value in params.items() if key != 'brief'}
+    # A composite command (load --wait, cmd ... --wait, back_all --wait, ...)
+    # shows the screen once, in the wait that follows its action: an applied
+    # action's reply then carries no screen and binds or delivers nothing.
+    screen_deferred = bool(params.get('_screen_deferred'))
+    if '_screen_deferred' in params:
+        params = {key: value for key, value in params.items() if key != '_screen_deferred'}
+    if name == "wait":
         params = dict(params, _public_wait=True)
-        params.setdefault('timeout', CALL_BUDGET_SECONDS - 10.0)
+        if params.get("timeout") is None:
+            params["timeout"] = CALL_BUDGET_SECONDS - 10.0
     selectors = _INTEGER_SELECTOR_ARGUMENTS.get(name, ())
     if any(type(params.get(key)) is int for key in selectors):
         # An integer is its digit string (save(slot=3) is slot "3"): one text
@@ -14143,38 +15590,58 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         # the table this call chose from, then the surface its act checked.
         capture = None
         if name in _REFUSAL_LOG_TOOLS:
-            capture = dict(shown=getattr(context.client, "presented_decision", None))
+            capture = dict(shown=table_record(context.client))
+        # A composite command's action shows no screen when it applies: its
+        # reads record nothing, unless the reply turns out to show it.
+        held = HeldRead() if screen_deferred else None
+        window = None
+        if name in ("wait", "act", "input_text", "adjust", "advance"):
+            start = time.monotonic()
+            cap = story_handback_seconds(CALL_BUDGET_SECONDS, _story_window(context))
+            window = _StoryWindow(start, min(cap, STORY_READ_SECONDS), WAIT_IDLE_SECONDS)
+            # Hard transport bound independent of any shorter configured hand-back.
+            end = start + min(CALL_BUDGET_SECONDS - 10.0, STORY_CAP_SECONDS)
+            for key in ("_result_deadline", "_transport_deadline", "_response_deadline"):
+                if isinstance(arguments.get(key), (int, float)):
+                    end = min(end, arguments[key])
+            explicit = arguments.get("timeout")
+            if name == "input_text" and type(explicit) in (float, int) and 0 < explicit < STORY_CAP_SECONDS:
+                end = min(end, start + explicit)
+            arguments = dict(arguments, _result_deadline=end)
         capture_token = _ACT_REFUSAL_CAPTURE.set(capture)
         token = _COMPOSING_PUBLIC_RESPONSE.set(_COMPOSING_PUBLIC_RESPONSE.get() + 1)
+        clock_token = _STORY_READ.set(window)
         try:
-            result = handler(context, arguments)
+            with private_read(context.client, hold=held) if held is not None else contextlib.nullcontext():
+                result = handler(context, arguments)
         finally:
+            _STORY_READ.reset(clock_token)
             _COMPOSING_PUBLIC_RESPONSE.reset(token)
             _ACT_REFUSAL_CAPTURE.reset(capture_token)
         if capture is not None:
             _record_refusal_evidence(context, name, arguments, capture, result)
-        defer_timed_ack = False
-        if name in _REFUSAL_LOG_TOOLS and name != "input_text" and isinstance(result, dict):
-            from .action_outcome import action_verdict
-            if action_verdict(result).kind != "refused":  # A refusal leaves the queue alone.
-                result, defer_timed_ack = _show_queued_story_before_decision(context, arguments, result)
-            if defer_timed_ack:
-                result = withhold_decision_behind_queued_rows(result)
-                # Neither this table nor the menu the action answered grants
-                # a numeric act now.
-                context.client.presented_decision = None
-        if (not defer_timed_ack and context._presentation_lane_epoch == epoch
-                and _unnamed_numbered_labels(result)
-                and not _bind_unnamed_rendered_menu(context, result, arguments, expected_epoch=epoch)):
-            # The reply shows a numbered menu that cannot be bound: the
-            # previous table must not answer for it.
-            _note_unbound_numbers(result)
-            with context._presentation_owner_lock:
-                if context._presentation_lane_epoch == epoch:
-                    context.client.presented_decision = None
-        _publish_decision_binding(context, _rendered_decision_binding(result), result,
-                                  expected_epoch=epoch, defer_timed_ack=defer_timed_ack)
+        # One publication for every reply: a sections read publishes the
+        # numbers it showed, game information and a composite command's
+        # applied action publish nothing, every other reply folds and
+        # publishes its screen (presented_table.publish).
+        kind = reply_kind(name, result, screen_deferred=screen_deferred)
+        if held is not None and kind != "deferred":
+            held.apply(context.client)
+        result = publish(context, result, kind=kind, tool=name, fold_as=routed,
+                         arguments=arguments, epoch=epoch)
+        if kind not in ("screen", "deferred"):
+            return result
+        # A deferred reply is still this action's reply: its receipt line and
+        # the images of the story it delivered are shown here, once.
         _plain_settling_continuation(context, arguments, result)
+        _choose_wait_guidance(result)
+        if name == "act" and result.get("buttons"):
+            data = result.get("_data") or {}
+            if (data.get("_title_controls") and result.get("transaction_state") == "settled"
+                    and not any(result.get(key) for key in ("pending", "error", "brief", "warning", "stream_closed"))):
+                _add_title_guidance(result, data, data["_title_controls"])
+        if name in ("wait", "act"):
+            _number_title_hint(context, result, epoch)
         if name == "wait":
             _note_superseded_action(context, arguments, result)
         # Only a text render shows the receipt line; a JSON response must not

@@ -9,6 +9,7 @@ import threading
 from pathlib import Path, PurePath
 
 from .credentials import CredentialError, session_lock, write_private_document, is_path_link
+from .launch_isolation import is_player_save_path
 from .process_ownership import owned_process_state, read_owned_process, boot_identity, runtime_process_state, process_started_at, _owned_identity_state
 
 
@@ -165,6 +166,8 @@ def reclaim_claim(claim_id, *, abandon_unverified=False):
 
 def remove_private_storage(container, *, project_only=False):
     """Explicit operator deletion, never automatic expiry of checkpoints."""
+    if is_path_link(container):
+        raise CredentialError('Private storage container is a link')
     target = Path(container).resolve(strict=True)
     with _registry_lock():
         marker = target / '.vnflight-storage.json'
@@ -189,6 +192,14 @@ def remove_private_storage(container, *, project_only=False):
         # The resolved absolute target is exactly the named, marked container;
         # all recorded storage roots were verified to stay inside it above.
         if not project_only:
+            # Check the whole tree before deleting even its first entry.
+            pending = [target]
+            while pending:
+                for child in pending.pop().iterdir():
+                    if is_path_link(child):
+                        raise CredentialError('Private storage contains an unexpected link')
+                    if child.is_dir():
+                        pending.append(child)
             shutil.rmtree(target)
             return
         if not metadata['storage_roots'].get('project'):
@@ -198,10 +209,13 @@ def remove_private_storage(container, *, project_only=False):
             raise CredentialError('Private project boundary is invalid')
         saves = Path(metadata['storage_roots']['saves']).resolve()
         # Project-only retention never removes checkpoints, persistent, or
-        # external primary/MP stores, or the private compiled scripts saves
-        # depend on. Keep ancestor directories of saves too.
+        # external primary/MP stores, the player's save and backup folders
+        # (the same set a refresh never touches), or the private compiled
+        # scripts saves depend on. Keep ancestor directories of saves too.
         def prune(directory):
             for child in directory.iterdir():
+                if is_player_save_path(child.relative_to(project)):
+                    continue
                 resolved = child.resolve()
                 if resolved == saves or resolved.is_relative_to(saves):
                     continue
@@ -384,13 +398,28 @@ def _read_install_claim(path):
     return value
 
 
+def _read_install_claim_outside_lock(path):
+    """A claim read by a caller that does not hold the registry lock.
+
+    Windows os.replace (the claim writer) may refuse while a reader has the
+    file open, and a reader can catch the file mid-replace: read under the
+    writers' lock, as credential reads do. POSIX rename needs no lock.
+    """
+    from .credentials import _session_held_locks
+    held = getattr(_session_held_locks, 'paths', ())
+    if os.name != 'nt' or os.path.normcase(str(_claim_lock().resolve())) in held:
+        return _read_install_claim(path)
+    with _registry_lock():
+        return _read_install_claim(path)
+
+
 def _scope_path(path):
     return Path(path).parent / 'scopes' / Path(path).name
 
 
 def _claim_scope(claim):
     return {key: claim[key] for key in ('installation', 'exclusive', 'storage_roots',
-        'phase', 'creator', 'launcher', 'game', 'adoption_roots', 'census_scopes', 'boot') if key in claim}
+        'phase', 'creator', 'launcher', 'game', 'census_scopes', 'boot') if key in claim}
 
 
 def _claim_or_error(path):
@@ -461,8 +490,8 @@ def local_session_running(runtime, game_id):
         return None
     for path in paths:
         try:
-            claim = _read_install_claim(path)
-        except CredentialError:
+            claim = _read_install_claim_outside_lock(path)
+        except (CredentialError, OSError):  # unreadable or busy: advisory only
             continue
         session = _earlier_local_session(runtime, (claim or {}).get('owner'))
         if session is None:
@@ -589,7 +618,7 @@ def _acquire_install_claim(plan, runtime, identity):
             retired.append(other)
         claim = dict(version=1, owner=_claim_owner(runtime, identity),
             creator=read_owned_process(os.getpid()), boot=boot_identity(), created_at=time.time(),
-            adoption_roots=plan.get('adoption_roots', []), storage_roots=plan['storage_roots'],
+            storage_roots=plan['storage_roots'],
             census_scopes=plan.get('census_scopes', []),
             installation=plan['installation'], exclusive=not plan['concurrent_safe'], phase='prepared')
         with _registry_lock():
@@ -624,13 +653,59 @@ def record_plan_spawn(runtime, identity, process):
         _mutate_install_claim(runtime, identity, launcher=process)
 
 
+def record_plan_children(runtime, identity, children):
+    """Persist the exact identities the launcher started (capture_launched_children).
+
+    They are this launch's processes as much as the launcher is: stop ends
+    them by these identities. Merged, never replaced: a child seen once stays
+    recorded after a later census no longer lists it.
+    """
+    if not children:
+        return
+    def merge(document):
+        saved = document['reservations'][identity]
+        known = list(saved.get('launched_children') or [])
+        for child in children:
+            if not any(child['pid'] == old['pid'] and child['created_at'] == old['created_at'] for old in known):
+                known.append(dict(child))
+        saved['launched_children'] = known[:32]
+    runtime.mutate(merge)
+
+
+def record_launcher_children(runtime, identity, launcher, *, handle_held):
+    """Record what the launcher provably started; return those identities.
+
+    The one capture rule for the launch's wait (handle_held: it holds the
+    launcher's spawn handle) and for a stop that ends a launcher still
+    running (no handle: the launcher must be alive after the census). A
+    failure records nothing, which grants nothing; the claim's census
+    still blocks reuse of the installation.
+    """
+    from .process_ownership import capture_launched_children
+    try:
+        children = capture_launched_children(launcher, handle_held=handle_held)
+        record_plan_children(runtime, identity, children)
+    except (CredentialError, OSError, ValueError):
+        return []
+    return children
+
+
 def confirm_plan_process(runtime, identity, process):
     """Only the credential-bound shim registration may complete the handoff."""
     _mutate_install_claim(runtime, identity, phase='running', game=process)
 
 
 def registered_plan_process(runtime, identity, status):
-    """Verify the bridge's captured claim, never capture a new stop identity."""
+    """Adopt the process the bridge verified at registration, never a folder match.
+
+    The bridge accepts a registration only with this launch's shim secret,
+    handed to the game by this launch alone (environment, or the store launch
+    file), and only when the operating system names the reported PID as the
+    owner of the registering connection. It captures that process's identity
+    at the claim. A wrapper anywhere on disk (a shell script, a batch file)
+    may have started it. No fresh PID lookup can expand this authority, and
+    its start time keeps a reused PID from matching later.
+    """
     process = status.get('game_process')
     try:
         if (process['pid'] != status.get('game_pid')
@@ -638,6 +713,10 @@ def registered_plan_process(runtime, identity, status):
             raise ValueError('Registration identity changed')
     except (KeyError, TypeError, ValueError):
         raise CredentialError('Registered game identity is uncertain; installation claim retained') from None
+    if status.get('process_verified') is not True:
+        # Only an older bridge registers without verifying the process.
+        raise CredentialError('The bridge did not verify the registered game process; no process adopted. '
+                              'Restart the bridge with this vnflight version, then launch the game again.')
     state = owned_process_state(process)
     if state == 'dead':
         return dict(process), state  # Grants no signal, even after claim retirement.
@@ -645,23 +724,9 @@ def registered_plan_process(runtime, identity, status):
         raise CredentialError('Registered game identity is uncertain; installation claim retained')
     record = runtime.refresh()['reservations'][identity]
     resources = record.get('launch_resources') or {}
-    claim = _read_install_claim(resources['claim']) if resources.get('claim') else None
+    claim = _read_install_claim_outside_lock(resources['claim']) if resources.get('claim') else None
     if claim and claim.get('owner') != _claim_owner(runtime, identity):
         raise CredentialError('Installation claim changed; launch ownership is unconfirmed')
-    # A captured launcher is already ours. A child must be inside the runtime
-    # selected before spawn. No fresh PID lookup can expand this authority.
-    captured = [record.get('process'), (claim or {}).get('launcher'), (claim or {}).get('game')]
-    # A POSIX exec keeps the process incarnation while replacing its image.
-    # Compare captured boot/start identity rather than whole record equality.
-    if not any(_owned_identity_state(previous, process) == 'alive' for previous in captured):
-        roots = (claim or {}).get('adoption_roots', [])
-        if process.get('executable') is None:
-            # A process that is not the captured launcher is adopted only by
-            # its executable; an unreadable one proves nothing.
-            raise CredentialError('Registered executable is unavailable; no process adopted')
-        exe = Path(os.path.realpath(process['executable']))
-        if not any(exe.is_relative_to(Path(os.path.realpath(root))) for root in roots):
-            raise CredentialError('Registered executable is outside the launch runtime; no process adopted')
     return dict(process), state
 
 

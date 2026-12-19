@@ -157,6 +157,9 @@ def test_overlay_pending_and_occurrence_ledgers_roundtrip(tmp_path):
     first.overlay.pending_deliveries = [{'id': 7, 'text': 'Parked terminal output.',
         '_durable_receipt': ('source', '5', 0), '_recovered_occurrence': (5, 'Parked', 0)}]
     first.overlay.provisional_deliveries = [{'id': 8, 'text': 'Ahead.', 'screen_key': ('terminal',)}]
+    # Replayed bridge events use a disjoint, negative sequence-derived id.
+    first.overlay.pending_deliveries.append(
+        {'id': -50001, 'text': 'From bridge.', '_bridge_seq': 5})
     first.overlay.delivery_serial = 7
     first.overlay.durable_receipts = {('stream-a', 'terminal', 5): None}
     first.overlay.rendered_screen_event_receipts = {('stream-a', 'terminal', 4): ('Read.',)}
@@ -192,7 +195,52 @@ def test_failed_or_superseded_call_does_not_checkpoint(tmp_path):
 
 
 def test_corrupt_checkpoint_attaches_at_current_state(tmp_path):
+    """No replay of old narration, but no silent skip either: one note says
+    unread lines may have been skipped and where to read them."""
     (tmp_path / 'agent.reader.json').write_text('{broken')
+    ctx = context(tmp_path, state_with(row(1, 'Retained.')))
+    attach_reader(ctx)
+    (note,) = reply(ctx)
+    assert note.get('event_gap') and 'may have been skipped' in note['text']
+    assert 'shows them' in note['text'] and 'Retained.' not in note['text']
+    assert reply(ctx) == []
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("_action_nonce_started", None), ("_action_nonce_started", float("inf")),
+    ("_action_nonce_unknown_streak", None), ("_action_nonce_unknown_streak", -1),
+    ("_action_boundary_floor_by_nonce", 0), ("_action_ids_by_nonce", False),
+    ("_auto_action_nonce_retired", []), ("pending_deliveries", []),
+    ("provisional_deliveries", True),
+])
+def test_bad_delivery_or_action_value_uses_the_lost_position_path(tmp_path, field, bad):
+    import json
+    state = state_with(row(1, "Seen."))
+    first = context(tmp_path, state)
+    first.client.instance_id = state["instance_id"]
+    first.client._instance_reset_generation = 0
+    first.client.cursor = 1
+    ReaderContinuation().save(first)
+    path, _ = ReaderContinuation.checkpoint(first.client)
+    saved = json.loads(path.read_bytes())
+    if field.endswith("deliveries"):
+        saved["overlay"][field] = [dict(text="Parked", id=bad)]
+    else:
+        saved["client"]["_active_action_nonces"] = ["a"]
+        saved["client"][field] = {"a": bad}
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    second = context(tmp_path, state)
+    attach_reader(second)
+    assert second.client._reading_position_lost
+    assert not second.client._active_action_nonces
+    assert not second.overlay.pending_deliveries and not second.overlay.provisional_deliveries
+    state.update(transcript=[row(1, "Seen."), row(2, "New.")], event_counter=2)
+    notice, fresh = reply(second)
+    assert notice.get("event_gap") and fresh["text"] == "New."
+    assert reply(second) == []
+
+
+def test_missing_checkpoint_attaches_without_a_skip_note(tmp_path):
     ctx = context(tmp_path, state_with(row(1, 'Retained.')))
     attach_reader(ctx)
     assert reply(ctx) == []
@@ -273,3 +321,154 @@ def test_disk_failure_preserves_previous_position(tmp_path, monkeypatch):
     second = context(tmp_path, state)
     attach_reader(second)
     assert second.client.cursor == 1
+
+
+def _lost_position_reader(tmp_path):
+    (tmp_path / 'agent.reader.json').write_text('{broken')
+    state = state_with(row(1, 'Before restart.'))
+    ctx = context(tmp_path, state)
+    attach_reader(ctx)
+    state.update(transcript=[row(1, 'Before restart.'), row(2, 'A.'), row(3, 'B.'), row(4, 'C.')],
+                 event_counter=4)
+    return ctx
+
+
+def test_reading_position_note_heads_its_read_and_keeps_every_row(tmp_path):
+    """The note sorts before the rows it heads and has its own occurrence, so
+    ordering by position keeps it first and no story row is lost to it."""
+    from vnflight.format import build_wait_data, format_wait_text
+    from vnflight.presentation import merge_story_rows
+    events = _lost_position_reader(tmp_path).client.poll(timeout=0)
+    assert events[0]['event_gap'] and events[0]['_seq'] < 2
+    ordered = sorted(events, key=lambda e: e['_seq'])
+    assert ordered[0] is events[0]
+    story = build_wait_data(events, None, False)['story']
+    merged = [m['text'] for m in merge_story_rows(story)]
+    assert merged[0].startswith('[vnflight: the saved reading position') and merged[1:] == ['A.', 'B.', 'C.']
+    text = format_wait_text(build_wait_data(events, None, False), fmt='text')['text']
+    assert all(line in text.splitlines() for line in ('A.', 'B.', 'C.')), text
+
+
+def test_reset_binding_drops_an_owed_reading_position_note(tmp_path):
+    """A relaunch or rebind before any read: the next game's first read
+    carries no note about the old game's reading position."""
+    ctx = _lost_position_reader(tmp_path)
+    assert ctx.client._reading_position_lost is True
+    ctx.client.reset_binding()
+    assert ctx.client._pop_reading_position_notice() is None
+
+
+def test_reading_position_note_survives_state_then_restart(tmp_path):
+    """The undelivered note is saved with the reading position, so a restart still delivers it."""
+    (tmp_path / 'agent.reader.json').write_text('{broken')
+    state = state_with(row(1, 'Skipped.'))
+    first = context(tmp_path, state)
+    attach_reader(first)
+    handle_tool(first, 'state', {})
+    assert first.client._reading_position_lost
+    next_reader = context(tmp_path, state)
+    attach_reader(next_reader)
+    notes = [event for event in reply(next_reader) if event.get('event_gap')]
+    assert notes, 'Skipped rows were never mentioned to either reader'
+
+
+@pytest.mark.parametrize('path', ['startup', 'bridge_connect', 'lazy'])
+def test_mcp_binding_preserves_restored_overlay_and_scoped_rows(tmp_path, monkeypatch, path):
+    from test_mcp_capabilities import _capture_tool_arguments
+    from vnflight import mcp
+
+    state = state_with(row(1, 'Seen.'), row(2, 'Parked.'),
+                       row(3, 'Read scoped.', action_id=4), row(4, 'New.'))
+    first = context(tmp_path, state)
+    client = first.client
+    client.instance_id = 'stream-a'
+    client._instance_reset_generation = 0
+    client.cursor = 2
+    client._hold_events([state['transcript'][1]])
+    client._record_delivered_action_events([(4, 3)], reset_generation=0)
+    ReaderContinuation().save(first)
+
+    state.update(pending_request=dict(type='choice_request', id='next', choices=['Yes', 'No']))
+    runtime = NS(path=tmp_path / 'agent.json', binding=client.credential.binding,
+                 credentials=NS(launcher=None),
+                 document={'active_reservation': None if path == 'lazy' else 'game-a'})
+    runtime.refresh = lambda: runtime.document.update(
+        active_reservation='game-a', reservations={'game-a': {'slot_id': 1}})
+
+    def make_client(**kw):
+        peer = BridgeClient(client.bridge_url, credential=client.credential)
+        peer.session_runtime = runtime
+        return peer
+
+    runtime.client = make_client
+    monkeypatch.setattr(mcp, 'open_session', lambda **kw: runtime)
+    monkeypatch.setattr(BridgeClient, 'is_up', lambda *a, **kw: True)
+    monkeypatch.setattr(BridgeClient, '_get', lambda self, p, *a, **kw: client._get('/state', *a, **kw))
+    monkeypatch.setattr(BridgeClient, '_request', lambda *a, **kw: (404, {}))
+    monkeypatch.setattr(BridgeClient, 'visual_history', lambda *a, **kw: {})
+    connect = dict(url=client.bridge_url, session_file=str(runtime.path))
+    result = _capture_tool_arguments(
+        monkeypatch, mcp, 'wait', {'timeout': .1}, capabilities='all',
+        before_calls=[('bridge_connect', connect)] if path == 'bridge_connect' else [],
+        on_dispatch=handle_tool, return_capture=True,
+        server_options={} if path == 'lazy' else {'slot': 1})['result']
+    body = ' '.join(x.text for x in result.content if x.type == 'text')
+    assert 'Parked.' in body and 'Read scoped.' not in body and 'New.' in body
+
+
+@pytest.mark.parametrize('ended', [True, False])
+@pytest.mark.parametrize('broken', ['{broken', '[]', '{}'])
+def test_damaged_checkpoint_with_unknown_visual_setting_warns_once(tmp_path, ended, broken, capsys):
+    state = state_with(row(1, 'Seen.'), row(2, 'Unread.'))
+    state.update(status='ended' if ended else 'running', see_visuals=None)
+    ctx = context(tmp_path, state)
+    ReaderContinuation.checkpoint(ctx.client)[0].write_text(broken, encoding='utf-8')
+    attach_reader(ctx)
+    assert 'Reading checkpoint unavailable' in capsys.readouterr().err
+    note, = reply(ctx)
+    assert note.get('event_gap') and 'may have been skipped' in note['text']
+    assert reply(ctx) == []
+
+
+@pytest.mark.parametrize('damage', ['serial', 'rows', 'empty_row', 'parked', 'instance', 'binding', 'missing', 'held', 'nonce'])
+@pytest.mark.parametrize('setting', [None, True])
+@pytest.mark.parametrize('mark_new', [True, False])
+def test_invalid_checkpoint_body_is_never_installed_or_deferred(tmp_path, damage, setting, mark_new):
+    import json
+    from vnflight.visual_history import VisualDelivery
+
+    state = state_with(row(1, 'Unread.'))
+    first = context(tmp_path, state)
+    attach_reader(first)
+    first.reader_continuation.save(first)
+    path, _ = ReaderContinuation.checkpoint(first.client)
+    data = json.loads(path.read_bytes())
+    if damage == 'serial':
+        data['client']['_state_poll_serial'] = 'oops'
+    elif damage == 'rows':
+        data['overlay']['pending_deliveries'] = ['oops']
+    elif damage == 'held':
+        data['client']['_prefetched_events'] = [{}]
+    elif damage == 'nonce':
+        data['client']['_active_action_nonces'] = [{}]
+    elif damage == 'parked':
+        data['client']['_load_parked_unread'] = 'oops'
+    elif damage == 'instance':
+        data['client']['instance_id'] = ''
+    elif damage == 'empty_row':
+        data['overlay']['pending_deliveries'] = [{}]
+    elif damage == 'binding':
+        data['binding'][3] = None
+    else:
+        del data['client']
+    path.write_text(json.dumps(data), encoding='utf-8')
+    state.update(see_visuals=setting)
+    ctx = context(tmp_path, state)
+    if setting is None:
+        ctx.visual_delivery = VisualDelivery()
+        ctx.client.visual_history = lambda **kw: pytest.fail('no visual opt-in')
+    assert attach_reader(ctx, mark_new=mark_new)
+    assert ctx.reader_attach_pending is None
+    note, = reply(ctx)
+    assert note.get('event_gap')
+    assert reply(ctx) == []

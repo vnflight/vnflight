@@ -8,7 +8,7 @@ from test_end_to_end_regressions import _executor
 
 @pytest.mark.parametrize('refresh_first', [False, True])
 @pytest.mark.parametrize('kill', [False, True])
-def test_new_feature_overrides_edit_but_keeps_it_as_restoration_value(refresh_first, kill):
+def test_temporary_feature_over_an_edit_gives_the_edit_back(refresh_first, kill):
     ns, prefs, persistent = preference_session()
     ns['_vnf_pref_claim']('text_speed', 'text_cps', 45, 10)
     prefs.text_cps = 60
@@ -22,7 +22,8 @@ def test_new_feature_overrides_edit_but_keeps_it_as_restoration_value(refresh_fi
         ns['_vnf_reconcile_stashed_prefs']()
     else:
         ns['_vnf_disable_fast_forward']()
-        assert prefs.text_cps == 45  # the older claim remains active
+        # The player's edit is newer than the older claim: it comes back.
+        assert prefs.text_cps == 60
         ns['_vnf_pref_restore_all']()
     assert prefs.text_cps == 60
     assert not persistent._vnf_stashed_prefs

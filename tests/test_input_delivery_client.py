@@ -3,6 +3,7 @@ import copy
 import pytest
 from vnflight.client import BridgeClient
 from vnflight import format as vnflight_format
+from vnflight.presented_table import set_binding
 
 @pytest.fixture
 def wire(monkeypatch):
@@ -119,7 +120,9 @@ def test_new_visible_prompt_distinguishes_terminal_unknown_and_still_pending(mon
         return 200, dict(accepted=True, success=False)
     monkeypatch.setattr(c, '_get', get)
     monkeypatch.setattr(c, '_post', post)
-    c.state()  # The agent has actually been presented with the successor prompt.
+    # The agent has actually been presented with the successor prompt: the
+    # reply that showed it bound it (a read alone binds nothing).
+    set_binding(c, 'next')
     answer = c.input_text('Alex' if same_text else 'Next value', wait=False)
     if old_status == 'resolved':
         assert answer['request_id'] == 'next' and answer['input_pending']

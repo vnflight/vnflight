@@ -230,5 +230,10 @@ def test_a_scrollbar_pairs_with_its_viewport_across_a_button(nested, bar_first):
 
 def test_a_numeric_meter_without_a_provider_keeps_its_label():
     ns = _scroll_environment()
-    data, rows = publish(ns, Container(Text('Hull integrity'), Viewport(), Bar()))
+    class MultiBox(Container):  # vbox: the meter's label is the text above it
+        def __init__(self, *children):
+            super().__init__(*children)
+            self.default_layout = 'vertical'
+    ns['renpy'].display.layout.MultiBox = MultiBox
+    data, rows = publish(ns, MultiBox(Text('Hull integrity'), Viewport(), Bar()))
     assert [(r['destination'], r['label']) for r in rows] == [('unknown', 'Hull integrity')]

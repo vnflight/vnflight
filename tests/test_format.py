@@ -18,7 +18,6 @@ from vnflight.format import (
     format_event,
     format_categorized_buttons,
     format_interactions,
-    format_main_menu,
     format_pending_text,
     format_state_text,
     format_wait_text,
@@ -169,15 +168,6 @@ class FakeScreenSession:
         return self.transcript[-last_n:]
 
 
-def test_format_main_menu_points_to_act():
-    text = format_main_menu({"available_commands": ["start", "load"]}, colour=False)
-
-    assert "--- MAIN MENU ---" in text
-    assert "start" in text
-    assert 'Use: act "<command>"' in text
-    assert "Use: cmd" not in text
-
-
 def test_wait_format_preserves_player_visible_percent_literals():
     data = build_wait_data([
         {"type": "narration", "text": "Signal clarity 99.2%%."},
@@ -290,11 +280,13 @@ def test_wait_text_preserves_equal_source_occurrences_in_order():
     assert rendered["_story_render_sections"] == [
         {
             "channel": "text",
+            "_story_progress": True,
             "text": "SAME",
             "occurrence_ids": ["source:11"],
         },
         {
             "channel": "text",
+            "_story_progress": True,
             "text": "SAME",
             "occurrence_ids": ["source:12"],
         },
@@ -311,10 +303,19 @@ def test_wait_text_keeps_bridge_sequence_in_private_render_plan():
 
     assert rendered["_story_render_sections"] == [{
         "channel": "text",
+        "_story_progress": True,
         "text": "Sequenced story.",
         "occurrence_ids": ["source:11"],
         "_bridge_seq": 47,
     }]
+
+
+def test_only_game_narration_counts_as_progress_in_the_private_render_plan():
+    events = [dict(type='narration', text=source, source=source, _source_id='shim', _source_seq=i)
+              for i, source in enumerate(('adapter', 'vnflight', 'text_overlay'), start=1)]
+    plan = format_wait_text(build_wait_data(events))['_story_render_sections']
+    assert [row['text'] for row in plan] == ['adapter', 'vnflight', 'text_overlay']
+    assert [bool(row.get('_story_progress')) for row in plan] == [False, False, True]
 
 
 def test_wait_text_deduplicates_replayed_source_occurrence():
@@ -874,9 +875,9 @@ def test_brief_state_can_suppress_raw_stats_without_hiding_inspection_data():
         "aux_power_minutes": 40,
     }
     assert data["inventory"] == ["sealed evidence drive"]
-    assert format_state_text(data, verbose=False) == {}
-    assert "marcus_location" in format_state_text(data, verbose=True)[
-        "_footer"]
+    assert format_state_text(data, verbose=False) == {"controls": []}
+    # The stats stay in the data for info(); no state render lists them.
+    assert "marcus_location" not in str(format_state_text(data, verbose=True))
 
 
 def test_state_uses_fresh_main_menu_screen_over_stale_game_state():
@@ -937,48 +938,26 @@ def test_verbose_state_omits_config_footer_at_defaults():
     assert "Config:" not in verbose.get("_footer", "")
 
 
-def test_verbose_state_shows_only_changed_config_keys():
+def test_no_state_render_lists_the_bridge_config():
+    """A changed bridge setting is read with set_format()/set_profile, not
+    from a Config: line in replies."""
     data = build_state_data({
         "status": "running",
         "context": {"context": "in_game"},
         "gameplay_seen": True,
         "config": {
             "auto_advance": False,
-            "auto_advance_delay": 0.3,
-            "infer_endings": None,
-        },
-        "game_state": {"stats": {"_summary": "Evidence: 0"}},
-    })
-
-    footer = format_state_text(data, verbose=True)["_footer"]
-
-    assert "Config: auto_advance: False" in footer
-    assert "auto_advance_delay" not in footer
-    assert "infer_endings" not in footer
-
-
-def test_verbose_state_config_footer_lists_every_deviation():
-    data = build_state_data({
-        "status": "running",
-        "context": {"context": "in_game"},
-        "gameplay_seen": True,
-        "config": {
-            "auto_advance": True,
             "auto_advance_delay": 1.5,
-            "infer_endings": False,
             "game_specific_knob": "on",
         },
         "game_state": {"stats": {"_summary": "Evidence: 0"}},
     })
 
-    footer = format_state_text(data, verbose=True)["_footer"]
-
-    assert "auto_advance_delay: 1.5" in footer
-    assert "infer_endings: False" in footer
-    # Unknown keys have no known default, so they always show.
-    assert "game_specific_knob: on" in footer
-    # The one key still at its default stays out.
-    assert "auto_advance: True" not in footer
+    for verbose in (False, True):
+        rendered = format_state_text(data, verbose=verbose)
+        assert "Config:" not in str(rendered) and "game_specific_knob" not in str(rendered)
+    assert "config" not in format_state_text(data, fmt="json")
+    assert format_state_text(data, verbose=True)["_footer"] == "  Evidence: 0"
 
 
 def test_config_footer_suppressed_with_details():
@@ -1220,6 +1199,18 @@ def test_wait_text_drops_screen_text_duplicate_of_input_prompt():
     assert rendered["pending"].count(prompt) == 1
 
 
+def test_wait_json_drops_only_the_screen_echo_from_story():
+    prompt = "Where now?"
+    data = build_wait_data([
+        {"type": "screen_text", "texts": [prompt]},
+        {"type": "narration", "text": prompt},
+    ], {"type": "input_request", "prompt": prompt})
+    rendered = format_wait_text(data, fmt="json")
+    assert rendered["pending"]["prompt"] == prompt
+    assert [row["text"] for row in rendered["story"]] == [prompt]
+    assert rendered["story"][0].get("source") != "screen_text"
+
+
 def test_state_text_drops_screen_text_duplicate_of_input_prompt():
     prompt = "Which place are you asking about?"
     rendered = format_state_text({
@@ -1443,7 +1434,7 @@ def test_latest_interactions_prefers_live_overlay_interactions():
             {
                 "source": "choice",
                 "type": "choice",
-                "display_label": "I approach Foggy.",
+                "display_label": "I approach Robin.",
             },
         ],
     }
@@ -1523,7 +1514,7 @@ def test_latest_interactions_prefers_live_choices_when_pending_is_stale():
             {
                 "source": "button",
                 "type": "choice",
-                "display_label": "I approach Foggy.",
+                "display_label": "I approach Robin.",
                 "disabled": False,
             },
             {
@@ -1540,7 +1531,7 @@ def test_latest_interactions_prefers_live_choices_when_pending_is_stale():
             {
                 "source": "choice",
                 "type": "choice",
-                "display_label": "I approach Foggy.",
+                "display_label": "I approach Robin.",
                 "disabled": False,
             },
             {
@@ -2641,7 +2632,7 @@ def test_brief_state_suppresses_empty_inventory_bookkeeping():
             "status": "waiting_for_input",
             "pending": {
                 "type": "choice_request",
-                "choices": ["Take the blade", "Enter the basement"],
+                "choices": ["Take the chalk", "Enter the workshop"],
             },
             "inventory": {"current": [], "version": 0},
         },
@@ -2746,7 +2737,7 @@ def test_brief_state_renders_main_menu_navigation_as_text():
     )
 
 
-def test_brief_state_formats_non_empty_inventory_dict_without_version():
+def test_brief_state_shows_no_inventory_line_without_a_summary():
     rendered = format_state_text(
         {
             "status": "waiting_for_input",
@@ -2755,8 +2746,8 @@ def test_brief_state_formats_non_empty_inventory_dict_without_version():
         verbose=False,
     )
 
-    assert rendered["brief"] == "items: Key"
-    assert "version" not in rendered["brief"]
+    # Nothing to act on and no summary: the lifecycle value, not the items.
+    assert rendered["brief"] == "status: waiting_for_input"
 
 
 def test_stale_menu_empty_screen_interactions_do_not_suppress_pending():
@@ -4588,9 +4579,23 @@ def test_discovery_only_inputs_stay_out_of_text():
     assert "input_guidance" not in result
     assert result["input_controls"] == rows
     # With nothing operable shown, say why instead of looking like a busy game.
+    # Roadwarden's travel and sleep pass through such a screen: name the way on.
     bare = _attach_input_controls({}, {"input_controls": rows})
-    assert bare["input_guidance"] == ("No control vnflight can operate is shown; this screen's inputs "
-                                      "(10 keys, 1 scroll bar, 1 bar, 1 drop target) are discovery only.")
+    assert bare["input_guidance"].startswith(
+        "No control vnflight can operate is shown; this screen's inputs "
+        "(10 keys, 1 scroll bar, 1 bar, 1 drop target) are discovery only; ")
+    assert "wait" in bare["input_guidance"].rsplit(";", 1)[1]
+
+
+@pytest.mark.parametrize("label", ["10.7", "0.0", "45%", "10/100", "-3"])
+def test_a_bar_named_only_by_its_number_is_not_listed(label):
+    # Long Live the Queen's skill bars carry only their value as text.
+    from vnflight.format import _attach_input_controls
+    rows = [dict(kind="bar", label=label, destination="value", value=10, range=100),
+            dict(kind="bar", label="Health", destination="value", value=30, range=100)]
+    result = _attach_input_controls({"controls": [dict(number=1, label="Go")]}, {"input_controls": rows})
+    assert result["input_guidance"] == "Bar values (not operable here): Health 30/100."
+    assert result["input_controls"] == rows
 
 
 def test_discovery_summary_keeps_a_status_bars_value():
@@ -4621,6 +4626,6 @@ def test_narration_does_not_repeat_the_discovery_only_explanation():
     # StP: every narration response (story, no controls) carried the line.
     from vnflight.format import _attach_input_controls
     rows = [dict(kind="key", label="Key K_j"), dict(kind="key", label="Key K_F5")]
-    narration = _attach_input_controls({"text": "[The Narrator] You're on a path in the woods."},
+    narration = _attach_input_controls({"text": "[The Narrator] You're at a stop by the docks."},
                                        {"input_controls": rows})
     assert "input_guidance" not in narration

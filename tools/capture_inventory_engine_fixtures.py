@@ -27,6 +27,22 @@ def definition(source, name, indent=''):
     return textwrap.dedent(''.join(lines[:end]))
 
 
+def class_source(source, name):
+    """A class at any nesting depth, dedented to its own `class` line."""
+    lines = source.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith(('class ' + name + '(', 'class ' + name + ':')):
+            indent = len(line) - len(stripped)
+            selected = [stripped]
+            for following in lines[index + 1:]:
+                if following.strip() and len(following) - len(following.lstrip()) <= indent:
+                    break
+                selected.append(following[indent:])
+            return '\n'.join(selected)
+    raise ValueError('Missing SDK class: ' + name)
+
+
 def method(source, cls, name, indent=''):
     return definition(definition(source, cls, indent), name, '    ')
 
@@ -52,9 +68,10 @@ def capture(root):
         source = read('savelocation.py')
         for cls in ('FileLocation', 'MultiLocation'):
             rows['savelocation.py:' + cls + '.save'] = method(source, cls, 'save')
-        # The quick-save rotation: per-location renames and the newest copy.
-        for cls, names in (('FileLocation', ('rename',)),
-                           ('MultiLocation', ('rename', 'newest', 'list', 'active_locations'))):
+        # The quick-save rotation: per-location renames and the newest copy;
+        # add: a location a game adds itself (left out of an isolated launch).
+        for cls, names in (('FileLocation', ('rename', '__init__')),
+                           ('MultiLocation', ('rename', 'newest', 'list', 'active_locations', 'add'))):
             for name in names:
                 rows['savelocation.py:' + cls + '.' + name] = method(source, cls, name)
         tree = ast.parse(source)
@@ -84,9 +101,89 @@ def capture(root):
         rows[path + ':unfreeze'] = definition(read(path), 'unfreeze', '    ')
         if version in ('8.2.3', '8.5.2'):
             remember('savetoken.py', ('check_load',))
-        corpus[version] = dict(license='Ren\'Py, MIT license; https://www.renpy.org/doc/html/license.html',
-                               source_sha256=hashes, excerpts=rows)
+        # The rollback action's class chain, for constructing the shim's rewind.
+        for path, name in (('object.py', 'Object'), ('ui.py', 'Action'),
+                           ('common/00library.rpy', 'DictEquality'),
+                           ('common/00action_other.rpy', 'Rollback')):
+            rows[path + ':' + name] = class_source(read(path), name)
+        rows.update(timed_excerpts(sdk, read))
+        corpus[version] = dict(license=LICENSE, source_sha256=hashes, excerpts=rows)
+    # 6.99.12.4 adds the timer, modal and startup excerpts only: the SDK6
+    # build whose engine game-bundled copies use.
+    for version in TIMED_ONLY_VERSIONS:
+        sdk = root / ('renpy-' + version + '-sdk') / 'renpy'
+        hashes = {}
+
+        def read(path):
+            content = (sdk / path).read_bytes()
+            hashes[path] = hashlib.sha256(content).hexdigest()
+            return content.decode('utf-8')
+
+        rows = timed_excerpts(sdk, read)
+        corpus[version] = dict(license=LICENSE, source_sha256=hashes, excerpts=rows)
     return corpus
+
+
+LICENSE = 'Ren\'Py, MIT license; https://www.renpy.org/doc/html/license.html'
+TIMED_ONLY_VERSIONS = ('6.99.12.4',)
+DISPLAY_ACTIONS = (('common/00action_other.rpy', 'common/00action_control.rpy', 'common/00action_audio.rpy'),
+                   ('Notify', 'ToggleScreen', 'With', 'SetMute'))
+
+
+def timed_excerpts(sdk, read):
+    """Timer, modal-routing, menu, rollback and startup excerpts, cut exactly
+    as the tests used to cut them from an installed SDK. An excerpt a version
+    does not have is left out; a test asking for it fails on the lookup."""
+    rows = {}
+
+    def between(source, start, end, at=0):
+        begin = source.index(start, at)
+        return source[begin:source.index(end, begin + 1)]
+
+    source = read('display/behavior.py')
+    rows['display/behavior.py:timer_classes'] = source[
+        source.index('class TimerState('):source.index('class MouseArea(')]
+    if 'def run(action,' in source:
+        rows['display/behavior.py:run'] = between(source, 'def run(action,', '\ndef ')
+    source = read('display/layout.py')
+    rows['display/layout.py:Container.event'] = textwrap.dedent(
+        between(source, '    def event(', '\n    def ', source.index('class Container(')))
+    if 'def default_modal_function(' in source:
+        rows['display/layout.py:modal_functions'] = between(source, 'def default_modal_function(', '\nclass ')
+    source = read('display/screen.py')
+    rows['display/screen.py:ScreenDisplayable.event'] = textwrap.dedent(
+        between(source, '    def event(', '\n    def ', source.index('class ScreenDisplayable(')))
+    source = read('display/transition.py')
+    rows['display/transition.py:Transition,Dissolve'] = '\n\n'.join(
+        ast.get_source_segment(source, node) for node in ast.parse(source).body
+        if isinstance(node, ast.ClassDef) and node.name in ('Transition', 'Dissolve'))
+    source = read('sl2/sldisplayables.py')
+    source = source[source.index('class ShowIf('):]
+    boundary = re.search(r'\n(?=\S)', source)
+    rows['sl2/sldisplayables.py:ShowIf'] = source[:boundary.start()] if boundary else source
+    source = read('ast.py')
+    menu = source[source.index('class Menu('):]
+    rows['ast.py:Menu.execute'] = textwrap.dedent(between(menu, '    def execute(self):', '\n    def '))
+    if (sdk / 'exports.py').is_file():
+        rows['exports.py:rollback'] = between(read('exports.py'), 'def rollback(', '\ndef ')
+    source = read('common/00gltest.rpy')
+    rows['common/00gltest.rpy:__gl_test'] = textwrap.dedent(
+        between(source, '    def __gl_test():', '\n    def _gl_performance_test():'))
+    source = read('common/00action_other.rpy')
+    start = source.index('    def If(')
+    end = source.index('\n    @', start) if '\n    @' in source[start:] else len(source)
+    rows['common/00action_other.rpy:If'] = textwrap.dedent(
+        source[start:min(end, source.index('\n    class ', start))])
+    paths, names = DISPLAY_ACTIONS
+    for path in paths:
+        source = read(path)
+        found = {}
+        for name in names:
+            match = re.search(r'\n    class ' + name + r'\(.*?(?=\n    \S)', source, re.S)
+            if match:
+                found[name] = textwrap.dedent(match.group(0))
+        rows[path + ':display_actions'] = found
+    return rows
 
 
 def main():

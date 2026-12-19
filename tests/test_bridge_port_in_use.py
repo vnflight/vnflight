@@ -144,3 +144,94 @@ def test_an_unidentified_listener_gets_no_migration_advice(case):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _serve_with_length(body, length, content_type):
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(length))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize('body,extra,content_type', [
+    (b'<p>Busy</p>', 0, 'text/html'),
+    ('<p>Caf\u00e9</p>'.encode('latin-1'), 0, 'text/html; charset=iso-8859-1'),
+    (b'{"credential_model":', 50, 'application/json'),
+], ids=['ascii-page', 'latin1-page', 'cut-off-status'])
+def test_an_answering_listener_never_gets_a_second_bridge(monkeypatch, tmp_path, body, extra, content_type):
+    from vnflight import session_runtime
+
+    def start(url, data_dir):
+        pytest.fail('a bridge was started on a port that answered')
+    monkeypatch.setattr(session_runtime, 'start_session_bridge', start)
+    server = _serve_with_length(body, len(body) + extra, content_type)
+    try:
+        url = 'http://127.0.0.1:{}'.format(server.server_address[1])
+        with pytest.raises(CredentialError):
+            session_runtime.open_session(bridge_url=url, create=True,
+                                         environment={'VNFLIGHT_DATA_DIR': str(tmp_path)})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_listener_that_resets_after_its_headers_still_holds_the_port(monkeypatch, tmp_path):
+    import http.client
+    import http.server
+    import os
+    import socket
+    import struct
+    import threading
+    from vnflight import session_runtime
+    reading = threading.Event()
+    read = http.client.HTTPResponse.read
+
+    def observed(response, *args, **kwargs):
+        if response.getheader('X-Fixture') == 'reset':
+            reading.set()
+        return read(response, *args, **kwargs)
+    monkeypatch.setattr(http.client.HTTPResponse, 'read', observed)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Length', '40')
+            self.send_header('X-Fixture', 'reset')
+            self.end_headers()
+            if reading.wait(10):
+                linger = 'HH' if os.name == 'nt' else 'ii'
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger, 1, 0))
+
+        def log_message(self, *args):
+            pass
+
+    class Server(http.server.ThreadingHTTPServer):
+        def shutdown_request(self, request):
+            request.close()  # an abortive close, not a graceful EOF
+
+    def start(url, data_dir):
+        pytest.fail('a bridge was started on a port whose listener sent headers')
+    monkeypatch.setattr(session_runtime, 'start_session_bridge', start)
+    server = Server(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = 'http://127.0.0.1:{}'.format(server.server_address[1])
+        with pytest.raises(CredentialError):
+            session_runtime.open_session(bridge_url=url, create=True,
+                                         environment={'VNFLIGHT_DATA_DIR': str(tmp_path)})
+        assert reading.is_set()
+    finally:
+        server.shutdown()
+        server.server_close()

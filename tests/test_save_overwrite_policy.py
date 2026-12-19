@@ -1,4 +1,5 @@
 """Existing saves are never replaced without a typed explicit opt-in."""
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -42,7 +43,7 @@ def test_case_collision_is_refused_on_every_host(windows):
     assert not calls
 
 
-@pytest.mark.parametrize('suffix', ['-LT1.save', '.save'])
+@pytest.mark.parametrize('suffix', ['-LT1.save', '.save', '.sav'])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_debug_destination_also_requires_explicit_overwrite(tmp_path, suffix, overwrite):
     import os
@@ -53,8 +54,14 @@ def test_debug_destination_also_requires_explicit_overwrite(tmp_path, suffix, ov
     calls, events = [], []
     secondary = tmp_path / 'second'
     secondary.mkdir()
-    locations = [NS(filename=lambda slot, root=root: str(root / (slot + suffix)))
-                 for root in (tmp_path, secondary)]
+    class FileLocation:
+        def __init__(self, root):
+            self.root = root
+        def filename(self, slot):
+            return str(self.root / (slot + suffix))
+        def unlink(self, slot):
+            Path(self.filename(slot)).unlink(missing_ok=True)
+    locations = [FileLocation(root) for root in (tmp_path, secondary)]
     def save(slot, extra_info):
         calls.append(slot)
         for root in (tmp_path, secondary):
@@ -64,13 +71,20 @@ def test_debug_destination_also_requires_explicit_overwrite(tmp_path, suffix, ov
             (root / (slot + suffix)).unlink(missing_ok=True)
     ns = load_shim_functions('_vnf_cmd_save', namespace={
         'renpy': NS(store=NS(), config=NS(save=True, savedir=str(tmp_path)),
+            savelocation=NS(FileLocation=FileLocation),
             loadsave=NS(list_slots=lambda: [], save=save, unlink_save=unlink,
                 location=NS(scan=lambda: None, active_locations=lambda: locations))),
         '_vnf_os': os, '_vnf_log': lambda *a: None,
         '_vnf_client': NS(push_event=events.append), '_vnf_receipt': lambda **kw: kw})
     # This fixture tests overwrite admission and debug-file relocation with raw
     # bytes. Actual archive verification uses SDK writers in test_inventory_save_writes.
-    ns['_vnf_verified_save'] = lambda slot, name, overwrite: save(slot, name)
+    def verified(slot, name, overwrite, approved=None):
+        save(slot, name)
+        if approved is not None and "committed" in approved:
+            for entry in locations:
+                path = ns["_vnf_save_destination"](entry.filename(slot))
+                approved["committed"][path] = ns["_vnf_save_digest"](path)
+    ns["_vnf_verified_save"] = verified
     result = ns['_vnf_cmd_save']('save', {'slot': slot, 'overwrite': overwrite})
     if overwrite:
         assert events[-1]['success'] and events[-1]['overwritten']
@@ -83,7 +97,7 @@ def test_debug_destination_also_requires_explicit_overwrite(tmp_path, suffix, ov
 
 
 @pytest.mark.parametrize('params,filename', [({'name': 'Checkpoint'}, '1-1'), ({'slot': '3'}, '1-3'),
-    ({'slot': '2-1'}, '2-1'), ({'slot': 'named-checkpoint', 'name': 'Old', 'name_derived': True}, 'named-checkpoint')])
+    ({'slot': '2-1'}, '2-1'), ({'slot': 'named-checkpoint', 'name': 'Old', 'name_derived': True}, '1-named_checkpoint')])
 def test_every_slot_form_preserves_existing_save(params, filename):
     save, calls = save_engine(existing={filename: {'_save_name': 'Old'}})
     result = save(**params)

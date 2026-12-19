@@ -189,6 +189,7 @@ def make_model(version='8.5.2'):
     contexts = [current]
     client = Client()
     runtime = N(timeline_serial=0, native_input_scope=None,
+                action_binding_types={}, action_binding_recovery_functions={},
                 _vnf_synthetic_input_req=None, rewind_hold=None,
                 _vnf_old_max_default=None, request_poll_owner=None,
                 poll_lock=threading.RLock(), poll_shutdown=threading.Event(),
@@ -241,7 +242,7 @@ def make_model(version='8.5.2'):
 
     ns = {'renpy': renpy, 'vnf_player': player, '_vnf_runtime': runtime,
           '_vnf_client': client, '_VNF_NATIVE_OBJECT_TYPE': object,
-          '_VNF_NATIVE_DICT_TYPE': dict, '_VNF_NATIVE_LIST_TYPE': list,
+          '_VNF_NATIVE_DICT_TYPE': dict, '_VNF_NATIVE_LIST_TYPE': list, '_VNF_NATIVE_SET_TYPE': set,
           '_VNF_CONTROL_EXCEPTIONS': (EndInteraction,), '_vnf_EndInteraction': EndInteraction,
           '_vnf_types': types, '_vnf_time': time, '_vnf_time_module': time,
           '_vnf_elapsed_time': time.monotonic, '_vnf_time_monotonic': time.monotonic, '_vnf_is_renpy6': False,
@@ -274,8 +275,12 @@ def make_model(version='8.5.2'):
         '_vnf_observation_max_duration', '_vnf_begin_observation',
         '_vnf_input_observation_current', '_vnf_find_input_widget',
         '_vnf_displayable_children', '_vnf_is_displayable',
-        '_vnf_input_characters', '_vnf_constrain_input_text', '_vnf_show_input_text',
+        '_vnf_input_characters', '_vnf_constrain_input_text', '_vnf_show_input_text', '_vnf_retire_faulted_input',
         '_vnf_input_callback', '_vnf_input_widget_current', '_vnf_report_input_delivery',
+        '_vnf_capture_action_binding', '_vnf_compare_action_binding_records', '_vnf_binding_reduce',
+        '_vnf_binding_type_name', '_vnf_action_binding_fields', '_vnf_binding_container_kind',
+        '_vnf_binding_uses_sdk_dict_equality', '_vnf_capture_binding_value', '_vnf_capture_binding_header',
+        '_vnf_binding_scalar_key', '_vnf_binding_value_assessment', '_vnf_capture_sdk_action_types',
         '_vnf_input_mask_current', '_vnf_reoffer_native_input',
         '_vnf_capture_input_privacy',
         '_vnf_input_blocked_by_modal', '_vnf_input_covering_modal', '_vnf_observation_tick',

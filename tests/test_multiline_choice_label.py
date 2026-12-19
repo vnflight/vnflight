@@ -26,8 +26,8 @@ def test_continuation_lines_sit_under_the_label():
 
 
 def test_single_line_labels_are_unchanged():
-    text = format_pending_text(_pending("Leave the basement."))
-    assert "  2: Leave the basement.\n" in text + "\n"
+    text = format_pending_text(_pending("Leave the workshop."))
+    assert "  2: Leave the workshop.\n" in text + "\n"
 
 
 @pytest.mark.usefixtures("game_text_guard")

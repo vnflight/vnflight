@@ -229,6 +229,8 @@ def wait_for_stable_change(
             continue
         initial_stable_since = time.monotonic()
         if accept is not None and not accept(fresh):
+            # A newer, unsettled surface supersedes the older candidate even at timeout.
+            changed_value = changed_sig = changed_at = None
             continue
         now = time.monotonic()
         if fresh_sig != changed_sig:

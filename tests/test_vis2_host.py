@@ -187,7 +187,8 @@ def test_json_mode_places_pre_call_frame_after_text():
 
 # A call that crosses a load still records its delivered story.
 
-def test_story_delivered_across_a_load_anchors_later_frames(tmp_path):
+@pytest.mark.parametrize("first_setting", [None, True])
+def test_story_delivered_across_a_load_anchors_later_frames(tmp_path, first_setting):
     history = VisualHistory()
     feed, ctx = reader(tmp_path, history)
     client = ctx.client
@@ -198,9 +199,13 @@ def test_story_delivered_across_a_load_anchors_later_frames(tmp_path):
     scope = feed.scope(client)
     feed.begin(client, {})
     state['instance_id'] = 'stream-b'  # a load observed inside this call
+    state['see_visuals'] = first_setting
     client.state()
-    assert client.see_visuals is False and client._see_visuals_observed is False
+    # Discard the previous instance's mode, but honor a new explicit setting.
+    assert client.see_visuals is (first_setting is True)
+    assert client._see_visuals_observed is (first_setting is not None)
     feed.attach(ctx, visual_story_result(), scope, {})
+    state['see_visuals'] = True
     history.append(frame(1, after_story_id='second'))
     client.state()
     scope = feed.scope(client)

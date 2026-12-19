@@ -146,6 +146,9 @@ init python:
             return None
 
     def cn_input_properties():
+        # Keep these properties in a screen default. SDK 6 re-evaluates
+        # inline properties on redraw, which would replace the custom writer
+        # between publication and typing. This case tests Enter's scope.
         return dict(value=CNValue()) if cn_case == 'input_context' else {}
 
     class CNDisabledValue(InputValue):
@@ -323,10 +326,11 @@ screen cn_progress_say(who, what):
 
 screen cn_form(prompt):
     default submitted = False
+    default cn_properties = cn_input_properties()
     vbox:
         align (0.5, 0.5)
         text prompt
-        input id 'input' properties cn_input_properties()
+        input id 'input' properties cn_properties
         if submitted:
             textbutton 'Finish Context' action Return('owned-context-finished')
     if submitted:
@@ -393,10 +397,11 @@ init 10:
         # SDK6's fixed-name input must own this screen variable directly.
         # `use cn_form` would put its default in a different SL2 scope.
         default submitted = False
+        default cn_properties = cn_input_properties()
         vbox:
             align (0.5, 0.5)
             text prompt
-            input id 'input' properties cn_input_properties()
+            input id 'input' properties cn_properties
             if submitted:
                 textbutton 'Finish Context' action Return('owned-context-finished')
         if submitted:

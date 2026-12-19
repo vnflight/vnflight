@@ -1362,6 +1362,15 @@ _UNAVAILABLE_LABELS = {
 }
 
 
+class FrameCaption(str):
+    """Text that should travel with one specific frame if the reply is trimmed."""
+
+    def __new__(cls, text, frame):
+        caption = super().__new__(cls, text)
+        caption.sequence = frame.get("seq")
+        return caption
+
+
 def interleaved_visual_items(text, result, page, *, enabled=True, debug=False):
     """Place frames after their identified rendered story occurrence.
 
@@ -1395,6 +1404,10 @@ def interleaved_visual_items(text, result, page, *, enabled=True, debug=False):
 
     shown = [section for section in (sections if enabled else ()) if section.get('text', '')]
     hidden = []
+    # Where each shown rolled-back or loaded notice starts and ends, by the
+    # timeline it starts: an image captured in that timeline sits after its
+    # notice and before the notice that starts a later timeline.
+    boundaries = []
     for index, section in enumerate(shown):
         value = section['text']
         start = line_find(value, cursor)
@@ -1417,6 +1430,8 @@ def interleaved_visual_items(text, result, page, *, enabled=True, debug=False):
             first_story = start
         cursor = start + len(value)
         positions.update((identity, cursor) for identity in identities(section))
+        if type(section.get('_timeline_boundary_serial')) is int:
+            boundaries.append((section['_timeline_boundary_serial'], start, cursor))
     previous = set(page.get('_previous_story_ids') or ())
     pieces, cursor, noted_motion = [], 0, set()
     for frame in page.get('visual_frames') or ():
@@ -1437,7 +1452,12 @@ def interleaved_visual_items(text, result, page, *, enabled=True, debug=False):
                 # If formatting hid the say, do not invent an earlier position.
                 offset = max(offset, positions.get(anchor, 0 if anchor in previous else len(text)))
         preceding = _capture_precedes_call(frame, page) and not current_content
-        earlier_timeline = _earlier_visual_timeline(frame, page) and not current_content
+        serial = frame.get('timeline_serial')
+        # A timeline whose notice this reply shows is not an earlier one,
+        # even when a later notice starts the current timeline.
+        shown_timeline = type(serial) is int and any(s == serial for s, _, _ in boundaries)
+        earlier_timeline = (_earlier_visual_timeline(frame, page) and not current_content
+                            and not shown_timeline)
         if preceding:
             # Presence before the call is evidence; an old say anchor alone is
             # not. A choice can create a new image without publishing a say.
@@ -1448,13 +1468,21 @@ def interleaved_visual_items(text, result, page, *, enabled=True, debug=False):
             offset = len(text)
         elif offset is None or not current_content:
             offset = first_story if enabled and first_story is not None and (anchor in previous or frame.get('before_story') is True) else len(text)
+        if not earlier_timeline and type(serial) is int:
+            # A landing's image (its anchor the last line before a rewind)
+            # comes after the notice that starts its timeline, also when
+            # both were captured before this call.
+            offset = max([offset] + [end for s, _, end in boundaries if s <= serial])
+            if shown_timeline:
+                # ...and before the notice that leaves that timeline.
+                offset = min([offset] + [start for s, start, _ in boundaries if s > serial])
         if not enabled:
             offset = len(text)  # Structured text stays intact; images follow it.
         offset = max(cursor, offset)
         if offset > cursor:
             pieces.append(('text', text[cursor:offset]))
         if earlier_timeline and not preceding:
-            pieces.append(('text', 'Image from an earlier game timeline.'))
+            pieces.append(('text', FrameCaption('Image from an earlier game timeline.', frame)))
         if frame.get('motion'):
             # This describes the observed anchor, not the age of the scene.
             # A new scene can follow a choice without publishing a new say.
@@ -1522,7 +1550,7 @@ def visual_content_items(page, *, debug=False):
         label += ' (historical observation, not a new actionable screen).'
         if frame.get('image_unavailable'):
             label += ' ' + _UNAVAILABLE_LABELS.get(frame['image_unavailable'], 'Image unavailable.')
-        content.append(('text', label))
+        content.append(('text', FrameCaption(label, frame) if frame.get('image') else label))
         if frame.get('image'):
             if frame.get('motion'):
                 content.append(('motion', frame))

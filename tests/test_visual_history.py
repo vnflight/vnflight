@@ -620,3 +620,100 @@ def test_an_oversized_still_is_not_held_back_by_a_later_motion_sample(include_mo
     # The still goes alone first; the sample behind it follows in a later reply.
     assert deliveries[0] == [1]
     assert [seq for page in deliveries for seq in page] == [1, 2]
+
+
+@pytest.mark.parametrize('anchored', [True, False])
+def test_a_rewind_landing_image_follows_its_rolled_back_notice(anchored):
+    # Echoes: the landing's image is anchored to the last line shown before
+    # the rewind (delivered earlier), so it was placed at the reply's first
+    # story section: the rolled-back notice, ahead of it.
+    from vnflight.format import build_wait_data, format_wait_text
+    from vnflight.visual_history import interleaved_visual_items
+    rows = [dict(type='game_resumed', reason='rollback', timeline_serial=3, _seq=10,
+                 landed_after=dict(who=None, what='The waveform pulses on the screen.')),
+            dict(type='narration', text='Her fingers fly across the keyboard.', timeline_serial=3, _seq=11)]
+    result = format_wait_text(build_wait_data(rows, None, False))
+    text = 'Rewound one step.\n\n' + result['text']
+    context = dict(after_story_id='old') if anchored else dict(before_story=True)
+    page = {'visual_frames': [dict(image=PNG, seq=1, timeline_serial=3, **context)],
+            '_previous_story_ids': ['old']}
+    parts = interleaved_visual_items(text, result, page)
+    kinds = [kind for kind, _ in parts]
+    assert kinds.index('image') > 0, parts
+    before = ''.join(value for kind, value in parts[:kinds.index('image')] if kind == 'text')
+    assert 'Game rolled back' in before, parts
+    # An image from the timeline before the rewind keeps its place.
+    page['visual_frames'][0]['timeline_serial'] = 2
+    parts = interleaved_visual_items(text, result, page)
+    before = ''.join(value for kind, value in parts[:[k for k, _ in parts].index('image')] if kind == 'text')
+    assert 'Game rolled back' not in before, parts
+
+
+@pytest.mark.parametrize('captured_before_call', [False, True])
+def test_a_notice_read_later_still_precedes_its_timelines_image(captured_before_call):
+    # Both the rollback notice and the landing's image were collected by a
+    # later call; the image captured before that call still follows the
+    # notice that starts its timeline.
+    from vnflight.format import build_wait_data, format_wait_text
+    from vnflight.visual_history import interleaved_visual_items
+    rows = [dict(type='game_resumed', reason='rollback', timeline_serial=3, _seq=10),
+            dict(type='narration', text='The clock showed eleven.', timeline_serial=3, _seq=11)]
+    result = format_wait_text(build_wait_data(rows, None, False))
+    page = dict(visual_frames=[dict(image=PNG, seq=1, before_story=True, timeline_serial=3)],
+                latest_cursor='epoch:1', _capture_boundary='epoch:1' if captured_before_call else 'epoch:0')
+    parts = interleaved_visual_items(result['text'], result, page)
+    index = [kind for kind, _ in parts].index('image')
+    assert 'Game rolled back' in ''.join(text for kind, text in parts[:index] if kind == 'text'), parts
+
+
+def _two_rewind_reply():
+    from vnflight.format import build_wait_data, format_wait_text
+    rows = []
+    for serial, name in [(3, 'First landing.'), (4, 'Second landing.')]:
+        rows.append(dict(type='game_resumed', reason='rollback', timeline_serial=serial,
+                         _seq=2 * serial, landed_after=dict(who=None, what=name)))
+        rows.append(dict(type='narration', text=name, timeline_serial=serial, _seq=2 * serial + 1))
+    return format_wait_text(build_wait_data(rows, None, False))
+
+
+@pytest.mark.parametrize('captured_before_call', [True, False])
+@pytest.mark.parametrize('image_timeline,expected_notices', [(3, 1), (4, 2)])
+@pytest.mark.parametrize('context', [dict(before_story=True), dict(after_story_id='unknown')])
+def test_an_image_follows_the_notice_of_its_own_timeline_among_two_rewinds(
+        captured_before_call, image_timeline, expected_notices, context):
+    # Two rewinds in one reply: the first landing's image was taken for the
+    # latest timeline's earlier one and placed above both notices (or at the
+    # end, labelled as an earlier timeline). It belongs between them. The same
+    # holds whether the rewind's own reply or a later call reads the landing.
+    from vnflight.visual_history import interleaved_visual_items
+    result = _two_rewind_reply()
+    page = dict(visual_frames=[dict(image=PNG, seq=1, shim_instance='game',
+                                    timeline_serial=image_timeline, **context)],
+                latest_cursor='epoch:1', _capture_boundary='epoch:1' if captured_before_call else 'epoch:0',
+                current_timeline=dict(shim_instance='game', timeline_serial=4))
+    parts = interleaved_visual_items(result['text'], result, page)
+    kinds = [kind for kind, _ in parts]
+    before = ''.join(value for kind, value in parts[:kinds.index('image')] if kind == 'text')
+    assert result['text'].count('Game rolled back') == 2
+    assert before.count('Game rolled back') == expected_notices, parts
+    assert not any('earlier game timeline' in value for kind, value in parts if kind == 'text'), parts
+
+
+@pytest.mark.parametrize('captured_before_call', [True, False])
+def test_an_image_from_before_both_rewinds_keeps_its_place(captured_before_call):
+    from vnflight.visual_history import interleaved_visual_items
+    result = _two_rewind_reply()
+    page = dict(visual_frames=[dict(image=PNG, seq=1, before_story=True, shim_instance='game',
+                                    timeline_serial=2)],
+                latest_cursor='epoch:1', _capture_boundary='epoch:1' if captured_before_call else 'epoch:0',
+                current_timeline=dict(shim_instance='game', timeline_serial=4))
+    parts = interleaved_visual_items(result['text'], result, page)
+    kinds = [kind for kind, _ in parts]
+    before = ''.join(value for kind, value in parts[:kinds.index('image')] if kind == 'text')
+    labelled = any('earlier game timeline' in value for kind, value in parts if kind == 'text')
+    if captured_before_call:
+        # Captured before the call: it shows the scene before both rewinds.
+        assert before.count('Game rolled back') == 0 and not labelled, parts
+    else:
+        # No ordering proof for a timeline the reply does not show.
+        assert before.count('Game rolled back') == 2 and labelled, parts

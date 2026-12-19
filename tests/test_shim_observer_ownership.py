@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from test_shim_static import load_shim_functions, parse_shim_python, function_node
+from test_shim_static import shim_nodes, load_shim_functions, parse_shim_python, function_node
 
 
 def test_log_works_before_player_configuration_exists():
@@ -174,7 +174,7 @@ def _scraped_input_screens(model):
               _vnf_screen_section_depths={}, _vnf_overlay_screens=set())
     ns['_input_snapshot'] = ns['_vnf_screen_input_snapshot']()
     ns['showing'] = ns['_vnf_get_showing_screens'](input_snapshot=ns['_input_snapshot'])
-    function = function_node(parse_shim_python(), '_vnf_scrape_visible_screens')
+    function = shim_nodes('_vnf_scrape_visible_screens')[0]
     # The scrape's own per-screen facts and its call of the shared walk.
     facts = next(node for node in function.body if isinstance(node, ast.FunctionDef)
                  and node.name == '_vnf_scrape_screen_facts')
@@ -246,8 +246,7 @@ def test_completed_form_does_not_hide_another_layer_with_the_same_tag(first_laye
         ns['renpy'].game.context(), dict(screen='shared', layer=first_layer))
     from test_shim_static import shown_input_helpers
     names = ('_vnf_show_input_text', '_vnf_input_callback', '_vnf_finish_observation')
-    nodes = [function_node(parse_shim_python(), name)
-             for name in names + tuple(shown_input_helpers(names, ns))]
+    nodes = shim_nodes(*names, *shown_input_helpers(names, ns))
     exec(compile(ast.Module(body=nodes, type_ignores=[]), '<native input completion>', 'exec'), ns)
     assert ns['_vnf_refresh_screen_inputs'](_scraped_input_screens(model))
     assert ns['_vnf_screen_input_owner'][0] is screen

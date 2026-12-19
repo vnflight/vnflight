@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import stat
 import threading
+import uuid
 import time
 
 try:
@@ -150,15 +151,19 @@ def prune_owned_logs(directory: str, *, force: bool = False, now: float | None =
             try:
                 if _remove_inactive_log(os.path.join(directory, name), now, recent=live):
                     removed.append(name)
+                    continue
             except OSError:
                 pass
+            # A locked active log is still occupying its share of the budget.
+            kept_files += 1
+            kept_bytes += size
     if removed or absent:
         # Rewrite the manifest without the removed names. An entry appended
         # by another process meanwhile may be lost; that file then stays
         # unowned and is simply never pruned.
         gone = set(removed) | absent
         remaining = [name for name in dict.fromkeys(listed) if name not in gone]
-        tmp = manifest + ".tmp{}".format(os.getpid())
+        tmp = manifest + ".tmp-" + uuid.uuid4().hex
         try:
             with open(tmp, "w", encoding="utf-8") as handle:
                 handle.write("".join(name + "\n" for name in remaining))

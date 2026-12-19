@@ -15,7 +15,7 @@ import re
 from .target_matching import control_label_visible_text
 
 _TEXT_RESERVED_LINE = re.compile(
-    r"^[\s\u200c\u200d]*(?:---|\[(?:vnflight|Game |Notification|user|chose|you chose|you entered|menu ended|continued|revised)"
+    r"^[\s\u200c\u200d]*(?:---|\[(?:vnflight|Game|Notification|user|chose|you chose|you entered|menu ended|continued|revised)\b"
     r"|\d+\s*:)", re.IGNORECASE)
 
 
@@ -91,8 +91,7 @@ def render_speaker(value):
     named "user" or "vnflight: game ended" must not render as one.
     """
     name = render_game_label(value)
-    lowered = name.lower()
-    if game_text_guard() and (lowered == "user" or lowered.startswith("vnflight") or _reserved(name)):
+    if game_text_guard() and (_reserved(name) or _reserved("[" + name + "]")):
         return "| " + name
     return name
 

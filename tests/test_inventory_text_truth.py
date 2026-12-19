@@ -33,11 +33,13 @@ def test_legacy_choice_render_keeps_the_number_of_an_unlabelled_control(label):
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_brief_inventory_reports_omitted_items(nested):
+def test_info_lists_every_held_item(nested):
+    from vnflight.info import build_info_tree, render_info
     items = ["item" + str(n) for n in range(12)]
-    data = dict(inventory=dict(current=items) if nested else items, status="running")
-    result = format_state_text(data, verbose=False)
-    assert "+2 more" in result["brief"]
+    tree = build_info_tree(dict(stats={}, inventory=dict(current=items) if nested else items))
+    text = render_info(tree, None, "text")["text"]
+    assert text.startswith("--- INVENTORY (12) ---") and "item11" in text
+    assert "items:" not in str(format_state_text(dict(inventory=items, status="running"), verbose=False))
 
 
 @pytest.mark.parametrize("version", VERSIONS)

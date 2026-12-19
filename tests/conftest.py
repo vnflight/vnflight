@@ -32,12 +32,56 @@ for _name in _SHIM_BUILTIN_ALIASES:
 import pytest
 
 
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'real_connection_owner: the bridge checks registrations '
+                            'against the operating system only; the test process cannot stand in for a game')
+
+
+@pytest.fixture(autouse=True)
+def _simulated_game_peers(request, monkeypatch):
+    """Let the test process register on behalf of a game it simulates.
+
+    The bridge registers only the process that holds the registering
+    connection. Fixtures that simulate a shim send from this process while
+    naming a sleeper (or another stand-in) as the game. The real lookup still
+    runs: only a connection this test process really holds may name another
+    PID. Tests marked ``real_connection_owner`` get the production check.
+    """
+    if request.node.get_closest_marker('real_connection_owner'):
+        return
+    from vnflight.bridge import SlotManager
+    real = SlotManager.connection_owned_by
+    def owned(pid, client, server):
+        return real(pid, client, server) or real(os.getpid(), client, server)
+    monkeypatch.setattr(SlotManager, 'connection_owned_by', staticmethod(owned))
+
+
 @pytest.fixture(autouse=True)
 def _private_launch_claim_store(tmp_path_factory, request, monkeypatch):
     import hashlib
     from vnflight import launch_execution
     directory = tmp_path_factory.getbasetemp() / 'claims' / hashlib.sha256(request.node.nodeid.encode()).hexdigest()
     monkeypatch.setattr(launch_execution, '_install_claim_directory', lambda: directory)
+
+
+@pytest.fixture(autouse=True)
+def _placeholder_game_executables(monkeypatch):
+    """Let an empty placeholder file stand in for a game's program image.
+
+    On Windows a launch target must be a program image Windows can start; on
+    POSIX it must carry the execute permission. Fixtures name an empty file
+    as the game executable and spawn a sleeper in its place. The real checks
+    still run: any file with contents, such as a text file named .exe or a
+    Demo.sh without the execute bit, gets the production answer.
+    """
+    from vnflight import launch_isolation
+    real = launch_isolation._windows_program_image
+    def image(path):
+        return real(path) or os.path.getsize(path) == 0
+    monkeypatch.setattr(launch_isolation, '_windows_program_image', image)
+    executable = launch_isolation._posix_executable
+    monkeypatch.setattr(launch_isolation, '_posix_executable',
+                        lambda path: executable(path) or os.path.getsize(path) == 0)
 
 
 @pytest.fixture(autouse=True)
@@ -172,3 +216,28 @@ def pytest_runtest_call(item):
         if sdk:
             raise _pytest.skip.Exception(sdk + " is not installed (set VNFLIGHT_SDK_ROOT)") from None
         raise
+
+
+@pytest.fixture
+def simulated_story_time(monkeypatch):
+    """Advance only the synchronous mock reader when it would sleep."""
+    import time
+    from vnflight import act_settle, handlers, presentation_lane, settle
+
+    class Clock:
+        now = time.monotonic()
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            assert seconds >= 0
+            self.now += seconds
+
+        def __getattr__(self, attr):
+            return getattr(time, attr)
+
+    clock = Clock()
+    for module in (handlers, act_settle, presentation_lane, settle):
+        monkeypatch.setattr(module, "time", clock)
+    return clock

@@ -215,8 +215,9 @@ def test_load_wait_prints_only_the_changed_note_of_a_running_timed_choice(capsys
     # whose remaining time moved on printed the menu twice.
     menu = "--- CHOICE REQUIRED ---\n  1: Fight\n  2: Flee"
     data = {"pending": {"id": "m1", "type": "choice"}}
-    first = dict(success=True, slot="synthetic", pending=menu, _data=data,
-                 pacing_guidance="This decision has about 8.0 seconds remaining; the game timer is running.")
+    # With --wait the load's reply defers its screen (handlers._dispatch_tool):
+    # only the wait shows the menu, with its current timer note.
+    first = dict(success=True, slot="synthetic")
     second = dict(pending=menu, _data=data, _ended_by="decision",
                   pacing_guidance="This decision has about 6.0 seconds remaining; the game timer is running.")
     client = BridgeClient("http://127.0.0.1:1")
@@ -346,7 +347,7 @@ def test_rows_already_held_past_the_boundary_are_not_delivered_twice():
 @pytest.mark.parametrize("state", ["retrying", "suspended"])
 def test_load_wait_reports_fresh_transport_on_an_unchanged_menu(capsys, state):
     menu = {"pending": "--- CHOICE REQUIRED ---\n  1: Continue", "_data": {"pending": {"id": "m1", "type": "choice"}}}
-    load = dict(menu, success=True, slot="owned")
+    load = dict(success=True, slot="owned")  # --wait: the load's reply defers its screen.
     after = dict(menu, transport={"state": state}, _ended_by="decision")
     session = BridgeClient("http://127.0.0.1:1")
     session.is_up = lambda: True
@@ -373,7 +374,7 @@ _NEW_ROWS = [dict(type="game_resumed", reason="load", _seq=188),
 _PREVIOUS = dict(boundary_seq=143, instance_id="I1", reset_generation=6, restore_id="R1", command_nonce="old",
                  ready=True, applied=True)
 _FINAL = dict(boundary_seq=188, instance_id="I1", reset_generation=8, restore_id="R2", command_nonce="N",
-              ready=True, applied=True, slot="1-r27a")
+              ready=True, applied=True, slot="1-restored")
 
 
 @pytest.mark.parametrize("steps", [

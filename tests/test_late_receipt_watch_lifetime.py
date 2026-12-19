@@ -60,3 +60,23 @@ def test_own_final_unconfirmed_result_is_not_repeated(agent_sessions):
     client._wait_load_ready("unrelated-load-nonce", 0.3)
     assert not [e for e in client._prefetched_events if e.get("late_command_result")]
     assert _render(client) == (None, None)
+
+
+def test_shim_read_commands_match_the_shim_table():
+    from test_shim_static import _builtin_table
+    from vnflight.shim_schema import SHIM_READ_COMMANDS
+    assert SHIM_READ_COMMANDS == {name for name, kind in _builtin_table().items() if kind == "read"}
+
+
+def test_late_receipt_of_a_read_is_not_a_story_row(agent_sessions):
+    from vnflight.shim_schema import SHIM_READ_COMMANDS
+    fixture = agent_sessions[0]
+    client = fixture.client
+    state = fixture.server.slots.get(client.credential.binding.slot_id)
+    for name in sorted(SHIM_READ_COMMANDS):
+        result = client.command(name, _deadline=time.monotonic() + .3)
+        nonce = result["command_nonce"]
+        assert state.consume_command()["nonce"] == nonce
+        assert nonce not in client._command_receipt_watches
+        state.push_event(dict(type="command_result", command=name, nonce=nonce, success=True))
+        assert _render(client) == (None, None), name

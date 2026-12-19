@@ -148,3 +148,29 @@ def test_by_label_on_a_request_only_menu_submits_the_matched_row(running_bridge,
     result = handlers.handle_tool(ctx, 'act', {'target': label, 'by': 'label', 'wait': False})
     command = state.consume_command()
     assert command is not None and command['args'].get('id') == row, result
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "quiet", "debug"])
+@pytest.mark.parametrize("by", ["auto", "number", "label"])
+@pytest.mark.parametrize("tab", ["1", "1\u200b", "\u200e1", "[1]", "1."])
+def test_compact_digit_tabs_are_labels_only_when_displayed(fmt, by, tab):
+    from test_handlers import MockClient, _scraped_button_state
+
+    def button(label, category):
+        return dict(id="shop:" + label, label=label, screen="shop", _category=category, actions=["SetField"])
+
+    client = MockClient()
+    buttons = [button(tab, "navigation"), button("2", "navigation"),
+               button("Buy", "other"), button("Leave", "other")]
+    client._state = _scraped_button_state(dict(status="running", game_state=dict(screen_buttons=buttons)))
+    client._game_state = client._state["game_state"]
+    client._act_result = dict(ok=True, success=True, execution_applied=True)
+    ctx = handlers.HandlerContext(client=client, output_format=fmt)
+    handlers.handle_tool(ctx, "state", {})
+    result = handlers.handle_tool(ctx, "act", dict(target="1", by=by, wait=False))
+    submissions = [value for name, value in client.calls if name == "act"]
+    if by == "auto" and fmt != "quiet":
+        assert submissions == [] and result.get("reason") == "ambiguous_digit_target"
+        assert len(result["ambiguous_controls"]) == 2
+    else:
+        assert submissions == ["shop:" + tab if by == "label" else "shop:Buy"]

@@ -283,7 +283,48 @@ def test_blank_retry_request_id_is_refused_before_any_text_is_queued(bridge, sel
     assert "Omit request_id" in result["error"]
     code, reply = shim(reader, "GET", "action?request_id=new-field")
     assert code == 200 and reply.get("action") is None
-    # Omitting it answers the current prompt.
+    # Omitting it answers the current prompt, once its story is read.
+    handlers.handle_tool(ctx, "wait", {"timeout": .2, "_min_wait": 0})
     handlers.handle_tool(ctx, "input_text", {"text": "Ada", "wait": False, "timeout": 2})
     action = shim(reader, "GET", "action?request_id=new-field")[1].get("action")
     assert action and action["request_id"] == "new-field" and action["text"] == "Ada"
+
+
+@pytest.mark.parametrize('masked,late_mask', [(False, False), (False, True), (True, False)])
+def test_input_link_receipt_survives_http_and_redacts_under_original_mask(bridge, monkeypatch, masked, late_mask):
+    peer, game, posts = input_peer(bridge, monkeypatch, masked=masked)
+    public_input(peer)
+    action = shim(peer, 'GET', 'action?request_id=name')[1]['action']
+    url = 'https://example.invalid/' + action['text']
+    event = dict(type='input_resolved', request_id='name', input_nonce=action['input_nonce'],
+                 success=False, outcome_unconfirmed=True, reason='Enter interrupted.',
+                 external_link_returned=True, opened=False, urls=[url], masked=late_mask)
+    assert shim(peer, 'POST', 'event', event)[0] == 200
+    answer = public_input(peer)
+    assert len(posts) == 1 and not answer['success']
+    assert answer['external_link_returned'] and answer['opened'] is False
+    assert answer['outcome_unconfirmed'] is True
+    assert game.get_input_result('name')['masked'] is masked
+    assert answer['urls'] == (['[masked]'] if masked or late_mask else [url])
+    rendered = handlers.render_tool_result_text(answer)
+    assert answer['urls'][0] in rendered
+    if masked:
+        assert action['text'] not in repr((rendered, answer, game.get_input_result('name'), game.transcript))
+
+
+def test_masked_link_before_enter_stays_private_on_resume(bridge, monkeypatch):
+    from vnflight.client import input_continuation_metadata
+    peer, _, posts = input_peer(bridge, monkeypatch, masked=True)
+    public_input(peer)
+    action = shim(peer, 'GET', 'action?request_id=name')[1]['action']
+    event = dict(type='input_resolved', request_id='name', input_nonce=action['input_nonce'],
+                 success=False, outcome_unconfirmed=True, reason='Enter was not pressed.',
+                 external_link_returned=True, opened=False, urls=['[masked]'])
+    assert shim(peer, 'POST', 'event', event)[0] == 200
+    new = BridgeClient(peer.bridge_url, credential=peer.credential)
+    new._pending_input = input_continuation_metadata(peer._pending_input)
+    result = public_input(new, 'retry')
+    assert len(posts) == 1
+    assert 'Enter was pressed' not in str(result) and 'do not resend' in result['message']
+    assert result['urls'] == ['[masked]'] and result['opened'] is False
+    assert result['previous_input_outcome_unconfirmed']

@@ -23,11 +23,16 @@ CASES = [
     ('_vnf_set_timer_description', ('owned_timeout', 'The question expires'), ('bad', 'x' * 513)),
     ('_vnf_exempt_screen_timers', ('owned_clock', 'The clock only redraws'), ('owned_clock', None)),
     ('_vnf_exempt_screen_timers', ('owned_clock', 'The clock only redraws'), ('x' * 513, 'Too long')),
+    ('_vnf_expect_text_after', ('owned_map', 3), ('owned_map', 6)),
+    ('_vnf_expect_text_after', (CALLBACK, 2.5), (None, 2.5)),
     ('_vnf_register_overlay_screen', ('owned',), ('bad', 'false')),
     ('_vnf_set_overlay_presentation', ('owned', 'modal'), ('bad', 'typo')),
     ('_vnf_register_menu_screen', ('owned',), ([],)),
     ('_vnf_register_button_category', ('owned', 'Owned'), ('bad', None)),
+    ('_vnf_register_button_category', ('owned', 'Owned', False, 'closed'), ('bad', 'Bad', False, 'folded')),
     ('_vnf_set_screen_section_depth', ('owned', 2), ('bad', -1)),
+    ('_vnf_register_info_block', ('owned', 'Owned', 'STATS', ['hp']), ('bad', 'Bad', None, None, None, 'never')),
+    ('_vnf_register_info_block', ('owned', 'Owned'), ('STATS', 'Stats', None, ['hp'])),
     ('_vnf_add_anomaly_callback', (CALLBACK,), (None,)),
     ('_vnf_add_event_hook', (CALLBACK,), (None,)),
     ('_vnf_add_menu_hook', (CALLBACK,), (None,)),
@@ -36,15 +41,16 @@ CASES = [
     ('_vnf_add_command_handler', ('owned', CALLBACK), ('bad', None)),
 ]
 for name in ('_vnf_add_screen_transform', '_vnf_add_action_transform',
-             '_vnf_add_menu_augmenter', '_vnf_add_alias_provider'):
+             '_vnf_add_menu_augmenter', '_vnf_add_alias_provider', '_vnf_add_input_control_transform'):
     CASES.extend((name, (CALLBACK, 10), args) for args in
                  ((None,), (CALLBACK, 'first'), (CALLBACK, float('nan')), (CALLBACK, float('inf'))))
 
-CONTAINERS = ('_vnf_screen_transforms', '_vnf_action_transforms', '_vnf_menu_augmenters',
+CONTAINERS = ('_vnf_screen_transforms', '_vnf_input_control_transforms', '_vnf_action_transforms', '_vnf_menu_augmenters',
     '_vnf_alias_providers', '_vnf_progress_checkers', '_vnf_progress_graph',
-    '_vnf_screen_display_names', '_vnf_timer_descriptions', '_vnf_timer_exempt_screens', '_vnf_overlay_screens', '_vnf_passive_overlay_screens',
+    '_vnf_screen_display_names', '_vnf_timer_descriptions', '_vnf_timer_exempt_screens', '_vnf_text_follows_rules',
+    '_vnf_overlay_screens', '_vnf_passive_overlay_screens',
     '_vnf_retained_overlay_screens', '_vnf_modal_overlay_screens', '_vnf_menu_screens',
-    '_vnf_button_categories', '_vnf_screen_section_depths', '_vnf_anomaly_callbacks',
+    '_vnf_button_categories', '_vnf_info_blocks', '_vnf_screen_section_depths', '_vnf_anomaly_callbacks',
     '_vnf_event_hooks', '_vnf_menu_hooks', '_vnf_command_handlers',
     '_vnf_command_causal_boundaries', '_vnf_command_capabilities', '_vnf_config_defaults')
 
@@ -56,10 +62,12 @@ def fixture():
         '_vnf_log': logs.append, '_vnf_dump_log_ring': lambda reason: None,
         'vnf_player': NS(start_labels=('start',)), '_vnf_config_defaults': {},
         '_VNF_CONTROL_EXCEPTIONS': (),
+        '_VNF_BUILTIN_INFO_BLOCKS': ('STATUS', 'STATS', 'INVENTORY'),
+        '_VNF_TEXT_FOLLOWS_MAX_SECONDS': 5.0,
     })
-    lists = {'_vnf_screen_transforms', '_vnf_action_transforms', '_vnf_menu_augmenters',
+    lists = {'_vnf_screen_transforms', '_vnf_input_control_transforms', '_vnf_action_transforms', '_vnf_menu_augmenters',
              '_vnf_alias_providers', '_vnf_progress_checkers', '_vnf_anomaly_callbacks',
-             '_vnf_event_hooks', '_vnf_menu_hooks'}
+             '_vnf_event_hooks', '_vnf_menu_hooks', '_vnf_text_follows_rules'}
     sets = {'_vnf_overlay_screens', '_vnf_passive_overlay_screens', '_vnf_retained_overlay_screens',
             '_vnf_modal_overlay_screens', '_vnf_menu_screens'}
     for name in CONTAINERS:

@@ -16,6 +16,7 @@ JSON output never comes from here (friendly JSON: vnflight.result_json).
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 from .action_outcome import action_outcome, action_verdict, resume_ids
@@ -157,7 +158,23 @@ def resume_guidance(name: str | None, result: dict, arguments: dict | None = Non
     if key == "request_id":
         # The CLI keeps the pending input in its session file.
         return '{} again with the identical text (request_id "{}").'.format(tool_ref(name, verb="Run"), value)
-    command = result.get("command") if name == "command" else name
+    command = ((arguments or {}).get("name") or result.get("command")) if name == "command" else name
+    if name in ("set_profile", "auto_skip"):
+        command = "set"
+    if (command == "act" or not isinstance(command, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", command)
+            or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value)):
+        # Raw act is not a command-result lookup. Also avoid suggesting
+        # shell syntax for values this CLI hint cannot safely reproduce.
+        return "Inspect the current state before retrying the original call."
+    if result["resume_with"].get("same_call") is True and (
+            name in ("save", "load", "set_profile", "auto_skip", "command", "rewind")
+            or any(arg not in ("format", key) and not arg.startswith("_") for arg in arguments or ())):
+        # A nonce alone looks up the original command. Never reconstruct
+        # a partial mutation from public arguments (e.g. a named save).
+        return ("Check the original command in the same session with {}. "
+                "Keep the original arguments and nonce for any retry.").format(
+                    tool_ref("cmd", command, command_nonce=value))
     return "Resume with {}.".format(tool_ref("cmd", command, command_nonce=value))
 
 
@@ -206,6 +223,26 @@ def _quick_save_effects(result: dict) -> list[str]:
         else "was deleted to make room")]
 
 
+# Characters bash or PowerShell treat specially inside double quotes, and
+# control characters a reader cannot type back.
+_SHELL_UNSAFE_IN_QUOTES = re.compile(r'[\\"$`\x00-\x1f\x7f-\x9f]')
+
+
+def _replaced_copy_lines(result: dict) -> list[str]:
+    """Older copies in other save folders, not shown by the game, that a save with other=true replaced."""
+    lines = []
+    for copy in _sequence(result.get("replaced_copies")):
+        if not isinstance(copy, dict) or not isinstance(copy.get("slot"), str):
+            continue
+        whose = {"player": "the player's save", "slot": "another vnflight slot's save"}.get(
+            copy.get("owner"), "a save that was not yours")
+        name = copy.get("name")
+        lines.append("An older copy of slot {} in another save folder, {}{}, was replaced too.".format(
+            _quoted(copy["slot"]), whose,
+            " " + _quoted(render_game_label(name)) if isinstance(name, str) and name else ""))
+    return lines
+
+
 def _save_text(result: dict) -> list[str]:
     slot = result.get("slot")
     if slot and result.get("quick_save"):
@@ -225,12 +262,17 @@ def _save_text(result: dict) -> list[str]:
         previous = result.get("previous_name")
         lines.append("It replaced the earlier save{} in that slot.".format(
             " " + _quoted(render_game_label(previous)) if isinstance(previous, str) and previous else ""))
+    lines.extend(_replaced_copy_lines(result))
     if slot and not result.get("quick_save"):
         name = result.get("_load_name")
-        if isinstance(name, str) and name:
+        if isinstance(name, str) and name and (
+                _TEXT_INTERFACE[0] == "mcp" or not _SHELL_UNSAFE_IN_QUOTES.search(name)):
             # A CLI flag value is quoted like a positional one.
-            later = tool_ref("load", name=name if _TEXT_INTERFACE[0] == "mcp" else json.dumps(name, ensure_ascii=False))
+            later = tool_ref("load", name=name if _TEXT_INTERFACE[0] == "mcp" else '"{}"'.format(name))
         else:
+            # A name the shell would change inside double quotes (a backslash,
+            # quote, $, backtick or control character): its slot loads the
+            # same save and is a plain word in every shell.
             later = _ref_with_value("load", "slot", slot)
         lines.append("Load it later with {}.".format(later))
     return lines
@@ -333,13 +375,15 @@ def _games_text(result: dict) -> list[str]:
         if not isinstance(game, dict):
             lines.append("  " + _scalar(game))
             continue
-        desc = render_game_text(game.get("short_desc") or "(no briefing)")
+        desc = render_game_text(game.get("short_desc") or (
+            "(briefing unreadable: {})".format(game["briefing_error"]) if game.get("briefing_error")
+            else "(no briefing)"))
         mods = game.get("mods")
         suffix = "  [{}]".format(render_game_text(str(mods))) if mods and mods != "no adapters" else ""
         lines.append("  {:30s} {}{}".format(str(game.get("id")), desc, suffix))
     lines.append("")
     if _TEXT_INTERFACE[0] == "cli":
-        lines.append("Use {} for the full briefing.".format(tool_ref("info", "<game>", invocation=True)))
+        lines.append("Use {} for the full briefing.".format(tool_ref("briefing", "<game>", invocation=True)))
     lines.append("Use {} to start playing.".format(_ref_with_value("launch", "game_id", "<game>")))
     return lines
 
@@ -396,15 +440,17 @@ def _joined(values: Any, separator: str = ", ") -> str:
 
 def _fraction(value: Any) -> float:
     """Completion as a 0..1 fraction; "50%" and 50 read as one half."""
+    percent = False
     if isinstance(value, str):
         text = value.strip()
+        percent = text.endswith("%")
         try:
-            value = float(text.rstrip("%")) / (100.0 if text.endswith("%") else 1.0)
+            value = float(text[:-1] if percent else text)
         except ValueError:
             return 0.0
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         return 0.0
-    return value / 100.0 if value > 1 else float(value)
+    return min(value, 100) / 100.0 if percent or value > 1 else float(value)
 
 
 def _set_format_text(result: dict) -> list[str]:
@@ -414,7 +460,10 @@ def _set_format_text(result: dict) -> list[str]:
     if result.get("anomalies"):
         parts.append("Anomaly reporting: {}.".format(result["anomalies"]))
     window = result.get("story_window_seconds")
-    if window is not None:
+    act = result.get("act_story_window_seconds")
+    if window is not None and act is not None and act != window:
+        parts.append("Story windows: act {} s, wait {} s.".format(display_number(act), display_number(window)))
+    elif window is not None:
         parts.append("Story window: {} s.".format(
             display_number(window) if isinstance(window, (int, float)) and not isinstance(window, bool)
             else _scalar(window)))
@@ -630,6 +679,19 @@ def _other_details(result: dict) -> list[str]:
     return _body_lines(_public_body(result, _BODY_SKIP | {"error", "reason", "retry_guidance"}))
 
 
+def _sections_text(result: dict) -> list[str]:
+    # The note on what later replies fold, the rows asked for, and why
+    # their numbers are not usable yet when no table grants them.
+    return ["\n\n".join(part for part in (result.get("note"), result.get("buttons"),
+                                          result.get("binding_guidance"))
+                        if isinstance(part, str) and part)]
+
+
+def _info_text(result: dict) -> list[str]:
+    # The blocks as the info tool rendered them.
+    return [result["text"]] if isinstance(result.get("text"), str) else []
+
+
 def _screenshot_text(result: dict) -> list[str]:
     # A screenshot is returned as an image; only a failure reaches text.
     return ["Screenshot captured."]
@@ -657,6 +719,8 @@ TOOL_TEXT_RENDERERS: dict[str, tuple[Callable[[dict], list[str]], Callable[[dict
     "inspect": (_inspect_text, None, frozenset()),
     "command": (_command_text, None, frozenset()),
     "screenshot": (_screenshot_text, None, frozenset()),
+    "sections": (_sections_text, None, frozenset({"buttons", "binding_guidance"})),
+    "info": (_info_text, None, frozenset({"text"})),
 }
 
 
@@ -695,6 +759,19 @@ def has_tool_text(name: str) -> bool:
     return name in STORY_TEXT_TOOLS or name in ACTION_TEXT_TOOLS or name in TOOL_TEXT_RENDERERS
 
 
+# Raw commands the named tool answers (handle_command routes them there):
+# their reply reads as that tool's, in text and JSON.
+_RAW_COMMANDS_NAMED = frozenset({"rewind", "save", "load"})
+
+
+def answering_tool(name: str, result: Any) -> str:
+    """The tool whose wording renders this result: a raw ``command`` whose
+    named tool answered it (a rewind and its landing) reads as that tool."""
+    if name == "command" and isinstance(result, dict) and result.get("command") in _RAW_COMMANDS_NAMED:
+        return result["command"]
+    return name
+
+
 def render_tool_text(name: str, result: Any, arguments: dict | None = None) -> str:
     """The readable text of one tool result (text and quiet formats).
 
@@ -711,6 +788,12 @@ def render_tool_text(name: str, result: Any, arguments: dict | None = None) -> s
                 text = verdict_fallback(result) or text
             text = "\n\n".join([text] + _refusal_field_lines(result, text, name, arguments))
         # A refusal's own line says nothing ran; no outcome headline above it.
+        message = result.get("message")
+        if (name == "rewind" and outcome == "applied" and isinstance(message, str)
+                and message.startswith("Rewound") and render_game_text(message) not in text):
+            # How far the rewind went: the landing below, when this reply
+            # carries it, shows where.
+            text = "{}\n\n{}".format(render_game_text(message), text)
         if name == "load" and loaded_slot_line(result, outcome):
             # A bare load picks the newest quick save: name it.
             text = "{}\n\n{}".format(loaded_slot_line(result, outcome), text)

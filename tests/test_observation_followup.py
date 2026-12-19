@@ -1,4 +1,5 @@
 """SDK-shaped labels and failed adapter outputs retain live control identity."""
+import threading
 from types import SimpleNamespace as NS
 
 from hypothesis import given, settings, strategies as st
@@ -53,7 +54,7 @@ def test_delayed_button_failure_finishes_its_nonce_without_fallback_execution():
 def test_async_final_receipt_replaces_pending_cache_and_cannot_regress():
     ns = load_shim_functions('_prepare_event', '_vnf_remember_command_result', namespace=dict(
         _vnf_command_result_cache={}, _vnf_command_result_order=[]))
-    client = NS(_dedup_event=lambda event: event)
+    client = NS(_outbox_condition=threading.Condition(), _dedup_event=lambda event: event)
     pending = dict(type='command_result', command='act', nonce='choice', success=True, execution_pending=True)
     ns['_prepare_event'](client, pending)
     ns['_prepare_event'](client, dict(pending, execution_pending=False))

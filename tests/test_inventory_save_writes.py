@@ -47,6 +47,15 @@ def system(tmp_path, engine="7.5.2", *, prior=True, count=2, failure=None):
         save = method("MultiLocation")
         def active_locations(self):
             return entries
+        def newest(self, slot):
+            def modified(entry):
+                if isinstance(entry, FileLocation):
+                    path = Path(entry.filename(slot))
+                    return path.stat().st_mtime if path.exists() else None
+                return entry.mtime(slot)
+            copies = [(modified(entry), entry) for entry in self.active_locations()]
+            return max((row for row in copies if row[0] is not None),
+                       key=lambda row: row[0], default=(None, None))[1]
         def scan(self):
             if failure == "final_scan":
                 injected.append("final_scan")
@@ -330,10 +339,22 @@ def windows_rename(source, destination):
     os.replace(source, destination)
 
 
+def as_platform(platform, function):
+    """Call function with os.name reporting platform, restored before any
+    assertion: pytest's own failure report must see the real platform."""
+    def call(*args):
+        real = os.name
+        os.name = platform
+        try:
+            return function(*args)
+        finally:
+            os.name = real
+    return call
+
+
 @pytest.mark.parametrize("platform", ["nt", "posix"])
 def test_create_save_file_never_replaces_an_existing_file(tmp_path, monkeypatch, platform):
-    create = load_shim_functions("_vnf_create_save_file")["_vnf_create_save_file"]
-    monkeypatch.setattr(os, "name", platform)
+    create = as_platform(platform, load_shim_functions("_vnf_create_save_file")["_vnf_create_save_file"])
     # The rename it may use behaves like the simulated platform's, whatever the host.
     monkeypatch.setattr(os, "rename", windows_rename if platform == "nt" else os.replace)
     stage, target = tmp_path / ".vstage", tmp_path / "1-1.save"
@@ -351,8 +372,7 @@ def test_create_save_file_never_replaces_an_existing_file(tmp_path, monkeypatch,
 def test_create_save_file_without_hard_links_moves_nothing(tmp_path, monkeypatch, missing):
     """No placeholder-then-rename: another writer's save landing meanwhile is never replaced."""
     import errno
-    create = load_shim_functions("_vnf_create_save_file")["_vnf_create_save_file"]
-    monkeypatch.setattr(os, "name", "posix")
+    create = as_platform("posix", load_shim_functions("_vnf_create_save_file")["_vnf_create_save_file"])
     if missing == "no_link_function":
         monkeypatch.delattr(os, "link")
     else:
@@ -450,3 +470,125 @@ def test_trailing_slot_alias_refuses_before_serialization(ending):
     fixture = save_system()
     assert fixture.save(slot="named-slot" + ending)["success"] is False
     assert fixture.calls == []
+
+
+@pytest.mark.parametrize('timing', ['initial', 'cached', 'absent', 'replacement', 'second', 'last_moment', 'late_sync', 'double_sync', 'hidden', 'wrong_owner', 'control'])
+def test_shared_overwrite_stays_bound_to_the_versions_approved_before_serialization(tmp_path, timing):
+    fixture = system(tmp_path, engine='7.5.2', prior=False, count=2)
+    renpy = fixture.ns['renpy']
+    renpy.store = NS()
+    slot = '1-1'
+    paths = [Path(entry.filename(slot)) for entry in fixture.entries]
+    tag = 'a' * 32
+
+    def write(path, owned=False):
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('log', b'previous' if owned else b'player state')
+            metadata = {'_vnf_owner': tag} if owned else {}
+            archive.writestr('json', json.dumps(metadata))
+
+    def metadata(path):
+        with zipfile.ZipFile(path) as archive:
+            return json.loads(archive.read('json'))
+
+    if timing in ('initial', 'cached', 'hidden', 'wrong_owner'):
+        write(paths[0])
+    elif timing in ('replacement', 'second', 'late_sync', 'double_sync', 'control'):
+        write(paths[0], owned=True)
+    for entry, path in zip(fixture.entries, paths):
+        entry.json = lambda slot, path=path: metadata(path)
+    renpy.loadsave.list_slots = lambda: [slot] if paths[0].exists() else []
+    renpy.loadsave.slot_json = lambda slot: {'_vnf_owner': tag} if timing == 'cached' else metadata(paths[0])
+    original = renpy.loadsave.save
+
+    def serialize(slot, extra_info):
+        if timing in ('absent', 'replacement', 'second'):
+            write(paths[1 if timing == 'second' else 0])
+        original(slot, extra_info)
+
+    renpy.loadsave.save = serialize
+    events = []
+    ns = load_shim_functions('_vnf_cmd_save', '_vnf_verified_save', namespace=dict(
+        renpy=renpy, _vnf_os=os, _vnf_client=NS(push_event=events.append),
+        _vnf_receipt=lambda **kw: kw, _vnf_log=lambda *a: None))
+    ns['_vnf_shared_save_tag'] = lambda: tag
+    if timing in ('hidden', 'wrong_owner'):
+        lookup = ns['_vnf_location_copy']
+
+        def during_lookup(entry, slot, tag, loaded):
+            if entry is not fixture.entries[0]:
+                return lookup(entry, slot, tag, loaded)
+            original = paths[0].rename(tmp_path / 'away')
+            try:
+                if timing == 'wrong_owner':
+                    write(paths[0], owned=True)
+                return lookup(entry, slot, tag, loaded)
+            finally:
+                original.replace(paths[0])
+
+        ns['_vnf_location_copy'] = during_lookup
+    if timing == 'last_moment':
+        another_writer_lands_first(NS(ns=ns), '_vnf_create_save_file')
+    if timing in ('late_sync', 'double_sync'):
+        replace = ns['_vnf_replace_save_file']
+
+        def sync_just_before_move(source, destination):
+            write(paths[0])
+            replace(source, destination)
+            if timing == 'double_sync':
+                paths[0].write_bytes(b'another sync')
+
+        ns['_vnf_replace_save_file'] = sync_just_before_move
+    result = ns['_vnf_cmd_save']('save', dict(slot=slot, overwrite=True)) or events[-1]
+    if timing == 'double_sync':
+        assert paths[0].read_bytes() == b'another sync'
+        assert result['reason'] == 'save_write_unconfirmed'
+        assert {zipfile.ZipFile(p).read('log') for p in result['recovery_files']} == {b'player state', b'previous'}
+        return
+    if timing == 'cached':
+        assert result['reason'] == 'save_not_own'
+    assert result['success'] is (timing == 'control'), result
+    expected = {'control': b'owned frozen state', 'second': b'previous',
+                'last_moment': b'independent checkpoint'}
+    with zipfile.ZipFile(paths[0]) as archive:
+        assert archive.read('log') == expected.get(timing, b'player state')
+    if timing == 'second':
+        with zipfile.ZipFile(paths[1]) as archive:
+            assert archive.read('log') == b'player state'
+
+
+@pytest.mark.parametrize('prior', [False, True])
+def test_shared_rollback_keeps_an_intervening_sync_and_real_recovery_files(tmp_path, prior):
+    fixture = system(tmp_path, '7.5.2', prior=False, count=2, failure='second_write')
+    renpy = fixture.ns['renpy']
+    renpy.store = NS()
+    path = Path(fixture.entries[0].filename('1-1'))
+    if prior:
+        path.write_bytes(b'original')
+    renpy.loadsave.list_slots = lambda: ['1-1'] if prior else []
+    renpy.loadsave.slot_json = lambda slot: {}
+    fixture.entries[0].json = renpy.loadsave.slot_json
+    ns = load_shim_functions('_vnf_cmd_save', namespace=dict(
+        renpy=renpy, _vnf_os=os, _vnf_receipt=lambda **kw: kw, _vnf_log=lambda *a: None))
+    ns['_vnf_shared_save_tag'] = lambda: 'mine'
+    original_move = ns['_vnf_replace_save_file']
+    original_create = ns['_vnf_create_save_file']
+
+    def move(source, target):
+        if not prior and Path(source) == path:
+            path.write_bytes(b'sync')
+        original_move(source, target)
+
+    def publish(source, target):
+        restoring = Path(source).read_bytes() == b'original'
+        created = original_create(source, target)
+        if prior and restoring:
+            path.write_bytes(b'sync')
+        return created
+
+    ns.update(_vnf_replace_save_file=move, _vnf_create_save_file=publish)
+    result = ns['_vnf_cmd_save']('save', dict(slot='1-1', overwrite=prior, other=prior))
+    assert path.read_bytes() == b'sync'
+    assert result['reason'] == 'save_write_unconfirmed'
+    if prior:
+        assert [Path(f).read_bytes() for f in result['recovery_files']] == [b'original']

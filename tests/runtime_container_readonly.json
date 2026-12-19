@@ -24,7 +24,10 @@
   ],
   "echoes_of_tomorrow/echoes_progress.rpy": ["_vnf_eot_progress_graph"],
   "long_live_the_queen/long_live_the_queen.rpy": [
+    "_VNF_LLTQ_OUTFIT_LABELS",
+    "_VNF_LLTQ_PAGE_SCREENS",
     "_VNF_LLTQ_SIDEBAR_LABELS",
+    "_VNF_LLTQ_TIMELINE_EVENTS",
     "_VNF_LLTQ_TUTORIAL_CHOICES",
     "_VNF_LLTQ_WEEKEND_MAP_LABELS"
   ],

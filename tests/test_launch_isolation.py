@@ -1,10 +1,13 @@
 """Early environment isolation and store-launch refusal before replacement."""
 import os
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
 from vnflight.credentials import CredentialError
+from vnflight import launch_isolation
 from vnflight.launch_isolation import isolated_launch_command, materialize_plan, plan_launch
 from test_session_launch import launch_fixture, running_bridge, sleepers
 
@@ -53,14 +56,64 @@ def test_sdk_plan_copies_inputs_without_importing_player_saves(tmp_path):
     assert marker.read_bytes() == b'player data'
 
 
-def test_store_refusal_preserves_running_game(launch_fixture):
+@pytest.mark.parametrize('extra', [0, 1])
+def test_a_private_save_folder_too_long_for_windows_is_refused_at_planning(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)  # The Windows rule, on any host.
+    source = tmp_path / 'probe'
+    (source / 'game').mkdir(parents=True)
+    executable = tmp_path / 'renpy.exe'
+    executable.touch()
+    # The engine writes <saves>/sync/persistent.<seconds>.tmp: 259 characters
+    # fit, 260 do not.
+    base = tmp_path / 'private'
+    fixed = len(str(base / 'x' / 'probe' / 'game' / 'saves' / 'sync' / 'persistent.0000000000.tmp')) - 1
+    container = base / ('d' * (259 - fixed + extra))
+
+    def plan():
+        return plan_launch('"' + str(executable) + '" "' + str(source) + '"', save_slot='owned',
+                           handoff='environment', project_container=container,
+                           multipersistent_directory=tmp_path / 'multipersistent')
+    if not extra:
+        assert plan()['save_isolation'] == 'full'
+        return
+    with pytest.raises(CredentialError) as refused:
+        plan()
+    message = str(refused.value)
+    assert 'too long for Windows' in message and 'paths of 260 characters' in message, message
+    assert 'VNFLIGHT_DATA_DIR' in message and 'shorter by at least 1,' in message, message
+    assert not base.exists()  # Refused before anything was created.
+
+
+@pytest.mark.parametrize('extra', [0, 1])
+def test_a_store_slot_folder_is_budgeted_for_its_own_persistent_file(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)  # The Windows rule, on any host.
+    # A store install keeps only its slot folder as a save location: the
+    # engine's persistent file goes there, not into a sync folder below it.
+    exe = tmp_path / 'Owned' / 'Owned.exe'
+    (exe.parent / 'game').mkdir(parents=True)
+    exe.touch()
+    base = tmp_path / 'private'
+    fixed = len(str(base / 'x' / 'primary' / 'vnflight' / 'owned' / 'persistent.0000000000.tmp')) - 1
+    container = base / ('d' * (259 - fixed + extra))
+
+    def plan():
+        return plan_launch('steam://rungameid/1', configured='"' + str(exe) + '"', save_slot='owned',
+                           project_container=container, multipersistent_directory=tmp_path / 'multipersistent')
+    if not extra:
+        assert plan()['save_isolation'] == 'slot_exclusive'
+        return
+    with pytest.raises(CredentialError, match='paths of 260 characters'):
+        plan()
+    assert not base.exists()
+
+
+def test_a_store_save_slot_launch_keeps_shared_saves_and_says_so(launch_fixture):
+    # A store client cannot be handed private storage; without an
+    # isolated_launch the save slot names the owner of shared saves.
     f = launch_fixture
-    assert f.launch()[0]
-    old = f.process
     f.game['launch_cmd'] = 'steam://rungameid/123'
-    ok, reason, slot = f.launch(save_slot='private')
-    assert not ok and 'isolated_launch' in reason
-    assert old.poll() is None and len(f.spawns) == 1
+    ok, message, slot = f.launch(save_slot='private')
+    assert ok and "cannot be isolated" in message and "'private'" in message
 
 
 @pytest.mark.parametrize('handoff', [None, 'launch_file'])
@@ -166,6 +219,7 @@ def test_relative_native_path_and_colon_arguments_use_project_root(tmp_path, mon
 def test_configured_handoff_is_validated_and_reaches_discovery(tmp_path):
     import json
     from vnflight.lib import discover_games
+    (tmp_path / 'CustomRuntime.exe').touch()
     (tmp_path / 'vnflight.json').write_text(json.dumps({'games': {'owned': {
         'launch': 'CustomRuntime.exe', 'handoff': 'environment'}}}), encoding='utf-8')
     game = next(game for game in discover_games(str(tmp_path)) if game['id'] == 'owned')
@@ -214,7 +268,7 @@ def test_private_slots_never_use_store_handoff(tmp_path, url, quote):
 def test_launch_entries_have_independent_handoffs_and_resolved_program(tmp_path):
     exe = tmp_path/'custom.app/Contents/MacOS/game'
     exe.parent.mkdir(parents=True)
-    exe.touch()
+    shutil.copyfile(sys.executable, exe)
     with pytest.raises(CredentialError, match='handoff'):
         plan_launch('ignored', configured=str(exe.relative_to(tmp_path)), handoff='environment',
                     save_slot='owned', multipersistent_directory=tmp_path/'mp', project_root=tmp_path)
@@ -273,7 +327,7 @@ def test_private_launch_refuses_protocol_arguments_even_when_declared(tmp_path, 
 
 def test_declared_custom_private_launch_preserves_non_url_arguments(tmp_path):
     runtime = tmp_path/'custom.runtime'
-    runtime.touch()
+    shutil.copyfile(sys.executable, runtime)
     plan = plan_launch('"' + str(runtime) + '" lang:en file:data',
                        handoff='environment', save_slot='owned', project_root=tmp_path,
                        multipersistent_directory=tmp_path/'mp')
@@ -306,8 +360,7 @@ def test_python_venv_launch_keeps_environment_and_admits_base_interpreter(tmp_pa
     plan = plan_launch('"' + str(script) + '"', handoff='environment', save_slot='agent',
         project_root=source, multipersistent_directory=tmp_path/'private'/'mp')
     assert plan['parts'][:2] == [str(venv), str(script)]
-    roots = {str(Path(root).resolve()) for root in plan['adoption_roots']}
-    assert {str(venv.parent.resolve()), str(base.parent.resolve())} <= roots
+    assert 'adoption_roots' not in plan  # Adoption is by launch ID, not folder.
     assert plan['census_scopes'] == [
         dict(roots=[str(source.resolve())], project=None),
         dict(roots=[str(venv.parent.resolve()), str(base.parent.resolve())], project=str(script))]
@@ -325,11 +378,254 @@ def test_missing_executable_is_reported_as_not_found(tmp_path, command):
         classify_launch(command, project_root=tmp_path)
 
 
-def test_bare_program_name_keeps_the_declared_custom_path(tmp_path):
+def test_bare_program_name_keeps_the_declared_custom_path(tmp_path, monkeypatch):
     # A PATH-resolved program (no separator, no executable suffix) is not
     # a file under the project; its declared handoff still governs it.
     from vnflight.launch_isolation import classify_launch
+    on_path = tmp_path / 'bin'
+    on_path.mkdir()
+    program = on_path / ('mygame.exe' if os.name == 'nt' else 'mygame')
+    program.touch()
+    program.chmod(0o755)
+    monkeypatch.setenv('PATH', str(on_path))
+    project = tmp_path / 'project'
+    project.mkdir()
     assert classify_launch('mygame --fullscreen', handoff='environment',
-                           project_root=tmp_path)['kind'] == 'declared_custom'
+                           project_root=project)['kind'] == 'declared_custom'
     with pytest.raises(CredentialError, match='Unsupported launcher'):
         classify_launch('mygame', project_root=tmp_path)
+
+
+@pytest.mark.parametrize('command', ['bin/gone.exe', r'bin\gone.exe', '{root}/bin/gone.exe', 'missing-launch-command', 'run.py'])
+def test_declared_environment_handoff_needs_an_executable_that_exists(tmp_path, monkeypatch, command):
+    # Checked at preflight, before a replacement launch stops a running game:
+    # a relative or absolute path names a file, a bare name resolves on PATH,
+    # and a script exists in the project root the interpreter opens it from.
+    from vnflight.launch_isolation import classify_launch
+    on_path = tmp_path / 'bin-on-path'
+    on_path.mkdir()
+    (on_path / 'run.py').touch()
+    monkeypatch.setenv('PATH', str(on_path))
+    project = tmp_path / 'project'
+    project.mkdir()
+    with pytest.raises(CredentialError, match='not found'):
+        classify_launch(command.format(root=project.as_posix()), handoff='environment', project_root=project)
+
+
+def test_a_program_found_on_path_is_the_file_the_spawn_runs(tmp_path, monkeypatch):
+    # Preflight found a bare name on PATH as a batch file (PATHEXT on
+    # Windows); the spawn ran the bare name, which Windows CreateProcess
+    # cannot find, after a replacement launch had already stopped the
+    # running game. The plan now runs the very file preflight found.
+    import shutil
+    import subprocess
+    import time
+    from vnflight import lib
+    on_path = tmp_path / 'bin-on-path'
+    on_path.mkdir()
+    marker = tmp_path / 'started.txt'
+    if os.name == 'nt':
+        program = on_path / 'owned-path-wrapper.cmd'
+        program.write_bytes(b'@echo started> "%~1"\r\n')
+        monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    else:
+        program = on_path / 'owned-path-wrapper'
+        program.write_text('#!/bin/sh\necho started > "$1"\n', encoding='utf-8')
+        program.chmod(0o755)
+    monkeypatch.setenv('PATH', str(on_path) + os.pathsep + os.environ.get('PATH', ''))
+    project = tmp_path / 'project'
+    project.mkdir()
+    plan = plan_launch('owned-path-wrapper "{}"'.format(marker), environment={}, project_root=project,
+                       handoff='environment')
+    assert plan['parts'] == [os.path.abspath(shutil.which('owned-path-wrapper')), str(marker)]
+    held = []
+    pid, error = lib._launch_subprocess(plan['parts'], cwd=str(project), environment=dict(os.environ),
+                                        retain=held)
+    assert pid and not error, error
+    try:
+        held[0].wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        held[0].kill()  # The exact wrapper this test started.
+        raise
+    assert marker.read_text().strip() == 'started'
+
+
+def test_a_path_program_windows_cannot_start_is_refused_at_preflight(tmp_path, monkeypatch):
+    # A PATHEXT type such as .vbs runs only through a shell association,
+    # which a direct spawn never uses: refused before anything is stopped.
+    from vnflight.launch_isolation import classify_launch
+    on_path = tmp_path / 'bin-on-path'
+    on_path.mkdir()
+    program = on_path / 'owned-helper.vbs'
+    program.write_text('WScript.Quit 0\n', encoding='utf-8')
+    program.chmod(0o755)
+    monkeypatch.setenv('PATH', str(on_path))
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD;.VBS')
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)
+    project = tmp_path / 'project'
+    project.mkdir()
+    with pytest.raises(CredentialError, match='Windows cannot start'):
+        classify_launch('owned-helper.vbs', handoff='environment', project_root=project)
+
+
+@pytest.mark.parametrize('explicit_path', [False, True])
+def test_windows_rejects_a_nonlaunchable_project_file_before_replacement(tmp_path, monkeypatch, explicit_path):
+    target = tmp_path / 'notes.txt'
+    target.write_text('fixture')
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)
+    with pytest.raises(CredentialError, match='Windows cannot start'):
+        plan_launch(str(target) if explicit_path else target.name, project_root=tmp_path,
+                    environment={}, handoff='environment')
+
+
+# A raw DOS .com image is as unstartable on 64-bit Windows as a text file.
+_NOT_PROGRAM_IMAGES = [('invalid.exe', b'fixture, not an exe'), ('invalid.com', bytes([0xB4, 0x4C, 0xCD, 0x21]))]
+
+
+# A Ren'Py layout's .exe is inferred as the game without a declared handoff.
+@pytest.mark.parametrize('name, contents, named, handoff', [
+    case + where for case in _NOT_PROGRAM_IMAGES
+    for where in [('path', 'environment'), ('project', 'environment'), ('on_path', 'environment')]
+] + [_NOT_PROGRAM_IMAGES[0] + where for where in [('path', None), ('project', None)]])
+def test_windows_refuses_a_target_that_is_no_program_image_before_replacement(
+        tmp_path, monkeypatch, name, contents, named, handoff):
+    # A text file named invalid.exe passed preflight on its suffix alone: a
+    # replacement launch stopped the running game, then Windows refused the
+    # spawn (error 216). Whatever its suffix, a target that is not a script
+    # for an interpreter must be a program image, named or found on PATH.
+    from vnflight.launch_isolation import classify_launch
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)  # The Windows rule, on any host.
+    project = tmp_path / 'project'
+    (project / 'game').mkdir(parents=True)  # A Ren'Py layout: inferred as the game's executable.
+    folder = tmp_path / 'bin-on-path' if named == 'on_path' else project
+    folder.mkdir(exist_ok=True)
+    target = folder / name
+    target.write_bytes(contents)
+    target.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path / 'bin-on-path'))
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    with pytest.raises(CredentialError, match='Windows cannot start') as refused:
+        classify_launch(str(target) if named == 'path' else name, handoff=handoff, project_root=project)
+    assert str(target) in str(refused.value)
+
+
+# On PATH a Windows lookup finds only PATHEXT names; a script runs from the project.
+@pytest.mark.parametrize('name, on_path', [
+    (name, False) for name in ['Game.exe', 'Game.com', 'Game', 'Game.bin', 'run.bat', 'run.cmd', 'run.py']
+] + [(name, True) for name in ['Game.exe', 'Game.com', 'run.bat', 'run.cmd']])
+def test_windows_asks_the_file_whether_it_is_a_program_unless_an_interpreter_runs_it(
+        tmp_path, monkeypatch, name, on_path):
+    # One check for every suffix: only a script handed to its interpreter
+    # (Python, or cmd.exe for a batch file) is admitted without being a
+    # program image.
+    from vnflight.launch_isolation import classify_launch
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)
+    asked = []
+    monkeypatch.setattr(launch_isolation, '_windows_program_image', lambda path: asked.append(Path(path)) or True)
+    project = tmp_path / 'project'
+    project.mkdir()
+    folder = tmp_path / 'bin-on-path'
+    folder.mkdir()
+    target = (folder if on_path else project) / name
+    target.write_text('stand-in', encoding='utf-8')
+    target.chmod(0o755)
+    monkeypatch.setenv('PATH', str(folder))
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    classify_launch(name if on_path else str(target), handoff='environment', project_root=project)
+    interpreted = name.endswith(('.bat', '.cmd', '.py'))
+    assert [path.resolve() for path in asked] == ([] if interpreted else [target.resolve()])
+
+
+@pytest.mark.parametrize('name', ['Demo.sh', 'Demo', 'Demo.exe', 'run.py'])
+def test_posix_asks_the_file_for_execute_permission_unless_an_interpreter_runs_it(tmp_path, monkeypatch, name):
+    # The same one resolved-target check as on Windows: only a Python script,
+    # which the spawn hands to this interpreter, needs no execute permission.
+    from vnflight.launch_isolation import classify_launch
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', False)  # The POSIX rule, on any host.
+    asked = []
+    monkeypatch.setattr(launch_isolation, '_posix_executable', lambda path: asked.append(Path(path)) or False)
+    project = tmp_path / 'project'
+    (project / 'game').mkdir(parents=True)
+    target = project / name
+    target.write_text('stand-in', encoding='utf-8')
+    if name.endswith('.py'):
+        assert classify_launch(str(target), project_root=project)['kind'] == 'native_executable'
+        assert asked == []
+        return
+    with pytest.raises(CredentialError, match='execute permission'):
+        classify_launch(str(target), handoff='environment', project_root=project)
+    assert target in asked
+
+
+def test_a_real_program_image_passes_under_any_name(tmp_path):
+    # This host's own Python, renamed as a game executable and as a .com:
+    # on Windows the real image check admits it, elsewhere no check applies.
+    from vnflight.launch_isolation import classify_launch, _windows_program_image
+    assert _windows_program_image(sys.executable) == (os.name == 'nt')
+    for name in ('Game.exe', 'Game.com', 'Game.bin'):
+        target = tmp_path / name
+        shutil.copyfile(sys.executable, target)
+        assert classify_launch(str(target), handoff='environment', project_root=tmp_path)['program'] is None
+
+
+def test_a_real_program_with_an_unusual_suffix_is_planned_and_starts(tmp_path):
+    # A copy of a real program (cmd.exe on Windows, sh elsewhere) named
+    # game.bin passes preflight and is the file the spawn starts.
+    import subprocess
+    from vnflight import lib
+    project = tmp_path / 'project'
+    project.mkdir()
+    program = project / 'game.bin'
+    marker = tmp_path / 'started.txt'
+    if os.name == 'nt':
+        shutil.copyfile(os.path.join(os.environ['SystemRoot'], 'System32', 'cmd.exe'), program)
+        command = '"{}" /c echo started> "{}"'.format(program, marker)
+    else:
+        shutil.copyfile(shutil.which('sh'), program)
+        command = '"{}" -c "echo started > \\"$0\\"" "{}"'.format(program, marker)
+    program.chmod(0o755)
+    plan = plan_launch(command, environment={}, project_root=project, handoff='environment')
+    assert plan['parts'][0] == str(program)
+    held = []
+    pid, error = lib._launch_subprocess(plan['parts'], cwd=str(project), environment=dict(os.environ),
+                                        retain=held)
+    assert pid and not error, error
+    try:
+        held[0].wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        held[0].kill()  # The exact program this test started.
+        raise
+    assert marker.read_text().strip() == 'started'
+
+
+@pytest.mark.parametrize('found', ['testgame.py', 'testgame.PY', 'testgame.bat', 'testgame.cmd', 'testgame.vbs'])
+def test_the_file_found_through_pathext_decides_the_plan(tmp_path, monkeypatch, found):
+    # One resolved file drives the check, the interpreter and the argv:
+    # a script found on PATH is refused (scripts run only from the project),
+    # a batch file runs as found, other PATHEXT types are no program.
+    import shutil
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)
+    on_path = tmp_path / 'bin-on-path'
+    on_path.mkdir()
+    program = on_path / found
+    program.write_text('rem fixture', encoding='utf-8')
+    program.chmod(0o755)
+    monkeypatch.setenv('PATH', str(on_path))
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD;.PY;.VBS')
+    if os.name != 'nt':  # The Windows PATHEXT lookup, where shutil.which has none.
+        lookup = shutil.which
+        monkeypatch.setattr(shutil, 'which', lambda name, *a, **kw: (
+            str(program) if name == 'testgame' else lookup(name, *a, **kw)))
+    project = tmp_path / 'project'
+    project.mkdir()
+
+    def plan():
+        return plan_launch('testgame', environment={}, project_root=project, handoff='environment')
+    suffix = Path(found).suffix.lower()
+    if suffix in ('.py', '.vbs'):
+        with pytest.raises(CredentialError, match='Python script' if suffix == '.py' else 'Windows cannot start'):
+            plan()
+        return
+    found_path = os.path.abspath(shutil.which('testgame'))
+    assert os.path.normcase(found_path) == os.path.normcase(str(program))
+    assert plan()['parts'] == [found_path]

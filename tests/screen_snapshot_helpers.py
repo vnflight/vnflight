@@ -21,6 +21,10 @@ def snapshot_pipeline():
         wire.append(copy.deepcopy(event));p.bridge.push_event(event)
     client=NS(slot_id='owned',_cfg=NS(enabled=True),_scene_texts=collections.OrderedDict(),
               _request_caption_texts=set(),_post_async=post)
+    import threading
+    ns["_vnf_threading_module"] = threading
+    client._engine_thread = threading.current_thread()
+    client._outbox_condition = threading.Condition()
     client._remember_scene_text=lambda text:ns['_remember_scene_text'](client,text)
     def dedup(event):
         before_dedup.append(copy.deepcopy(event));return ns['_dedup_event'](client,event)

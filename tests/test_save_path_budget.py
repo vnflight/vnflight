@@ -27,7 +27,7 @@ def save_system(directories=(), *, existing=None, windows=True, writer=None, suf
             return native_path.join(self.directory, slot + suffix)
 
     entries = [FileLocation(root) for root in directories]
-    location = NS(scan=lambda: None, active_locations=lambda: entries)
+    location = NS(scan=lambda: None, active_locations=lambda: entries, json=lambda slot: metadata[slot])
 
     def native_save(slot, extra_info):
         calls.append((slot, extra_info))
@@ -58,7 +58,13 @@ def save_system(directories=(), *, existing=None, windows=True, writer=None, suf
     # This fixture covers filename admission and public result handling.
     # Native file replacement is exercised with real SDK writers in
     # test_inventory_save_writes, never with this metadata-only backend.
-    ns['_vnf_verified_save'] = lambda slot, name, overwrite: native_save(slot, name)
+    def verified(slot, name, overwrite, approved=None):
+        native_save(slot, name)
+        if approved is not None and "committed" in approved:
+            for entry in entries:
+                path = ns["_vnf_save_destination"](entry.filename(slot))
+                approved["committed"][path] = ns["_vnf_save_digest"](path)
+    ns["_vnf_verified_save"] = verified
 
     def save(**args):
         result = ns['_vnf_cmd_save']('save', args)
@@ -75,6 +81,15 @@ def root_for_length(slot, length, suffix='-LT1.save.new'):
     return root
 
 
+def disk(slot):
+    """A name-derived slot as written: page 1, one hyphen (games split at it)."""
+    return '1-' + slot.replace('-', '_')
+
+
+def disk_compact(slot):
+    return '1-n' + hashlib.sha256(disk(slot).encode()).hexdigest()[:32]
+
+
 @pytest.mark.parametrize('lengths', [(257, 262), (299,), (259, 260)])
 def test_new_named_save_budgets_every_native_temporary_path(lengths):
     name = 'Postmerge owned checkpoint with a long descriptive display name'
@@ -83,7 +98,7 @@ def test_new_named_save_budgets_every_native_temporary_path(lengths):
     result = system.save(slot=original, name=name, name_derived=True)
     assert result['success'] and result['overwritten'] is False
     compact = result['slot']
-    assert compact != original and len(compact) == 34 and compact.isascii()
+    assert compact != original and len(compact) == 35 and compact.isascii()
     assert system.calls == [(compact, name)]
     assert system.metadata[compact]['_save_name'] == name
     assert all(len(entry.filename(compact) + '.new') < 260 for entry in system.entries)
@@ -99,20 +114,21 @@ def test_new_named_save_budgets_every_native_temporary_path(lengths):
 @pytest.mark.parametrize('windows', [False, True])
 def test_fitting_named_alias_is_unchanged(windows):
     slot = _save_slot_from_display_name('normal-checkpoint')
-    system = save_system([root_for_length(slot, 254), root_for_length(slot, 259)], windows=windows)
-    assert system.save(slot=slot, name='normal-checkpoint', name_derived=True)['slot'] == slot
-    assert system.calls == [(slot, 'normal-checkpoint')]
+    system = save_system([root_for_length(disk(slot), 254), root_for_length(disk(slot), 259)], windows=windows)
+    assert system.save(slot=slot, name='normal-checkpoint', name_derived=True)['slot'] == disk(slot)
+    assert system.calls == [(disk(slot), 'normal-checkpoint')]
 
 
 @pytest.mark.parametrize('derived', [False, True])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_existing_long_slot_is_never_renamed_or_implicitly_replaced(derived, overwrite):
     slot = _save_slot_from_display_name('a long original player checkpoint')
-    system = save_system([root_for_length(slot, 270)], existing={slot: {'_save_name': 'Original'}})
+    key = disk(slot) if derived else slot
+    system = save_system([root_for_length(key, 270)], existing={key: {'_save_name': 'Original'}})
     result = system.save(slot=slot, name='Original', name_derived=derived, overwrite=overwrite)
     assert result['reason'] == ('save_path_too_long' if overwrite else 'save_exists')
-    assert result['slot'] == slot and system.calls == []
-    assert system.metadata == {slot: {'_save_name': 'Original'}}
+    assert result['slot'] == key and system.calls == []
+    assert system.metadata == {key: {'_save_name': 'Original'}}
 
 
 @pytest.mark.parametrize('derived', [False, True])
@@ -146,7 +162,7 @@ def test_compact_alias_remains_stable_after_location_change_and_nfc_equivalent_n
 def test_compact_hash_collision_cannot_adopt_an_unrelated_existing_slot(overwrite, original_name):
     name = 'a long checkpoint description'
     slot = _save_slot_from_display_name(name)
-    compact = 'n-' + hashlib.sha256(slot.encode()).hexdigest()[:32]
+    compact = disk_compact(slot)
     system = save_system([root_for_length(slot, 275)], existing={compact: {'_save_name': original_name}})
     result = system.save(slot=slot, name=name, name_derived=True, overwrite=overwrite)
     assert result['reason'] == 'save_alias_collision' and system.calls == []
@@ -159,7 +175,7 @@ def test_compact_hash_collision_cannot_adopt_an_unrelated_existing_slot(overwrit
 def test_compact_alias_case_collision_preserves_existing_native_file(tmp_path):
     name = 'Checkpoint with a long descriptive display name'
     slot = _save_slot_from_display_name(name)
-    compact = 'n-' + hashlib.sha256(slot.encode()).hexdigest()[:32]
+    compact = disk_compact(slot)
     root = tmp_path / ('d' * (240 - len(str(tmp_path)) - len(compact + '-LT1.save.new') - 2))
     root.mkdir()
     existing = compact.upper()
@@ -198,7 +214,7 @@ def test_posix_and_opaque_custom_stores_keep_native_behavior(opaque):
     slot = _save_slot_from_display_name('a long checkpoint description')
     system = save_system([] if opaque else [root_for_length(slot, 320)], windows=opaque)
     result = system.save(slot=slot, name='Name', name_derived=True)
-    assert result['success'] and result['slot'] == slot
+    assert result['success'] and result['slot'] == disk(slot)
 
 
 def test_custom_filename_backend_is_not_assumed_to_use_native_file_writer():

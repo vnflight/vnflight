@@ -44,10 +44,111 @@ def test_zero_rollback_limit_is_reported_as_disabled_not_a_future_checkpoint(lim
     assert receipt['success'] is False
     if limit == 0:
         assert receipt['reason'] == 'rollback_disabled_by_game'
-        assert 'hard_rollback_limit' in receipt['error']
-        assert 'yet' not in receipt['error']
+        # The standard text: no engine setting names in agent text.
+        assert receipt['error'] == DISABLED
+        assert 'hard_rollback_limit' not in receipt['error']
     else:
         assert receipt['reason'] == 'no_checkpoint_yet'
+
+
+DISABLED = 'Rewind is disabled by the game. Use load() on a save to go back, or continue.'
+NOTHING = 'Rewind is disabled: there is nothing to rewind to.'
+FURTHER = NOTHING + " Use load() on a save to go back, or continue."
+
+
+def test_a_game_that_turns_rollback_off_gets_the_standard_text():
+    # Roadwarden: config.rollback_enabled is False, at the title and in play.
+    for main_menu in (True, False):
+        ns, events, calls, cache, ctx = rewind_pipeline()
+        ns['renpy'].config.rollback_enabled = False
+        ns['renpy'].store.main_menu = main_menu
+        ns['_vnf_cmd_rewind']('rewind', {'nonce': 'off'})
+        receipt = events[-1]
+        assert not calls and receipt['reason'] == 'rollback_disabled_by_game'
+        assert receipt['error'] == DISABLED and 'config' not in receipt['error']
+        assert 'Use the CLI `load` command' in receipt['error_cli']
+
+
+def test_at_the_title_there_is_nothing_to_rewind_to():
+    # The title runs no story: its context has no rollback, and retrying never helps.
+    ns, events, calls, cache, ctx = rewind_pipeline()
+    ns['renpy'].store.main_menu = True
+    ctx.rollback = False
+    ns['renpy'].exports.can_rollback = lambda: False
+    ns['_vnf_cmd_rewind']('rewind', {'nonce': 'title'})
+    receipt = events[-1]
+    assert not calls and receipt['reason'] == 'main_menu_active'
+    assert receipt['error'] == ('Rewind is disabled at the main menu: there is nothing to rewind to. '
+                                'Start the game, or use load() on a save.')
+    assert 'try' not in receipt['error'] and 'called screen' not in receipt['error']
+    assert 'use the CLI `load` command' in receipt['error_cli']
+
+
+@pytest.mark.parametrize('marks, text', [
+    # Rows of earlier steps: the reach is spent mid-story.
+    ([('earlier', 'row'), ('current', 'row')], FURTHER),
+    # A decision made before this step counts as story too.
+    ([('earlier', None)], FURTHER),
+    # Only the step showing now published anything: the story's start.
+    ([('current', 'row'), ('current', None)], NOTHING),
+    # Rows of a branch a load left (entries this log does not hold).
+    ([('abandoned', 'row'), ('current', 'row')], NOTHING),
+    (None, NOTHING),
+])
+def test_without_a_completed_checkpoint_the_published_rows_tell_start_from_spent_reach(marks, text):
+    ns, events, calls, cache, ctx = rewind_pipeline()
+    ns['renpy'].exports.can_rollback = lambda: False
+    current = NS(identifier='current', checkpoint=False, hard_checkpoint=False)
+    earlier = NS(identifier='earlier', checkpoint=False, hard_checkpoint=False)
+    ns['renpy'].game.log = NS(log=[earlier, current], rollback_limit=0, current=current)
+    ns['_vnf_runtime'].story_marks = marks
+    ns['_vnf_cmd_rewind']('rewind', {'nonce': 'no-reach'})
+    receipt = events[-1]
+    assert not calls and receipt['reason'] == 'no_checkpoint_yet' and receipt['error'] == text
+    assert 'yet' not in receipt['error'] and 'from this point' not in receipt['error']
+
+
+@pytest.mark.parametrize('history, reach, reason, text', [
+    # The game zeroed the reach (block_rollback); its completed checkpoints
+    # stay logged and hold story the shim published.
+    ([dict(checkpoint=True, hard_checkpoint=True, identifier='shown'), dict(checkpoint=True), 'current'], 0,
+     'rollback_disabled_by_game', DISABLED),
+    # A new game: the log keeps completed checkpoints from before the
+    # engine's start-of-story block, with no story under them.
+    ([dict(checkpoint=True, hard_checkpoint=True, identifier='setup'), dict(checkpoint=True), 'current'], 0,
+     'no_checkpoint_yet', NOTHING),
+    # Line 1 of a fresh story (or a rewind back to it): the line is logged
+    # before its checkpoint completes, behind setup entries without one.
+    ([dict(), 'current'], 0, 'no_checkpoint_yet', NOTHING),
+    (['current'], 0, 'no_checkpoint_yet', NOTHING),
+    # Nothing was ever logged.
+    ([], 0, 'no_checkpoint_yet', NOTHING),
+    # A log the shim cannot read says nothing about why.
+    (None, None, 'no_checkpoint_yet', 'No rollback is available here.'),
+])
+def test_a_rewind_without_reach_says_what_the_log_shows_without_implying_time(history, reach, reason, text):
+    ns, events, calls, cache, ctx = rewind_pipeline()
+    ns['renpy'].exports.can_rollback = lambda: False
+    if history is None:
+        ns['renpy'].game.log = NS()
+    else:
+        current = NS(checkpoint=False, hard_checkpoint=False, identifier='current')
+        entries = [current if row == 'current' else NS(**dict(dict(checkpoint=False, hard_checkpoint=False), **row))
+                   for row in history]
+        ns['renpy'].game.log = NS(log=entries, rollback_limit=reach,
+                                  current=current if 'current' in history else None)
+        # The line showing now was published; an entry named 'shown' showed story too.
+        shown = [('shown', dict(who=None, what='Earlier.'))] if any(
+            isinstance(row, dict) and row.get('identifier') == 'shown' for row in history) else []
+        ns['_vnf_runtime'].story_marks = shown + ([('current', dict(who=None, what='Now.'))]
+                                                  if 'current' in history else [])
+    ns['_vnf_cmd_rewind']('rewind', {'nonce': 'no-reach'})
+    receipt = events[-1]
+    assert not calls and receipt['success'] is False
+    assert receipt['reason'] == reason and text in receipt['error']
+    assert 'yet' not in receipt['error'] and 'from this point' not in receipt['error']
+    if reason == 'rollback_disabled_by_game':
+        assert 'Use the CLI `load` command' in receipt['error_cli']
 
 
 @settings(max_examples=45, deadline=None)
@@ -175,7 +276,7 @@ def test_hold_is_owned_by_one_context_and_old_scope_cannot_release_new_rewind():
     ns = load_shim_functions('_vnf_claim_rewind_hold', '_vnf_release_rewind_hold',
         namespace={'renpy': NS(game=NS(context=lambda: current[0]))})
     sync = []
-    ns['_vnf_pref_sync_auto_advance'] = lambda: sync.append(True)
+    ns['_vnf_pref_sync_auto_advance'] = lambda **kw: sync.append(True)
     runtime = ns['_vnf_runtime']
     old = dict(context=context, claimed=False)
     runtime.rewind_hold = old
@@ -202,7 +303,7 @@ def test_abandoned_scope_hands_same_hold_to_successor_without_touching_new_rewin
         'vnf_player': NS(enabled=True), '_vnf_time': time,
         'renpy': NS(game=NS(context=lambda: context), config=NS(skipping=None)),
         '_vnf_client': NS(push_event_sync=events.append, cancel_request_retry=lambda rid: None)})
-    ns['_vnf_pref_sync_auto_advance'] = lambda: None
+    ns['_vnf_pref_sync_auto_advance'] = lambda **kw: None
     ns['_vnf_publish_request'] = lambda *args, **kwargs: 'request'
     runtime = ns['_vnf_runtime']
     old = runtime.rewind_hold = dict(context=context, claimed=False)
@@ -245,7 +346,7 @@ def test_repeated_control_exits_preserve_one_unclaimed_hold_until_real_dismissal
         'vnf_player': NS(enabled=True), '_vnf_time': time,
         'renpy': NS(game=NS(context=lambda: context), config=NS(skipping=None)),
         '_vnf_client': NS(push_event_sync=lambda e: None, cancel_request_retry=lambda rid: None)})
-    ns['_vnf_pref_sync_auto_advance'] = lambda: None
+    ns['_vnf_pref_sync_auto_advance'] = lambda **kw: None
     ns['_vnf_publish_request'] = lambda *args, **kwargs: 'request'
     runtime = ns['_vnf_runtime']
     hold = runtime.rewind_hold = dict(context=context, claimed=False)
@@ -272,21 +373,25 @@ def test_hold_suppresses_afm_without_changing_auto_advance_setting(mode):
         'vnf_player': NS(enabled=True, auto_advance=True),
         '_vnf_effective_dialogue_advance_mode': lambda: mode,
         '_vnf_compute_afm_time': lambda: 4,
-        'renpy': NS(config=NS())})
-    claims = []
+        'renpy': NS(config=NS(), game=NS(preferences=NS(afm_enable=False, afm_time=10)))})
+    claims, released = [], []
     def claim(*args, reassert=False):
         assert reassert is False  # Rewind reconciliation must preserve overrides.
         claims.append(args)
     ns['_vnf_pref_claim'] = claim
+    ns['_vnf_pref_release'] = lambda owner, preference=None: released.append((owner, preference))
     ns['_vnf_runtime'].rewind_hold = object()
     ns['_vnf_pref_sync_auto_advance']()
-    assert claims[0] == ('auto_advance', 'afm_enable', False, 20)
+    # The hold's own claim outranks auto-advance; the auto-advance claim
+    # stays what the agent asked for, so the release changes nothing else.
+    assert claims[0] == ('rewind_hold', 'afm_enable', False, 40)
+    assert ('auto_advance', 'afm_enable', mode == 'afm', 20) in claims
     assert ns['vnf_player'].auto_advance is True
     ns['_vnf_runtime'].rewind_hold = None
     ns['_vnf_pref_sync_auto_advance']()
-    assert [claim for claim in claims if claim[1] == 'afm_enable'] == [
-        ('auto_advance', 'afm_enable', False, 20),
-        ('auto_advance', 'afm_enable', mode == 'afm', 20)]
+    assert ('rewind_hold', None) in released
+    assert [claim for claim in claims if claim[0] == 'auto_advance' and claim[1] == 'afm_enable'] == [
+        ('auto_advance', 'afm_enable', mode == 'afm', 20)] * 2
     assert bool([claim for claim in claims if claim[1] == 'afm_time']) is (mode == 'afm')
 
 
@@ -297,7 +402,7 @@ def test_say_scope_releases_only_its_normally_completed_interactive_hold(exit_ki
     ns = load_shim_functions('_vnf_wrap_display_say', namespace={
         'vnf_player': NS(enabled=True),
         'renpy': NS(game=NS(context=lambda: context), config=NS(skipping=None))})
-    ns['_vnf_pref_sync_auto_advance'] = lambda: None
+    ns['_vnf_pref_sync_auto_advance'] = lambda **kw: None
     runtime = ns['_vnf_runtime']
     hold = dict(context=context, claimed=False)
     runtime.rewind_hold = hold
@@ -379,7 +484,7 @@ def test_multiple_say_prefix_cannot_release_hold_without_an_interaction(multiple
     context = object()
     ns = load_shim_functions('_vnf_wrap_display_say', namespace={
         'vnf_player': NS(enabled=True), 'renpy': NS(game=NS(context=lambda: context), config=NS())})
-    ns['_vnf_pref_sync_auto_advance'] = lambda: None
+    ns['_vnf_pref_sync_auto_advance'] = lambda **kw: None
     hold = dict(context=context, claimed=False)
     ns['_vnf_runtime'].rewind_hold = hold
     wrapped = ns['_vnf_wrap_display_say'](lambda *args, **kwargs: None)
@@ -395,7 +500,7 @@ def test_integrated_say_scope_defers_fast_skip_hold_until_native_display(skippin
     ns = load_shim_functions('_vnf_wrap_display_say', namespace={
         'vnf_player': NS(enabled=True),
         'renpy': NS(game=NS(context=lambda: context), config=NS(skipping=skipping))})
-    ns['_vnf_pref_sync_auto_advance'] = lambda: None
+    ns['_vnf_pref_sync_auto_advance'] = lambda **kw: None
     runtime = ns['_vnf_runtime']
     previous = runtime.say_owner = object()
     hold = runtime.rewind_hold = dict(context=context, claimed=False)

@@ -7,7 +7,7 @@ import pytest
 
 from test_autoskip_mouse_ownership import MouseEvents
 from test_legacy_transport_workers import fixture
-from test_shim_static import function_node, parse_shim_python
+from test_shim_static import shim_nodes
 
 
 def mode_fixture(monkeypatch, kind='choice'):
@@ -16,8 +16,7 @@ def mode_fixture(monkeypatch, kind='choice'):
     monkeypatch.setitem(sys.modules, 'pygame_sdl2', NS(event=mouse,
         MOUSEMOTION=0, MOUSEBUTTONDOWN=1, MOUSEBUTTONUP=2))
     names = ('_vnf_set_config_key', '_vnf_block_mouse', '_vnf_unblock_mouse')
-    exec(compile(ast.Module(body=[function_node(parse_shim_python(), name)
-        for name in names], type_ignores=[]), '<actual-mode-policy>', 'exec'), ns)
+    exec(compile(ast.Module(body=shim_nodes(*names), type_ignores=[]), '<actual-mode-policy>', 'exec'), ns)
     ns['_vnf_validate_setting'] = lambda key, value, **kw: value
     # These preference restorers have no request or mouse-ownership effect;
     # the configuration setter, retirement, activation and collectors are real.

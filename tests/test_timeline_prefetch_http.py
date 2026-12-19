@@ -11,31 +11,40 @@ from vnflight.handlers import HandlerContext, _observe_timeline_boundaries, hand
 
 @pytest.mark.parametrize('boundary_type,reason', [
     ('game_started', None), ('game_resumed', 'rollback'), ('game_resumed', 'load')])
-def test_timeline_reset_only_discards_held_rows_before_its_boundary(boundary_type, reason):
+def test_timeline_reset_keeps_unread_story_unless_a_load_abandons_it(boundary_type, reason):
     client = BridgeClient('http://127.0.0.1:1')  # No HTTP for this ownership test.
     ctx = HandlerContext(client)
     marker = dict(type=boundary_type, reason=reason, _seq=10,
                   _source_id='shim', _source_seq=90)
     fresh = dict(type='dialogue', text='Restored story', _seq=11)
     future = dict(type='dialogue', text='Already prefetched later', _seq=13)
-    client._hold_events([dict(type='dialogue', text='Abandoned', _seq=9),
-                         marker, fresh, future])
+    earlier = dict(type='dialogue', text='Shown before the marker', _seq=9)
+    stale_menu = dict(type='choice_request', id='old-menu', _seq=8)
+    client._hold_events([stale_menu, earlier, marker, fresh, future])
     _observe_timeline_boundaries(ctx, [marker, fresh])
-    assert client._prefetched_events == [marker, fresh, future]
+    if reason == 'load':
+        # A load abandons the story before it, and says so once.
+        expected = [marker, fresh, future]
+        assert client._load_parked_unread == [9]
+    else:
+        # A rollback or restart keeps it: a wait prints it ahead of the marker.
+        expected = [earlier, marker, fresh, future]
+        assert not getattr(client, '_load_parked_unread', None)
+    assert client._prefetched_events == expected
     _observe_timeline_boundaries(ctx, [marker, fresh])
-    assert client._prefetched_events == [marker, fresh, future]
+    assert client._prefetched_events == expected
 
 
-def test_latest_boundary_discards_intermediate_timeline_but_keeps_newest_rows():
+def test_latest_boundary_keeps_unread_story_of_an_intermediate_timeline():
     client = BridgeClient('http://127.0.0.1:1')
     ctx = HandlerContext(client)
     events = [dict(type='game_started', _seq=2),
-              dict(type='narration', text='Discarded run', _seq=3),
+              dict(type='narration', text='Earlier run', _seq=3),
               dict(type='game_resumed', reason='rollback', _seq=4),
               dict(type='narration', text='Restored run', _seq=5)]
     client._hold_events(events)
     _observe_timeline_boundaries(ctx, events)
-    assert client._prefetched_events == events[2:]
+    assert client._prefetched_events == events
 
 
 @pytest.mark.parametrize('command', ['start', 'rewind'])

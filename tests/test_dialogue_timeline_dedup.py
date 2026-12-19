@@ -25,7 +25,8 @@ def dialogue_runtime(*, caption=False, engine_version=(7, 5, 2)):
         "_vnf_wrap_display_say", "_vnf_reset_timeline_state", "_vnf_state_lifetimes",
         "_vnf_finish_rollback_resume", "_vnf_after_load_callback", "_vnf_new_restore",
         "_vnf_observe_rollback_resume", "_vnf_restore_raw_menu_captions",
-        "_vnf_start_callback",
+        "_vnf_start_callback", "_vnf_rollback_landing", "_vnf_readable_line",
+        "_vnf_story_entry_key",
     )
     # All producers and reset callbacks share the actual callback's globals.
     exec(compile(ast.Module(body=[function_node(tree, name) for name in names],

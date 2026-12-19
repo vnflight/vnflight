@@ -571,9 +571,19 @@ class ClientState:
                 if any(not isinstance(nonce, str) or not nonce or type(value) is not int or value < 0
                        for nonce, value in row.get('action_unknown_streak', {}).items()):
                     raise ValueError('Invalid action lookup streak')
-                seqs = row.get('rescued_seqs', [])
-                if not isinstance(seqs, list) or any(type(seq) is not int or seq < 0 for seq in seqs):
-                    raise ValueError('Invalid rescued sequences')
+                floors = row.get('action_boundary_floors', {})
+                if not isinstance(floors, dict) or any(
+                        not isinstance(nonce, str) or not nonce or type(value) is not int or value <= 0
+                        for nonce, value in floors.items()):
+                    raise ValueError('Invalid action boundary floor')
+                timeline = row.get('presentation_timeline', {})
+                seqs = timeline.get('rescued_seqs', []) if isinstance(timeline, dict) else None
+                sources = timeline.get('source_sequences', {}) if isinstance(timeline, dict) else None
+                if (not isinstance(seqs, list) or any(type(seq) is not int or seq < 0 for seq in seqs)
+                        or not isinstance(sources, dict)
+                        or any(not isinstance(source, str) or type(seq) is not int or seq < 0
+                               for source, seq in sources.items())):
+                    raise ValueError('Invalid presentation timeline')
                 for name in ('pending_input', 'pending_load', 'presented_decision', 'actionable_snapshot'):
                     if row.get(name) is not None and not isinstance(row[name], dict):
                         raise ValueError('Invalid saved identity')
@@ -1592,22 +1602,17 @@ def _acquire_launch_lockfile(
     check-then-unlink stale recovery cannot be made generation-safe when two
     contenders inspect the same abandoned pathname concurrently.
     """
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
-        # msvcrt.locking requires a real byte range.  Concurrent initializers
-        # may both write the same sentinel byte; that is harmless.
-        if os.fstat(fd).st_size == 0:
-            os.write(fd, b"\0")
-    except OSError as exc:
-        try:
-            os.close(fd)
-        except (OSError, UnboundLocalError):
-            pass
+    def unavailable(exc):
         return None, (
             f"the launch file WAS written, but without a cross-process "
             f"lock ({lock_path.name} could not be opened: {exc}); a second "
             f"launcher writing the same game at this moment could overwrite it"
         )
+
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as exc:
+        return unavailable(exc)
 
     deadline = time.monotonic() + (LAUNCH_LOCK_ACQUIRE_WAIT if timeout is None else max(0, timeout))
     while not _try_launch_file_lock(fd):
@@ -1623,6 +1628,14 @@ def _acquire_launch_lockfile(
                 f"about which bridge this game talks to"
             )
         time.sleep(LAUNCH_LOCK_POLL)
+    # A byte-range lock can extend beyond EOF. Initialize its marker
+    # only while owning the range, just like the CLI state lock.
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+    except OSError as exc:
+        os.close(fd)
+        return unavailable(exc)
     return fd, None
 
 
@@ -1744,6 +1757,7 @@ def _write_launch_file(
     before_write=None,
     strict_action_bindings: Optional[bool] = None,
     external_links: str = "return",
+    save_owner: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Atomically write ``game/vnflight_launch.json`` for the shim.
 
@@ -1827,6 +1841,7 @@ def _write_launch_file(
                 strict_action_bindings=strict_action_bindings,
                 external_links=external_links,
                 game_id=game_id,
+                save_owner=save_owner,
             )
         finally:
             _release_launch_lockfile(lock, lock_path)
@@ -1848,6 +1863,7 @@ def _write_launch_payload(
     strict_action_bindings: Optional[bool] = None,
     game_id: Optional[str] = None,
     external_links: str = "return",
+    save_owner: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """tmp-write + atomic replace of the launch file itself.
 
@@ -1865,6 +1881,10 @@ def _write_launch_payload(
         payload["game_id"] = game_id
     if save_slot:
         payload["save_slot"] = save_slot
+    if save_owner is not None:
+        from .credentials import validate_save_slot
+        # The launcher's slot that owns this launch's saves (shared saves).
+        payload["save_owner"] = validate_save_slot(save_owner)
     if move_host_pointer is not None:
         payload["move_host_pointer"] = bool(move_host_pointer)
     if launch_id:
@@ -2451,38 +2471,53 @@ def describe_game_mods(config: Optional[dict], game_id: str, game_cfg: dict,
         return f"adapters: error ({exc})"
 
 
-def _read_briefing(root: Path, game_cfg: dict) -> Tuple[bool, str, str]:
+def _briefing_summary(text: str) -> str:
+    """The first non-heading line of a briefing, as a listing's short description."""
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line[:100]
+    return ""
+
+
+def _read_briefing_file(path: Path) -> Tuple[str, Optional[str]]:
+    """(text, problem) of an optional briefing file.
+
+    An unreadable briefing (not UTF-8, no permission, a folder) is its own
+    game's problem: it comes back as that game's briefing_error instead of
+    failing discovery, which would hide every other game.
+    """
+    try:
+        return path.read_text(encoding="utf-8"), None
+    except UnicodeDecodeError:
+        return "", "The briefing file {} is not valid UTF-8; save it as UTF-8.".format(path)
+    except OSError as exc:
+        return "", "The briefing file {} could not be read ({}).".format(
+            path, exc.strerror or type(exc).__name__)
+
+
+def _read_briefing(root: Path, game_cfg: dict) -> Tuple[bool, str, str, Optional[str]]:
     """
     Read briefing text for a game entry.
 
-    Returns (has_briefing, full_text, short_description).
+    Returns (has_briefing, full_text, short_description, problem).
     """
     # Inline briefing text takes priority.
     inline = game_cfg.get("briefing_text", "")
     if inline:
-        short = ""
-        for line in inline.splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                short = line[:100]
-                break
-        return True, inline, short
+        return True, inline, _briefing_summary(inline), None
 
     # Path-based briefing.
     briefing_rel = game_cfg.get("briefing", "")
     if briefing_rel:
         briefing_path = root / briefing_rel
         if briefing_path.exists():
-            text = briefing_path.read_text(encoding="utf-8")
-            short = ""
-            for line in text.splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    short = line[:100]
-                    break
-            return True, text, short
+            text, problem = _read_briefing_file(briefing_path)
+            if problem:
+                return False, "", "", problem
+            return True, text, _briefing_summary(text), None
 
-    return False, "", ""
+    return False, "", "", None
 
 
 # Game-entry keys (vnflight.json "games" values) that map to bridge-side
@@ -2567,7 +2602,7 @@ def discover_games(games_dir: Optional[str] = None) -> List[dict]:
             # entry used to crash the listing ('str' has no .get).
             if not isinstance(game_cfg, dict) or str(game_id).startswith("_"):
                 continue
-            has_briefing, briefing, short_desc = _read_briefing(root, game_cfg)
+            has_briefing, briefing, short_desc, briefing_error = _read_briefing(root, game_cfg)
             games.append(
                 {
                     "id": game_id,
@@ -2589,6 +2624,7 @@ def discover_games(games_dir: Optional[str] = None) -> List[dict]:
                     "has_briefing": has_briefing,
                     "briefing": briefing,
                     "short_desc": short_desc,
+                    **({"briefing_error": briefing_error} if briefing_error else {}),
                     "bridge_config": extract_bridge_config(game_cfg),
                     # Where the adapters come from: the entry's own mods
                     # list, the mods-repo manifest, or none.
@@ -2608,15 +2644,12 @@ def discover_games(games_dir: Optional[str] = None) -> List[dict]:
             briefing = ""
             short_desc = ""
             has_briefing = False
+            briefing_error = None
             briefing_path = entry / "game_briefing.md"
             if briefing_path.exists():
-                has_briefing = True
-                briefing = briefing_path.read_text(encoding="utf-8")
-                for line in briefing.splitlines():
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        short_desc = line[:100]
-                        break
+                briefing, briefing_error = _read_briefing_file(briefing_path)
+                has_briefing = briefing_error is None
+                short_desc = _briefing_summary(briefing)
 
             # Build a default launch command from auto-detected SDK.
             launch_cmd = _build_auto_launch_cmd(root, str(entry))
@@ -2629,6 +2662,7 @@ def discover_games(games_dir: Optional[str] = None) -> List[dict]:
                     "has_briefing": has_briefing,
                     "briefing": briefing,
                     "short_desc": short_desc,
+                    **({"briefing_error": briefing_error} if briefing_error else {}),
                     "_source": "auto",
                 }
             )
@@ -2710,9 +2744,13 @@ def _launch_subprocess(
     environment: Optional[Dict[str, str]] = None,
     enable_shim: bool = True,
     on_spawn=None,
+    retain=None,
 ) -> Tuple[Optional[int], str]:
     """
     Launch a subprocess detached from the current terminal.
+
+    *retain*, a list, receives the Popen object: while the caller keeps it
+    (never polled), the child's PID cannot name another process.
 
     If *log_file* is given, stdout and stderr are redirected there.
     Otherwise output goes to ``os.devnull`` opened as a real file
@@ -2776,6 +2814,8 @@ def _launch_subprocess(
             kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(cmd, **kwargs)
+        if retain is not None:
+            retain.append(proc)
         if on_spawn is not None:
             from .process_ownership import capture_spawned_process
             try:
@@ -3038,7 +3078,8 @@ def generate_prompt(game: dict, games_dir: Optional[str] = None) -> str:
             "  python vnflight.py wait            — Read the story until a choice, text prompt or screen needs you",
             "  python vnflight.py act <N|label>   — Pick a choice or screen button, then read on",
             "  python vnflight.py input <text>    — Answer a text prompt",
-            "  python vnflight.py state           — Stats, inventory and the visible buttons",
+            "  python vnflight.py state           — The current screen, its choices and the status line",
+            "  python vnflight.py info [NODE]     — Stats, inventory and other game information",
             "  python vnflight.py back / back_all — Close the open menu or panel / all of them",
             "  python vnflight.py advance         — One dialogue step",
             "  python vnflight.py rewind          — Step back one line; repeat to undo a choice",
@@ -3067,7 +3108,7 @@ def generate_prompt(game: dict, games_dir: Optional[str] = None) -> str:
             "",
             "- Read dialogue and narration carefully before making choices.",
             "- Consider character motivations and any evidence/stats provided.",
-            "- Use 'state' to review your inventory and stats for difficult decisions.",
+            "- Use 'info' to review your inventory and stats for difficult decisions.",
             "- Do NOT read any game source files (*.rpy, *.rpyc) — this would spoil the story.",
             "- All information you need comes through game events and this briefing.",
             "- Play authentically — make choices based on the narrative, not on trying",

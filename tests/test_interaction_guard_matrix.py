@@ -165,6 +165,8 @@ def run(name, sc, engine, back_args=None):
         names.extend(("_vnf_title_showing", "_vnf_interaction_owner"))
     except Exception:
         pass
+    if sc.get("legacy_menu"):
+        runtime.rewind_interact_scope = dict(legacy_menu=True)
     f = load_shim_functions(*names, namespace=ns)
     for k in ("_vnf_pref_sync_auto_advance", "_vnf_refresh_transform_pause_reasons", "_vnf_effective_dialogue_advance_mode", "_vnf_queue_back_action"):
         f[k] = ns[k]
@@ -216,3 +218,10 @@ def test_exception_context_rewind_names_native_controls_not_the_rewind_command()
     assert "state()" in message and "act()" in message
     assert "Rollback" in message
     assert "rewind() command cannot" in message
+
+
+@pytest.mark.parametrize("screens,legacy", [([], False), ([], True), ([("journal", scr())], True)])
+def test_back_never_answers_a_classic_confirmation(screens, legacy):
+    for engine in ("6.99", "7.5", "8.5"):
+        result = run("classic", dict(screens=screens, itype="misc", menu_ctx=True, legacy_menu=legacy), engine)
+        assert result["back"].startswith("refused") and "confirmation" in result["back"]

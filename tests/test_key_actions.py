@@ -507,3 +507,11 @@ def test_withdrawn_key_evidence_is_bounded_and_does_not_retain_ordinary_buttons(
     assert len(retained) == 64
     assert 'keys:Key i:100' not in retained
     assert p.ns['_vnf_runtime']._vnf_interaction_raw_refs == {}
+
+
+def test_a_key_action_is_matched_by_its_published_label():
+    # An input-control transform may rename a key row; act must match that
+    # published label, not the scraper's "Key <name>".
+    from test_shim_static import SHIM
+    source = SHIM.read_text(encoding='utf-8')
+    assert 'label = _vnf_text(row.get("label") or u"").strip() or u"Key " + row["key"]' in source

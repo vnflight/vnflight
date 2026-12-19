@@ -108,7 +108,8 @@ def test_native_boundary_clears_restore_before_back_failure_but_not_active_reque
     events[:] = []
     admit(ns)
     ns['_vnf_request'].request_id = 'still-current'
-    bind(ns, '_vnf_finish_rollback_resume')
+    bind(ns, '_vnf_finish_rollback_resume', '_vnf_rollback_landing', '_vnf_readable_line',
+         '_vnf_story_entry_key')
     observed = []
     def push(event):
         observed.append((ns['_vnf_runtime']._vnf_restore, ns['_vnf_request'].request_id))
@@ -161,6 +162,7 @@ def test_restored_line_restarts_auto_advance_pacing(boundary):
     if boundary == 'load':
         ns['_vnf_after_load_callback']()
     else:
-        bind(ns, '_vnf_finish_rollback_resume')
+        bind(ns, '_vnf_finish_rollback_resume', '_vnf_rollback_landing', '_vnf_readable_line',
+         '_vnf_story_entry_key')
         ns['_vnf_finish_rollback_resume']()
     assert ns['_vnf_runtime']._vnf_auto_advance_last_what is None

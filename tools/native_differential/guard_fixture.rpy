@@ -86,12 +86,13 @@ screen nd_guard_retarget():
         text 'Use item'
 
 screen nd_guard_preference():
-    text 'Protected text speed' pos (100,100)
-    bar:
-        id 'protected_text_speed'
-        value FieldValue(_preferences, 'text_cps', 100)
-        pos (200,200)
-        xysize (400,32)
+    # The bar is named by the layout rule: its label directly before it in a box.
+    vbox pos (100,100) spacing 20:
+        text 'Protected text speed'
+        bar:
+            id 'protected_text_speed'
+            value FieldValue(_preferences, 'text_cps', 100)
+            xysize (400,32)
     textbutton 'Finish preference probe' pos (100,300) xysize (300,50):
         action Function(nd_guard_done)
     textbutton 'Arm preference probe' pos (100,370) xysize (400,50):

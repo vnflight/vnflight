@@ -69,6 +69,7 @@ def test_actual_sdk_init_retained_across_cleared_globals_and_new_init(enabled):
     assert renpy.loadsave.location.paths == ['private', os.path.join('owned', 'saves')]
     # Disabled agent features do not disable save isolation.
     ns['_vnf_runtime']._vnf_original_savedir = 'original'
+    ns['_vnf_runtime'].private_savedir = 'private'  # As _vnf_apply_save_slot records it.
     calls.clear()
     retained()
     assert renpy.loadsave.location.paths == ['private']
@@ -80,6 +81,7 @@ def test_actual_sdk_init_retained_across_cleared_globals_and_new_init(enabled):
     successor = install(renpy, enabled)
     assert renpy.savelocation.init._vnf_original_init is original
     successor['_vnf_runtime']._vnf_original_savedir = 'original'
+    successor['_vnf_runtime'].private_savedir = 'private'  # As _vnf_apply_save_slot records it.
     renpy.savelocation.init()
     assert renpy.loadsave.location.paths == ['private']
     successor.clear()
@@ -116,6 +118,7 @@ def test_active_isolated_failure_is_not_retried_as_native_init():
     renpy, calls = engine()
     ns = install(renpy)
     ns['_vnf_runtime']._vnf_original_savedir = 'original'
+    ns['_vnf_runtime'].private_savedir = 'private'  # As _vnf_apply_save_slot records it.
     def fail():
         calls.append('failed-quit')
         raise RuntimeError('scanner failed')

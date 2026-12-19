@@ -90,17 +90,17 @@ def test_save_protocol_check_spends_only_elapsed_submission_time(clock, monkeypa
     client = module.BridgeClient()
     posts = []
 
-    def status(*, timeout):
-        assert timeout == 1
+    def status(path, *, timeout):
+        assert path == "/status" and timeout == 1
         clock.sleep(.1)
         clock.wall += clock_step
-        return dict(shim_protocol_version=module.SHIM_PROTOCOL_VERSION)
+        return 200, dict(shim_protocol_version=module.SHIM_PROTOCOL_VERSION)
 
     def post(path, data, *, timeout):
         posts.append((path, data, timeout))
         return 200, dict(accepted=True)
 
-    monkeypatch.setattr(client, 'status', status)
+    monkeypatch.setattr(client, '_get', status)
     monkeypatch.setattr(client, '_post', post)
     result = client._send_command('save', {'slot': 'owned-checkpoint'}, 'save-clock', timeout=1)
     assert result.ok

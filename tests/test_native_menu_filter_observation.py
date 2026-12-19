@@ -1,31 +1,21 @@
 """Observe native filter results without adding another game callback."""
 import ast
-import os
 from types import SimpleNamespace as NS
 
 import pytest
 
+from engine_inventory import sdk_fact
 from test_shim_static import load_shim_functions
-from python_runtime_helpers import sdk_directory
 
 
 def native_execute(version, renpy):
-    source = sdk_directory(version) / 'renpy/ast.py'
-    if os.environ.get('VNFLIGHT_SDK_ROOT'):
-        assert source.is_file(), 'Configured SDK source is missing: ' + str(source)
-    if not source.exists():
-        pytest.skip('Owned SDK source unavailable')
-    # Parse just the class method so SDK6's unrelated Python2 syntax is not
-    # translated or approximated by the fixture.
-    text = source.read_text(encoding='utf-8-sig')
-    menu = text[text.index('class Menu('):]
-    begin = menu.index('    def execute(self):')
-    end = menu.index('\n    def ', begin + 1)
-    import textwrap
-    node = ast.parse(textwrap.dedent(menu[begin:end]))
+    # Just the class method (pinned excerpt), so SDK6's unrelated Python 2
+    # syntax is not translated or approximated by the fixture.
+    key = 'ast.py:Menu.execute'
+    node = ast.parse(sdk_fact(version, key))
     ns = dict(renpy=renpy, next_node=lambda node: None,
               statement_name=lambda name: None, say_menu_with=lambda *args: None)
-    exec(compile(node, str(source), 'exec'), ns)
+    exec(compile(node, '{} {}'.format(version, key), 'exec'), ns)
     return ns['execute']
 
 

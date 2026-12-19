@@ -14,6 +14,7 @@ init -10001 python:
     ni_case = None
     ni_parent = None
     ni_value = None
+    ni_submit = None
     ni_values = {}
     ni_seen = set()
     ni_key_index = 0
@@ -92,7 +93,7 @@ init python:
         if ni_case.startswith('value_'):
             return dict(value=ni_value)
         if ni_case.startswith('action_'):
-            return dict(action=NISubmit(ni_case))
+            return dict(action=ni_submit)
         if ni_case == 'changed_only':
             return dict(changed=ni_changed)
         return {}
@@ -217,7 +218,7 @@ init python:
     config.periodic_callbacks.append(ni_tick)
 
     def ni_input(case):
-        global ni_case, ni_parent, ni_value, ni_key_index, ni_enter_sent
+        global ni_case, ni_parent, ni_value, ni_submit, ni_key_index, ni_enter_sent
         global ni_child_active, ni_child_done, ni_background_changes
         ni_case, ni_parent = case, ni_engine.game.context()
         ni_key_index, ni_enter_sent = 0, False
@@ -225,6 +226,9 @@ init python:
         ni_background_changes = []
         ni_values[case] = ''
         ni_value = NIValue(case)
+        # Keep one custom Enter action through redraws, just like NIValue.
+        # A fresh action during typing is a different submission target.
+        ni_submit = NISubmit(case) if case.startswith('action_') else None
         if ni_driver == 'native':
             ni_sys.setprofile(ni_profile)
         ni_mark(['ready', case])

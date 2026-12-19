@@ -9,7 +9,9 @@ def _resume_ns(menu):
             _vnf_choice_pre_resolve_steps={}, _vnf_pipeline_shared={})
     ctx_obj = object()
     outer = dict(wrapper_active=True, context=ctx_obj, serial=7, menu=menu, autoskip={},
-                 shim_resolved=False, interactions=[], pipeline_shared={})
+                 shim_resolved=False, pipeline_shared={},
+                 surface=dict(interactions=[], aliases={}, raw_refs={}, decision_points={},
+                              binding_rows=None))
     rt.suspended_menus.append((outer, 3))
     cur = [None]
     ns = load_shim_functions('_vnf_resume_parent_menu', '_vnf_act_decision_is_current', namespace={
@@ -89,7 +91,8 @@ def test_resumed_parent_republishes_parent_extras_not_child_controls():
     ns, published, current = _resume_ns(menu)
     rt = ns['_vnf_runtime']
     outer, serial = rt.suspended_menus[0]
-    outer['interactions'] = [dict(id='parent-key', source='input', type='key', display_label='Key i')]
+    outer['surface']['interactions'] = [dict(id='parent-key', source='input', type='key',
+                                             display_label='Key i')]
     rt._vnf_current_interactions = [dict(id='child-key', source='input', type='key')]
     ns['_vnf_resume_parent_menu']()
     assert [row['id'] for row in published[0]['interactions']] == ['parent-key']

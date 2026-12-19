@@ -97,9 +97,9 @@ def test_rewind_after_reading_everything_has_no_warning(bridge, tool):
     assert result['success'] is True and not result.get('unread_story')
 
 
-def test_repeated_rewind_reports_an_undelivered_landing_line(bridge):
-    # Rule: navigation moves the game, wait() delivers story. A second rewind
-    # without a wait leaves the first landing line undelivered, and says so.
+def test_repeated_rewind_delivers_each_landing_line(bridge):
+    # A rewind's reply reads its own landing, so a second rewind straight
+    # after it has nothing undelivered to report.
     client = provision(bridge, 'rewind-repeat')
     ctx = HandlerContext(client, output_format='text')
     shim(client, 'POST', 'event', dict(type='context', context='in_game'))
@@ -109,18 +109,25 @@ def test_repeated_rewind_reports_an_undelivered_landing_line(bridge):
     lines = iter(['Line 2.', 'Line 1.'])
 
     def respond(command):
-        # Native rollback: receipt at execution, then the previous Say re-runs.
+        # Native rollback: receipt at execution, the rolled-back notice, the
+        # previous Say re-running, and the landing's frame (both naming the
+        # rewind command, as the shim does).
         shim(client, 'POST', 'event', dict(type='command_result', command='rewind',
                                            nonce=command['nonce'], success=True))
+        shim(client, 'POST', 'event', dict(type='game_resumed', reason='rollback',
+                                           rewind_nonce=command['nonce']))
         shim(client, 'POST', 'event', dict(type='dialogue', character='Guide', text=next(lines)))
+        shim(client, 'POST', 'event', dict(type='game_state', playback_status=dict(
+            pause_reason='held_for_advance', line_awaits_click=True, rewind_nonce=command['nonce'])))
     results = []
     for _ in range(2):
         thread = _answer(client, 'rewind', respond)
         results.append(handle_tool(ctx, 'rewind', {}))
         thread.join()
     assert results[0]["success"] is True and not results[0].get("unread_story")
-    assert results[1]["success"] is True and results[1]["unread_story"] is True
-    assert results[1]["warning"].startswith("1 story line(s) were waiting to be delivered")
+    assert "Line 2." in results[0]["text"]
+    assert results[1]["success"] is True and not results[1].get("unread_story")
+    assert "warning" not in results[1] and "Line 1." in results[1]["text"]
 
 
 def test_rewind_after_reading_the_landing_line_has_no_warning(bridge):

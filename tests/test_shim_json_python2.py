@@ -54,7 +54,8 @@ remembered = []
 def _vnf_remember_command_result(nonce, event): remembered.append(event)
 with open(sys.argv[1], 'rb') as stream:
     exec(compile(json.load(stream), '<production shim>', 'exec'), globals())
-client = NS(_dedup_event=lambda event: event)
+import threading
+client = NS(_outbox_condition=threading.Condition(), _dedup_event=lambda event: event)
 cycle = []
 cycle.append(cycle)
 try:

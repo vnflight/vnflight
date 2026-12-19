@@ -65,7 +65,7 @@ def test_advance_refusal_recovers_menu_by_reason_only(monkeypatch, queued, owner
         return dict(pending='1: Owned choice', text='1: Owned choice')
     monkeypatch.setattr(handlers, 'handle_state', current_state)
     monkeypatch.setattr(handlers, '_merge_newer_render', lambda out, state, **_: out.update(state))
-    monkeypatch.setattr(handlers, '_remember_rendered_decision', lambda *args: None)
+    monkeypatch.setattr(handlers, 'publish', lambda *args, **kwargs: None)
     ctx = NS(client=NS(), hooks=NS(after_state=None), output_format='text', anomaly_visibility=None)
     # Display wording can change without affecting recovery, and unrelated
     # refusal reasons must not borrow a menu merely because state has one.

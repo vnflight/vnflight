@@ -110,6 +110,10 @@ def test_pruning_an_archive_removes_its_owner_sidecars(tmp_path):
     lock = Path(str(marker) + '.lock')
     assert not marker.exists() and not lock.exists()
     game.push_event(dict(type='narration', text='Final unread line'))
+    # Only a run with an action owns a sealed transaction journal.
+    assert game.submit_command_with_ack({
+        'name': 'act', 'args': {'index': 1}, 'nonce': 'act', 'reset_generation': 0,
+    })[0]
     assert manager.free(slot)
     assert marker.exists() and not lock.exists()
     manager._MAX_TRANSACTION_ARCHIVES = 0
@@ -286,3 +290,20 @@ def test_pruning_verifies_a_restarted_archive_before_deleting_it(tmp_path, monke
     assert path.exists() is not committed
     if not committed:
         assert path.read_bytes() == before
+
+
+def test_retired_slot_marker_does_not_block_orphan_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(retention, "owned_process_state", lambda _: "dead")
+    manager = SlotManager(storage_dir=str(tmp_path), load_archives=False)
+    manager._MAX_TRANSACTION_ARCHIVES = 2
+    for i in range(3):
+        slot = manager.assign("fixture%d" % i)
+        game = manager.get(slot)
+        game.push_event(dict(type="narration", text="test"))
+        if i == 0:
+            assert game.submit_command_with_ack(dict(name="act", args={"index": 1}, nonce="act",
+                                                     reset_generation=0))[0]
+        assert manager.free(slot)
+    orphan, _ = journal(tmp_path, "transactions_orphan.jsonl")
+    SlotManager(storage_dir=str(tmp_path))
+    assert not orphan.exists()

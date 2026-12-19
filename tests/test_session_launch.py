@@ -92,9 +92,8 @@ def launch_fixture(running_bridge, tmp_path, monkeypatch, sleepers):
     plan_launch = session_runtime.plan_launch
     def sleeper_plan(*args, **kwargs):
         plan = plan_launch(*args, **kwargs)
-        # This fixture launches a real Python sleeper in place of the game.
-        # Store handoffs must vouch for that same runtime before registration.
-        plan['adoption_roots'] = [str(Path(sys.executable).resolve().parent)]
+        # This fixture launches a real Python sleeper in place of the game;
+        # its registration proves the launch ID, wherever the runtime lives.
         fixture.launch_plan = plan
         return plan
     monkeypatch.setattr(session_runtime, 'plan_launch', sleeper_plan)
@@ -591,6 +590,111 @@ def test_store_preflight_refuses_before_teardown(launch_fixture, monkeypatch):
     assert previous.poll() is None
 
 
+
+def test_a_replacement_target_windows_cannot_start_leaves_the_running_game(launch_fixture, monkeypatch):
+    # A text file named .exe passed preflight on its suffix: the running
+    # game was stopped, then Windows refused the spawn (error 216).
+    from vnflight import launch_isolation
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)  # The Windows rule, on any host.
+    assert launch_fixture.launch()[0]
+    previous = launch_fixture.process
+    (launch_fixture.install / 'fixture.exe').write_text('fixture, not an exe', encoding='utf-8')
+    ok, message, slot = launch_fixture.launch()
+    assert not ok and slot is None and 'Windows cannot start' in message, message
+    assert len(launch_fixture.spawns) == 1
+    assert previous.poll() is None
+
+
+@pytest.mark.parametrize('handoff', [None, 'environment'])
+@pytest.mark.parametrize('mode', [0o644, 0o755])
+def test_a_replacement_target_posix_cannot_execute_leaves_the_running_game(
+        launch_fixture, monkeypatch, handoff, mode):
+    # A Demo.sh without the execute bit passed preflight on its suffix: the
+    # running game was stopped, then the spawn failed with EACCES. POSIX
+    # executes every target but a Python script itself, so preflight asks the
+    # resolved file for its execute permission before anything is stopped.
+    from vnflight import launch_isolation
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', False)  # The POSIX rule, on any host.
+    assert launch_fixture.launch()[0]
+    previous = launch_fixture.process
+    if os.name == 'nt':  # Windows grants every file X_OK; ask its POSIX mode instead.
+        monkeypatch.setattr(launch_isolation, '_posix_executable', lambda path: bool(mode & 0o100))
+    stopped = []
+    terminate = session_runtime.terminate_owned_process
+    monkeypatch.setattr(session_runtime, 'terminate_owned_process',
+                        lambda *a, **kw: stopped.append(a) or terminate(*a, **kw))
+    script = launch_fixture.install / 'Demo.sh'
+    script.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    script.chmod(mode)
+    launch_fixture.game['launch_cmd'] = '"' + str(script) + '"'
+    if handoff:
+        launch_fixture.game['handoff'] = handoff
+    ok, message, slot = launch_fixture.launch()
+    if mode & 0o100:
+        assert ok, message
+        previous.wait(timeout=5)
+        assert len(launch_fixture.spawns) == 2 and stopped
+        return
+    assert not ok and slot is None and 'execute permission' in message and str(script) in message, message
+    assert len(launch_fixture.spawns) == 1 and not stopped
+    assert previous.poll() is None
+
+
+def test_a_real_program_with_an_unusual_suffix_replaces_the_running_game(launch_fixture):
+    # The image check reads the file: this host's own Python, copied as
+    # game.bin, is admitted (on Windows by the real check), and replaces
+    # the running game.
+    import shutil
+    assert launch_fixture.launch()[0]
+    previous = launch_fixture.process
+    program = launch_fixture.install / 'game.bin'
+    shutil.copyfile(sys.executable, program)
+    program.chmod(0o755)
+    launch_fixture.game.update(launch_cmd='"' + str(program) + '"', handoff='environment')
+    ok, message, slot = launch_fixture.launch()
+    assert ok, message
+    assert launch_fixture.launch_plan['parts'][0] == str(program)
+    assert len(launch_fixture.spawns) == 2
+    previous.wait(timeout=5)
+    assert launch_fixture.process.poll() is None
+
+
+@pytest.mark.parametrize('found', ['testgame.py', 'testgame.cmd'])
+def test_a_bare_name_found_through_pathext_is_judged_by_the_file_found(launch_fixture, monkeypatch, found):
+    # PATHEXT turned a bare name into testgame.py: preflight exempted the
+    # script, the plan chose no interpreter from the extensionless name, and
+    # the replacement stopped the running game before Windows refused the
+    # spawn (error 193). A script is never looked up on PATH; a batch file
+    # found there is the file the replacement runs.
+    import shutil
+    from vnflight import launch_isolation
+    monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)  # The Windows rule, on any host.
+    on_path = launch_fixture.install.parent / 'bin-on-path'
+    on_path.mkdir()
+    program = on_path / found
+    program.write_text('rem fixture', encoding='utf-8')
+    program.chmod(0o755)
+    monkeypatch.setenv('PATH', str(on_path) + os.pathsep + os.environ.get('PATH', ''))
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD;.PY')
+    if os.name != 'nt':  # The Windows PATHEXT lookup, where shutil.which has none.
+        lookup = shutil.which
+        monkeypatch.setattr(shutil, 'which', lambda name, *a, **kw: (
+            str(program) if name == 'testgame' else lookup(name, *a, **kw)))
+    assert launch_fixture.launch()[0]
+    previous = launch_fixture.process
+    launch_fixture.game.update(launch_cmd='testgame', handoff='environment')
+    ok, message, slot = launch_fixture.launch()
+    if found.endswith('.py'):
+        assert not ok and slot is None and 'Python script' in message, message
+        assert len(launch_fixture.spawns) == 1
+        assert previous.poll() is None
+        return
+    assert ok, message
+    assert [os.path.normcase(part) for part in launch_fixture.launch_plan['parts']] == [
+        os.path.normcase(os.path.abspath(str(program)))]
+    previous.wait(timeout=5)
+    assert launch_fixture.process.poll() is None
+
 def test_ready_claim_does_not_consult_old_registration_rejection(launch_fixture, monkeypatch):
     monkeypatch.setattr(BridgeClient, "registration_rejection",
         lambda *a, **kw: pytest.fail("Confirmed exact claim must supersede earlier diagnostic"))
@@ -735,6 +839,29 @@ def test_a_game_that_registered_then_died_is_not_reported_as_starting(launch_fix
         ok, message, slot = launch_fixture.launch(connect_timeout=.25)
     assert not ok and slot is not None
     assert "registered, then exited" in message and "may still be starting" not in message
+
+
+def test_a_registered_game_is_recorded_once_while_its_first_state_is_awaited(launch_fixture, monkeypatch):
+    from vnflight import launch_execution
+    launch_fixture.mode = "no_events"
+    confirmed = []
+    original = launch_execution.confirm_plan_process
+    monkeypatch.setattr(launch_execution, "confirm_plan_process",
+                        lambda *args: confirmed.append(1) or original(*args))
+    ok, message, slot = launch_fixture.launch(connect_timeout=1)
+    assert not ok and slot is not None
+    # Each poll after the claim used to repeat the fsynced record writes.
+    assert len(confirmed) == 1
+
+
+def test_a_game_that_died_at_registration_names_its_game_log(launch_fixture, monkeypatch):
+    from vnflight import launch_execution
+    launch_fixture.mode = "no_events"
+    with monkeypatch.context() as patch:
+        patch.setattr(launch_execution, "owned_process_state", lambda process: "dead")
+        ok, message, slot = launch_fixture.launch(connect_timeout=.25)
+    assert not ok and slot is not None
+    assert "registered, then exited" in message and "_stdout.log" in message
 
 
 def test_a_game_without_its_shim_is_told_to_install_it(launch_fixture, monkeypatch):
@@ -886,3 +1013,32 @@ def test_a_game_named_link_never_counts_on_any_host(tmp_path, monkeypatch):
     real = _Path.is_symlink
     monkeypatch.setattr(_Path, 'is_symlink', lambda self: self == alias or real(self))
     assert session_runtime.renpy_game_executables(root) == [root / 'Game.exe']
+
+
+@pytest.mark.parametrize("versions,unsupported", [
+    ("version_tuple = (6, 13, 11, 0)", True),
+    ("version = '6.99.4'", False),
+    ("version = '6.13.11'\nversion_tuple = (7, 5, 2, 0)", False),
+    ("", False),
+])
+def test_unregistered_game_reports_only_confirmed_old_engine(launch_fixture, versions, unsupported):
+    fx = launch_fixture
+    engine = fx.install / "renpy"
+    engine.mkdir()
+    (engine / "__init__.py").write_text(versions + "\nraise Exception('never execute')")
+    fx.mode = "no_claim"
+    ok, message, slot = fx.launch(connect_timeout=.1)
+    assert not ok and slot is not None
+    assert "has not registered" in message
+    assert ("Ren'Py 6.99" in message and "Python 2.7" in message) == unsupported
+    assert ("may still be starting" in message) != unsupported
+
+    from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
+    ctx = HandlerContext(client=fx.runtime.client())
+    for name, args in (("state", {}), ("wait", {"timeout": .25})):
+        result = handle_tool(ctx, name, args)
+        assert result["reason"] == ("unsupported_engine" if unsupported else "reservation_pending")
+        assert result["retry_safe"] is not unsupported
+        assert ("Ren'Py 6.99" in result["error"]) == unsupported
+        assert ("Wait briefly" in result["error"]) != unsupported
+        assert render_tool_result_text(result).count("has not registered") == 1

@@ -61,11 +61,13 @@ def test_actual_ack_worker_preserves_barrier_and_sdk6_periodic_dispatch(
 
     ns = dict(os=os, threading=threading, time=time, uuid=uuid,
         _vnf_is_renpy6=sdk6, _vnf_runtime=runtime, vnf_player=cfg,
+        _vnf_command_poll_stop=False,
         _vnf_pending_command_box=mailbox, _vnf_command_handlers={'owned_probe': handler},
         _vnf_command_result_cache={}, _vnf_command_causal_boundaries={},
         _vnf_log=lambda message: None,
         renpy=NS(exports=NS(restart_interaction=restart)))
     exec_shim_nodes([client_node] + functions, ns)
+    ns["_vnf_start_poll_worker"] = lambda kind: None
     worker_code = ns['VNFBridgeClient']._outbox_worker.__code__
 
     def trace(frame, event, arg):

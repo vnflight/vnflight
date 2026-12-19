@@ -1,13 +1,19 @@
 """A scripted game on a real loopback bridge, driven through the public handlers."""
 import threading
+import time
+
+import pytest
 
 from vnflight import format as vf
 from vnflight import handlers
 
 from credential_helpers import provision
+from test_session_runtime import running_bridge  # noqa: F401
 
 AUTO = dict(auto_advance_requested=True, mode="shim", native_afm_enabled=False,
             pause_reason=None, line_awaits_click=False)
+HELD = dict(auto_advance_requested=False, mode=None, native_afm_enabled=False,
+            pause_reason=None, line_awaits_click=True)
 
 
 class Game:
@@ -80,3 +86,31 @@ class Game:
     def close(self):
         self.stop.set()
         self.thread.join(3)
+
+
+def call(ctx, name, params=None):
+    started = time.monotonic()
+    result = handlers.handle_tool(ctx, name, dict(params or {}))
+    return result, handlers.render_tool_result_text(result), time.monotonic() - started
+
+
+@pytest.fixture
+def game(running_bridge, monkeypatch):  # noqa: F811
+    games = []
+
+    def make(name):
+        games.append(Game(running_bridge, name, monkeypatch))
+        return games[-1]
+    yield make
+    for g in games:
+        g.close()
+
+
+def _travel_rows(category):
+    rows = [dict(id="travel:%s" % n, index=i, source="button", type="other", screen="travel",
+                 display_label=n, action_names=["Return"], action_strs=["Return %s" % n],
+                 category=category) for i, n in enumerate(("Lake", "Forest"), 1)]
+    buttons = [dict(id=r["id"], screen="travel", label=r["display_label"], actions=["Return"],
+                    action_strs=r["action_strs"], index=r["index"], category=category)
+               for r in rows]
+    return rows, buttons

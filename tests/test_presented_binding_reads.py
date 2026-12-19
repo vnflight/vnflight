@@ -50,7 +50,10 @@ def test_cli_roundtrip_preserves_presented_not_last_polled_menu(tmp_path, monkey
     monkeypatch.setattr(cli, "_select_cli_session", lambda *a: next_client)
     restored = cli._make_session(Namespace(), ClientState(tmp_path / "state.json"))
     assert restored.presented_decision["request_id"] == "shown"
-    assert restored.last_request_id == "unseen"
+    # The later read observed "unseen" but showed it to no one: the saved
+    # binding is the shown menu's too.
+    assert restored.last_request_id == "shown"
+    assert restored.last_choices == ["Spare him", "Kill him"]
 
 
 def test_public_non_menu_tool_cannot_publish_its_internal_render(monkeypatch):
@@ -106,7 +109,7 @@ def test_preempted_response_preserves_the_replacement_capability(monkeypatch):
 
 
 def test_takeover_during_table_composition_cannot_publish_old_controls(monkeypatch):
-    from vnflight import handlers, format as formatter
+    from vnflight import format as formatter, presented_table
     state, client = GameState(), BridgeClient()
     monkeypatch.setattr(client, "_get", lambda *a, **k: (200, state.get_state()))
     context = HandlerContext(client=client)
@@ -123,6 +126,6 @@ def test_takeover_during_table_composition_cannot_publish_old_controls(monkeypat
         return controls(*args, **kwargs)
 
     monkeypatch.setattr(formatter, "presented_controls", take_over)
-    handlers._publish_decision_binding(context, handlers._rendered_decision_binding(rendered),
-                                       rendered, expected_epoch=epoch)
+    presented_table.publish_binding(context, presented_table.rendered_binding(rendered),
+                                    rendered, expected_epoch=epoch)
     assert client.presented_decision is replacement

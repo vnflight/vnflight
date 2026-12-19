@@ -117,3 +117,11 @@ def test_the_cookbook_countdown_keeps_its_jump_outcome():
     q.ns['_vnf_timer_descriptions'] = {'owned_timeout': 'You hesitate too long'}
     outcome = q.ns['_vnf_timer_outcome']([sdk.Hide('countdown'), sdk.Jump('owned_timeout')])
     assert outcome['kind'] == 'jump' and outcome['target'] == 'owned_timeout'
+
+
+@pytest.mark.parametrize('description', ['The last ferry leaves.', 'The last ferry leaves'])
+def test_a_described_outcome_ends_with_one_period(description):
+    from vnflight.format import format_state_text
+    outcome = dict(kind='jump', target='missed_ferry', description=description)
+    result = format_state_text(dict(timed_choice=dict(held=True, remaining=3, outcomes=[outcome])))
+    assert result['timer_guidance'] == 'Timer actions: The last ferry leaves.'

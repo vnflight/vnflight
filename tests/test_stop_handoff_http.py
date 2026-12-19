@@ -226,6 +226,7 @@ def test_cli_registered_direct_process_stops_with_exact_identity_despite_unknown
     assert code == 200, registered
     code, status = launch.runtime.reservation_status(launch.identity)
     assert code == 200 and status['game_process'] == launch.record['process']
+    assert status['process_verified'] is True
     execution.confirm_plan_process(launch.runtime, launch.identity, status['game_process'])
     launch.runtime.mutate(lambda doc: doc['reservations'][launch.identity].update(status='claimed'))
 
@@ -250,3 +251,30 @@ def test_cli_reports_unknown_cleanup_as_warning_after_slot_release(owned_launch,
     code, result = launch.stop()
     assert code == 0 and result['success'] is True
     assert_retired(launch)
+
+
+@pytest.mark.real_connection_owner
+def test_registration_naming_a_foreign_process_is_refused_and_stop_spares_it(owned_launch):
+    # The shim holds this launch's secret but names a process it is not: a
+    # compatibility layer's own process ID, or a wrong report. The bridge
+    # refuses, and stop never signals that process.
+    foreign = subprocess.Popen(
+        ['C:/Windows/System32/PING.EXE', '-n', '120', '127.0.0.1'] if os.name == 'nt' else ['sleep', '120'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        launch = owned_launch('direct')
+        peer = launch.peer
+        code, refused = shim_request(peer, 'POST', peer.bridge_url + '/slots/assign', dict(
+            game_id=peer.fixture_game_id, game_pid=foreign.pid, launch_id=launch.identity,
+            shim_instance=peer.fixture_shim_instance, shim_protocol_version=SHIM_PROTOCOL_VERSION))
+        assert code == 403 and refused['error'] == 'registration_process_unverified', refused
+        assert 'does not belong to the reported game process' in refused['remediation']
+        code, status = launch.runtime.reservation_status(launch.identity)
+        assert code == 200 and status['state'] != 'claimed' and 'game_process' not in status
+        launch.stop()
+        assert foreign.poll() is None
+    finally:
+        if foreign.poll() is None:
+            foreign.kill()
+            foreign.wait(timeout=5)

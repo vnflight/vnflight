@@ -64,7 +64,8 @@ def hook_code():
                  and any(isinstance(target, ast.Name) and target.id == '_vnf_original_exception_handler'
                          for target in node.targets))
     last = next(i for i in range(first, len(tree.body)) if isinstance(tree.body[i], ast.If)
-                and ast.unparse(tree.body[i].test) == 'not _vnf_is_renpy6')
+                and any(isinstance(node, ast.Attribute) and node.attr == 'exception_handler'
+                        and isinstance(node.ctx, ast.Store) for node in ast.walk(tree.body[i])))
     return compile(ast.Module(body=support + tree.body[first:last + 1], type_ignores=[]),
                    '<actual exception hook installation>', 'exec')
 
@@ -144,10 +145,11 @@ def test_reloaded_creator_errors_propagate_once(store_engine, hook_code, enabled
     assert len(observations) == int(enabled)
 
 
-def test_legacy_engine_without_exception_hook_remains_unchanged(hook_code):
+@pytest.mark.parametrize("legacy", [True, False], ids=["6.x", "early-7.x"])
+def test_engine_without_exception_hook_remains_unchanged(hook_code, legacy):
     cache = SimpleNamespace(_vnf_patch_originals={})
     config = SimpleNamespace()
-    install({}, cache, config, hook_code, True, legacy=True)
+    install({}, cache, config, hook_code, True, legacy=legacy)
     assert not hasattr(config, 'exception_handler')
 
 
@@ -171,3 +173,61 @@ def test_modern_exception_anomaly_includes_engine_type_without_traceback(hook_co
         "type": "renpy_exception",
         "message": "Ren'Py exception: owned_game.ScriptError: invalid branch",
     }]
+
+
+@pytest.mark.parametrize("modern", [True, False])
+@pytest.mark.parametrize("caught", [False, True, "wrapped"])
+def test_masked_callback_error_is_private_only_in_observer(monkeypatch, hook_code, modern, caught):
+    from test_external_link_policy import prepare
+    from native_input_submission_helpers import make_model
+    seen, logs = [], []
+    def creator(*args):
+        seen.append(args)
+    config = SimpleNamespace(exception_handler=creator)
+    p = prepare(monkeypatch, "8.5.2")
+    store = {}
+    anomalies = install(store, SimpleNamespace(_vnf_patch_originals={}), config, hook_code, True)
+    p.ns["_vnf_exception"] = store["_vnf_exception"]
+    store["_vnf_append_anomaly_log"] = logs.append
+    model = make_model("8.5.2")
+    field = model.Input(dict(default="", editable=True, length=None, pixel_width=None,
+                             allow=None, exclude="{}", mask="*"))
+    field.update_text("probe-secret", True)
+    p.ns["renpy"].display.behavior.Input = model.Input
+    p.owner.children.append(field)
+    def validate():
+        int(field.content)
+    p.owner.child.action = p.sdk.Function(validate)
+    p.queue()
+    with pytest.raises(ValueError) as error:
+        p.execute()
+    if caught:
+        import sys
+        store.update(_vnf_bi_id=id, _vnf_sys_mod=sys)
+        if caught == "wrapped":
+            try:
+                raise RuntimeError("invalid input: %s" % error.value) from error.value
+            except RuntimeError as exc:
+                config.exception_handler(*((exc,) if modern else (str(exc), "traceback", "file")))
+            assert "probe-secret" not in repr((logs, anomalies))
+            return
+        node = next(n for n in parse_shim_python().body if isinstance(n, ast.ClassDef)
+                    and n.name == "_VNFExceptionState")
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<state>", "exec"), store)
+        pending = store["_VNFExceptionState"]()
+        pending.masked_callback = store["_vnf_exception"].masked_callback
+        assert pending.masked_callback and not pending.consume_detected()
+        store["_vnf_exception"] = pending
+        try:
+            raise ValueError("unrelated")
+        except ValueError as exc:
+            config.exception_handler(*((exc,) if modern else ("unrelated", "traceback", "file")))
+        assert "unrelated" in str(anomalies[-1])
+        return
+    args = (error.value,) if modern else (str(error.value), "traceback", "file")
+    config.exception_handler(*args)
+    assert seen == [args] and "probe-secret" in str(seen)
+    assert anomalies and logs
+    assert "probe-secret" not in repr((logs, anomalies, p.ending()))
+    config.exception_handler(*(("public",) if modern else ("public", "traceback", "file")))
+    assert "public" in str(anomalies[-1])

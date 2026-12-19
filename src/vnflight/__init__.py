@@ -19,22 +19,15 @@ from .format import (
 def __getattr__(name):
     _LIB_ATTRS = {
         "ClientState", "launch_game", "stop_game", "discover_games",
-        "generate_prompt", "_is_process_alive",
-        "_http_request", "_find_project_root", "_load_config",
+        "generate_prompt",
     }
     if name in _LIB_ATTRS:
         from . import lib as _lib
         return getattr(_lib, name)
-    _CLI_ATTRS = {
-        "_apply_profile",
-    }
-    if name in _CLI_ATTRS:
-        from . import cli as _cli
-        return getattr(_cli, name)
     _FMT_ATTRS = {
         "format_event", "format_events",
         "format_pending_request", "format_screen_buttons",
-        "format_interactions", "format_main_menu",
+        "format_interactions",
     }
     if name in _FMT_ATTRS:
         from . import format as _fmt

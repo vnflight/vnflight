@@ -105,3 +105,37 @@ def test_a_compact_game_category_is_answered_by_label_and_counts():
     result = _story_result(('Old Tunnel', 'map'), ('Travel', 'navigation'))
     h._mark_story_only_act_result_continues(result)
     assert not result.get('story_continues')
+
+
+def test_navigation_on_the_prompt_answers_it():
+    result = _story_result(("Proceed", "navigation"))
+    result["_data"]["buttons"][0]["screen"] = "notice"
+    result["_data"]["_live_prompt_screens"] = ["notice"]
+    h._mark_story_only_act_result_continues(result)
+    assert not result.get("story_continues")
+    assert h._rendered_game_controls(result)
+    result["_data"]["buttons"][0]["disabled"] = True
+    assert not h._rendered_game_controls(result)
+
+
+def test_unavailable_topic_beside_navigation_cannot_suppress_the_next_step():
+    for flag in (dict(disabled=True), dict(hidden=True), dict(sensitive=False), dict(is_caption=True)):
+        result = _story_result(("Travel", "navigation"), ("Toolkit", "topics"))
+        result["_data"]["buttons"][0]["screen"] = "quick_menu"
+        result["_data"]["buttons"][1].update(flag)
+        h._mark_story_only_act_result_continues(result)
+        assert result.get("story_continues"), flag
+        assert not h._has_actionable_rendered_state(result)
+        assert not h._rendered_game_controls(result)
+
+
+def test_a_lone_menu_navigation_control_answers_the_page():
+    result = _story_result(("Proceed", "navigation"))
+    button = result["_data"]["buttons"][0]
+    button["screen"] = "menu"
+    h._mark_story_only_act_result_continues(result)
+    assert not result.get("story_continues")
+    button["screen"] = "quick_menu"
+    assert not h._rendered_game_controls(result)
+    button.update(screen="menu", disabled=True)
+    assert not h._rendered_game_controls(result)

@@ -25,7 +25,7 @@ from .lifecycle import (
 )
 from .shim_schema import INPUT_OPERATION_FIELDS, CONTROL_DESCRIPTION_FIELDS
 from .input_contract import input_request_finished, public_input_record
-from .action_surface import surface_overlay_state
+from .action_surface import selectable_row, surface_overlay_state
 from .decision import decision_interactions, choice_surface_matches_request
 from .target_matching import match_control_label
 from .render_text import (display_number, label_row_lines, render_game_fields, render_game_label,
@@ -50,8 +50,11 @@ _CLI_COMMAND_NAMES = {"input_text": "input", "recover_transport": "recover", "br
                       "transcript": "history"}
 _CLI_DROPPED_ARGS = {"bridge_connect": {"start"}}
 # MCP arguments the CLI takes positionally (in this order) or under another flag.
-_CLI_POSITIONAL_ARGS = {"act": ("target",), "adjust": ("target", "value"), "drag": ("source",), "stop": ("game",)}
+_CLI_POSITIONAL_ARGS = {"act": ("target",), "adjust": ("target", "value"), "drag": ("source",), "stop": ("game",),
+                        "info": ("node",)}
 _CLI_FLAG_NAMES = {"drag": {"target": "to"}}
+# MCP arguments the CLI takes as a word and its value: `sections show "MAP"`.
+_CLI_WORD_ARGS = {"sections": ("show", "open", "close")}
 
 
 class Slot(str):
@@ -91,16 +94,31 @@ def tool_ref(name: str, /, *args: Any, verb: str = "", phrase: bool = True, invo
     positional = _CLI_POSITIONAL_ARGS.get(name, ())
     args += tuple(kwargs.pop(key) for key in positional if key in kwargs)
     parts = [_CLI_COMMAND_NAMES.get(name, name)]
-    parts += ['"{}"'.format(value) if isinstance(value, str) and not isinstance(value, Slot) else str(value)
-              for value in args]
+
+    def option_like(value):
+        # The parser reads a word starting with "-" as an option, quoted or not.
+        return isinstance(value, str) and value.strip('"').startswith("-")
+    positionals = ['"{}"'.format(value) if isinstance(value, str) and not isinstance(value, Slot) else str(value)
+                   for value in args]
+    late_positionals = any(option_like(value) for value in args)
+    if not late_positionals:
+        parts += positionals
     for key, value in kwargs.items():
         if key in _CLI_DROPPED_ARGS.get(name, ()):
+            continue
+        if key in _CLI_WORD_ARGS.get(name, ()):
+            parts += [key, "SECTION" if value is Ellipsis else '"{}"'.format(value)]
             continue
         flag = "--" + _CLI_FLAG_NAMES.get(name, {}).get(key, key).replace("_", "-")
         if value is True:
             parts.append(flag)
         elif value is not False and value is not None:
-            parts += [flag, key.split("_")[-1].upper() if value is Ellipsis else str(value)]
+            rendered = key.split("_")[-1].upper() if value is Ellipsis else str(value)
+            # "--name=-x" keeps a value that starts with "-" the flag's own.
+            parts += [flag + "=" + rendered] if option_like(rendered) else [flag, rendered]
+    if late_positionals:
+        # After "--" every word is positional, also one starting with "-".
+        parts += ["--"] + positionals
     if invocation:
         from .lib import cli_command_hint
         return cli_command_hint() + " " + " ".join(parts)
@@ -143,8 +161,7 @@ def shown_control_descriptions(row: dict) -> dict:
     earlier field) is not shown, so JSON leaves it out too.
     """
     def bare(value):
-        # A bullet glyph is decoration: StP's "• [Proceed into the cabin.]"
-        # repeated its own label as a description.
+        # Ignore decorative bullets when a description repeats its label.
         return value.strip().lstrip("•·").strip() if isinstance(value, str) else value
     seen = {bare(row.get(key)) for key in ("label", "display_label", "annotation")}
     shown = {}
@@ -256,11 +273,6 @@ def _display_text(value: Any) -> str:
     return str(value)
 
 
-def _brief_inventory(items: list[str]) -> str:
-    extra = f", +{len(items) - 10} more" if len(items) > 10 else ""
-    return "items: " + ", ".join(render_game_label(item) for item in items[:10]) + extra
-
-
 def _story_echo_key(value: Any) -> str:
     """Comparison key for 'this prompt repeats that story line'."""
     return " ".join(_display_text(value).split()).lower()
@@ -332,36 +344,104 @@ LIFECYCLE_ROW_TYPES = frozenset({
 ENDING_ROW_TYPE = "ending"
 
 
-def _timeline_boundary_text(event: dict) -> str | None:
+def _landing_line(line: dict) -> str:
+    who = line.get('who') if isinstance(line.get('who'), str) and line.get('who') else None
+    return '{}"{}"'.format(render_speaker(who) + ': ' if who else '', render_game_label(line['what']))
+
+
+# The load notice; it ends with "]" or with the line the save opens on.
+_LOAD_NOTICE = ('[Game loaded: the story above is from before the load and stays in {}; '
+                'what follows is the loaded save.')
+
+
+def _load_landing(event: dict) -> dict | None:
+    """The line a load landed on ({who, what}), as its restored frame names it."""
+    landed = event.get('landed_after')
+    if isinstance(landed, dict) and isinstance(landed.get('what'), str) and landed['what']:
+        return landed
+    return None
+
+
+def _load_landing_text(landed: dict, subject: str = 'It') -> str:
+    # The restored frame's own line, re-shown by the engine: not new story,
+    # so it is quoted here rather than delivered as a story row.
+    return '{} opens on the line: {}]'.format(subject, _landing_line(landed))
+
+
+def _merge_load_landing(story: list[dict], event: dict) -> dict | None:
+    """Quote a load's landing (its load_ready row) in that load's notice.
+
+    The notice row comes first, at the load's start; the landing arrives
+    with the restored frame. When the notice is in the same read, its text
+    gains the quote. Otherwise (a reader took the notice earlier) the
+    landing is returned as its own short notice.
+    """
+    landed = _load_landing(event)
+    if landed is None:
+        return None
+    restore_id = event.get('restore_id')
+    for item in reversed(story):
+        if (item.get('source') == 'timeline_boundary' and restore_id
+                and item.get('_restore_id') == restore_id):
+            if not item.get('_landed_line'):
+                item['text'] = _LOAD_NOTICE.format(tool_ref('transcript')) + ' ' + _load_landing_text(landed)
+                item['_landed_line'] = True
+            return None
+    return {'type': 'narration', 'source': 'timeline_boundary', '_landed_line': True,
+            'text': '[' + _load_landing_text(landed, 'The loaded save')}
+
+
+def _timeline_boundary_text(event: dict, *, adjacent_landing: str = "") -> str | None:
     """Wait and transcript readers see the same lifecycle and ending rows,
     rendered once. gameplay_confirmed is a consumer signal with no line."""
     etype = event.get('type')
     if etype == 'game_resumed':
+        landed = event.get('landed_after')
+        if event.get('reason') == 'rollback' and isinstance(landed, dict) and isinstance(landed.get('what'), str):
+            # The shim names the row the restored step published (a say line,
+            # a terminal row), or, on a step that showed only a decision, the
+            # row before it; it names nothing when it cannot tell. Context
+            # either side: the row shown before it, and the row that followed
+            # it before the rewind (the next one the game shows).
+            before, after = (landed.get(key) if isinstance(landed.get(key), dict)
+                             and isinstance(landed[key].get('what'), str) else None
+                             for key in ('before', 'after'))
+            if before is None and after is None:
+                if adjacent_landing:
+                    return '[Game rolled back to the story line {}.]'.format(adjacent_landing)
+                return '[Game rolled back; the last line shown where it landed: {}]'.format(_landing_line(landed))
+            lines = ['[Game rolled back. The last lines shown, > where it landed{}:]'.format(
+                '; the line after it was shown before the rewind' if after is not None else '')]
+            if before is not None:
+                lines.append('  ' + _landing_line(before))
+            lines.append('> ' + ('(story line {})'.format(adjacent_landing) if adjacent_landing else _landing_line(landed)))
+            if after is not None:
+                lines.append('  ' + _landing_line(after))
+            return '\n'.join(lines)
         return {
-            # Whether the engine draws the saved line again differs (8.x yes,
-            # 7.x and 6.99 no): claim nothing about it. Every load keeps the
-            # earlier story in the transcript, a load command included.
-            'load': '[Game loaded: the restored save continues below; {} keeps the story '
-                     'from before the load.]'.format(tool_ref('transcript')),
+            # Every load keeps the earlier story in the transcript, a load
+            # command included. The line the loaded save opens on comes with
+            # its restored frame (load_ready), quoted where both are read.
+            'load': _LOAD_NOTICE.format(tool_ref('transcript')) + ']',
             'rollback': '[Game rolled back: the following scene resumes an earlier point in the story.]',
         }.get(event.get('reason'))
     if etype == 'ending':
         if event.get('basis') == 'adapter':
             label = event.get('label') or event.get('node')
-            return '[Ending reached{}.]'.format(': ' + str(label) if label else '')
+            return '[Ending reached{}.]'.format(': ' + render_game_label(label) if label else '')
         return '[Ending reached (inferred: the game returned to its title after play).]'
     if etype == 'left_to_title':
         if event.get('caused_by') == 'agent':
             return '[Returned to the title (your Main Menu action).]'
         return '[Returned to the title.]'
     if etype == 'process_exiting':
-        return '[Game closing ({}).]'.format(event.get('reason') or 'exit')
+        return '[Game closing ({}).]'.format(render_game_label(event.get('reason') or 'exit'))
     if etype == 'process_gone':
-        return '[Game process gone ({}).]'.format(event.get('reason') or 'exit')
+        return '[Game process gone ({}).]'.format(render_game_label(event.get('reason') or 'exit'))
     if etype == 'reservation_ended':
         process = event.get('process') or 'unconfirmed'
         return ('[Reservation ended; game exit unconfirmed.]' if process == 'unconfirmed'
-                else '[Reservation ended; game {}.]'.format(process))
+                else '[Reservation ended; game {}.]'.format(render_game_label(process)))
     return None
 
 
@@ -455,6 +535,7 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
     endings: list[dict] = []
     lifecycle_rows: list[dict] = []
 
+    landing_notices = []
     late_rows: list[dict] = []
     for ev in events:
         etype = ev.get("type", "")
@@ -485,7 +566,10 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
         source_seq = ev.get("_source_seq")
         bridge_seq = ev.get("_seq")
         occurrence_prefix = None
-        if type(source_seq) is int:
+        if ev.get("event_gap") and isinstance(ev.get("_occurrence_id"), str):
+            # A notice the client made names its own occurrence (client_notice).
+            occurrence_prefix = ev["_occurrence_id"]
+        elif type(source_seq) is int:
             occurrence_prefix = (
                 f"source:{source_id}:{source_seq}"
                 if isinstance(source_id, str) and source_id
@@ -498,11 +582,29 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
         if boundary:
             item = {"type": "narration", "source": "timeline_boundary",
                     "text": boundary}
+            if isinstance(ev.get("landed_after"), dict):
+                item["_landed_line"] = True
+                if ev.get("reason") == "rollback":
+                    landing_notices.append((len(story), item, ev))
+            if etype == "game_resumed" and ev.get("reason") == "load" and ev.get("restore_id"):
+                item["_restore_id"] = ev["restore_id"]  # Its load_ready row adds the landing.
             if occurrence_prefix:
                 item["_occurrence_id"] = occurrence_prefix + ":" + str(ev.get('reason') or etype)
             if type(bridge_seq) is int:
                 item["_bridge_seq"] = bridge_seq
+            if type(ev.get("timeline_serial")) is int:
+                # The timeline this notice starts: images captured in it
+                # come after the notice (visual_history).
+                item["_timeline_serial"] = ev["timeline_serial"]
             story.append(item)
+        elif etype == "load_ready":
+            item = _merge_load_landing(story, ev)
+            if item is not None:
+                if occurrence_prefix:
+                    item["_occurrence_id"] = occurrence_prefix + ":landing"
+                if type(bridge_seq) is int:
+                    item["_bridge_seq"] = bridge_seq
+                story.append(item)
         elif etype == "delivery_gap":
             item = {"text": _delivery_gap_text(ev), "reason": ev.get("reason"),
                     "count": ev.get("count", 1)}
@@ -534,6 +636,8 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
                 item = {"type": "narration", "text": text}
                 if etype == "notification":
                     item.update(source="notification", text="[Notification] " + text)
+                elif etype == "text_overlay" or ev.get("source") in ("adapter", "vnflight"):
+                    item["_non_story_feedback"] = True
                 delivery_id = ev.get("overlay_delivery_id")
                 if type(delivery_id) is int:
                     item["overlay_delivery_id"] = delivery_id
@@ -738,6 +842,30 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
     if late_item:
         delivery_gaps.append(late_item)
 
+    # Keep every delivered occurrence. Shorten only the notice that would
+    # quote the same speaker and line directly beside the actual story.
+    def quotes(row, line):
+        return (isinstance(line, dict) and row.get("type") in ("dialogue", "narration")
+                # Passive terminal rows survive the modal screen-text filter.
+                and (not row.get("source") or row.get("passive_overlay_snapshot"))
+                and row.get("text") == line.get("what")
+                and (row.get("character") or None) == (line.get("who") or None))
+
+    for index, item, event in landing_notices:
+        if index >= len(story) or story[index] is not item:
+            continue
+        landed = event["landed_after"]
+        # The last unread line before a rewind can also be the notice's
+        # optional following line. Keep the actual occurrence in order.
+        if index and quotes(story[index - 1], landed.get("after")):
+            event = dict(event, landed_after=dict(landed, after=None))
+            item["text"] = _timeline_boundary_text(event)
+        for neighbor, direction in ((index + 1, "below"), (index - 1, "above")):
+            if not 0 <= neighbor < len(story):
+                continue
+            if quotes(story[neighbor], landed):
+                item["text"] = _timeline_boundary_text(event, adjacent_landing=direction)
+                break
     out: dict[str, Any] = {"story": story}
     if command_results:
         out["command_results"] = command_results
@@ -1128,6 +1256,22 @@ def _interaction_is_story_choice_candidate(itr: dict) -> bool:
     return itr.get("source") != "button"
 
 
+def pending_interaction_label(interaction: dict) -> str:
+    """Match the label shown by a pending choice, including focus-list cleanup."""
+    label = (_button_display_label(interaction)
+             if interaction.get("source") in ("button", "screen")
+             else interaction.get("display_label"))
+    return choice_label_for_display(label)
+
+
+def _pending_choice_id(interaction: dict):
+    """Focus-list ids are private resolver keys. Never show them as numbers."""
+    identity = interaction.get("id")
+    if interaction.get("source") == "button" and str(identity).startswith("_focus_list:"):
+        return None
+    return identity
+
+
 def _pending_from_choice_interactions(interactions: list[dict]) -> dict | None:
     """Build a choice pending block from live story-choice interactions."""
     items = []
@@ -1147,19 +1291,8 @@ def _pending_from_choice_interactions(interactions: list[dict]) -> dict | None:
         item.update(_control_operation_metadata(itr))
         if itr.get("annotation"):
             item["annotation"] = itr["annotation"]
-        interaction_id = itr.get("id")
-        # Button-backed focus-list choices synthesize internal IDs such as
-        # "_focus_list:[Enter the basement.]". Those IDs are useful for
-        # interaction resolution, but if copied into pending choices they
-        # replace the numeric display key and leak as:
-        # "_focus_list:[...]: [...]".
-        if (
-            interaction_id is not None
-            and not (
-                itr.get("source") == "button"
-                and str(interaction_id).startswith("_focus_list:")
-            )
-        ):
+        interaction_id = _pending_choice_id(itr)
+        if interaction_id is not None:
             item["id"] = interaction_id
         items.append(item)
     if not items:
@@ -1274,6 +1407,36 @@ def row_rendered_for_reader(event) -> bool:
     return etype not in _RENDER_DECIDED_ROW_TYPES
 
 
+def _without_prompt_echo(data):
+    """A called page can publish both its expansion and the full page.
+
+    Prefer the page (heading first) for a trailing delta from that same
+    prompt. Leave earlier story, other screens and passive deliveries alone.
+    """
+    story = data.get("story") or []
+    texts = data.get("_screen_texts")
+    if not story or not texts or story[-1].get("source") != "screen_text":
+        return story
+    owners = data.get("_screen_text_owners")
+    if not owners:
+        prompts = data.get("_live_prompt_screens") or ()
+        if len(prompts) != 1:
+            return story
+        owners = [prompts[0]] * len(texts)
+    # Consume each matching widget at most once, in display order.
+    end = len(story)
+    for owner, text in reversed(list(zip(owners, texts))):
+        row = story[end - 1]
+        if (row.get("source") != "screen_text" or row.get("passive_overlay_snapshot")
+                or row.get("_visual_content_tokens") or row.get("overlay_delivery_id")):
+            break
+        if owner and row.get("_screen_tags") == [owner] and row.get("text") == _display_text(text).strip():
+            end -= 1
+            if end == 0:
+                break
+    return story[:end]
+
+
 def format_wait_text(
     data: dict, fmt: str = "text", *, anomalies: str = "errors",
 ) -> dict:
@@ -1283,8 +1446,10 @@ def format_wait_text(
     """
     surface = PresentedSurface(data)
     projected = dict(data, pending=surface.pending, _button_categories=surface.categories)
+    if data.get("story"):
+        projected["story"] = _without_prompt_echo(data)
     result = _attach_playback_status(_attach_anomaly_note(
-        _format_wait_text_core(projected, fmt, surface), data, anomalies), data)
+        _format_wait_text_core(projected, fmt, surface), data, anomalies), data, fmt)
     if isinstance(result, dict):
         # Delivery, not state: the rows THIS result carried.
         for key in ("endings", "lifecycle"):
@@ -1360,6 +1525,40 @@ def _late_command_result_text(row: dict) -> str:
     return "[Late result] " + identity + " failed: " + render_game_text(row.get("error") or row.get("reason") or "see result")
 
 
+_NUMBER_ONLY_LABEL = re.compile(r"[-+]?[\d.,]+\s*(?:%|/\s*[\d.,]+)?")
+
+
+# The screen, as one group. Every path that withholds, defers or retires a
+# screen (unread story ahead of a decision, a composite command's action,
+# a closed stream) removes these, never a hand-picked part of them.
+#
+# DECISION_FIELDS: the decision surface of composed data (build_state_data,
+# a wait's data): the menu, the buttons and their interaction rows, inputs
+# and the timer.
+DECISION_FIELDS = ("pending", "_pending_raw", "buttons", "input_controls", "_interactions",
+                   "_decision_interactions", "_button_categories", "_hidden_menu", "timed_choice",
+                   "_sole_option_auto_advancing", "_text_follows", "_live_prompt_screens", "_ended_choice_request_id",
+                   "_title_controls")
+# BUTTON_BLOCK_FIELDS: what the renderer prints for the screen's buttons
+# (and sections.present_sections folds): the block, its recorded rows, the
+# numbered controls and the folded sections.
+BUTTON_BLOCK_FIELDS = ("buttons", "_buttons_categorized", "controls", "closed_sections", "_closed_sections")
+# SCREEN_FIELDS: everything the renderer adds to a reply for the screen:
+# the button block, the menu, the screen's raw and interaction rows, the
+# inputs with their guidance (a named bar's value), the decision's timer
+# with its guidance and the status footer. The timer's pacing sentence is
+# ``pacing_guidance`` only while it equals ``_timer_pacing``: any other
+# pacing notice is not the screen's (presented_table.without_screen).
+TIMER_FIELDS = ("timed_choice", "timer_guidance", "_timer_pacing")
+SCREEN_FIELDS = BUTTON_BLOCK_FIELDS + ("pending", "_pending_raw", "_buttons_raw", "interactions", "choices",
+                                       "_decision_interactions", "input_controls", "input_guidance",
+                                       "_footer", "_status_line", "_stats_summary") + TIMER_FIELDS
+
+
+def discovery_wait_suffix() -> str:
+    return "; {} follows the game if it is still moving.".format(tool_ref("wait"))
+
+
 def _attach_input_controls(result: dict, data: dict) -> dict:
     """Informational observations never enter the numbered control projection."""
     if "input_controls" not in data:
@@ -1369,10 +1568,21 @@ def _attach_input_controls(result: dict, data: dict) -> dict:
     # Unnamed keys, scroll bars and drop targets told agents nothing on every
     # response (every agent in one test run called the line noise); JSON keeps the rows.
     # A named bar can carry game state (a status meter), so its value stays.
-    values = ["%s %s/%s" % (render_game_label(row["label"]), row.get("value", "?"), row.get("range", "?"))
-              for row in rows if row.get("kind") == "bar" and not row.get("droppable")
-              and row.get("destination") != "scroll"
-              and isinstance(row.get("label"), str) and row["label"].strip().lower() not in ("", "bar")]
+    # A label that is only a number (the bar's own value text) names nothing.
+    named = [row for row in rows if row.get("kind") == "bar" and not row.get("droppable")
+             and row.get("destination") != "scroll"
+             and isinstance(row.get("label"), str) and row["label"].strip().lower() not in ("", "bar")
+             and not _NUMBER_ONLY_LABEL.fullmatch(row["label"].strip())]
+    # Neighbouring bars an adapter grouped share one heading: "Skills: A 1/9, B 2/9".
+    values, group = [], None
+    for row in named:
+        value = "%s %s/%s" % (render_game_label(row["label"]), row.get("value", "?"), row.get("range", "?"))
+        heading = row.get("group_description") if isinstance(row.get("group_description"), str) else None
+        if heading and heading == group:
+            values[-1] += ", " + value
+        else:
+            values.append(render_game_label(heading) + ": " + value if heading else value)
+        group = heading
     lines = []
     if values:
         lines.append("Bar values (not operable here): " + "; ".join(values) + ".")
@@ -1390,7 +1600,7 @@ def _attach_input_controls(result: dict, data: dict) -> dict:
         lines.append("No control vnflight can operate is shown; this screen's inputs ("
                      + ", ".join("%d %s%s" % (count, kind, "" if count == 1 else "s")
                                  for kind, count in counts.items())
-                     + ") are discovery only.")
+                     + ") are discovery only" + discovery_wait_suffix())
     if lines:
         # Keep discovery prose out of story/screen_text: settlement consumes
         # those channels before the final CLI/MCP renderer joins sections.
@@ -1398,7 +1608,28 @@ def _attach_input_controls(result: dict, data: dict) -> dict:
     return result
 
 
-def _attach_playback_status(result: dict, data: dict) -> dict:
+def has_selectable_prompt_button(data: dict) -> bool:
+    """A control belonging to the current modal or awaited screen."""
+    screens = data.get("_live_prompt_screens") or ()
+    decision_pause = (data.get("playback_status") or {}).get("pause_reason") == "decision_controls"
+    for row in data.get("buttons") or ():
+        if not isinstance(row, dict) or not row.get("label") or item_is_disabled(row) or row.get("_category") == "info":
+            continue
+        owner = row.get("screen")
+        if owner in screens:
+            return True
+        if decision_pause and owner and owner != "quick_menu" and not item_is_default_focus_chrome(row):
+            return True
+    return False
+
+
+def _has_actionable_buttons(data: dict) -> bool:
+    from .lifecycle import has_actionable_screen_buttons
+    buttons = data.get("buttons")
+    return isinstance(buttons, list) and has_actionable_screen_buttons(dict(buttons=buttons))
+
+
+def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict:
     """Keep observed pacing separate from requested configuration and story."""
     if data.get("unread_story"):
         result["unread_story"] = True
@@ -1462,7 +1693,11 @@ def _attach_playback_status(result: dict, data: dict) -> dict:
             else:
                 actions.append('game-defined action; no outcome inferred')
         if actions:
-            result['timer_guidance'] = 'Timer actions: ' + '; '.join(actions) + '.'
+            # A game's description may already end its sentence.
+            joined = '; '.join(actions)
+            result['timer_guidance'] = 'Timer actions: ' + joined + ('' if joined.endswith(('.', '!', '?')) else '.')
+        # The timer's sentence is part of the screen (SCREEN_FIELDS).
+        result["_timer_pacing"] = result["pacing_guidance"]
         if (data.get("playback_status") or {}).get("pause_reason") != "fixed_rollback":
             return result
     status = data.get("playback_status")
@@ -1482,6 +1717,13 @@ def _attach_playback_status(result: dict, data: dict) -> dict:
             "answer cannot be changed. Use {} to follow the recorded continuation.".format(tool_ref("replay")))
         return result
     if status.get("pause_reason") == "decision_controls":
+        if has_selectable_prompt_button(data) and not data.get("pending"):
+            if fmt == "quiet" and not result.get("buttons"):
+                result["pacing_guidance"] = "Read {} in text format to see this screen's controls.".format(
+                    tool_ref("state"))
+            else:
+                result["pacing_guidance"] = "Choose one of this screen's controls with {}.".format(tool_ref("act"))
+            return result
         result["pacing_guidance"] = (
             "This pause is held while a game decision or input form is open. "
             "Use the visible controls or answer the input prompt. You can also use "
@@ -1503,19 +1745,73 @@ def _attach_playback_status(result: dict, data: dict) -> dict:
         return result
     if status.get("pause_reason") == "held_for_advance":
         pending = data.get("pending") or {}
-        if pending.get("type") == "choice":
+        returned = bool(status.get("rewind_returned"))
+        screen = bool(status.get("called_screen")) or bool(pending.get("_screen_choices"))
+        if returned:
+            # The game's last rollback point runs straight back to this
+            # interaction (Long Live the Queen's defeat page): "applied" alone
+            # read as progress, and repeating it changed nothing. Whatever
+            # waits here, rewinding again goes no further: said first.
             result["pacing_guidance"] = (
-                "The restored menu is held for inspection. Use {} on a visible choice; "
-                "{} cannot answer a menu.".format(tool_ref("act"), tool_ref("advance")))
-            return result
-        if pending.get("type") == "input":
+                "This rewind came back to where it started: the game's last rollback point leads "
+                "straight back here, so rewinding again goes no further back. Use {} and {} to "
+                "return to an earlier point, or continue from here.".format(
+                    tool_ref("saves"), tool_ref("load")))
+        elif pending.get("type") == "input":
             result["pacing_guidance"] = (
                 "The restored input prompt is held for inspection. Use {} "
                 "to answer it, then follow its confirmation guidance.".format(tool_ref("input_text")))
             return result
-        result["pacing_guidance"] = (
-            "The restored line is held for inspection. Use {} to continue; "
-            "waiting alone will not advance it.".format(tool_ref("advance")))
+        elif screen:
+            # A called screen (a game's own choice screen included) waits for
+            # one of its controls; advance() cannot dismiss it.
+            result["pacing_guidance"] = (
+                "The restored screen is held for inspection. Use {} on one of its controls, or "
+                "{} again to go further back.".format(tool_ref("act"), tool_ref("rewind")))
+            return result
+        elif pending.get("type") == "choice":
+            result["pacing_guidance"] = (
+                "The restored menu is held for inspection. Use {} on a visible choice; "
+                "{} cannot answer a menu.".format(tool_ref("act"), tool_ref("advance")))
+            return result
+        elif status.get("line_awaits_click") is False and _has_actionable_buttons(data):
+            # No line or pause waits for a click (LLtQ's weekend screen):
+            # advance() has nothing to dismiss; the screen's controls go on.
+            result["pacing_guidance"] = (
+                "The restored screen is held for inspection. Use {} on one of its controls, or "
+                "{} again to go further back.".format(tool_ref("act"), tool_ref("rewind")))
+            return result
+        elif status.get("auto_advance_requested") is True or status.get("auto_forward_held"):
+            # The next wait, or an act that ran, releases the hold
+            # (handlers._release_rewind_hold).
+            result["pacing_guidance"] = (
+                "The rewind landed here and holds the game. Rewind again to go further back, "
+                "use {} to continue one line, or {} to release the hold and return to your "
+                "current pacing settings.".format(
+                    tool_ref("advance"), tool_ref("wait")))
+        else:
+            result["pacing_guidance"] = (
+                "The rewind landed here and holds the game. Rewind again to go further back, "
+                "or use {} to continue; waiting alone will not advance it.".format(tool_ref("advance")))
+        # Page content only, after the last rolled-back notice: that notice
+        # is a story row itself, and text before it is the abandoned page.
+        rows = [row for row in (data.get("story") or ()) if isinstance(row, dict)]
+        boundaries = [i for i, row in enumerate(rows) if row.get("source") == "timeline_boundary"]
+        after = rows[boundaries[-1] + 1:] if boundaries else rows
+        shown = (result.get("screen_text") or data.get("_screen_texts") or bool(after)
+                 or bool(boundaries and rows[boundaries[-1]].get("_landed_line"))
+                 or bool(pending))
+        if not shown and returned:
+            result["pacing_guidance"] += (
+                " Text a game draws itself may not appear in replies ({} shows the "
+                "screen).".format(tool_ref("screenshot")))
+        elif not shown:
+            # A landing with nothing to read (LLTQ's defeat page drew its own
+            # text and spanned several rollback steps) says where to look.
+            result["pacing_guidance"] += (
+                " Text a game draws itself may not appear in replies ({} shows the "
+                "screen), and one screen can span several rewind steps; {} reaches "
+                "earlier saves.".format(tool_ref("screenshot"), tool_ref("load")))
         return result
     if (status.get("pause_reason") == "native_afm_disabled"
             and status.get("auto_advance_requested") is True
@@ -1570,10 +1866,7 @@ def _format_wait_text_core(data: dict, fmt: str = "text", surface=None) -> dict:
                 and not item.get("passive_overlay_snapshot")
             ):
                 continue
-            if (
-                item.get("source") == "screen_text"
-                and _is_pending_input_prompt_echo(item.get("text"), pending)
-            ):
+            if _prompt_echo(item, pending):
                 continue
             itype = item.get("type", "")
             if itype == "stat_delta":
@@ -1741,10 +2034,7 @@ def _format_wait_text_core(data: dict, fmt: str = "text", surface=None) -> dict:
     if btns:
         out["_buttons_raw"] = btns
         if 'buttons' in surface.visible_sections():
-            cats = surface.buttons
-            if quiet:
-                cats = {k: v for k, v in cats.items()
-                        if k not in ("navigation", "info")}
+            cats = _quiet_button_categories(surface.buttons, fmt)
             formatted = format_categorized_buttons(
                 cats, data.get("_button_categories"))
             if formatted:
@@ -1822,13 +2112,20 @@ def _json_button_summary(by_category: dict) -> dict:
     return summary
 
 
+def _prompt_echo(row: dict, pending: dict | None) -> bool:
+    return (row.get("source") == "screen_text"
+            and _is_pending_input_prompt_echo(row.get("text"), pending))
+
+
 def _format_wait_json(data: dict, surface=None) -> dict:
     """Format wait data as structured JSON (no text rendering)."""
     surface = surface or PresentedSurface(data)
     out: dict[str, Any] = {}
 
     # JSON tells stat changes once, structured, in status.stats.
-    story = [row for row in data.get("story", []) if row.get("type") != "stat_delta"]
+    pending = data.get("pending")
+    story = [row for row in data.get("story", [])
+             if row.get("type") != "stat_delta" and not _prompt_echo(row, pending)]
     if story:
         out["story"] = public_story_rows(story)
         out["_story_rows"] = story
@@ -1837,14 +2134,15 @@ def _format_wait_json(data: dict, surface=None) -> dict:
     if status:
         out["status"] = status
 
-    pending = data.get("pending")
     if pending:
         out["pending"] = pending
         out["_pending_raw"] = data.get("_pending_raw")
 
     # The open panel or page body, as state JSON carries it.
-    if data.get("_screen_texts"):
-        out["screen_text"] = list(data["_screen_texts"])
+    captions = [text for text in data.get("_screen_texts") or ()
+                if not _is_pending_input_prompt_echo(text, pending)]
+    if captions:
+        out["screen_text"] = captions
 
     note = hidden_menu_note(data)
     if note:
@@ -1934,6 +2232,10 @@ def pending_requires_choice(raw) -> bool:
         return False
     pending = raw if raw.get("type") == "choice" else _build_pending(raw)
     return not pending.get("auto_advancing") and _has_enabled_choice(pending.get("choices"))
+
+
+def automatic_scene_hint() -> str:
+    return "This moves on by itself; use {} to follow it.".format(tool_ref("wait"))
 
 
 def format_pending_text(
@@ -2035,7 +2337,7 @@ def format_pending_text(
                 categorized_actions, pending.get("_button_categories")))
         if auto_advancing:
             lines.append("")
-            lines.append("This moves on by itself; use {} to follow it.".format(tool_ref("wait")))
+            lines.append(automatic_scene_hint())
         elif not has_enabled:
             guidance = _no_enabled_choices_guidance(
                 action.get("category") for action in actions if not item_is_disabled(action))
@@ -2300,6 +2602,47 @@ def prompt_screens(game_state: dict) -> list:
     return tags
 
 
+def run_info(raw: dict, lifecycle: dict | None = None, pending: dict | None = None) -> dict | None:
+    """The game's read-only run information in one /state read, or None
+    when there is no run to describe (the title screen, or before gameplay).
+
+    Returns ``{"stats": dict or None, "inventory": list, dict or None,
+    "info_blocks": dict}``: the adapter's stats with its private keys
+    (``_summary``, ``_inventory_label``...), the inventory as the shim sent
+    it, and the adapter's info block metadata. Precedence: stats from
+    game_state (live) > the read's own stats > the pending request's
+    snapshot > the newest transcript event; inventory from game_state >
+    the read's own. The bridge deliberately freezes the terminal run
+    snapshot while Ren'Py resets its store, but that snapshot is historical
+    once the main menu is visible and must not be presented as live state.
+    State, the act and wait footers and the info tool all read this.
+    """
+    if lifecycle is None:
+        lifecycle = classify_lifecycle(raw)
+    if (lifecycle.get("context") in ("main_menu", "menu")
+            or raw.get("gameplay_seen") is False):
+        return None
+    game_state = raw.get("game_state") or {}
+    stats = game_state.get("stats")
+    if stats is None and 'stats' not in game_state:
+        stats = raw.get("stats", (raw.get("config") or {}).get("stats"))
+    if stats is None and 'stats' not in game_state and pending:
+        stats = pending.get("stats")
+    if stats is None and 'stats' not in game_state:
+        for ev in reversed(raw.get("transcript", [])):
+            ev_stats = ev.get("stats")
+            if ev_stats and isinstance(ev_stats, dict):
+                stats = ev_stats
+                break
+    inventory = game_state.get("inventory")
+    if 'inventory' not in game_state:
+        inventory = raw.get("inventory")
+    blocks = game_state.get("info_blocks")
+    return {"stats": stats if isinstance(stats, dict) else None,
+            "inventory": inventory,
+            "info_blocks": blocks if isinstance(blocks, dict) else {}}
+
+
 def build_state_data(raw: dict) -> dict:
     """Build structured state data from raw bridge /state response.
 
@@ -2342,7 +2685,9 @@ def build_state_data(raw: dict) -> dict:
             data["_stale_anomaly"] = sticky_anomaly
 
     game_state = raw.get("game_state") or {}
-    if "modal_screens" in game_state:
+    if game_state.get("ended_choice_request_id") and not raw.get("pending_request"):
+        data["_ended_choice_request_id"] = game_state["ended_choice_request_id"]
+    if "modal_screens" in game_state or "awaited_screens" in game_state:
         data["_live_prompt_screens"] = prompt_screens(game_state)
     modal_texts = game_state.get("modal_texts_by_screen") or {}
     current_modal_owned = [(tag, text) for tag in data.get("_live_prompt_screens", [])
@@ -2359,8 +2704,26 @@ def build_state_data(raw: dict) -> dict:
         data["playback_status"] = dict(game_state["playback_status"])
     if isinstance(game_state.get("timed_choice"), dict):
         data["timed_choice"] = dict(game_state["timed_choice"])
+    if (not raw.get("pending_request") and game_state.get("_auto_advancing") is True
+            and not game_state.get("_auto_advancing_request_id")):
+        # A sole option the shim takes after its reading delay publishes no
+        # request: only this flag says the controls on screen are not the
+        # decision (Roadwarden's navigation bar under human pacing).
+        data["_sole_option_auto_advancing"] = True
+    from .act_settle import text_follows_marker
+    text_follows = text_follows_marker(game_state)
+    if text_follows is not None:
+        # An adapter-declared surface whose text comes a moment later: the
+        # act settle reads on for it (act_settle.TEXT_FOLLOWS_MAX_SECONDS).
+        data["_text_follows"] = text_follows
     screen = raw.get("screen")
     button_screen = None if lifecycle.get("stale_menu_overlay") else screen
+    # A click can settle directly on a state read, without a nested wait.
+    # Require the drawn title, not a page in the main-menu context.
+    if (button_screen and button_screen.get("title_showing") is True
+            and not button_screen.get("modal_screens") and not raw.get("pending_request")
+            and not (raw.get("context") or {}).get("save_permission")):
+        data["_title_controls"] = button_screen.get("buttons")
     pending = raw.get("pending_request")
     if pending:
         pending = public_input_record(pending)
@@ -2369,7 +2732,13 @@ def build_state_data(raw: dict) -> dict:
     live_interactions_provided = False
     canonical_live_interactions_provided = False
     live_interactions = None
-    if "interactions" in game_state:
+    # A title scrape can precede its canonical frame. Do not mix its
+    # buttons with the old scene's identities or availability flags.
+    screen_seq = (button_screen or {}).get("_seq")
+    frame_seq = game_state.get("_seq")
+    newer_title = (lifecycle.get("screen_main_menu_boundary") and button_screen
+                   and type(screen_seq) is int and (type(frame_seq) is not int or screen_seq > frame_seq))
+    if "interactions" in game_state and not newer_title:
         live_interactions_provided = True
         canonical_live_interactions_provided = True
         live_interactions = game_state["interactions"]
@@ -2377,45 +2746,22 @@ def build_state_data(raw: dict) -> dict:
         live_interactions_provided = True
         live_interactions = button_screen.get("interactions") or []
 
-    # Stats: game_state (live) > pending (snapshot) > transcript. The bridge
-    # deliberately freezes the terminal run snapshot while Ren'Py resets its
-    # store, but that snapshot is historical once the main menu is visible and
-    # must not be presented as live state.
-    show_run_state = (
-        lifecycle.get("context") not in ("main_menu", "menu")
-        and raw.get("gameplay_seen") is not False
-    )
-    stats = {}
-    if show_run_state:
-        stats = game_state.get("stats")
-        if stats is None and 'stats' not in game_state:
-            stats = raw.get("stats", raw.get("config", {}).get("stats"))
-        if stats is None and 'stats' not in game_state and pending:
-            stats = pending.get("stats")
-        if stats is None and 'stats' not in game_state:
-            for ev in reversed(raw.get("transcript", [])):
-                ev_stats = ev.get("stats")
-                if ev_stats and isinstance(ev_stats, dict):
-                    stats = ev_stats
-                    break
-        if stats:
-            summary = stats.get("_summary")
-            if summary:
-                data["_stats_summary"] = summary
-            if stats.get("_suppress_brief"):
-                data["_suppress_brief_stats"] = True
-            inv_label = stats.get("_inventory_label")
-            data["stats"] = {
-                k: v for k, v in stats.items()
-                if not str(k).startswith("_") and v is not None
-            }
-            if inv_label:
-                data["_inventory_label"] = inv_label
-
-    # Inventory: game_state (live) > raw.inventory.
-    inv = game_state.get("inventory") if show_run_state else None
-    if show_run_state and 'inventory' not in game_state:
-        inv = raw.get("inventory")
+    run = run_info(raw, lifecycle, pending)
+    stats = run["stats"] if run else None
+    if stats:
+        summary = stats.get("_summary")
+        if summary:
+            data["_stats_summary"] = summary
+        if stats.get("_suppress_brief"):
+            data["_suppress_brief_stats"] = True
+        inv_label = stats.get("_inventory_label")
+        data["stats"] = {
+            k: v for k, v in stats.items()
+            if not str(k).startswith("_") and v is not None
+        }
+        if inv_label:
+            data["_inventory_label"] = inv_label
+    inv = run["inventory"] if run else None
     if inv:
         if isinstance(inv, list):
             data["inventory"] = _inventory_display_names(inv, with_quantity=True)
@@ -2520,44 +2866,49 @@ def build_state_data(raw: dict) -> dict:
         # Filter ChoiceReturn from raw screen (those are shown as choices).
         btn_source = [b for b in raw_btns
                       if "ChoiceReturn" not in b.get("actions", [])]
-    if btn_source:
+    def projected_buttons(source):
+        # Both ordinary and modal screens use the same availability evidence.
+        # Raw indices include disabled widgets, so match by id or unique label.
         buttons = []
-        for btn in btn_source:
-            if item_is_default_focus_chrome(btn):
+        for btn in source or ():
+            if item_is_default_focus_chrome(btn) or btn.get("hidden"):
                 continue
             label = _button_display_label(btn)
-            if label:
-                interaction = interaction_lookup.get(
-                    (btn.get("screen", ""), label))
-                if btn.get("id") is not None:
-                    by_id = [it for it in button_interactions
-                             if it.get("id") == btn["id"]]
-                    interaction = by_id[0] if len(by_id) == 1 else None
-                # Raw indices include disabled widgets; interaction indices
-                # count enabled rows. They cannot establish target identity.
-                entry: dict[str, Any] = {"label": label}
-                entry.update(_control_operation_metadata(interaction, btn))
-                identity = btn.get("id") or (interaction or {}).get("id")
-                if identity:
-                    entry["id"] = identity
-                scr = btn.get("screen", "")
-                if scr:
-                    entry["screen"] = scr
-                if _button_is_disabled(btn):
-                    entry["disabled"] = True
-                if btn.get("annotation"):
-                    entry["annotation"] = btn["annotation"]
-                idx = btn.get("index")
-                if idx is None and interaction:
-                    idx = interaction.get("index")
-                if idx is not None:
-                    entry["index"] = idx
-                cat = _button_category_value(btn, interaction)
-                if cat:
-                    entry["_category"] = cat
-                buttons.append(entry)
-        if buttons:
-            data["buttons"] = buttons
+            if not label:
+                continue
+            if btn.get("id") is not None:
+                by_id = [it for it in button_interactions if it.get("id") == btn["id"]]
+                interaction = by_id[0] if len(by_id) == 1 else None
+            else:
+                interaction = interaction_lookup.get((btn.get("screen", ""), label))
+            if interaction and interaction.get("hidden"):
+                continue
+            entry: dict[str, Any] = {"label": label}
+            entry.update(_control_operation_metadata(interaction, btn))
+            identity = btn.get("id") or (interaction or {}).get("id")
+            if identity:
+                entry["id"] = identity
+            if btn.get("screen"):
+                entry["screen"] = btn["screen"]
+            if not selectable_row(btn) or (interaction and not selectable_row(interaction)):
+                entry["disabled"] = True
+            annotation = btn.get("annotation") or (interaction or {}).get("annotation")
+            if annotation:
+                entry["annotation"] = annotation
+            idx = btn.get("index")
+            if idx is None and interaction:
+                idx = interaction.get("index")
+            if idx is not None:
+                entry["index"] = idx
+            cat = _button_category_value(btn, interaction)
+            if cat:
+                entry["_category"] = cat
+            buttons.append(entry)
+        return buttons
+
+    buttons = projected_buttons(btn_source)
+    if buttons:
+        data["buttons"] = buttons
 
     # Store interactions for downstream consumers (CLI, MCP).
     if live_interactions_provided:
@@ -2681,38 +3032,9 @@ def build_state_data(raw: dict) -> dict:
                                  (it.get("screen") in identity_tags and it.get("type") == "choice")
                                  or (fresh_owned_menu and it.get("source") == "choice"))]
         data.pop("buttons", None)
-        if ov_btn_source:
-            overlay_buttons = []
-            for btn in ov_btn_source:
-                if item_is_default_focus_chrome(btn):
-                    continue
-                label = _button_display_label(btn)
-                if label:
-                    interaction = interaction_lookup.get(
-                        (btn.get("screen", ""), label))
-                    entry: dict[str, Any] = {"label": label}
-                    entry.update(_control_operation_metadata(interaction, btn))
-                    for key in ("id", "annotation"):
-                        value = btn.get(key) or (interaction or {}).get(key)
-                        if value is not None:
-                            entry[key] = value
-
-                    scr = btn.get("screen", "")
-                    if scr:
-                        entry["screen"] = scr
-                    if _button_is_disabled(btn):
-                        entry["disabled"] = True
-                    idx = btn.get("index")
-                    if idx is None and interaction:
-                        idx = interaction.get("index")
-                    if idx is not None:
-                        entry["index"] = idx
-                    cat = _button_category_value(btn, interaction)
-                    if cat:
-                        entry["_category"] = cat
-                    overlay_buttons.append(entry)
-            if overlay_buttons:
-                data["buttons"] = overlay_buttons
+        overlay_buttons = projected_buttons(ov_btn_source)
+        if overlay_buttons:
+            data["buttons"] = overlay_buttons
         # Include text owned by the active modal as context (e.g. a confirm
         # prompt or shop resources).  Registered passive overlays may remain
         # visible behind a modal choice screen.  Their cumulative scrollback
@@ -3249,12 +3571,19 @@ def numbered_button_count(
 def format_categorized_buttons(
     by_cat: dict[str, list],
     extra_categories: dict[str, dict] | None = None,
+    folded: dict[str, str] | None = None,
 ) -> str:
     """Render categorized buttons as text with headers and numbering.
 
     Accepts either {cat: [label_string]} (legacy — uses a continuous
     local counter) or {cat: [{"label", "index", "disabled"}]}. Dict entries
     render with contiguous visible display indices.
+
+    ``folded`` marks closed sections (sections.present_sections): a
+    ``{"title", "lines"}`` mapping renders the title's closed header and those
+    lines instead of the rows; ``{"title", "rows": True}`` renders the closed
+    header over the rows (the sections tool); "changed" marks a closed section shown in
+    full because it changed.
     """
     by_cat = {cat: [render_game_fields(item) if isinstance(item, dict)
                     else render_game_label(item) for item in items]
@@ -3271,7 +3600,15 @@ def format_categorized_buttons(
             continue
         cat_meta = meta.get(cat, (cat.upper(), None, False))
         header, _hint, compact = cat_meta
-        lines = [f"--- {render_game_label(header)} ---"]
+        fold = (folded or {}).get(cat)
+        if isinstance(fold, dict) and not fold.get("rows"):
+            blocks.append("\n".join([f"--- {fold['title']} (closed) ---", *fold["lines"]]))
+            continue
+        if isinstance(fold, dict):
+            lines = [f"--- {fold['title']} (closed) ---"]
+        else:
+            suffix = " (closed; changed)" if fold == "changed" else ""
+            lines = [f"--- {render_game_label(header)}{suffix} ---"]
         if compact:
             _labels = []
             for item in items:
@@ -3394,11 +3731,16 @@ def format_state_text(
 ) -> dict:
     """Format structured state data, attaching any anomaly note.
 
-    ``footer_only`` keeps screen text and controls but drops the stats, config
-    and inventory detail lines: the view an action result returns.
+    ``footer_only`` is the view an action result returns: screen text,
+    controls and the summary footer, without state's own JSON status line
+    or pacing guidance. No render lists stats, inventory or the bridge
+    config; the info tool reads the game's information.
     """
     surface = PresentedSurface(data)
     projected = dict(data, pending=surface.pending, _button_categories=surface.categories)
+    if data.get("_screen_texts") and surface.pending:
+        projected["_screen_texts"] = [text for text in data["_screen_texts"]
+                                      if not _is_pending_input_prompt_echo(text, surface.pending)]
     result = _attach_anomaly_note(
         _format_state_text_core(
             projected, verbose, fmt, include_details=include_details,
@@ -3406,12 +3748,13 @@ def format_state_text(
         data,
         anomalies,
     )
-    if result or fmt == 'json':
-        result['controls'] = surface.controls_for(result)
+    # Every composed state carries its controls, an empty view too: the key
+    # proves a completed state read (the MCP cancellation barrier needs it).
+    result['controls'] = surface.controls_for(result)
     if isinstance(data.get("operator_policy"), dict):
         result["operator_policy"] = dict(data["operator_policy"])
     copy_visual_view(result, data)
-    result = _attach_playback_status(result, data)
+    result = _attach_playback_status(result, data, fmt)
     if not footer_only and not result.get("pacing_guidance") and not data.get("pending"):
         from .action_surface import line_awaits_click
         if line_awaits_click(data.get("playback_status")):
@@ -3424,35 +3767,11 @@ def format_state_text(
 
 
 def state_status_line(data: dict) -> str:
-    """The status line brief state text shows: the game mod's one-liner
-    summary (e.g. "Day 3 | 12h before dusk | Scholar, HP 3/4 | Food:
-    hungry"), else its stats and inventory joined; empty when neither."""
+    """The status line state shows: the game mod's one-line summary (e.g.
+    "Day 3 | 12h before dusk | Scholar, HP 3/4 | Food: hungry"), as act and
+    wait end with it; empty without one. The stats themselves are info's."""
     summary = data.get("_stats_summary")
-    if summary:
-        return render_game_label(summary)
-    if data.get("_suppress_brief_stats"):
-        return ""
-    parts = []
-    stats = data.get("stats", {})
-    if isinstance(stats, dict):
-        for k, v in stats.items():
-            parts.append(f"{render_game_label(k)}: {_stat_value_text(v)}")
-    inv = data.get("inventory")
-    if isinstance(inv, list) and inv:
-        parts.append(_brief_inventory([str(i) for i in inv]))
-    elif isinstance(inv, dict):
-        for k, v in inv.items():
-            if k == "version":
-                continue
-            if v in (None, "", [], {}):
-                continue
-            if k == "current" and isinstance(v, list):
-                held = _inventory_display_names(v, with_quantity=True)
-                if held:
-                    parts.append(_brief_inventory(held))
-            else:
-                parts.append(f"{render_game_label(k)}: {render_game_label(v)}")
-    return " | ".join(parts)
+    return render_game_label(summary) if summary else ""
 
 
 _QUIET_GAME_STATUSES = frozenset({
@@ -3484,6 +3803,13 @@ def state_game_status(data: dict, verbose: bool) -> str | None:
     return None
 
 
+def _quiet_button_categories(cats: dict, fmt: str) -> dict:
+    """Quiet is text without navigation and info, for state as for wait."""
+    if fmt != "quiet":
+        return cats
+    return {k: v for k, v in cats.items() if k not in ("navigation", "info")}
+
+
 def _format_state_text_core(
     data: dict,
     verbose: bool = False,
@@ -3507,6 +3833,9 @@ def _format_state_text_core(
         out = dict(data)
         effective_status = out.pop("_effective_status", None)
         out.pop("_suppress_brief_stats", None)
+        # Game information is the info tool's; the status line stays.
+        for key in ("stats", "inventory", "config"):
+            out.pop(key, None)
         # Public JSON must retain screen context when internal keys are stripped.
         if out.get("_screen_texts"):
             out["screen_text"] = list(out["_screen_texts"])
@@ -3521,6 +3850,7 @@ def _format_state_text_core(
             # lists are not repeated, and each row reads as text shows it.
             if surface.buttons:
                 out["buttons"] = _json_button_summary(surface.buttons)
+                out["_buttons_categorized"] = surface.buttons
         elif btns:
             out["buttons"] = categorize_buttons(btns)
         if not verbose and not footer_only and state_status_line(data):
@@ -3551,25 +3881,23 @@ def _format_state_text_core(
             out["overlay_note"] = note
         buttons = data.get("buttons")
         if buttons and 'buttons' in surface.visible_sections():
-            cats = surface.buttons
+            cats = _quiet_button_categories(surface.buttons, fmt)
             if cats:
                 out["buttons"] = format_categorized_buttons(
                     cats, data.get("_button_categories"))
+                out["_buttons_categorized"] = cats
         return out
 
     pending = data.get("pending")
     out: dict[str, Any] = {}
-    if state_game_status(data, verbose):
+    if not footer_only and state_game_status(data, verbose):
+        # An action's footer view (load, back, the advance recovery) shows
+        # screen text, controls and the summary line, not the lifecycle value.
         out["status"] = state_game_status(data, verbose)
     # Overlay screen texts (post-transform context like shop resources).
     screen_texts = data.get("_screen_texts")
     if screen_texts:
-        texts = [
-            render_game_text(text) for text in screen_texts
-            if not _is_pending_input_prompt_echo(text, pending)
-        ]
-        if texts:
-            out["text"] = "\n".join(texts)
+        out["text"] = "\n".join(render_game_text(text) for text in screen_texts)
     note = hidden_menu_note(data)
     if note:
         out["overlay_note"] = note
@@ -3582,89 +3910,19 @@ def _format_state_text_core(
     buttons = data.get("buttons")
     extra_cats = data.get("_button_categories")
     if buttons:
-        cats = surface.buttons
+        cats = _quiet_button_categories(surface.buttons, fmt)
         if cats:
             formatted = format_categorized_buttons(cats, extra_cats)
             if formatted:
                 out["buttons"] = formatted
             out["_buttons_categorized"] = cats
-    # Stats summary footer (compact one-liner from game mod), then the
-    # detail this mode exists for.  brief=False is documented as "full
-    # inventory and config", but it used to render the same one-line
-    # summary brief mode shows: the detailed stats dict and the inventory
-    # entries sat in `data` and reached agents only through format="json",
-    # so the flag read as a no-op.  The footer is the right channel — it
-    # is the state block's own trailer, and render_tool_result_text()
-    # passes it through while ignoring unknown top-level keys.
+    # The footer is the game mod's one-line summary, as act and wait end
+    # with it. Stats, inventory and the bridge config are not repeated in
+    # replies: the info tool reads the game's information.
     summary = data.get("_stats_summary")
-    inv = data.get("inventory")
-    inv_label = data.get("_inventory_label", "Inventory")
-    inv_names = _inventory_display_names(inv, with_quantity=True)
-    footer_lines = []
     if summary:
-        footer_lines.append(f"  {render_game_label(summary)}")
-    stats = data.get("stats")
-    details = include_details and not footer_only
-    if details and isinstance(stats, dict):
-        detail = [
-            f"{render_game_label(k)}: {_stat_value_text(v)}" for k, v in stats.items()
-            if not str(k).startswith("_") and v is not None
-        ]
-        if detail:
-            footer_lines.append("  Stats: " + ", ".join(detail))
-    config = data.get("config")
-    if details and isinstance(config, dict):
-        # Only the settings that were actually changed.  The bridge sends
-        # its whole config map on every /state, so rendering all of it put
-        # an identical "auto_advance: True, ..." line under every verbose
-        # state for agents that never touch those knobs.  A default value
-        # tells the agent nothing it could not assume, so the line earns
-        # its place only where it reports a deviation.
-        detail = [
-            f"{render_game_label(k)}: {render_game_label(v)}" for k, v in config.items()
-            if not str(k).startswith("_") and v is not None
-            and _config_value_is_non_default(k, v)
-        ]
-        if detail:
-            footer_lines.append("  Config: " + ", ".join(detail))
-    if details and inv_names:
-        footer_lines.append(f"  {render_game_label(inv_label)} ({len(inv_names)}):")
-        footer_lines.extend(f"    • {render_game_label(name)}" for name in inv_names)
-    elif details and summary:
-        # Keep the old count line for inventory shapes with no names.
-        inv_count = inv.get("current") if isinstance(inv, dict) else None
-        if isinstance(inv_count, list):
-            inv_count = len(inv_count) if inv_count else None
-        if inv_count:
-            footer_lines.append(f"  {render_game_label(inv_label)}: {inv_count} items")
-    if footer_lines:
-        out["_footer"] = "\n".join(footer_lines)
+        out["_footer"] = "  " + render_game_label(summary)
     return out
-
-
-# Bridge config defaults (BridgeHandler.__init__ in bridge.py); a value
-# equal to its default is not worth a line in the state footer.
-_CONFIG_DEFAULTS: dict[str, Any] = {
-    "auto_advance": True,
-    "auto_advance_delay": 0.3,
-    "infer_endings": None,
-}
-
-
-def _config_value_is_non_default(key: Any, value: Any) -> bool:
-    """True when a bridge config entry deviates from its default.
-
-    Unknown keys always report True: we cannot know their default, and a
-    key we do not recognise is more likely deliberate than boilerplate.
-    """
-    if key not in _CONFIG_DEFAULTS:
-        return True
-    default = _CONFIG_DEFAULTS[key]
-    if isinstance(default, bool):
-        return bool(value) is not default
-    if isinstance(default, float) and isinstance(value, (int, float)):
-        return abs(float(value) - default) > 1e-9
-    return value != default
 
 
 def _inventory_item_parts(item: Any) -> tuple[str, Any]:
@@ -4189,14 +4447,6 @@ def format_event(
             return None
         return _dim("---") if colour else "---"
 
-    if etype == "context":
-        if quiet or not verbose:
-            return None
-        ctx = event.get("context", "?")
-        if colour:
-            return _dim(f"[context \u2192 {ctx}]")
-        return f"[context \u2192 {ctx}]"
-
     if etype == "game_started":
         # Hide in quiet mode or non-verbose
         if quiet or not verbose:
@@ -4370,14 +4620,6 @@ def format_event(
 
     if etype == "screenshot":
         return None
-
-    if etype == "mod_loaded":
-        if not verbose:
-            return None
-        config = event.get("config", {})
-        if colour:
-            return _dim(f"[mod_loaded] {config}")
-        return f"[mod_loaded] {config}"
 
     # Unknown event type -- show raw for debugging in verbose mode only.
     if not verbose:
@@ -5304,31 +5546,6 @@ def displayed_line_matches(target: str, rows: list) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Main menu formatting
-# ---------------------------------------------------------------------------
-
-def format_main_menu(ctx: dict, colour: bool = True, quiet: bool = False) -> str:
-    """Format main-menu available commands as a choice-like display."""
-    commands = [render_game_label(command) for command in ctx.get("available_commands", [])]
-    if not commands:
-        return ""
-    if quiet:
-        # Quiet mode: just show commands without headers
-        return "\n".join(f"  \u2022 {cmd}" for cmd in commands)
-    header = "--- MAIN MENU ---"
-    lines = [_bold(header) if colour else header]
-    for cmd in commands:
-        if colour:
-            lines.append(f"  \u2022 {_yellow(cmd)}")
-        else:
-            lines.append(f"  \u2022 {cmd}")
-    lines.append("---")
-    hint = "Use: {}  (e.g. {})".format(act_call("<command>"), act_call("start"))
-    lines.append(_dim(hint) if colour else hint)
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
 # Choice matching helpers
 # ---------------------------------------------------------------------------
 
@@ -5412,6 +5629,12 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
     originals, pool = {}, []
     for row in interactions or []:
         extra = names.get(key(row)) if names and not row.get("annotation") else None
+        if row.get("screen") == "_focus_list" and _interaction_is_story_choice_candidate(row):
+            # A decorated and a plain button can print the same label. Rank
+            # their displayed names equally, keeping native ids for dispatch.
+            visible = _button_display_label(row)
+            if visible and visible != row.get("display_label"):
+                extra = [visible] + (extra or [])
         whole = numbered.get(id(row))
         if extra or whole:
             copy = dict(row)

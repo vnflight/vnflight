@@ -6,7 +6,7 @@ and every numbered act was refused as "the displayed decision changed".
 """
 import pytest
 
-from vnflight import handlers
+from vnflight import handlers, presented_table
 from vnflight.format import choice_line_suffix
 
 
@@ -36,7 +36,7 @@ def rendered_map(choices=MAP, shown=None):
 def test_decorated_lines_prove_the_screen_binding():
     rendered = rendered_map()
     assert "(Canteen & quarters)" in rendered["pending"] and "(selected)" in rendered["pending"]
-    binding = handlers._rendered_screen_choice_binding(rendered)
+    binding = presented_table.screen_choice_binding(rendered)
     assert binding is not None
     request_id, choices, snapshot = binding
     assert request_id is None and [row["label"] for row in choices] == [row["label"] for row in MAP]
@@ -52,7 +52,7 @@ def test_a_different_shown_list_still_refuses(change):
         shown[0], shown[1] = shown[1], shown[0]
     else:
         shown = shown[:-1]
-    assert handlers._rendered_screen_choice_binding(rendered_map(shown=shown)) is None
+    assert presented_table.screen_choice_binding(rendered_map(shown=shown)) is None
 
 
 ATTITUDES = [

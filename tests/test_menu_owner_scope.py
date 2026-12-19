@@ -14,7 +14,7 @@ class ChoiceReturn:
 ITEMS = [("Friendly line", 1), ("Distanced line", 2)]
 
 
-def owner_check(*, scope_items=None, previous=False, reachable=True, buttons=()):
+def owner_check(*, scope_items=None, previous=False, reachable=True, buttons=(), wrapped=False):
     context = object()
     runtime = NS(_vnf_menu_wrapper_active=True, active_menu_serial=5, timeline_serial=3)
     scope_items = [(label, ChoiceReturn(label, value)) for label, value in ITEMS] \
@@ -27,7 +27,7 @@ def owner_check(*, scope_items=None, previous=False, reachable=True, buttons=())
     records = [("screens", "nvl", root, screen, True, False)]
     snapshot = (records, {id(root)} if reachable else set())
     renpy = NS(game=NS(context=lambda: context, contexts=[context]),
-               exports=NS(get_screen=lambda tag, layer=None: root if tag == "nvl" else None))
+               exports=NS(get_screen=lambda tag, layer=None: (screen if wrapped else root) if tag == "nvl" else None))
     ns = load_shim_functions("_vnf_has_modal_overlay", namespace={"renpy": renpy, "_vnf_runtime": runtime})
     # Stub the discovery seams after loading: the loader defines real ones.
     ns.update({
@@ -65,3 +65,9 @@ def test_previous_screen_instance_does_not_prove_owner():
 
 def test_scope_owner_under_a_modal_cut_is_not_reachable():
     assert owner_check(reachable=False) == "<unproven menu owner>"
+
+
+def test_transformed_menu_matches_the_inner_screen_but_obeys_the_outer_modal_cut():
+    assert owner_check(wrapped=True) is None
+    assert owner_check(wrapped=True, previous=True) == "<unproven menu owner>"
+    assert owner_check(wrapped=True, reachable=False) == "<unproven menu owner>"

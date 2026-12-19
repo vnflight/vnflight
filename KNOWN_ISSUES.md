@@ -2,6 +2,10 @@
 
 This page lists known limitations and open issues in the current vnflight release that you or an agent playing through vnflight may run into. Most are rare or cosmetic. If you hit a problem that is not listed here, please report it on the issue tracker with the game, the Ren'Py version and the vnflight output you saw.
 
+## Starting a game
+
+- Games that use Ren'Py before 6.99 or Python before 2.7 are unsupported and may fail to parse the shim. The game may show a script error while vnflight waits for it to register. Check the engine version in the game's `log.txt` and remove the shim from unsupported games.
+
 ## Playing and choices
 
 - Numbered `act` calls sent together in one batch use whichever menu the previous call's reply published, even if the agent has not read that reply yet. Opening a panel or taking a sub-action can also renumber the choices. Workaround: when sending several actions at once, act by label instead of by number.
@@ -13,6 +17,7 @@ This page lists known limitations and open issues in the current vnflight releas
 - Before a choice, the last line is dropped when it repeats one of the two lines before it, because many games repeat a line as the menu caption. A line a character really says twice right before a choice is therefore shown once (JSON output and the transcript keep both). Workaround: set `VNFLIGHT_DEDUPE_MENU_CAPTION=0`.
 - Text that a game draws twice as separate widgets, for example a shadow effect, can appear twice.
 - Slider rows show the slider's raw position, not the value the game displays.
+- A bar, icon button or drag without its own text is named only from a label in the same box, grid row or grid column. Controls placed freely on the screen or in a scrolling grid (`vpgrid`), and several controls under one heading, stay unnamed; an unnamed bar is left out of the bar values line. Workaround: select icon buttons by number; an adapter can name bars with an input control transform.
 - With the `external` profile, a menu whose only options an adapter hides can appear as a choice request with nothing to pick. In games without an adapter, a menu that contains only captions can also appear as a choice request.
 - A drag whose drop makes the game jump to another scene is reported as delivered but not confirmed, because vnflight cannot tell whether the intended drop took effect. Workaround: read `state` to see where the game went.
 - If several calls run in parallel against the same game, a `rewind` can undo a choice that another call has just made. Workaround: do not run actions on one game in parallel.
@@ -43,6 +48,10 @@ This page lists known limitations and open issues in the current vnflight releas
 ## Saves and loading
 
 - A bare `load()` with no slot or name loads the newest quick save, never a newer autosave or named save, and refuses when there are no quick saves. Workaround: pass a slot or name (`saves` lists them).
+- Without save isolation, vnflight's saves stay in the game's save folder beside the player's and sync through the store's cloud; the game's own Load screen may not list the `1-vnf…` named saves, and vnflight has no tool to delete them. Workaround: launch with save isolation, or delete them from the save folder by hand while the game is running: a store with cloud saves restores a file deleted while the game is closed at its next launch.
+- In a shared save folder, the game's own autosaves during a vnflight session push the player's older autosaves out, and clicking the game's own Save, Quick Save or delete buttons through `act` skips the `other=true` check that vnflight's `save` and `load` make. A game started outside a vnflight launch tags none of its saves. Workaround: launch with save isolation where the store allows it, or keep saves you care about in named slots.
+- An isolated launch leaves a save location the game adds itself (a store build's cloud folder, for example) out of the run, so that run's saves stay in its private folder and do not sync through the store's cloud. A game that writes into such a folder by its own means, outside Ren'Py's save locations, is not covered. Workaround: none needed for vnflight's own saves; use a shared launch when the run's saves should sync.
+- Some games add a save location of their own (a cloud sync, for example) that cannot rename saves. The engine's quick save and autosave rotation then fails in that game for players too, so a bare `save()` reports that the quick save slots could not be prepared. Workaround: save with a slot or name.
 - After a stats or inventory update is lost to a connection problem and then replaced by a newer one, its change notice can be missing. The current values shown are correct.
 - If more than about 4 MB of transcript is waiting to be read when you load, older unread rows can be skipped without a gap note. A single extremely large row can likewise make a full `state` read return no rows; `transcript` still shows them.
 
@@ -64,7 +73,9 @@ This page lists known limitations and open issues in the current vnflight releas
 
 ## Platforms
 
+- macOS is not supported yet: vnflight cannot tell whether a game it launched is still running there, and it does not plan launches of `.app` bundles, so recovery after a crash and isolated launches fail. Workaround: use Windows or Linux.
 - Windows: isolated launches of Ren'Py 6 and 7 games are refused when the vnflight data folder path contains characters outside the system's ANSI code page (for example some non-Latin user names). Workaround: set `VNFLIGHT_DATA_DIR` to an ASCII path such as `C:\vnflight-data`.
+- Windows: isolated launches are refused when the private save folder under the vnflight data folder is too deep for the game's own files there to fit in 259 characters; the refusal names the folder and how much shorter it must be. Workaround: set `VNFLIGHT_DATA_DIR` to a short path such as `C:\vnflight-data`.
 - Image handoff folders on FAT/exFAT drives (and other drives without hard links) work. On systems other than Windows, a log reader can briefly see an incomplete frame and a crash during a write can leave one behind; on any system, coarse timestamps can let a cleanup remove a frame that another reply reused. Agents still receive their images.
 
 ## Images (experimental)

@@ -91,7 +91,14 @@ class CleanupObligations:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 stream.write(payload)
                 JsonlStore.sync(stream)
-            os.replace(temporary, self.path)
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, self.path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         finally:
             Path(temporary).unlink(missing_ok=True)
         self.records = records

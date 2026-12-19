@@ -19,21 +19,39 @@ def _save_slot_from_display_name(name: str) -> str:
     return "namedh-" + slug[:38].rstrip("-") + "-" + digest
 
 
-# A load's arguments: the slot it loads, and for a named load the flag and
-# display name that only word its receipt.
-LOAD_ARGUMENT_KEYS = frozenset({"slot", "name_derived", "display_name"})
+LOAD_ARGUMENT_KEYS = frozenset({"slot", "name_derived", "display_name", "other"})
 
 
 def load_identity(args):
-    """The one load identity (R1-2): the slot it loads, derived for a name.
-
-    Resuming a load compares this, never the whole payload: a named load
-    carries ``name_derived``/``display_name`` beside its derived slot, and
-    the client's pending record, the bridge's retained restoration and its
-    replay signature must all name the same load for the same slot. Returns
-    None for anything that is not a load's argument set.
-    """
+    """The requested slot key, which alone cannot identify a load."""
     if not isinstance(args, dict) or not set(args) <= LOAD_ARGUMENT_KEYS:
         return None
     slot = args.get("slot")
     return slot if isinstance(slot, str) and slot.strip() else None
+
+
+def load_retry_args(args):
+    """Preserve the lookup kind, original key and shared-save permission.
+
+    The shim searches owner-tagged files for a name, but prefers an exact
+    filename for a slot. The same key can therefore select different files.
+    """
+    slot = load_identity(args)
+    if slot is not None:
+        identity = {"slot": slot}
+        if args.get("name_derived") is True:
+            # A compact file lookup also checks the display name. Verify its
+            # key before dropping the label from retained selector evidence.
+            if "display_name" in args:
+                name = args["display_name"]
+                if not isinstance(name, str) or _save_slot_from_display_name(name) != slot:
+                    return {}
+            identity["name_derived"] = True
+        if args.get("other") is True:
+            identity["other"] = True
+        return identity
+    # A bare shared quick-load request names no slot. Only the same
+    # selector can recover it, even after the engine reports a physical slot.
+    if isinstance(args, dict) and set(args) == {"other"} and args["other"] is True:
+        return {"other": True}
+    return {}

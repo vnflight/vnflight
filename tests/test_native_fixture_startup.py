@@ -1,36 +1,22 @@
 """Owned fixtures bypass SDK startup benchmarking, not rendering or safety."""
 import ast
-import os
 from pathlib import Path
 import textwrap
 from types import SimpleNamespace as NS
 
 import pytest
 
-from python_runtime_helpers import sdk_directory
+from engine_inventory import sdk_fact
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / 'tools/native_differential/fixture.rpy'
-VERSIONS = ('6.99.12', '7.4.11', '7.5.2', '8.0.3', '8.2.3', '8.5.2')
+VERSIONS = ('6.99.12.4', '7.4.11', '7.5.2', '8.0.3', '8.2.3', '8.5.2')
 
 
 def sdk_startup(version):
-    if version == '6.99.12':
-        configured = os.environ.get('VNFLIGHT_SDK69912')
-        engine = (Path(configured) if configured else
-                  sdk_directory('6.99.4').parent / '.vnflight/runtime-engines/renpy-6.99.12.4.2187/renpy')
-        source = engine / 'common/00gltest.rpy'
-    else:
-        configured = os.environ.get('VNFLIGHT_SDK_ROOT')
-        source = sdk_directory(version) / 'renpy/common/00gltest.rpy'
-    if configured:
-        assert source.is_file(), 'Configured SDK source is missing: ' + str(source)
-    if not source.is_file():
-        pytest.skip('Approved SDK source unavailable: ' + str(source))
-    text = source.read_text(encoding='utf-8-sig')
-    begin = text.index('    def __gl_test():')
-    end = text.index('\n    def _gl_performance_test():', begin)
-    return source, ast.parse(textwrap.dedent(text[begin:end]))
+    """The SDK's own __gl_test from common/00gltest.rpy (pinned excerpt)."""
+    key = 'common/00gltest.rpy:__gl_test'
+    return '{} {}'.format(version, key), ast.parse(sdk_fact(version, key))
 
 
 @pytest.mark.parametrize('version', VERSIONS)
@@ -56,7 +42,7 @@ def test_fixture_setup_avoids_sdk_warning_without_changing_renderer_or_safety(
     namespace = dict(config=config, renpy=renpy, _restart=False,
                      _gl_performance_test=benchmark, nd_driver=driver,
                      nd_options={'driver': driver, 'case': 'input_covered_masked'})
-    exec(compile(guard, str(source), 'exec'), namespace)
+    exec(compile(guard, source, 'exec'), namespace)
     # Positive fault control: the actual SDK guard reaches the blocking callback.
     with pytest.raises(PerformanceWarning, match='await a warning-screen choice'):
         namespace['__gl_test']()

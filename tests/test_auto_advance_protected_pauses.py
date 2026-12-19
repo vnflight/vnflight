@@ -24,14 +24,14 @@ def afm_callback(record, auto_advance=True, fast_forward=False):
     return ns["_vnf_wrap_hyperlink_afm"](None)
 
 
-def pause(source="bare", hard=False, dismiss_pause=True, resolved_delay=None):
+def pause(source="bare", hard=False, dismiss_pause=True, resolved_delay=None, predict=False):
     return dict(context=None, source=source, hard=hard, dismiss_pause=dismiss_pause,
-                resolved_delay=resolved_delay)
+                resolved_delay=resolved_delay, predict=predict)
 
 
 @pytest.mark.parametrize("record", [pause(hard=True), pause(dismiss_pause=False),
-                                    pause(source="script", resolved_delay=3.0)],
-                         ids=["hard", "dismiss_pause_false", "timed"])
+                                    pause(source="script", resolved_delay=3.0), pause(predict=True)],
+                         ids=["hard", "dismiss_pause_false", "timed", "predicting"])
 def test_agent_afm_cannot_end_a_protected_pause(record):
     assert afm_callback(record)() is False
 
@@ -55,7 +55,7 @@ def test_the_players_own_afm_keeps_native_behaviour():
     assert afm_callback(pause(hard=True), fast_forward=True)() is True
 
 
-def text_harness(mode, decision):
+def text_harness(mode, decision, predict=False):
     now, ended, kind = [100.0], [], ["pause"]
     context = object()
     renpy = NS(game=NS(context=lambda: context, interface=NS(trans_pause=False)),
@@ -83,6 +83,10 @@ def text_harness(mode, decision):
     ns["_vnf_runtime"].say_owner = None
     ns["_vnf_runtime"].pause_scopes = [dict(context=context, source="shim_limit", hard=False,
         dismiss_pause=True, resolved_delay=5.0, paced_delay=5.0)]
+    if predict:
+        # A predicting bare pause is never paced: prediction ends it.
+        ns["_vnf_runtime"].pause_scopes[0].update(source="bare", resolved_delay=None,
+                                                   paced_delay=None, predict=True)
     ns["_vnf_interaction_owner"] = lambda: dict(modal=False, called_screen=False, menu=False,
                                                 overlay=None, held=False, request=None)
     ns["_vnf_pref_sync_auto_advance"] = lambda: None
@@ -98,3 +102,12 @@ def test_periodic_auto_advance_holds_a_pause_with_decision_controls(mode, decisi
     now[0] += 1.3 if mode == "text" else 0.05
     ns["_vnf_periodic_auto_advance"]()
     assert ended == ([] if decision else [True])
+
+
+@pytest.mark.parametrize("mode", ["text", "external"])
+def test_periodic_auto_advance_leaves_a_predicting_pause_to_the_engine(mode):
+    ns, now, ended = text_harness(mode, [False], predict=True)
+    ns["_vnf_periodic_auto_advance"]()
+    now[0] += 30.0
+    ns["_vnf_periodic_auto_advance"]()
+    assert ended == []

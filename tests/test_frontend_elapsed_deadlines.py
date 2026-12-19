@@ -23,7 +23,11 @@ def scripted_transport(peer, clock, monkeypatch, family):
 
     def spend(timeout):
         budgets.append(timeout)
-        assert 0 < timeout <= .901, 'The dispatch hop increased the caller budget'
+        # The call's one-second budget started at elapsed 1000. A read before
+        # the dispatch delay (input_text's preflight, ahead of before_action)
+        # may use all of it; none may outlast it.
+        remaining = 1001 - clock.elapsed
+        assert 0 < timeout <= remaining + .001, 'The dispatch hop increased the caller budget'
         clock.sleep(min(.05, timeout))
 
     def get(path, *, timeout, **kwargs):

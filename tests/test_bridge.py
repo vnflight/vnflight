@@ -1148,6 +1148,22 @@ class TestGameState:
         assert gs.status == "running"
         assert gs.requests_by_id["choice-1"]["resolution"]["label"] == "Done"
 
+    def test_resolved_menu_retires_its_timer_but_keeps_independent_buttons(self):
+        gs = GameState()
+        gs.set_pending_request(dict(type="choice_request", id="q", choices=["East", "West"]))
+        timer = dict(screen="_timed_choice", actions=["ReleaseTimer"], label="Let the time run out")
+        journal = dict(screen="hud", actions=["ShowMenu"], label="Journal")
+        rows = [dict(source="button", screen=b["screen"], display_label=b["label"]) for b in (timer, journal)]
+        gs.push_event(dict(type="game_state", choice_request_id="q",
+                           timed_choice=dict(id="t", remaining=10, held=True, mode="hold"),
+                           interactions=rows, screen_buttons=[timer, journal]))
+        assert gs.get_state()["game_state"]["timed_choice"]["held"]
+        gs.push_event(dict(type="choice_resolved", request_id="q", label="East"))
+        ended = gs.get_state()["game_state"]
+        assert not ended.get("timed_choice")
+        assert ended["screen_buttons"] == [journal]
+        assert ended["interactions"] == rows[1:]
+
     def test_choice_resolved_event_ignores_mismatched_pending_request(self):
         gs = GameState()
         gs.set_pending_request({
@@ -2179,6 +2195,19 @@ class TestGameState:
         assert gs.consume_action("req-1") == original
         assert gs.get_input_result("req-1")["status"] == "pending"
         assert not [e for e in gs.transcript if e.get("type") == "action_superseded"]
+
+    def test_exit_cancels_queued_act_with_the_process_outcome(self):
+        gs = GameState()
+        gs.set_pending_request({"type": "choice_request", "id": "p", "choices": ["Go"]})
+        ok, message, _ = gs.submit_command_with_ack({
+            "name": "act", "nonce": "queued", "reset_generation": gs.reset_generation,
+            "args": {"index": 1}})
+        assert ok, message
+        gs.push_event({"type": "process_gone", "reason": "process_exit_unreported"})
+        outcome = gs.get_action_transaction("queued")
+        assert outcome["transaction_state"] == "failed"
+        assert "game exited" in outcome["error"]
+        assert gs.consume_command() is None
 
     def test_new_menu_cancels_queued_choice_without_destructive_action_poll(self):
         gs = GameState()
@@ -3216,6 +3245,44 @@ class TestPidWatchdog:
         assert slot_id in sm.reap_dead_slots()
         gone = [e for e in gs.transcript if e.get("type") == "process_gone"]
         assert [e.get("reason") for e in gone] == ["process_exit_unreported"]
+
+    def test_reaped_slot_records_its_ending_behind_queued_writes(self, monkeypatch):
+        sm = SlotManager()
+        slot_id = sm.assign("test_game", game_pid=2**31 - 1)
+        gs = sm.slots[slot_id]
+        queued = []
+        original = gs.push_event
+
+        def push(event, *args, **kwargs):
+            if event.get("type") == "process_gone":
+                # A direct (unqueued) write could overtake a pending ticket.
+                queued.append(gs._durability.current is not None)
+            return original(event, *args, **kwargs)
+        monkeypatch.setattr(gs, "push_event", push)
+        assert slot_id in sm.reap_dead_slots()
+        assert queued == [True]
+
+    def test_a_full_durability_queue_defers_the_reap(self, monkeypatch):
+        from contextlib import contextmanager
+        from vnflight.durability import Busy
+        sm = SlotManager()
+        slot_id = sm.assign("test_game", game_pid=2**31 - 1)
+        gs = sm.slots[slot_id]
+        original = gs._durability.batch
+
+        @contextmanager
+        def full(*args, reserve=True, **kwargs):
+            if reserve:
+                raise Busy(not_applied=True)
+            with original(*args, reserve=reserve, **kwargs) as ticket:
+                yield ticket
+        monkeypatch.setattr(gs._durability, "batch", full)
+        assert sm.reap_dead_slots() == []
+        assert slot_id in sm.slots
+        assert not [e for e in gs.transcript if e.get("type") == "process_gone"]
+        monkeypatch.setattr(gs._durability, "batch", original)
+        assert sm.reap_dead_slots() == [slot_id]
+        assert [e.get("type") for e in gs.transcript if e.get("type") == "process_gone"] == ["process_gone"]
 
     def test_reaped_slot_keeps_a_reported_ending_single(self):
         sm = SlotManager()
@@ -4863,9 +4930,8 @@ class TestActTransactionLifecycle:
         # CLOSES admission, so "act again" on its own sent the caller into a
         # 409 (a review probed exactly that).
         error = successor["error"]
-        assert "surface it targeted changed" in error
-        assert "same action_nonce returns this cancelled transaction" in error
-        assert "admission reopens" in error
+        assert "screen changed" in error and "state" in error and "wait" in error
+        assert "nonce" not in error and len(error) <= 120
         _command, (ok, _message, retry) = self._act(gs, "too-soon")
         assert ok is False
         assert retry["reason"] == "action_in_flight"
@@ -6353,20 +6419,20 @@ def test_anomaly_latch_resolves_on_story_progress_only():
 
 # -- story-entry button retires the menu it interrupted (rw70 stale render) --
 
-_GALE_ROCKS_MENU = {
+_STATION_MENU = {
     "type": "choice_request",
-    "id": "d279a5b2",
+    "id": "station1",
     "choices": [
-        "Iuno, the digger.", "Navica, the boatmaker.", "Petronius, the gossip.",
-        "Photios, the fisher.", "Porcia, the cook.",
-        "Severina, the village headwoman.", "Tatius, the armorer.",
-        "I\u2019m looking for someone.",
+        "Nell, the painter.", "Rohan, the glazier.", "June, the tailor.",
+        "Owen, the porter.", "Avery, the potter.",
+        "Silas, the station attendant.", "Nadia, the printer.",
+        "I\u2019m here to collect a parcel.",
     ],
 }
-_TRAVEL_LABEL = "\u2192 [map: Creeks \u2014 2h15m, food, work, water]"
+_TRAVEL_LABEL = "\u2192 [map: Bracken \u2014 2h15m, food, work, water]"
 
 
-def _accept_and_dispatch_travel(gs, nonce="act-1971", **overrides):
+def _accept_and_dispatch_travel(gs, nonce="act-travel", **overrides):
     """Accept a map-travel act against the current pending menu and hand it
     to the shim, the way handle_act does (submit_command_with_ack + poll)."""
     command = {
@@ -6395,17 +6461,15 @@ def _accept_and_dispatch_travel(gs, nonce="act-1971", **overrides):
 
 
 def test_story_entry_button_retires_the_menu_it_interrupted():
-    """Repro (a) from a recorded bridge transaction log:
-    01:55:13 Gale Rocks villager menu pending; 01:57:44 act 1971 travels to
-    Creeks (map_display button, story_entry, no choice_resolved); 01:57:46
-    stats_update location=Creeks; 01:57:51 arrival narration.  A state() in
-    that window must not offer the Gale Rocks menu."""
+    """Map travel interrupts a menu without sending choice_resolved.
+    Even before the location update and arrival narration, state() must
+    stop offering the station menu."""
     from vnflight.bridge import GameState
 
     gs = GameState()
     gs.push_event({"type": "game_started", "game_name": "rw"})
     gs.push_event({"type": "context", "context": "in_game"})
-    gs.set_pending_request(dict(_GALE_ROCKS_MENU))
+    gs.set_pending_request(dict(_STATION_MENU))
     assert gs.status == "waiting_for_input"
 
     original_decision = gs.get_state()["decision"]
@@ -6416,19 +6480,19 @@ def test_story_entry_button_retires_the_menu_it_interrupted():
     assert gs.get_pending_request() is None
     assert gs.get_state()["pending_request"] is None
     assert gs.status == "running"
-    assert gs.get_action_transaction("act-1971")["transaction_state"] == "applied"
+    assert gs.get_action_transaction("act-travel")["transaction_state"] == "applied"
 
     gs.push_event({"type": "stats_update",
-                   "changed": {"location": "Creeks", "pc_area": "creeks"}})
+                   "changed": {"location": "Bracken", "pc_area": "bracken"}})
     gs.push_event({"type": "narration",
-                   "text": "A few souls, carrying wooden and stone weapons "
-                           "and tools, are just leaving the village."})
+                   "text": "The last train pulls away from the platform "
+                           "while the ticket clerk locks the booth."})
     assert gs.get_state()["pending_request"] is None
 
-    # The successor (Creeks) menu registers normally.
-    gs.set_pending_request({"type": "choice_request", "id": "creeks-01",
-                            "choices": ["A young villager."]})
-    assert gs.get_pending_request()["id"] == "creeks-01"
+    # The successor (Bracken) menu registers normally.
+    gs.set_pending_request({"type": "choice_request", "id": "bracken-01",
+                            "choices": ["A station guard."]})
+    assert gs.get_pending_request()["id"] == "bracken-01"
     assert gs.status == "waiting_for_input"
 
     # A late act against the dead menu is refused, not phantom-accepted.
@@ -6437,7 +6501,216 @@ def test_story_entry_button_retires_the_menu_it_interrupted():
         "args": {"index": 1, "decision": original_decision}})
     assert ok is False
     assert outcome["reason"] == "timeline_superseded"
-    assert gs.get_pending_request()["id"] == "creeks-01"
+    assert gs.get_pending_request()["id"] == "bracken-01"
+
+
+@pytest.mark.parametrize("handoff", ["none", "alias", "successor", "alias_then_successor", "early_successor"])
+def test_story_entry_retires_timed_controls_and_prevents_reopening(tmp_path, handoff):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        gs.push_event(dict(type="context", context="in_game"))
+        button = dict(id="timer", screen="_timed_choice", label="Expire", actions=["ReleaseTimer"])
+        rows = [dict(id="1", index=1, choice_index=1, display_label="East", type="choice", source="choice"),
+                dict(id="timer", index=2, screen="_timed_choice", display_label="Expire",
+                     source="button", type="other", action_names=["ReleaseTimer"])]
+        owner = dict(interaction_owner="3:1", timeline_serial=3)
+        request = dict(type="choice_request", id="A", interactions=rows, choices=["East"], **owner)
+        frame = dict(type="game_state", choice_request_id="A", interactions=rows, choices=["East"],
+                     screen_buttons=[button], timed_choice=dict(id="old", held=True, mode="auto"), **owner)
+        if handoff == "early_successor":
+            gs.push_event(dict(frame, choice_request_id=None, choices=[], interactions=rows[1:]))
+        gs.set_pending_request(request)
+        if handoff != "early_successor":
+            gs.push_event(dict(frame))
+        assert gs.get_state()["game_state"]["timed_choice"]["held"]
+        result = _accept_and_dispatch_travel(gs)
+        if handoff.startswith("alias"):
+            gs.set_pending_request(dict(request, id="alias", logical_request_id="A", reissued_from_request_id="A"))
+            frame["choice_request_id"] = "alias"
+            gs.push_event(dict(frame))
+        if handoff.endswith("successor"):
+            gs.set_pending_request(dict(type="choice_request", id="B", choices=["North", "South"]))
+        gs.push_event(result)
+        for event in (None, dict(type="choice_withdrawn", request_id="A"), frame):
+            if event:
+                gs.push_event(dict(event))
+            current = gs.get_state()["game_state"]
+            assert not current.get("timed_choice")
+            assert not current["interactions"] and not current["screen_buttons"]
+        for late in (request, dict(request, id="C", logical_request_id="A", reissued_from_request_id="A")):
+            gs.set_pending_request(late)
+            if handoff.endswith("successor"):
+                assert gs.get_pending_request()["id"] == "B" and gs.status == "waiting_for_input"
+            else:
+                assert gs.get_pending_request() is None
+    finally:
+        gs._close_log()
+
+
+@pytest.mark.parametrize("shown", [1, 2, 3])
+def test_story_entry_with_early_timer_from_any_retired_binding(tmp_path, shown):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        gs.push_event(dict(type="context", context="in_game"))
+        owner = dict(interaction_owner="3:1", timeline_serial=3)
+        timer = dict(id="timer", screen="_timed_choice", display_label="Expire",
+                     source="button", type="other", action_names=["ReleaseTimer"])
+        gs.push_event(dict(type="game_state", interactions=[dict(timer, binding_revision=shown)],
+                           timed_choice=dict(id="early", held=True), **owner))
+        request = dict(type="choice_request", id="A", choices=["East", "West"],
+                       interactions=[dict(timer, binding_revision=1)], **owner)
+        gs.set_pending_request(request)
+        result = _accept_and_dispatch_travel(gs)
+        gs.set_pending_request(dict(request, id="B", logical_request_id="A", reissued_from_request_id="A",
+                                    interactions=[dict(timer, binding_revision=2)]))
+        gs.push_event(result)
+        assert gs.get_pending_request() is None
+        current = gs.get_state()["game_state"]
+        assert bool(current.get("timed_choice")) == bool(current.get("interactions")) == (shown == 3)
+    finally:
+        gs._close_log()
+
+
+@pytest.mark.parametrize("late_receipt", [False, True])
+def test_original_ending_can_find_a_menu_only_published_under_its_alias(tmp_path, late_receipt):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        gs.set_pending_request(dict(type="choice_request", id="B", choices=["East", "West"],
+                                    logical_request_id="A", reissued_from_request_id="A"))
+        if late_receipt:
+            gs.set_pending_request(dict(type="choice_request", id="C", choices=["North", "South"]))
+        gs.push_event(dict(type="choice_withdrawn", request_id="A"))
+        gs.set_pending_request(dict(type="choice_request", id="A", choices=["East", "West"]))
+        assert (gs.get_pending_request() or {}).get("id") == ("C" if late_receipt else None)
+    finally:
+        gs._close_log()
+
+
+@pytest.mark.parametrize("first_seen", ["original", "alias"])
+@pytest.mark.parametrize("ending", ["travel", "choice_resolved", "choice_withdrawn"])
+@pytest.mark.parametrize("late_receipt", [False, True])
+def test_resync_cannot_reopen_a_resolved_menu_even_when_original_never_arrived(
+        tmp_path, first_seen, ending, late_receipt):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        gs.push_event(dict(type="context", context="in_game"))
+        original = dict(type="choice_request", id="A", choices=["East", "West"])
+        alias = dict(original, id="B", logical_request_id="A", reissue_root_request_id="A",
+                     reissued_from_request_id="A")
+        if first_seen == "original":
+            gs.set_pending_request(dict(original))
+        gs.set_pending_request(dict(alias))
+        assert gs.get_pending_request()["id"] == "B"
+        result = (_accept_and_dispatch_travel(gs) if ending == "travel" else
+                  dict(type=ending, request_id="B", logical_request_id="A"))
+        if not late_receipt:
+            gs.push_event(result)
+        gs.set_pending_request(dict(type="choice_request", id="C", choices=["North", "South"]))
+        if late_receipt:
+            gs.push_event(result)
+        for late in (dict(alias, id="D", reissued_from_request_id="B"), original):
+            gs.set_pending_request(late)
+            assert gs.get_pending_request()["id"] == "C"
+    finally:
+        gs._close_log()
+
+
+def _menu_with_timer(rid):
+    timer = dict(id="timer", screen="_timed_choice", display_label="Expire",
+                 source="button", type="other", action_names=["ReleaseTimer"])
+    common = dict(interaction_owner="3:1", timeline_serial=3, interactions=[timer], choices=["East", "West"])
+    return (dict(common, type="choice_request", id=rid),
+            dict(common, type="game_state", choice_request_id=rid, timed_choice=dict(id="old", held=True),
+                 screen_buttons=[dict(screen="_timed_choice", actions=["ReleaseTimer"])]))
+
+
+@pytest.mark.parametrize("event", ["choice_resolved", "choice_withdrawn"])
+@pytest.mark.parametrize("publication", ["ordinary", "early", "alias", "delayed_frame"])
+def test_predecessor_ending_cannot_revoke_the_next_numbered_act(tmp_path, event, publication):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        old, frame = _menu_with_timer("old")
+        if publication == "early":
+            gs.push_event(dict(frame, choice_request_id=None))
+        if publication in ("alias", "delayed_frame"):
+            old = dict(old, id="alias", logical_request_id="old", reissued_from_request_id="old")
+        gs.set_pending_request(old)
+        if publication in ("ordinary", "alias"):
+            gs.push_event(frame)
+        gs.set_pending_request(dict(type="choice_request", id="next", choices=["North", "South"]))
+        if publication == "delayed_frame":
+            gs.push_event(frame)
+        ok, message, _ = gs.submit_command_with_ack(dict(
+            name="act", nonce="north", reset_generation=gs.reset_generation,
+            args=dict(index=1, decision=gs.get_state()["decision"])))
+        assert ok, message
+        gs.push_event(dict(type=event, request_id="old"))
+        command = gs.consume_command()
+        assert command and command["nonce"] == "north", gs.get_action_transaction("north")
+        assert not gs.get_state()["game_state"].get("timed_choice")
+    finally:
+        gs._close_log()
+
+
+@pytest.mark.parametrize("frame_first", [False, True])
+def test_late_alias_of_an_ended_choice_retires_its_frame(tmp_path, frame_first):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        original, _ = _menu_with_timer("A")
+        alias, frame = _menu_with_timer("C")
+        gs.set_pending_request(original)
+        gs.push_event(dict(type="choice_resolved", request_id="A"))
+        if frame_first:
+            gs.push_event(frame)
+        gs.set_pending_request(dict(alias, logical_request_id="A"))
+        if not frame_first:
+            gs.push_event(frame)
+        current = gs.get_state()["game_state"]
+        assert not current.get("timed_choice")
+        assert not current["interactions"] and not current["screen_buttons"]
+        assert gs.get_pending_request() is None
+    finally:
+        gs._close_log()
+
+
+def test_enrichment_without_a_timer_does_not_forget_the_early_binding(tmp_path):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.push_event(dict(type="game_started"))
+        request, frame = _menu_with_timer("A")
+        gs.push_event(dict(frame, choice_request_id=None))
+        gs.set_pending_request(request)
+        gs.set_pending_request(dict(request, interactions=[]))
+        gs.push_event(dict(type="choice_withdrawn", request_id="A"))
+        assert not gs.get_state()["game_state"].get("timed_choice")
+    finally:
+        gs._close_log()
+
+
+def test_exit_during_acceptance_reports_the_exit_before_the_surface_change(tmp_path, monkeypatch):
+    gs = GameState(storage_dir=str(tmp_path))
+    try:
+        gs.set_pending_request(dict(type="choice_request", id="A", choices=["East"]))
+        persist = gs._persist_transaction
+
+        def exit_while_persisting(record):
+            saved = persist(record)
+            gs.push_event(dict(type="process_gone", reason="process_exit_unreported"))
+            return saved
+
+        monkeypatch.setattr(gs, "_persist_transaction", exit_while_persisting)
+        ok, message, _ = gs.submit_command_with_ack(dict(
+            name="act", nonce="exit", reset_generation=gs.reset_generation, args=dict(index=1)))
+        assert not ok and "game exited" in message, message
+        assert gs.consume_command() is None
+    finally:
+        gs._close_log()
 
 
 def test_story_entry_retire_keeps_a_request_newer_than_the_act():
@@ -6448,7 +6721,7 @@ def test_story_entry_retire_keeps_a_request_newer_than_the_act():
     gs = GameState()
     gs.push_event({"type": "game_started", "game_name": "rw"})
     gs.push_event({"type": "context", "context": "in_game"})
-    gs.set_pending_request(dict(_GALE_ROCKS_MENU))
+    gs.set_pending_request(dict(_STATION_MENU))
 
     result = _accept_and_dispatch_travel(gs)
     gs.set_pending_request({"type": "choice_request", "id": "newer-01",
@@ -6468,7 +6741,7 @@ def test_only_a_story_entry_button_retires_the_pending_menu():
         gs = GameState()
         gs.push_event({"type": "game_started", "game_name": "rw"})
         gs.push_event({"type": "context", "context": "in_game"})
-        gs.set_pending_request(dict(_GALE_ROCKS_MENU))
+        gs.set_pending_request(dict(_STATION_MENU))
         return gs
 
     # One act per GameState: the bridge refuses a second act while the first
@@ -6478,11 +6751,11 @@ def test_only_a_story_entry_button_retires_the_pending_menu():
         gs, nonce="act-panel", story_entry=False, screen="quick_menu",
         label="Character")
     gs.push_event(panel)
-    assert gs.get_pending_request()["id"] == "d279a5b2"
+    assert gs.get_pending_request()["id"] == "station1"
 
     gs = fresh()
     choice = _accept_and_dispatch_travel(
         gs, nonce="act-choice", resolved_as="choice", story_entry=True,
-        screen=None, label="Iuno, the digger.")
+        screen=None, label="Nell, the painter.")
     gs.push_event(choice)
-    assert gs.get_pending_request()["id"] == "d279a5b2"
+    assert gs.get_pending_request()["id"] == "station1"

@@ -33,6 +33,25 @@ def test_late_never_seen_preclick_frame_cannot_settle_by_arrival_order(monkeypat
     assert p.game.get_action_transaction('one')['transaction_state'] == 'settled'
 
 
+@pytest.mark.parametrize("menu", [None, "menu"])
+def test_late_click_evidence_settles_without_replacing_a_newer_menu_frame(monkeypatch, menu):
+    now = fake_clock(monkeypatch)
+    p = scenario()
+    p.admit()
+    p.final(click_render_pending=True)
+    if menu:
+        p.game.set_pending_request(dict(type='choice_request', id=menu, choices=['New'],
+                                        _source_id='owned-shim', _source_seq=5))
+    p.screen(5, choice_request_id=menu, _source_seq=7)
+    p.screen(4, choice_request_id=menu, _source_seq=6, click_completed_nonce='one',
+             snapshot_texts=['obsolete'])
+    now[0] += 2
+    tx = p.game.get_action_transaction('one')
+    assert tx['transaction_state'] == 'settled' and tx['settled_by'] == 'click_render_completed'
+    assert tx['settled_screen']['_source_seq'] == 6 and 'snapshot_texts' not in tx['settled_screen']
+    assert p.game.get_state()['game_state']['_source_seq'] == 7
+
+
 @pytest.mark.parametrize('invalid', ['nonce', 'source', 'timeline', 'lane', 'sequence',
                                    'no_request', 'no_click', 'failed', 'choice', 'story'])
 def test_unowned_or_non_screen_completion_cannot_release_act(monkeypatch, invalid):

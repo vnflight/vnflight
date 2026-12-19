@@ -98,6 +98,8 @@ Modules under `src/vnflight/`:
 
 Integrations provision a launcher and reservation before spawning a game, using the role-specific routes in [PROTOCOL.md](PROTOCOL.md). Construct `BridgeClient` with a typed `Credential`, or open a provisioned session through `session_runtime.open_session`. Do not recover tokens from the shared cursor file or put secrets in argv. A multi-game launcher uses the same provisioning flow as other consumers; it cannot poll slot routes with its admin credential.
 
+Process adoption rests on two proofs taken at registration. The launcher mints one reservation identity (`game_launch_id`) and a shim secret per launch; `build_child_env` passes both as `VNFLIGHT_LAUNCH_ID` and `VNFLIGHT_SHIM_TOKEN` (a store launch writes them to `game/vnflight_launch.json` instead). The shim sends `launch_id` and its own `game_pid` in `POST /slots/assign`. `ReservationAuthority.claim` accepts it only with that reservation's shim secret: this proves the launch. The secret does not prove the process, so `SlotManager.claim_registration` captures the reported PID's identity and then asks the operating system whether that PID holds the registering connection (`process_ownership.tcp_connection_owned_by`, Windows and Linux; anything else fails closed). Only then does the reservation reply carry `process_verified: true`, and `launch_execution.registered_plan_process` adopts no other registration. The executable's folder plays no part, so wrappers anywhere on disk work. The captured start time must precede the registration, and stop compares it again before any signal, so a reused PID never matches. The plan's `census_scopes` remain, for claim recovery only. A game that never registers is still this launch's when its launcher started it: a Ren'Py 6.99 `renpy.exe` starts the engine as its child and exits. The launch holds the launcher's spawn handle for its whole wait, so the launcher's PID names no other process; `process_ownership.capture_launched_children` records the exact identity of each process whose parent is that PID and that started after it (`launched_children` on the reservation), and stop ends them through the same identity check. They are recorded when the launcher is first seen exited, when the wait ends without registration, and before the launch gives up on a registration (a refused shim, a failed receipt). A stop that ends an unregistered launch whose launcher still runs records and ends what that launcher started as well: it holds no spawn handle, so the launcher must still be alive after the process census was read (`capture_launched_children(handle_held=False)`). On Windows stop then holds a handle to the launcher while ending it and reads its children once more (`process_ownership.held_owned_process`): an engine started between the first census and the launcher's end is ended too. POSIX offers no such hold for a process another client started, so there that window remains (a Ren'Py `renpy.sh` launcher replaces itself with the engine rather than starting a child). While a recorded child is not proven gone, the launch never concludes that the game exited before registering: the installation census may not look where a wrapper started its engine. Nothing is matched by name or folder. In the test suite the test process may register on behalf of a game it simulates, but only over a connection the operating system confirms it holds; tests marked `real_connection_owner` get the production check unchanged.
+
 Credential activation changes bridge/client/CLI/MCP together. Keep an old integration pinned to a fixed compatible checkout until its adapter is migrated; a new slot start must not pick up a newly built bridge with old provisioning code. Independent HTTP servers own separate slot tables and bridge identities. The authentication tests exercise real HTTP; process-cleanup tests verify which actual subprocesses survive.
 
 ## Writing a mod
@@ -108,18 +110,30 @@ The generic scrape publishes a shown screen's buttons, but its text only for awa
 
 ```renpy
 init -989 python:
-    # Expose stats/inventory the generic scrape cannot see.
+    # Expose stats/inventory the generic scrape cannot see. The info tool
+    # shows them; a change is reported in wait and act replies. "_summary"
+    # is the one-line status replies end with.
     def _vnf_get_inventory_stats():
         inventory = [{"name": it.name, "quantity": it.count} for it in renpy.store.inventory]
-        stats = {"hp": renpy.store.hp, "coins": renpy.store.coins}
+        stats = {"hp": renpy.store.hp, "coins": renpy.store.coins,
+                 "_summary": "HP {} | Coins {}".format(renpy.store.hp, renpy.store.coins)}
         return inventory, stats
+    # Group stats for info(node="STATS/Character"), with display names.
+    _vnf_register_info_block("character", "Character", parent="STATS",
+                             keys=["hp", "coins"], labels={"hp": "HP", "coins": "Coins"})
 
     # Rewrite scraped screen data: rename buttons, drop noise.  Each entry
     # is a per-screen dict with "_tag", "texts", "choices" and "buttons".
     # A button dict carries "label", "actions" (action class names),
     # "action_strs" (their repr), "is_disabled", "is_selected" and
-    # "is_return". An image-only fallback has _label_source == "image"
+    # "is_return". _label_source says where the label came from: "text",
+    # "author", "alt", "unlabelled", or with infer_control_labels
+    # "action_value", "action_hint" or "image". _locator identifies the
+    # widget (see input control transforms). An image-only fallback has _label_source == "image"
     # and a label like "[Image: map.png]"; prefer an action-specific match.
+    # Set btn["_decision_point"] = True on a button that commits a decision
+    # made by in-place picks (a chooser's confirm button): when its click
+    # ends the interaction, rewind(to="choice") can return to that screen.
     def _my_transform(per_screen):
         for scr in per_screen:
             if scr.get("_tag") != "map_screen":
@@ -201,8 +215,13 @@ adapter interface.
 `vnf_player.infer_control_labels` is a boolean, default `False`.
 Visible text and author accessibility/tooltip text take precedence in either
 mode. Only an explicit `True` enables fallback names from action values, action
-identifiers and image filenames. Publication supplies a neutral placeholder when
-the shared label extractor finds no text; native locators retain the empty label.
+identifiers and image filenames. Without text, author text or alt, a bar or drag
+takes the label beside it in its own layout (the rule is documented in
+`vnflight.rpy` under "Layout-neighbour names"); buttons are never named from their
+neighbours, since text beside an icon is as often a heading as its name, so an
+adapter names a game's icons. Publication supplies a neutral placeholder when no
+name is found; native locators retain the extractor's label, so a published
+layout name is matched like an adapter rename.
 
 `_vnf_clock()` serves transient adapter deadlines (monotonic
 elapsed seconds on all supported engines, including SDK6). Never save
@@ -229,6 +248,22 @@ games run with `hold`. A repeating `Function(...)` poll (a music quantizer) is
 background polling under `auto` and needs no exemption; the held-line check
 reads timers by the same rule.
 
+`_vnf_expect_text_after(target, seconds)` declares a decision surface whose
+text comes a moment after its controls: a game that draws the controls in one
+interaction and their question in the next. `target` is a screen tag, matched
+against the screens of the published decision rows, or a predicate called
+with copies of those rows that returns `True` for the surface. `seconds` is
+a number above 0 and at most 5. While that surface is the decision and its
+interaction shows no text (no dialogue line, no text drawn outside screens,
+no awaited screen's text), the shim marks the game state with the hold; an
+act or wait that reaches the surface then reads on until the text or any new
+story row arrives, for at most `seconds` counted from when the reader first
+saw the surface, and never holds the same surface twice. Cost: a reply on a
+declared surface can come up to `seconds` later; replies on every other
+surface are unchanged. Declare only surfaces you observed arriving ahead of
+their text (from logs); register at adapter init. Registrations reset on
+shim reload, and a failing predicate is contained and holds nothing.
+
 `vnf_player.timer_start` is `shown` or `observed`. Observed
 real-time countdowns start only after the final public response acknowledges
 their current scope; duplicate acknowledgments do not restart them.
@@ -244,9 +279,11 @@ Callback registrations require a callable and, where supplied, a finite numeric
 priority. This boundary contains ordinary declaration errors; native engine
 control transfers still propagate.
 
-The shim API number (`_vnf_shim_api`, currently 4 on the visual-policy experiment) is separate from the bridge
-wire protocol. It increases when the adapter API gains something an adapter can
-depend on; each adapter declares the minimum it needs.
+The shim adapter API (`_vnf_shim_api`) is versioned separately from the bridge
+wire protocol. Revision 1 includes the `collapse` parameter for button categories,
+`_vnf_register_info_block` and `_vnf_expect_text_after`. Increment the revision
+when adding a feature an adapter can depend on. Each adapter declares the
+minimum revision it needs.
 
 The official adapters also use the following supported observation helpers. Call
 them on the engine thread; live widgets, actions and locators are transient and
@@ -271,11 +308,13 @@ must never be stored in player saves or sent over the bridge.
 | `_vnf_add_alias_provider(fn, priority=50)` | Register additional label aliases for current controls; aliases do not grant reachability. |
 | `_vnf_group_by_section(scr, depth=None)` | Group a scraped screen's texts and buttons by their recorded section. |
 | `_vnf_native_pending(*kinds)` | Observe whether a queued native operation of a requested kind is pending. |
-| `_vnf_register_button_category(name, header, compact=False)` | Register display grouping for adapter-classified buttons. |
+| `_vnf_register_button_category(name, header, compact=False, collapse="open")` | Register display grouping for adapter-classified buttons. `collapse` sets how act, wait and state replies may fold the section: `"open"` (shown; the reader may close it), `"closed"` (starts closed: replies show its header, item count and selection, and the `sections` tool shows the rows; the reader may open it) or `"never"` (always shown). Registering a built-in category such as `navigation` under its own name sets only its `collapse`. See `DESIGN_TREE_SECTIONS.md`. |
+| `_vnf_register_info_block(name, header, parent=None, keys=None, labels=None, collapse="open")` | Group stats into a named block for the `info` tool; metadata only. The values still come from `_vnf_get_inventory_stats()` and stay flat, so change notices are unchanged. `keys` lists the stat keys the block shows, in order; a key no block lists stays in the built-in `STATS` block. A key starting with `_` produces no change notice and is shown only in a block that lists it (a skill table the game shows on its own screen). `labels` maps stat keys to display names. `parent` names the block it sits in (`"STATS"` gives `info(node="STATS/Skills")`); a block with an unknown or circular parent sits at the top level. `collapse="closed"` makes `info()` show only its header and a count line; `info(node=...)` always shows it in full. A `<key>_desc` stat is shown as the note of its `<key>` row. Registering a built-in block (`STATUS`, `STATS`, `INVENTORY`) sets only its header, labels and collapse; `info(node=...)` then names it by that header only (`name` is never shown or matched). Registering a name again replaces its entry and keeps its place. Blocks with the same parent need distinct headers: `info(node=...)` matches a header case-insensitively and also without a trailing parenthetical, so a header that matches a sibling's that way is refused (the adapter error names both). Registration may happen at init or later, for example once a game's own table exists. |
 | `_vnf_set_diag_state_vars(names)` | Select local diagnostic store variables; never include secrets or masked input. |
 | `_vnf_set_screen_display_name(screen_tag, display_name)` | Give a native screen tag a display name without changing its identity. |
 | `_vnf_set_timer_description(target, description)` | Describe a native timer's Jump/Call label without changing its behavior. |
 | `_vnf_exempt_screen_timers(screen_tag, reason)` | Declare a screen's timers cosmetic: never held, counted down or released during a decision. |
+| `_vnf_expect_text_after(target, seconds)` | Declare a surface (screen tag or row predicate) whose text follows its controls; act and wait read on for that text up to `seconds` (at most 5). See above. |
 
 A menu augmentation context retains `choices`, `value_map`, `next_idx`,
 `pre_sets`, `pre_resolve_steps` and `shared`. Every choice has a text `label`;
@@ -313,11 +352,29 @@ list on Ren'Py 8. On Ren'Py 6/7 the dispatcher calls the
 shim observer, then adapter observers, then the game's original callback.
 Ordinary observer errors are contained; an error from the original propagates.
 
-- `_vnf_get_inventory_stats()` → `(inventory, stats)`; override it to expose the game's own data.
+- `_vnf_get_inventory_stats()` → `(inventory, stats)`; override it to expose the game's own data. The `info` tool shows it (STATUS from `_summary`, STATS, INVENTORY headed and named by `_inventory_label` when set, and the blocks `_vnf_register_info_block` declares); wait and act replies report its changes and end with `_summary`; state shows `_summary` as its status line, and shows none without it.
 - `_vnf_apply_inventory_changes(changes)` and `_vnf_apply_stats_changes(changes)`
   are the only supported write overrides. They require the operator debug marker
   and adapter domain validation; they are not normal-play capabilities.
 - `_vnf_add_screen_transform(fn, priority=50)`: `fn(per_screen_list) -> per_screen_list`, runs on every scrape.
+- `_vnf_add_input_control_transform(fn, priority=50)`: `fn(rows) -> rows`, runs on
+  every scrape for each screen's input controls (bars, keys, drags), before their
+  native action rows are built. Each row is a copy of the published row (`id`,
+  `kind`, `label`, `value`, `range`, `destination`, `screen`...) plus a private
+  `_locator`. Change `label`, `description`, `tooltip` or `group_description`
+  (neighbouring bars sharing one are printed under one heading); set
+  `hidden: True` or leave a row out to hide it. Rows must keep their `id`, labels
+  must be nonempty strings; an exception or invalid return is recorded in
+  `inspect.adapter_hook_failures` (hook `input_control_transform`) and the rows
+  stay as the preceding pass left them. Buttons are not input controls: rename
+  them in a screen transform.
+- `_locator`, on buttons in screen transforms and on input control rows, is a
+  mapping that is never published: `screen`, `layer`, `path` (child indices from
+  the screen root, as in control ids), `widget_id` (the screen-language `id`, when
+  set), `style` (the widget's style name) and, for bars, `value_source` (the value
+  provider's `type` plus its `field`, `variable` or `key` and its `owner` —
+  `store`, `persistent` or `preferences` — where the engine stores them). Use it
+  to recognize a control; variable names stay out of agent text.
 - `_vnf_set_overlay_presentation(screen_tag, mode)` selects `modal` or `layered`
   presentation and registers the overlay if necessary.
 - `_vnf_register_menu_screen(screen_tag)` declares a menu screen to observe.
@@ -362,7 +419,8 @@ Text and external auto-advance require an active, displayed say/NVL lifecycle, o
 Automatic advance preserves timed pauses, hard pauses and `_dismiss_pause=False`
 when fast-forward is off, including in external mode. Explicit fast-forward uses
 the native zero-duration timer and returns `False`; it never fabricates a clicked
-pause (`True`). Manual advance may dismiss an ordinary pause, but still refuses
+pause (`True`). A bare pause still holds under fast-forward while a decision
+screen is shown or a rewind landed on it. Manual advance may dismiss an ordinary pause, but still refuses
 hard and non-dismissable pauses.
 Music-position pauses use the engine's resolved timer where available. SDK6
 conservatively waits when its audio clock is unavailable; manual advance remains
@@ -406,6 +464,27 @@ cannot raise back into the engine. These are runtime helpers, not adapter APIs.
 
 See [Protocol and continuation contracts](PROTOCOL.md) for launch handoffs, native execution receipts, cursor ownership, load readiness, and transport recovery.
 
+## Native interaction safety
+
+An act belongs to the context in which its controls were published. Opening a
+nested shop or dialogue suspends the parent menu; returning publishes that menu
+again. A delayed choice whose menu no longer owns input refuses with
+`menu_not_current` without selecting a value. Entering a child context confirms
+navigation, not completion of the child's game logic.
+
+Remote `start` accepts `start` and an adapter's local `vnf_player.start_labels`.
+Other labels require the operator debug marker. Ordinary `advance` respects hard
+pauses and `_dismiss_pause`; explicit pacing settings retain their documented
+behaviour. Saves are refused during engine startup and splash screens.
+
+Agent preference claims apply live. Persistent serialization uses a separate
+snapshot with the player's values, preserving subsequent player edits. Removing
+the shim after a killed session therefore does not leave those agent claims on
+disk. Existing recovery stashes from earlier versions are still reconciled.
+
+Changes to the shim or decision ownership need the unit tests and a live check
+on both Ren'Py 7 and Ren'Py 8; see [Testing](#testing).
+
 ## Testing
 
 ```bash
@@ -417,7 +496,7 @@ python -m pytest tests/test_build.py -q      # dist/ matches build_vnflight.py o
 After editing `src/`, run `python build_vnflight.py` and commit the regenerated
 `dist/` files; otherwise `tests/test_build.py` fails.
 
-The shim's unit tests only string-match and stub-execute `vnflight.rpy`; nothing runs it. After any shim change, drive the built CLI against a real game on **both** Ren'Py 7 and Ren'Py 8 (the defects that reach users differ between them): `launch --wait`, `act Start`, `wait`, `back` at the story screen (must refuse), `cmd debug_crash` (needs an empty `game/vnflight_debug.enabled` marker file) then `act Ignore` (the exception screen must render and clear), a panel or overlay if the game has one, and `stop`. The sample games run on both engines when you point two config entries at the same project directory with different SDKs.
+The shim's unit tests only string-match and stub-execute `vnflight.rpy`; nothing runs it. After any shim change, drive the built CLI against a real game on **both** Ren'Py 7 and Ren'Py 8 (the defects that reach users differ between them): `launch --wait`, `act Start`, `wait`, `back` at the story screen (must refuse), `cmd debug_crash` (needs an empty `game/vnflight_debug.enabled` marker file) then `act Ignore` (the exception screen must render and clear), a panel or overlay if the game has one, and `stop`. Echoes of Tomorrow runs on both engines when you point two config entries at the same project directory with different SDKs.
 
 ## Engine gotchas
 
@@ -599,6 +678,6 @@ Screen images carry private view anchors through presentation metadata, separate
 
 `sample_ready(row)` returns a boolean and gates only ordinary sampling. It may defer sparse headings without using up the page budget; its waiting time is not part of the capture deadline. It does not promise that typing has finished and cannot override `readiness=False`. Closing samples ignore this density gate so a short but valid page can still be seen. Callbacks run only during normal scraping, never in the draw hook. Pair a pre-clear `_vnf_finish_visual_view(screen)` with a changed `revision` on the next scrape when a screen is reused for a new page. The outgoing pixels must already have been drawn; the hook does not render or advance anything.
 
-The experimental Echoes adapter uses one ordinary sample once the scraped panel contains at least 320 rendered characters, then at most one changed closing sample. This is a density heuristic, not proof of a full or completed exchange. It measures the raw scrape before canonical text completion and uses the existing terminal generation as its page revision.
+For example, an adapter for a terminal-heavy game can take one ordinary sample once the scraped panel contains at least 320 rendered characters, then at most one changed closing sample. This is a density heuristic, not proof of a full or completed exchange. Such a gate measures the raw scrape before canonical text completion and can use the game's own page counter as its revision.
 
-The paired experimental Echoes adapter selects its map, terminal, KIT, LOG and audit views, with one content-gated sample and a closing hint per live terminal page. This branch does not implement animation clips, continuous model streaming, or screenshots on every text update. The default remains `see_visuals=False`.
+An adapter can select its map, terminal and panel views this way, with one content-gated sample and a closing hint per live page. Animation clips, continuous model streaming and screenshots on every text update are not implemented. The default remains `see_visuals=False`.

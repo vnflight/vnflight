@@ -426,3 +426,18 @@ def test_ordinary_call_paused_after_precheck_cannot_enter_forced_recovery():
             if thread.ident is not None:
                 thread.join(3)
     assert not ctx._lifecycle_call_lock.locked() and not original.locked()
+
+
+@pytest.mark.parametrize('name', ['stop', 'state'])
+def test_attach_failure_never_blocks_stop(name):
+    """stop names its own target; another tool still reports why it cannot attach."""
+    ctx = HandlerContext(MockClient())
+    def attach():
+        raise RuntimeError('selection cannot be played')
+    ctx.hooks.ensure_attached = attach
+    if name == 'stop':
+        assert dispatch(ctx, name, lambda: {'ok': True}) == {'ok': True}
+    else:
+        with pytest.raises(RuntimeError, match='cannot be played'):
+            dispatch(ctx, name, lambda: {'ok': True})
+    assert not ctx._presentation_call_lock.locked()

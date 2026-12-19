@@ -110,11 +110,13 @@ def action_recovery(result: dict) -> str:
                 and (transaction.get("reason") == "outcome_unconfirmed"
                      or transaction.get("auto_selection_retired")))):
         return "state"
-    if (transaction.get("transaction_state") == "failed"
-            and (transaction.get("mutation_may_have_applied") or result.get("mutation_may_have_applied"))):
-        # A terminal receipt whose effects may have applied: its nonce has
-        # nothing more to say; only the current game does.
-        return "state"
+    # A click can have run without a final observable frame. The bridge
+    # retires that observation even when a later correction is possible.
+    state = transaction.get("transaction_state")
+    if state == "failed" or (state and transaction.get("pending") is False):
+        if any(view.get("outcome_unconfirmed") or view.get("observation_unconfirmed")
+               or view.get("mutation_may_have_applied") for view in (transaction, result)):
+            return "state"
     return "wait"
 
 
@@ -164,6 +166,19 @@ def resume_ids(name, result) -> dict:
         return {}
     return {key: value for key, value in ids.items()
             if name in RESUME_PARAMETERS.get(key, ()) and isinstance(value, str) and value}
+
+
+def applied_superseded_load(nonce, records=()):
+    """The bridge's retired record of this load's own restoration, when it applied.
+
+    A restoration record says applied only after the shim's success receipt
+    for that load (the engine restored the save). A record superseded after
+    that applied, whatever the game did next; the record (or None) is what
+    the load reply reports from.
+    """
+    return next((record for record in reversed([record for record in records if isinstance(record, dict)])
+                 if record.get("command_nonce") == nonce and record.get("applied") is True
+                 and record.get("restore_id") and type(record.get("boundary_seq")) is int), None)
 
 
 def load_superseded_result(nonce, records=(), error=None) -> dict:
@@ -344,7 +359,11 @@ def _classify_action(result: dict) -> OutcomeKind:
     # confirmed admission makes that flag a successful pending submission.
     pending_input = (result.get("input_pending") and result.get("accepted") is True
                      and result.get("ok") is True)
-    if state == "accepted" or result.get("execution_pending") or pending_input:
+    # A drag completes only when its render is observed (settled); its
+    # release receipt alone (applied) still awaits that check.
+    # A wait's result names the operation in its transaction view.
+    applied_drag = state == "applied" and (transaction.get("operation") or result.get("operation")) == "drag"
+    if state == "accepted" or result.get("execution_pending") or pending_input or applied_drag:
         return "pending"
     if result.get("outcome_confirmed") is False:
         return "unconfirmed"
@@ -380,7 +399,7 @@ def mcp_tool_failed(name: str, result: dict) -> bool:
     evidence.extend(result[key] for key in ('transaction', 'retry_refusal')
                     if isinstance(result.get(key), dict))
     acknowledged = action_verdict(result).accepted and any(
-        item.get('transaction_state') in {'accepted', 'applied'}
+        item.get('transaction_state') in {'accepted', 'applied', 'settled'}
         or item.get('accepted') is True or item.get('execution_applied') is True
         or (item.get('confirmed') is True and item.get('success') is True)
         for item in evidence)

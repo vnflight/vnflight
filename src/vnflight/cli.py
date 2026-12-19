@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import base64
+import copy
 import hashlib
 import json
 import math
@@ -35,7 +36,9 @@ from . import __version__
 from .mod_fetch import fetch_mods_manifest
 from .adapter_provenance import RECEIPT_LIMIT, adapter_record, valid_adapter_records
 from .delivery_ownership import ActionDeliveryOwnership
-from .shown_decision import restore_shown_decision, shown_decision_snapshot
+from .presented_table import (private_read, restore_shown_decision, set_binding, shown_decision_snapshot,
+                              without_screen)
+from .sections import restore_section_view
 from .shim_schema import transport_health
 from pathlib import Path
 from dataclasses import dataclass
@@ -50,13 +53,13 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 from .client import BridgeClient, normalize_bridge_url, preserve_prefetched_events, input_continuation_metadata, command_continuation_metadata, command_receipt_watches
-from .client import PERSISTED_ACTION_RETIREMENTS, RESERVATION_PENDING_MESSAGE, transcript_gap
+from .client import PERSISTED_ACTION_RETIREMENTS, unclaimed_reservation_error, client_notice, transcript_gap
 from .reset_outcomes import reset_lines, summarize_reset
-from .tool_text import (notice_text, progress_report_lines, render_tool_text, resume_guidance,
+from .tool_text import (answering_tool, notice_text, progress_report_lines, render_tool_text, resume_guidance,
                         returned_story_text, verdict_fallback)
 from .action_outcome import finalize_action_result
-from .result_json import friendly_json_result, recorded_ended_by, recorded_game_status, recorded_status_line
-from .lifecycle import item_is_default_focus_chrome
+from .result_json import debug_wait_result, friendly_json_result, recorded_ended_by, recorded_game_status, recorded_status_line
+from .lifecycle import has_actionable_screen_buttons, item_is_default_focus_chrome
 from .format import (
     _bold,
     _cyan,
@@ -72,13 +75,16 @@ from .format import (
     format_event,
     format_events,
     format_interactions,
-    format_main_menu,
     format_pending_request,
+    tool_ref,
 )
 from .handlers import (
     HandlerContext,
+    _private_state_read,
     handle_tool,
     render_tool_result_text,
+    rewind_landing_unread_note,
+    story_landed_note,
     strip_internal_result_fields,
     wait_reached_stop,
 )
@@ -713,6 +719,64 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
             print(_aborted_text())
             return 1
 
+    # 6a. Invalidate compiled cache so Ren'Py recompiles the new .rpy
+    # files on next launch.  Without this, Ren'Py can keep loading a
+    # stale .rpyc / bytecode.rpyb that was compiled before this install,
+    # making shim changes silently no-op.  Covers both the Ren'Py 7
+    # layout (game/cache/bytecode.rpyb) and the Ren'Py 8 layout
+    # (game/cache/bytecode-312.rpyb + py3analysis.rpyb + pyanalysis.rpyb
+    # + screens.rpyb).  This runs BEFORE any file is replaced: a cache
+    # file that cannot be removed (a running game holds it open on
+    # Windows) refuses the install while the old files and receipt still
+    # stand, so the next run is not "already up to date" and retries.
+    any_updated = (not shim_up_to_date) or not all(mods_up_to_date) or bool(obsolete_adapters)
+    if any_updated:
+        invalidated, uncleared = [], []
+
+        def _clear_compiled(path, shown):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                uncleared.append(f"{shown} ({exc.strerror or exc})")
+                return
+            invalidated.append(shown)
+
+        # Delete .rpyc for the installed .rpy files.
+        for rpy_path in [target_shim] + [target_game_dir / name for _, name, _ in mod_files]:
+            rpyc_path = rpy_path.with_suffix(".rpyc")
+            if rpyc_path.exists():
+                _clear_compiled(rpyc_path, rpyc_path.name)
+        # Delete whole-project compiled caches; Ren'Py regenerates them
+        # on launch.  Keep shaders.txt (non-python cache).
+        cache_dir = target_game_dir / "cache"
+        if cache_dir.is_dir():
+            cache_names = {
+                "pyanalysis.rpyb",
+                "py3analysis.rpyb",
+                "screens.rpyb",
+            }
+            cache_paths = [
+                path for path in cache_dir.glob("bytecode*.rpyb")
+                if path.is_file()
+            ]
+            cache_paths.extend(cache_dir / name for name in cache_names)
+            for cache_path in cache_paths:
+                if cache_path.exists():
+                    _clear_compiled(cache_path, "cache/" + cache_path.name)
+        if invalidated:
+            print(_dim(f"    Cleared compiled cache: {', '.join(invalidated)}"))
+        if uncleared:
+            print()
+            print(_red(
+                f"✗ Nothing installed for '{display_id}': the old compiled cache could not "
+                f"be removed: {', '.join(uncleared)}. Ren'Py would keep running the old "
+                "compiled code. Close the game (and anything else using these files), "
+                f"then run install-shim {display_id} again."
+            ))
+            return 1
+
     # 6. Prepare the complete update, then publish with failure rollback.
     errors = 0
     replacements = []
@@ -741,52 +805,6 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
     # Only remove obsolete adapters after all requested copies succeeded.
     for obsolete in obsolete_adapters:
         print(_green(f"  - Removed obsolete adapter {obsolete.name}"))
-
-    # 7b. Invalidate compiled cache so Ren'Py recompiles the new .rpy
-    # files on next launch.  Without this, Ren'Py can keep loading a
-    # stale .rpyc / bytecode.rpyb that was compiled before this install,
-    # making shim changes silently no-op.  Covers both the Ren'Py 7
-    # layout (game/cache/bytecode.rpyb) and the Ren'Py 8 layout
-    # (game/cache/bytecode-312.rpyb + py3analysis.rpyb + pyanalysis.rpyb
-    # + screens.rpyb).
-    any_updated = (not shim_up_to_date) or not all(mods_up_to_date) or bool(obsolete_adapters)
-    if any_updated:
-        invalidated = []
-        # Delete .rpyc for the installed .rpy files.
-        for rpy_path in (
-            [target_shim]
-            + [target_game_dir / name for _, name, _ in mod_files]
-        ):
-            rpyc_path = rpy_path.with_suffix(".rpyc")
-            if rpyc_path.exists():
-                try:
-                    rpyc_path.unlink()
-                    invalidated.append(rpyc_path.name)
-                except Exception:
-                    pass
-        # Delete whole-project compiled caches; Ren'Py regenerates them
-        # on launch.  Keep shaders.txt (non-python cache).
-        cache_dir = target_game_dir / "cache"
-        if cache_dir.is_dir():
-            cache_names = {
-                "pyanalysis.rpyb",
-                "py3analysis.rpyb",
-                "screens.rpyb",
-            }
-            cache_paths = [
-                path for path in cache_dir.glob("bytecode*.rpyb")
-                if path.is_file()
-            ]
-            cache_paths.extend(cache_dir / name for name in cache_names)
-            for cache_path in cache_paths:
-                if cache_path.exists():
-                    try:
-                        cache_path.unlink()
-                        invalidated.append("cache/" + cache_path.name)
-                    except Exception:
-                        pass
-        if invalidated:
-            print(_dim(f"    Cleared compiled cache: {', '.join(invalidated)}"))
 
     # 8. Summary notes
     if not always_on and not shim_up_to_date:
@@ -919,11 +937,21 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
     if deferred:
         preserve_prefetched_events(session, deferred)
     _restore_delivered_ledger(session, client_state, state_key)
+    # The reader's open/closed sections outlive a new game instance; the
+    # sections it was shown are compared by content, so they may too.
+    restore_section_view(session, saved.get("section_view"))
+    if callable(getattr(session, "restore_text_follows", None)):
+        session.restore_text_follows(saved.get("text_follows"))
     # Lines a load skipped while this call read nothing are told by the next
     # call, as MCP does.
     parked = saved.get("load_parked_unread")
     session._load_parked_unread = ([seq for seq in parked if type(seq) is int and seq > 0]
                                    if isinstance(parked, list) else None) or None
+    # The earliest action id still valid for an unresolved nonce (a lifecycle
+    # boundary seen while its id was unknown) is restored first: tracking
+    # the nonce applies it, and a receipt older than it is not this timeline's.
+    # (Its shape is checked when the client state is read.)
+    session._action_boundary_floor_by_nonce.update(saved.get("action_boundary_floors") or {})
     for nonce, action_id in saved.get("active_actions", []):
         session._track_action_nonce(nonce, action_id)
     for nonce in session._uncertain_act_commands:
@@ -933,6 +961,9 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
         getattr(session, attribute).update({nonce: value for nonce, value in
             (saved.get(field) or {}).items() if nonce in session._active_action_nonces})
     for nonce in session._active_action_nonces:
+        number = (saved.get("action_numbers") or {}).get(nonce)
+        if type(number) is int and number > 0:
+            session._action_numbers_by_nonce[nonce] = number
         session._action_nonce_age_deadline(nonce)
     live = session.state() if callable(getattr(session, "state", None)) else {}
     identity = live.get("instance_id") if isinstance(live, dict) else None
@@ -972,17 +1003,39 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
     session._cli_has_saved_cursor = (
         bool(has_cursor(state_key)) if callable(has_cursor) else session.cursor > 0
     )
-    session.last_request_id = client_state.get_last_request_id(state_key)
+    set_binding(session, client_state.get_last_request_id(state_key))
     _restore_cli_shown_decision(session, saved, verified=True)
+    if (identity and identity == saved.get("instance_id")
+            and live.get("reset_generation") is not None
+            and live["reset_generation"] == saved.get("instance_reset_generation")
+            and saved.get("shown_screen_seq")):
+        session.restore_prompt_hint(saved["shown_screen_seq"], live)
     session._cli_entry_last_shown = session.last_shown_decision
     session.rendered_receipts = list(saved.get("rendered_receipts") or [])[-64:]
     superseded = saved.get("act_superseded")
     session._act_superseded = dict(list(superseded.items())[-64:]) if isinstance(superseded, dict) else {}
     if "actionable_snapshot" in saved:
-        session.last_actionable_snapshot = saved.get("actionable_snapshot")
-        session.last_choices = saved.get("last_choices")
-    _cli_context(session).overlay.transcript_rescued_seqs = set(saved.get("rescued_seqs", []))
+        set_binding(session, choices=saved.get("last_choices"), snapshot=saved.get("actionable_snapshot"))
+    _restore_presentation_timeline(_cli_context(session), saved.get("presentation_timeline"))
     return session
+
+
+def _presentation_timeline(ctx: HandlerContext) -> dict:
+    """The handler's timeline position, saved as one unit for the next CLI call.
+
+    A long-lived MCP context keeps both in memory. Without the observed
+    lifecycle-marker positions, every CLI process would treat each retained
+    rollback or load marker as new and reset the presentation again.
+    """
+    overlay = ctx.overlay
+    return {"rescued_seqs": sorted(overlay.transcript_rescued_seqs),
+            "source_sequences": dict(overlay.timeline_source_sequences)}
+
+
+def _restore_presentation_timeline(ctx: HandlerContext, saved: Any) -> None:
+    saved = saved if isinstance(saved, dict) else {}
+    ctx.overlay.transcript_rescued_seqs = set(saved.get("rescued_seqs") or [])
+    ctx.overlay.timeline_source_sequences = dict(saved.get("source_sequences") or {})
 
 
 def _restore_cli_shown_decision(session: BridgeClient, saved: dict, *, verified: bool) -> None:
@@ -1022,7 +1075,9 @@ def _restore_delivered_ledger(session: BridgeClient, client_state: Any, state_ke
             )
         except (TypeError, ValueError):
             continue
-        if key[1] > 0 and key[2] > 0:
+        # Negative source-only positions identify retired receipts. Zero
+        # cannot distinguish two different corrections to one action.
+        if key[1] > 0 and key[2] != 0:
             ownership.add(key)
     if not ownership:
         return
@@ -1046,7 +1101,7 @@ def _persist_delivered_ledger(session: BridgeClient, client_state: Any, state_ke
         "ownership": sorted(
             [
                 [None if g is None else int(g), int(a), int(s)]
-                for g, a, s in ownership
+                for g, a, s in ownership if s != 0
             ],
             key=lambda item: (-1 if item[0] is None else item[0], item[1], item[2]),
         ),
@@ -1135,6 +1190,7 @@ def _write_session(
             "abandoned_story_floor": getattr(session, "_abandoned_story_floor", None),
             "load_parked_unread": list(getattr(session, "_load_parked_unread", None) or []),
             **shown_decision_snapshot(session),
+            "shown_screen_seq": (getattr(session, "_last_delivered_actionable_screen", None) or {}).get("_seq"),
             "rendered_receipts": list(getattr(session, "rendered_receipts", None) or [])[-64:],
             "act_superseded": dict(list((getattr(session, "_act_superseded", None) or {}).items())[-64:]),
             "pending_load": getattr(session, "_pending_load", None),
@@ -1142,6 +1198,7 @@ def _write_session(
             "command_receipt_watches": command_receipt_watches(getattr(session, "_command_receipt_watches", {})),
             "uncertain_act_commands": getattr(session, "_uncertain_act_commands", {}),
             "accepted_act_commands": getattr(session, "_accepted_act_commands", {}),
+            "action_numbers": getattr(session, "_action_numbers_by_nonce", {}),
             "action_started": getattr(session, "_action_nonce_started", {}),
             "action_unknown_streak": getattr(session, "_action_nonce_unknown_streak", {}),
             'retained_drag_commands': getattr(session, '_retained_drag_commands', {}),
@@ -1154,7 +1211,14 @@ def _write_session(
             "last_choices": session.last_choices,
             "active_actions": [[nonce, session._action_ids_by_nonce.get(nonce)]
                                for nonce in getattr(session, "_active_action_nonces", [])],
-            "rescued_seqs": sorted(_cli_context(session).overlay.transcript_rescued_seqs),
+            "action_boundary_floors": {nonce: floor for nonce, floor in
+                getattr(session, "_action_boundary_floor_by_nonce", {}).items()
+                if nonce in getattr(session, "_active_action_nonces", [])},
+            "presentation_timeline": _presentation_timeline(_cli_context(session)),
+            "section_view": getattr(session, "section_view", None),
+            # A declared surface is held once across CLI calls too.
+            "text_follows": (session.text_follows_checkpoint()
+                             if callable(getattr(session, "text_follows_checkpoint", None)) else []),
         })
     client_state.save()
 
@@ -1321,6 +1385,7 @@ def cmd_games(args: argparse.Namespace, client_state: ClientState) -> int:
                         "id": g["id"],
                         "short_desc": g["short_desc"],
                         "has_briefing": g["has_briefing"],
+                        **({"briefing_error": g["briefing_error"]} if g.get("briefing_error") else {}),
                         "mods": g.get("mods"),
                     }
                     for g in games
@@ -1330,7 +1395,9 @@ def cmd_games(args: argparse.Namespace, client_state: ClientState) -> int:
     else:
         # The listing an MCP agent reads (one wording set).
         print(render_tool_text("games", {"games": [
-            {"id": g["id"], "short_desc": g["short_desc"], "mods": g.get("mods")} for g in games]}))
+            {"id": g["id"], "short_desc": g["short_desc"], "mods": g.get("mods"),
+             **({"briefing_error": g["briefing_error"]} if g.get("briefing_error") else {})}
+            for g in games]}))
     return 0
 
 
@@ -1426,7 +1493,7 @@ def _reap_stale_slots(client: BridgeClient, slot_list: list[dict]) -> list[dict]
     return results
 
 
-def cmd_info(args: argparse.Namespace, client_state: ClientState) -> int:
+def cmd_briefing(args: argparse.Namespace, client_state: ClientState) -> int:
     games = discover_games(args.games_dir)
     game = next((g for g in games if g["id"] == args.game), None)
     if not game:
@@ -1435,6 +1502,9 @@ def cmd_info(args: argparse.Namespace, client_state: ClientState) -> int:
             _red(f"Game '{args.game}' not found."),
             {"error": f"Game '{args.game}' not found."},
         )
+        return 1
+    if game.get("briefing_error"):
+        _output(args, _red(game["briefing_error"]), {"error": game["briefing_error"]})
         return 1
     if not game["has_briefing"]:
         _output(
@@ -1564,6 +1634,25 @@ def _has_default_profile(args: argparse.Namespace) -> bool:
     return isinstance(game_cfg, dict) and bool(game_cfg.get("default_profile"))
 
 
+def _checkpoint_launched_slot(args: argparse.Namespace, client_state: ClientState) -> None:
+    """Read a game this session launched from its first line.
+
+    Without a saved position, the first `--slot N wait` attaches at the
+    current point (attach means "start from now") and skips the opening
+    story, while the same wait without --slot read it. Best effort: a launch
+    whose position cannot be saved keeps that attach behaviour.
+    """
+    try:
+        session = _select_cli_session(args, client_state)
+        key = _cli_state_key(session)
+        has_cursor = getattr(client_state, "has_cursor", None)
+        if callable(has_cursor) and not has_cursor(key):
+            client_state.set_cursor(key, 0)
+            client_state.save()
+    except (OSError, RuntimeError, ValueError, CredentialError):
+        pass
+
+
 def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
     fast_forward = getattr(args, "fast_forward", False)
     auto_advance = getattr(args, "auto", False)
@@ -1587,7 +1676,7 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
         debug=getattr(args, "shim_debug", None),
     )
     if success:
-        if _slot_id is not None and not getattr(args, "target_slot", None):
+        if _slot_id is not None:
             # Bind post-launch display/wait to the slot we just created.
             # Otherwise a multi-game bridge can make the follow-up state
             # lookup ambiguous even though launch itself succeeded.
@@ -1616,6 +1705,7 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
                          **launch_diagnostics})
                 return 0
         with follow_up:
+            _checkpoint_launched_slot(args, client_state)
             quiet = getattr(args, "quiet", False)
             quiet_profile_result: Dict[str, Any] = {}
             if quiet and _has_default_profile(args):
@@ -1666,35 +1756,58 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
                     )
                 return rc
             elif not getattr(args, "quiet", False):
-                # Show main menu options after launch (poll briefly).
+                # Show the title screen's controls after launch (poll briefly):
+                # the state view, which also binds them for the next act, so
+                # an act names a control that is really on screen. Polls that
+                # wait for the title show nothing, so they record nothing; only
+                # the reply printed is delivered, like the state command's.
                 session = _make_session(args, client_state)
                 _auto_apply_default_profile(args, session, client_state)
+                title = None
+                probe = {}
+                shown = False
                 for _ in range(10):
                     time.sleep(0.5)
-                    state = session.state()
+                    with private_read(session):
+                        state = session.state()
                     ctx = (state.get("context") if state else None) or {}
-                    if ctx.get("context") == "main_menu" and ctx.get("title_context") != "nested":
-                        _save_session(session, args, client_state)
-                        if args.json:
-                            _output(args, data={"context": ctx})
-                        else:
-                            print()
-                            quiet = getattr(args, "quiet", False)
-                            print(format_main_menu(ctx, colour=True, quiet=quiet))
-                        break
-                    if ctx.get("context") == "main_menu" and (state.get("game_state") or {}).get(
-                            "interactions"):
-                        # A title the shim reports as nested (Ren'Py 6.99's
-                        # menu offers no title commands): show the state
-                        # view, which also binds its controls for the next
-                        # act, so "act start" can reach "Start Game".
+                    title = ctx if ctx.get("context") == "main_menu" else None
+                    probe = {}
+                    if title is None:
+                        continue
+                    probe = _private_state_read(_cli_context(session, args), _cli_format(args)) or {}
+                    # A frame with only disabled or info rows (a fade-in, a
+                    # version label) is no title to act on yet: poll again.
+                    if probe.get("controls") or has_actionable_screen_buttons(probe.get("_data")):
                         result = handle_tool(_cli_context(session, args), "state", {
                             "format": _cli_format(args), "brief": True})
-                        if result.get("controls"):
+                        if not args.json:
                             print()
-                            _emit_cli_result(args, result, json_tool="state")
-                            _save_session(session, args, client_state)
-                            break
+                        _emit_cli_result(args, result, json_tool="state")
+                        _save_session(session, args, client_state)
+                        shown = True
+                        break
+                    if probe.get("unread_story"):
+                        # Only wait reads queued story; more polls would sit
+                        # out the remaining 4.5 s for the same answer.
+                        break
+                if not shown and title is not None:
+                    # The last poll saw the title, but no control on it yet.
+                    # Story still unread ahead of it (a studio card, a title
+                    # line) is read with wait; state would only say so.
+                    _save_session(session, args, client_state)
+                    unread = bool(probe.get("unread_story"))
+                    if args.json:
+                        _output(args, data=dict({"context": title}, **(
+                            {"unread_story": True} if unread else {})))
+                    elif unread:
+                        print()
+                        print(_dim("The title screen is up, after some story. {} to read it and see "
+                                   "the title's controls.".format(tool_ref("wait", verb="Call"))))
+                    else:
+                        print()
+                        print(_dim("The title screen is up. {} to see its controls.".format(
+                            tool_ref("state", verb="Read"))))
     elif isinstance(launch_diagnostics.get("prior_stop"), dict):
         # The prior game's stop stopped short: its verdict (refused before any
         # signal, unconfirmed after one) is this launch's.
@@ -1708,6 +1821,11 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
                 "partial_launch": True,
                 "slot_id": _slot_id,
             })
+            if launch_diagnostics.get("slow_start"):
+                # The game may still come up in this reserved slot: its first
+                # `--slot N wait` reads it from the start, as after a launch.
+                setattr(args, "target_slot", str(_slot_id))
+                _checkpoint_launched_slot(args, client_state)
         _output(args, _red(f"✗ {msg}"), error_data)
     return 0 if success else 1
 
@@ -1727,7 +1845,12 @@ def cmd_claims(args, client_state=None):
     if getattr(args, 'prune_project', None):
         remove_private_storage(args.prune_project, project_only=True)
     rows = list_claims()
-    _output(args, json.dumps(rows, indent=2), {'claims': rows})
+    data = {"claims": rows}
+    text = json.dumps(rows, indent=2)
+    if args.remove_storage:
+        data["removed_storage"] = args.remove_storage
+        text = f"Removed private storage at {args.remove_storage}." + ("\n" + text if rows else "")
+    _output(args, text, data)
     return 0
 
 
@@ -1852,6 +1975,22 @@ def _read_full_history(session: BridgeClient, identity: Optional[list] = None) -
     session.poll_error = session._state_read_error(code, data)
     if code != 200 or not isinstance(data, dict):
         return None
+    if data.get("transcript_truncated"):
+        # The full state reply keeps only its newest rows within a size cap;
+        # the bridge still retains the rest. Read the retained window with
+        # its real floor, from the same timeline, instead of calling the
+        # rows the cap left out expired.
+        code, window = session._get("/transcript", params={"last": "0"}, timeout=3.0)
+        if (code != 200 or not isinstance(window, dict) or not isinstance(window.get("transcript"), list)
+                or window.get("instance_id") != data.get("instance_id")
+                or window.get("reset_generation") != data.get("reset_generation")):
+            session.poll_error = dict(
+                ok=False, success=False, reason="history_read_incomplete", retry_safe=True,
+                error="The full history is larger than one state read, and reading the rest "
+                      "failed or met a game change; nothing was moved. Retry poll --all.")
+            return None
+        data = dict(data, transcript=window["transcript"], transcript_floor=window.get("transcript_floor"),
+                    transcript_floor_reason=window.get("transcript_floor_reason"))
     if identity is not None:
         identity[:] = [data.get("instance_id"), data.get("reset_generation")]
     events = [e for e in data.get("transcript") or []
@@ -1859,9 +1998,9 @@ def _read_full_history(session: BridgeClient, identity: Optional[list] = None) -
     floor = int(data.get("transcript_floor", 1) or 1)
     gap = transcript_gap(0, floor, data.get("transcript_floor_reason"))
     if gap:
-        events = [{"type": "narration", "_seq": floor - 1, "event_gap": True,
-                   "gap_from": gap[0], "gap_to": gap[1],
-                   "text": "[vnflight: transcript gap; events {} through {} are no longer available.]".format(*gap)}] + events
+        events = [client_notice(
+            "gap", "[vnflight: transcript gap; events {} through {} are no longer available.]".format(*gap),
+            floor - 1, gap_from=gap[0], gap_to=gap[1])] + events
     return events
 
 
@@ -1886,6 +2025,7 @@ def cmd_poll(args: argparse.Namespace, client_state: ClientState) -> int:
     # `--all` shows the full history, then reads on exactly like a plain poll
     # (waiting only when the history was empty) and shows what arrived since.
     events = []
+    incomplete = None
     if history is not None:
         events = session.poll(timeout=0 if history else timeout, include_prefetched=False)
         parked = ActionDeliveryOwnership._take_held_events(session)
@@ -1896,11 +2036,21 @@ def cmd_poll(args: argparse.Namespace, client_state: ClientState) -> int:
         # (up to what the poll consumed) and say the game restarted.
         history_identity = []
         again = _read_full_history(session, history_identity)
-        history = ([e for e in again if int(e.get("_seq", 0) or 0) <= session.cursor]
-                   if again is not None and _same_game_instance(session, history_identity) else [])
-        history = [{"type": "game_restarted", "_seq": 0,
-                    "text": "[vnflight: the game restarted during this read; showing the new game's history.]"}
-                   ] + history
+        if again is not None and _same_game_instance(session, history_identity):
+            history = [{"type": "game_restarted", "_seq": 0,
+                        "text": "[vnflight: the game restarted during this read; showing the new game's history.]"}
+                       ] + [e for e in again if int(e.get("_seq", 0) or 0) <= session.cursor]
+        else:
+            # The new game's history could not be read (a failed read, or
+            # yet another restart): not a full history. Show the rows this
+            # poll received, say what they are, and exit nonzero.
+            history = [{"type": "game_restarted", "_seq": 0,
+                        "text": "[vnflight: the game restarted during this read; its earlier history could "
+                                "not be read. Shown: only the rows received since.]"}]
+            incomplete = dict(
+                ok=False, success=False, reason="history_read_incomplete", retry_safe=True,
+                error="The game restarted during poll --all and its history could not be read; only the "
+                      "rows received since are shown. Retry poll --all for the full history.")
     _save_session(session, args, client_state)
     if show_all and history is not None:
         last = max((int(e.get("_seq", 0) or 0) for e in history), default=0)
@@ -1910,12 +2060,13 @@ def cmd_poll(args: argparse.Namespace, client_state: ClientState) -> int:
         if _slot_access_denied(session):
             return _access_denied_error(args, session)
         read_error = getattr(session, "poll_error", None)
+        if isinstance(read_error, dict) and read_error.get("reason") == "history_read_incomplete":
+            return _emit_cli_result(args, read_error)
         if isinstance(read_error, dict) and read_error.get("http_status"):
             if (read_error["http_status"] == 409
                     and read_error.get("error") == "reservation_not_claimed"):
-                read_error = dict(ok=False, success=False, error=RESERVATION_PENDING_MESSAGE,
-                    text=RESERVATION_PENDING_MESSAGE, reason="reservation_pending",
-                    http_status=409, retry_safe=True, status="starting")
+                error = unclaimed_reservation_error(session)
+                read_error = dict(error, ok=False, success=False, text=error["error"], status="starting")
             return _emit_cli_result(args, read_error)
         if not _bridge_is_up(session):
             return _bridge_unreachable_error(args, session)
@@ -1925,12 +2076,14 @@ def cmd_poll(args: argparse.Namespace, client_state: ClientState) -> int:
         return 0
 
     if args.json:
-        _output(args, data={"events": events, "event_count": len(events)})
+        _output(args, data=dict(incomplete or {}, events=events, event_count=len(events)))
     else:
         quiet = getattr(args, "quiet", False)
         verbose = getattr(args, "verbose", False)
         print(format_events(events, colour=True, quiet=quiet, verbose=verbose))
-    return 0
+        if incomplete:
+            print(_red(incomplete["error"]), file=sys.stderr)
+    return 1 if incomplete else 0
 
 
 def _public_screen_buttons(buttons: Optional[list[dict]]) -> list[dict]:
@@ -2045,7 +2198,9 @@ class _CliVerdictLines:
 
 def _cli_json_data(args: argparse.Namespace, tool: Optional[str], result: Any, envelope: dict) -> dict:
     """--json prints the friendly projection MCP json uses; --debug-json the envelope."""
-    if getattr(args, "debug_json", False) or not getattr(args, "json", False):
+    if getattr(args, "debug_json", False):
+        return debug_wait_result(envelope, result) if tool == "wait" else envelope
+    if not getattr(args, "json", False):
         return envelope
     public = strip_internal_result_fields(finalize_action_result(result))
     if "diag_events" in envelope:
@@ -2168,25 +2323,9 @@ def _wait_result_has_story(result: dict) -> bool:
 
 
 # Notes a wait round may repeat from the command's own reply.
-_SHOWN_NOTE_KEYS = ("text", "screen_text", "status", "warning", "pacing_guidance", "brief")
-
-
-def _shows_same_decision(result: dict, shown: Optional[dict]) -> bool:
-    """No story of its own, and the very decision block the reply printed:
-    same request, same rendered choices and buttons."""
-    if not isinstance(shown, dict) or _wait_result_has_story(result):
-        return False
-    if not (result.get("pending") or result.get("buttons")):
-        return False
-    request = ((result.get("_data") or {}).get("pending") or {}).get("id")
-    if request != ((shown.get("_data") or {}).get("pending") or {}).get("id"):
-        return False
-    return all(result.get(key) == shown.get(key) for key in ("pending", "buttons"))
-
-
 def _perform_wait(
     session: BridgeClient, args: argparse.Namespace, client_state: ClientState,
-    timeout: Optional[float], initial_grace: float = 0.0, shown: Optional[dict] = None,
+    timeout: Optional[float], initial_grace: float = 0.0,
 ) -> int:
     """Stream shared handler responses until a decision or the caller's deadline.
 
@@ -2240,7 +2379,7 @@ def _perform_wait(
         denied = _slot_access_denied(session)
         if denied or not _bridge_is_up(session):
             # Render consumed story before reporting access or transport failure.
-            if result.get("text") or result.get("story"):
+            if result.get("text") or result.get("story") or result.get("_outage_reported"):
                 _emit_cli_result(args, result, json_tool="wait")
                 _save_session(session, args, client_state)
             if denied:
@@ -2267,25 +2406,16 @@ def _perform_wait(
         if not (boundary or expired):
             # This command keeps waiting and receives the final lines itself.
             result.pop("closure_note", None)
+            from .act_settle import strip_wait_again_notes
+            # A note that only asks for the next wait ("No choice yet", "more
+            # story may still follow") is this command's own next round:
+            # printed here it split the story it streams.
+            strip_wait_again_notes(result)
         # Use the same renderer as emission: late receipts, timer notices and
         # delivery gaps are visible output even when no story row arrived.
         rendered = _render_cli_tool_result_text(result).strip()
         visible = (any(result.get(k) for k in ("story", "screen_text", "status"))
                    or rendered != "(no new events)")
-        repeat_of_shown = False
-        if visible and not getattr(args, "json", False) and _shows_same_decision(result, shown):
-            # The command's own reply (load --wait) already printed this
-            # decision. Drop only that block and the notes the
-            # reply already showed; everything else this round carries (a
-            # changed timer note, a transport warning, a status) still prints
-            # (dropping the whole round once hid a suspension warning).
-            result = {key: value for key, value in result.items() if key not in ("pending", "buttons")}
-            for key in _SHOWN_NOTE_KEYS:
-                if result.get(key) and result.get(key) == shown.get(key):
-                    result.pop(key)
-            rendered = _render_cli_tool_result_text(result).strip()
-            repeat_of_shown = rendered in ("", "(no new events)")
-            visible = not repeat_of_shown
         if (visible and not (boundary or expired) and rendered == last_round
                 and not _wait_result_has_story(result)):
             # The same note again (a hold this loop cannot pass): printing it
@@ -2294,7 +2424,7 @@ def _perform_wait(
             visible = False
         if visible:
             last_round = rendered
-        if visible or (boundary or expired) and not repeat_of_shown:
+        if visible or boundary or expired:
             _emit_cli_result(args, result, json_tool="wait")
         if visible or boundary:
             quiet_since = time.monotonic()
@@ -2315,7 +2445,7 @@ def _perform_wait(
 
 def cmd_wait(args: argparse.Namespace, client_state: ClientState) -> int:
     session = _make_session(args, client_state)
-    if getattr(args, "action_nonce", None):
+    if getattr(args, "action_nonce", None) is not None:
         # Observe this occurrence; never submit a new action or advance the
         # transcript cursor past its evidence before the shared handler reads it.
         result = handle_tool(_cli_context(session, args), "wait", dict(
@@ -2403,10 +2533,19 @@ def _cmd_control_action(args: argparse.Namespace, client_state: ClientState, ope
         params["action_nonce"] = args.action_nonce
     if getattr(args, "by", "auto") != "auto":
         params["by"] = args.by
+    view_before = copy.deepcopy(getattr(session, "section_view", None))
     result = handle_tool(ctx, operation, params)
     if (getattr(args, "wait", True) and isinstance(result, dict)
             and action_verdict(result).kind != "refused"):
+        shown = result
         result = _cli_withhold_queued_story_decision(session, result)
+        if result is not shown and isinstance(view_before, dict):
+            # The withheld screen was never shown: what this reader got of
+            # each section stays as before.
+            view = getattr(session, "section_view", None)
+            if isinstance(view, dict):
+                for part in ("seen", "reveal"):
+                    view[part] = view_before.get(part, {})
 
     def applied(result):
         if (operation in {"adjust", "drag"} or "wait" in result or result.get("brief")
@@ -2440,24 +2579,21 @@ def _cli_withhold_queued_story_decision(session: BridgeClient, result: dict) -> 
     persist them and explicitly hand back to wait instead of offering a menu.
     No events are claimed here and no new I/O budget is opened.
     """
-    from .handlers import (decision_seq, queued_rows_precede_decision,
-                           withhold_decision_behind_queued_rows)
+    from .handlers import decision_seq, queued_rows_precede_decision
+    from .presented_table import retract_published, withhold_decision_behind_queued_rows
     # The shared reply applies this rule before binding (and never acknowledges
     # a timed decision it withholds); this guards results that did not pass it.
     if (not queued_rows_precede_decision(session, decision_seq(result))
             or not (result.get("pending") and not isinstance(result.get("pending"), bool)
-                    or result.get("buttons"))):
+                    or result.get("buttons") or result.get("closed_sections")
+                    or result.get("_closed_sections"))):
         return result
     result = withhold_decision_behind_queued_rows(result)
     # handle_tool published its response before this frontend withheld it.
     # Neither that table nor the older menu grants a new numeric act now.
-    session.presented_decision = None
     # Nor was it shown: the label fence keeps the decision this invocation
     # started from.
-    session.last_shown_decision = getattr(session, "_cli_entry_last_shown", None)
-    session.last_request_id = None
-    session.last_choices = None
-    session.last_actionable_snapshot = None
+    retract_published(session, getattr(session, "_cli_entry_last_shown", None))
     return result
 
 
@@ -2472,8 +2608,8 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
     if (result.get("_data") or {}).get("_state_unavailable") and not _bridge_is_up(session):
         return _bridge_unreachable_error(args, session)
     visible = {key: value for key, value in result.items()
-               if key in {"pending", "buttons", "controls", "overlay_note", "error", "reason"}}
-    if not visible.get("pending") and not visible.get("buttons"):
+               if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason"}}
+    if not visible.get("pending") and not visible.get("buttons") and not visible.get("closed_sections"):
         if result.get("unread_story") or (result.get("_data") or {}).get("unread_story"):
             # state holds the decision until its story is read; "no choices"
             # would be untrue.
@@ -2486,6 +2622,28 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
     return rc
 
 
+
+
+def cmd_sections(args: argparse.Namespace, client_state: ClientState) -> int:
+    """The sections tool: show a section's rows, or open/close it in replies."""
+    session = _make_session(args, client_state)
+    result = handle_tool(_cli_context(session, args), "sections", {
+        args.action: list(args.names), "format": _cli_format(args)})
+    rc = _emit_cli_result(args, result, tool="sections")
+    _save_session(session, args, client_state)
+    return rc
+
+
+def cmd_info(args: argparse.Namespace, client_state: ClientState) -> int:
+    """The info tool: the game's status, stats, inventory and adapter blocks."""
+    session = _make_session(args, client_state)
+    params = {"format": _cli_format(args)}
+    if args.node:
+        params["node"] = args.node
+    result = handle_tool(_cli_context(session, args), "info", params)
+    rc = _emit_cli_result(args, result, tool="info")
+    _save_session(session, args, client_state)
+    return rc
 
 
 def cmd_input(args: argparse.Namespace, client_state: ClientState) -> int:
@@ -2522,7 +2680,7 @@ def _parse_cmd_args(raw_args: List[str], *, command: str | None = None) -> dict:
 
         # Save selectors are text even when they look like a scalar. Use the
         # same command-aware parse when generating a reproducible retry.
-        if key in {'save': {'slot', 'name'}, 'load': {'slot'}}.get(command, set()):
+        if key in {'save': {'slot', 'name'}, 'load': {'slot', 'name'}}.get(command, set()):
             result[key] = val
             continue
 
@@ -2698,6 +2856,53 @@ def _cli_command_retry_guidance(args, session, result, command, values, raw_args
     return result
 
 
+# How long a follow-up wait lets the game command it follows land first.
+_FOLLOW_UP_WAIT_GRACE = {"back": 1.0, "back_all": 1.0, "advance": 0.3, "replay": 0.3}
+
+
+def _resolved_command(tool: str, params: dict) -> str:
+    """The game command a CLI action runs: a raw ``cmd <name>`` is that name."""
+    if tool == "command":
+        return str(params.get("name") or "")
+    return tool
+
+
+def _follow_up_wait(args: argparse.Namespace, command: str, result) -> Optional[float]:
+    """Whether ``--wait`` runs a wait after this action: its initial grace, or None.
+
+    One decision for the named command and its raw ``cmd`` twin. A rewind
+    reads its own landing and keeps the game held there: a wait after it
+    would release that hold, so none follows, even when the landing read did
+    not arrive (the reply points to state() instead). A refused, failed or
+    unresolved action keeps its screen, and no wait follows it.
+    """
+    if not getattr(args, "wait", False) or command == "rewind":
+        return None
+    if not isinstance(result, dict) or action_verdict(result).kind != "applied":
+        return None
+    return _FOLLOW_UP_WAIT_GRACE.get(command, 0.0)
+
+
+def _composite_action(ctx, args: argparse.Namespace, tool: str, params: dict) -> dict:
+    """Run the action of a command that may wait after it (``--wait``).
+
+    With ``--wait`` the screen is shown once, by the wait that follows: the
+    handler defers it (``_screen_deferred``: its reads record nothing) and
+    an applied action's reply printed here carries no screen fields, only
+    its outcome, story and notices. A refused or failed action keeps its
+    screen; no wait follows it.
+    """
+    # A rewind reads its own landing: its reply keeps that screen, and no
+    # further wait follows it (see _follow_up_wait).
+    waits = bool(getattr(args, "wait", False)) and _resolved_command(tool, params) != "rewind"
+    if waits:
+        params = dict(params, _screen_deferred=True)
+    result = handle_tool(ctx, tool, params)
+    if waits and isinstance(result, dict) and action_verdict(result).kind == "applied":
+        result = without_screen(result)
+    return result
+
+
 def cmd_cmd(args: argparse.Namespace, client_state: ClientState) -> int:
     session = _make_session(args, client_state)
     name = args.command_name
@@ -2717,15 +2922,17 @@ def cmd_cmd(args: argparse.Namespace, client_state: ClientState) -> int:
     params = {"name": name, "args": values}
     if getattr(args, "command_nonce", None) is not None:
         params["command_nonce"] = args.command_nonce
-    result = handle_tool(_cli_context(session, args), "command", params)
+    result = _composite_action(_cli_context(session, args), args, "command", params)
     result.setdefault("command", name)
     result = _cli_command_retry_guidance(args, session, result, name,
                                          _parse_cmd_args(args.command_args or [], command=name),
                                          raw_args=args.command_args or [])
-    rc = _emit_cli_result(args, result, tool="command")
+    rc = _emit_cli_result(args, result, tool=answering_tool("command", result))
     _save_session(session, args, client_state)
-    if rc == 0 and getattr(args, "wait", False):
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None))
+    grace = _follow_up_wait(args, name, result) if rc == 0 else None
+    if grace is not None:
+        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+                             initial_grace=grace)
     return rc
 
 
@@ -2737,7 +2944,6 @@ def cmd_back(args: argparse.Namespace, client_state: ClientState) -> int:
         command_name="back",
         description="Back (Return)",
         refused="Did not go back",
-        initial_grace=1.0,
     )
 
 
@@ -2749,8 +2955,8 @@ def cmd_back_all(args: argparse.Namespace, client_state: ClientState) -> int:
     sending a bare Return into the story once nothing dismissable shows.
     """
     session = _make_session(args, client_state)
-    ctx = HandlerContext(session, allow_live_overlay_lookahead=False, output_format=_cli_format(args))
-    result = handle_tool(ctx, "back_all", {})
+    ctx = _cli_context(session, args)
+    result = _composite_action(ctx, args, "back_all", {})
     if isinstance(result, dict):
         result.setdefault("command", "back_all")
 
@@ -2784,14 +2990,10 @@ def cmd_back_all(args: argparse.Namespace, client_state: ClientState) -> int:
     rc = _emit_cli_result(args, result, lines=_CliVerdictLines(
         applied=applied, failed=failed, details=details, applied_shown=("warning",)), json_tool="back_all")
     _save_session(session, args, client_state)
-    if rc == 0 and action_verdict(result).kind == "applied" and getattr(args, "wait", False):
-        return _perform_wait(
-            session,
-            args,
-            client_state,
-            getattr(args, "timeout", None),
-            initial_grace=1.0,
-        )
+    grace = _follow_up_wait(args, "back_all", result) if rc == 0 else None
+    if grace is not None:
+        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+                             initial_grace=grace)
     return rc
 
 
@@ -2802,7 +3004,6 @@ def _cmd_story_navigation(
     command_name: str,
     description: str,
     refused: str,
-    initial_grace: float = 0.3,
 ) -> int:
     """Run one story navigation command and report the shim's actual result.
 
@@ -2813,16 +3014,25 @@ def _cmd_story_navigation(
     invisible to a CLI-driven agent.
     """
     session = _make_session(args, client_state)
-    ctx = HandlerContext(session, allow_live_overlay_lookahead=False, output_format=_cli_format(args))
-    result = handle_tool(ctx, command_name, {})
+    ctx = _cli_context(session, args)
+    back = getattr(args, "to_choice", None)
+    params = {} if back is None else {"to": "choice"} if back == 1 else {"to": "choice", "count": back}
+    result = _composite_action(ctx, args, command_name, params)
     if isinstance(result, dict):
         result.setdefault("command", command_name)
-        result = _cli_command_retry_guidance(args, session, result, command_name, {})
+        result = _cli_command_retry_guidance(args, session, result, command_name, params)
 
     def applied(result):
         message = result.get("message")
-        return f"{description} applied." + (
+        line = f"{description} applied." + (
             f" {render_game_text(message)}" if isinstance(message, str) and message else "")
+        if command_name == "rewind" and not isinstance(result.get("wait"), dict):
+            # The landing read did not arrive; the game stays held there.
+            line += " " + rewind_landing_unread_note()
+        elif command_name in ("replay", "advance") and not getattr(args, "wait", False):
+            # As the MCP reply says; with --wait the read follows right here.
+            line += " " + story_landed_note()
+        return line
 
     def failed(result):
         # An advance refused by a menu that became active meanwhile carries
@@ -2841,14 +3051,10 @@ def _cmd_story_navigation(
     rc = _emit_cli_result(args, result, lines=_CliVerdictLines(applied=applied, failed=failed),
                           json_tool=command_name)
     _save_session(session, args, client_state)
-    if rc == 0 and action_verdict(result).kind == "applied" and getattr(args, "wait", False):
-        return _perform_wait(
-            session,
-            args,
-            client_state,
-            getattr(args, "timeout", None),
-            initial_grace=initial_grace,
-        )
+    grace = _follow_up_wait(args, command_name, result) if rc == 0 else None
+    if grace is not None:
+        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+                             initial_grace=grace)
     return rc
 
 
@@ -2888,8 +3094,7 @@ def cmd_replay(args: argparse.Namespace, client_state: ClientState) -> int:
 def cmd_state(args: argparse.Namespace, client_state: ClientState) -> int:
     session = _make_session(args, client_state)
     result = handle_tool(_cli_context(session, args), "state", {
-        "format": _cli_format(args), "brief": not getattr(args, "verbose", False), "_show_stats": not getattr(args, "no_stats", False),
-    })
+        "format": _cli_format(args)})
     if _slot_access_denied(session):
         return _access_denied_error(args, session)
     if (result.get("_data") or {}).get("_state_unavailable") and not result.get("error"):
@@ -2914,6 +3119,8 @@ def cmd_saves(args: argparse.Namespace, client_state: ClientState) -> int:
 def cmd_save(args: argparse.Namespace, client_state: ClientState) -> int:
     session = _make_session(args, client_state)
     values = {"overwrite": getattr(args, "overwrite", False)}
+    if getattr(args, "other", False):
+        values["other"] = True
     if args.slot is not None:
         values['slot'] = args.slot
     if args.name is not None:
@@ -2922,7 +3129,8 @@ def cmd_save(args: argparse.Namespace, client_state: ClientState) -> int:
     # With neither, the game's quick save slot is written (and replaced).
     result = handle_tool(_cli_context(session, args), "save", values)
     result = _cli_command_retry_guidance(args, session, result, "save", values)
-    if result.get("reason") == "save_exists":
+    if result.get("reason") == "save_exists" and result.get("other_save") is not True:
+        # The shim words another's save itself, CLI flags included.
         result = dict(result, error="Save slot '{}' already exists. Choose another slot or pass --overwrite.".format(
             result.get("slot") or args.slot))
     rc = _emit_cli_result(args, result, confirmation=True, tool="save")
@@ -2960,7 +3168,9 @@ def cmd_load(args: argparse.Namespace, client_state: ClientState) -> int:
     values = {} if args.slot is None else {"slot": args.slot}
     if getattr(args, "name", None) is not None:
         values["name"] = args.name
-    result = handle_tool(_cli_context(session, args), "load", values)
+    if getattr(args, "other", False):
+        values["other"] = True
+    result = _composite_action(_cli_context(session, args), args, "load", values)
     result = _cli_command_retry_guidance(args, session, result, "load", values)
     if not getattr(args, "json", False) and not getattr(args, "quiet", False) and isinstance(result, dict):
         # Same line as MCP: a bare load picks the newest quick save; name it.
@@ -2970,9 +3180,10 @@ def cmd_load(args: argparse.Namespace, client_state: ClientState) -> int:
             print(line)
     rc = _emit_cli_result(args, result, confirmation=True, json_tool="load")
     _save_session(session, args, client_state)
-    if rc == 0 and getattr(args, "wait", False):
+    grace = _follow_up_wait(args, "load", result) if rc == 0 else None
+    if grace is not None:
         return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
-                             shown=result if isinstance(result, dict) else None)
+                             initial_grace=grace)
     return rc
 
 
@@ -3048,7 +3259,7 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
 
 def cmd_screenshot(args: argparse.Namespace, state: ClientState) -> int:
     session = _make_session(args, state)
-    b64_data = session.screenshot()
+    b64_data = session.screenshot(marks=False) if getattr(args, "no_marks", False) else session.screenshot()
     if not b64_data:
         if _slot_access_denied(session):
             return _access_denied_error(args, session)
@@ -3239,7 +3450,7 @@ def cmd_inspect(args: argparse.Namespace, client_state: ClientState) -> int:
 
 def cmd_recover(args: argparse.Namespace, client_state: ClientState) -> int:
     session = _make_session(args, client_state)
-    result = handle_tool(HandlerContext(session), "recover_transport", {
+    result = handle_tool(_cli_context(session, args), "recover_transport", {
         "retry": getattr(args, "retry", False),
     })
     return _emit_cli_result(args, result, tool="recover_transport")
@@ -3365,9 +3576,10 @@ def _merge_subcommand_override_flags(args: argparse.Namespace) -> None:
 # appear in exactly one group (tests/test_cli.py pins that); a verb left
 # out lands in an "Ungrouped" section so it can never vanish from --help.
 COMMAND_GROUPS: list = [
-    ("Setup", ["games", "info", "install-shim", "fetch-mods", "launch",
+    ("Setup", ["games", "briefing", "install-shim", "fetch-mods", "launch",
                "stop", "delegate", "prompt", "mcp", "bridge"]),
-    ("Playing", ["wait", "act", "adjust", "drag", "input", "state", "choices", "saves", "save", "load"]),
+    ("Playing", ["wait", "act", "adjust", "drag", "input", "state", "info", "sections", "choices", "saves", "save",
+                 "load"]),
     ("Navigation and extras", ["back", "back_all", "advance", "rewind",
                                "replay", "autoplay", "cmd", "set", "history",
                                "screenshot", "progress"]),
@@ -3483,6 +3695,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    # A child run by the MCP server words its guidance for the agent reading it.
+    behaviour.add_argument(
+        "--text-interface", choices=("cli", "mcp"), default=None, help=argparse.SUPPRESS)
 
     # The verb list is rendered grouped in the epilog (see COMMAND_GROUPS);
     # argparse's own flat listing is suppressed.  An unknown verb still gets
@@ -3503,8 +3718,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Free ended slots and slots whose recorded game PID is no longer alive",
     )
 
-    p_info = sub.add_parser("info", help="Show the spoiler-free briefing for a game")
-    p_info.add_argument("game", help="Game ID (directory name)")
+    p_briefing = sub.add_parser("briefing", help="Show the spoiler-free briefing for a game")
+    p_briefing.add_argument("game", help="Game ID (directory name)")
 
     p_launch = sub.add_parser("launch", help="Start the bridge server + Ren'Py game (a copy of the game "
                               "this session is already running is quit first; save before relaunching)")
@@ -3545,7 +3760,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument(
         "--save-slot",
         default=None,
-        help="Save slot name for isolated saves (e.g. 'agent_alice')",
+        help="Name for this playthrough's saves (e.g. 'agent_alice'): isolated saves, or for a Steam/GOG "
+             "launch without isolated_launch, the owner of its saves in the shared folder",
     )
     p_launch.add_argument(
         "--debug",
@@ -3735,7 +3951,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_act.add_argument(
         "--timeout", type=float, default=None,
-        help="Action lifecycle timeout (default: the call budget less 10 seconds, 290 unless VNFLIGHT_CALL_SECONDS changes it)"
+        help="Action lifecycle timeout (up to 240 seconds with a 20-second story idle limit)"
     )
     # A reservation_busy refusal says "retry with the same action_nonce";
     # MCP act, CLI drag and CLI adjust already take one.
@@ -3761,7 +3977,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Wait for the rebuilt slider readback (default: on)")
     p_adjust.add_argument("--no-wait", action="store_false", dest="wait")
     p_adjust.add_argument("--timeout", type=float, default=None,
-                          help="Action lifecycle timeout (default: the call budget less 10 seconds, 290 unless VNFLIGHT_CALL_SECONDS changes it)")
+                          help="Action lifecycle timeout (up to 240 seconds with a 20-second story idle limit)")
     p_adjust.add_argument("--action-nonce", help="Retry the same adjustment occurrence")
 
     sub.add_parser("choices", help="Show current choices")
@@ -3806,8 +4022,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rewind = sub.add_parser(
         "rewind",
-        help="Move one dialogue/checkpoint backward",
+        help="Move one dialogue/checkpoint backward, or to the last choice",
     )
+    p_rewind.add_argument("--to-choice", nargs="?", type=int, const=1, default=None, metavar="N",
+                          help="Rewind to the last choice you made (N: that many choices back)")
     p_rewind.add_argument("--wait", action="store_true", help="Wait for next interaction")
     p_rewind.add_argument(
         "--timeout", type=float, default=None, help="Wait timeout (default: none)"
@@ -3860,16 +4078,31 @@ def build_parser() -> argparse.ArgumentParser:
               "keeping launch policy and visual settings"),
     )
 
-    p_state = sub.add_parser("state", help="Show current game state")
-    p_state.add_argument(
-        "--no-stats", action="store_true", help="Hide inventory and stats from output"
+    sub.add_parser("state", help="Show the current screen, its choices and the status line")
+
+    p_info = sub.add_parser(
+        "info",
+        help="Show the game's status, stats, inventory and other information blocks",
+        description=("Read-only game information the game shows outside the current screen. "
+                     "`info` lists every block (large ones folded to a summary line); "
+                     "`info INVENTORY` or `info STATS/Skills` shows one block in full. "
+                     "Clicks nothing."))
+    p_info.add_argument("node", nargs="?", metavar="NODE",
+                        help="The block to show in full, as its header reads")
+
+    p_sections = sub.add_parser(
+        "sections",
+        help="Show a screen section's rows, or set which sections replies fold",
+        description=("Replies (act, wait, state, load, ...) may fold a long section into a "
+                     "'--- NAME (closed) ---' header with an item count. `sections show NAME` lists "
+                     "its rows and their numbers without clicking anything; `sections open NAME` and "
+                     "`sections close NAME` set which sections later replies fold (open also lists "
+                     "the rows)."),
     )
-    p_state.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Show full detail (actions, screens, game state header)",
-    )
+    p_sections.add_argument("action", choices=("show", "open", "close"),
+                            help="show: list the rows now; open/close: replies show or fold them from now on")
+    p_sections.add_argument("names", nargs="+", metavar="NAME",
+                            help="Section name as its header reads, or its name without the hint in parentheses")
 
     p_saves = sub.add_parser("saves", help="List physical save slots and display names")
     p_saves.add_argument("--offset", type=int, default=0)
@@ -3883,6 +4116,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_save.add_argument("--name", help="Optional name for the save")
     p_save.add_argument("--overwrite", action="store_true", help="Explicitly replace an existing save in this slot")
+    p_save.add_argument("--other", action="store_true",
+                        help="Allow replacing a save that is not yours (the player's or another vnflight slot's)")
 
     p_save_scan = sub.add_parser(
         "save-scan",
@@ -3902,6 +4137,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Physical save slot, e.g. 1-1, not its display name or bridge --slot (default: the newest quick save, like the game's Quick Load; autosaves need their slot)",
     )
     p_load.add_argument("--name", help="Name used with save --name; cannot be combined with a slot")
+    p_load.add_argument("--other", action="store_true",
+                        help="Load a save that is not yours (the player's or another vnflight slot's)")
     p_load.add_argument("--wait", action="store_true", help="Wait for next interaction")
     p_load.add_argument(
         "--timeout", type=float, default=None, help="Wait timeout (default: none)"
@@ -3926,6 +4163,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_screenshot = sub.add_parser("screenshot", help="Capture a screenshot of the game")
+    p_screenshot.add_argument("--no-marks", action="store_true", help="Leave the image unmarked")
     p_screenshot.add_argument(
         "--output",
         "-o",
@@ -4026,7 +4264,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge.add_argument("--port", type=int, default=8385, help="Port to bind (default: 8385)")
     p_bridge.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
                          help="Suppress routine HTTP request logs; retain bridge diagnostics")
-    p_bridge.add_argument("--token", default=None, help="Retired: use VNFLIGHT_ADMIN_TOKEN in the bridge environment")
+    # Its own dest: sharing the global one would clobber a global --token.
+    p_bridge.add_argument("--token", dest="bridge_token", default=None,
+                          help="Retired: use VNFLIGHT_ADMIN_TOKEN in the bridge environment")
     p_bridge.add_argument(
         "--require-token",
         action="store_true",
@@ -4060,6 +4300,7 @@ COMMAND_MAP = {
     "games": cmd_games,
     "slots": cmd_slots,
     "delegate": cmd_delegate,
+    "briefing": cmd_briefing,
     "info": cmd_info,
     "launch": cmd_launch,
     "install-shim": cmd_install_shim,
@@ -4082,6 +4323,7 @@ COMMAND_MAP = {
     "cmd": cmd_cmd,
     "set": cmd_set,
     "state": cmd_state,
+    "sections": cmd_sections,
     "save": cmd_save,
     "saves": cmd_saves,
     "save-scan": cmd_save_scan,
@@ -4100,7 +4342,8 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     _merge_subcommand_override_flags(args)
-    if any(getattr(args, name, None) is not None for name in ("token", "mcp_token", "reservation_token", "replacement_token")):
+    if any(getattr(args, name, None) is not None for name in (
+            "token", "mcp_token", "bridge_token", "reservation_token", "replacement_token")):
         parser.error("Raw-token arguments are retired; use --session-file or typed credential files")
     if args.bridge is not None:
         try:
@@ -4112,6 +4355,15 @@ def main() -> int:
     if not args.command:
         parser.print_help()
         return 0
+    # The rule MCP applies: a timeout that is not a finite nonnegative number
+    # is refused before anything runs (it used to become a zero-second wait).
+    from .handlers import _timeout_argument_error
+    invalid = _timeout_argument_error({"timeout": getattr(args, "timeout", None)})
+    if invalid is not None:
+        return _emit_cli_result(args, invalid)
+    if getattr(args, "text_interface", None) and args.command != "mcp":
+        from .format import set_text_interface
+        set_text_interface(args.text_interface)
 
     # MCP server mode — starts a long-running server, bypasses normal flow.
     if args.command == "mcp":
@@ -4169,7 +4421,7 @@ def main() -> int:
         return 1
 
     try:
-        if args.command in {"slots", "games", "info", "install-shim", "fetch-mods", "prompt", "save-scan", "claims"}:
+        if args.command in {"slots", "games", "briefing", "install-shim", "fetch-mods", "prompt", "save-scan", "claims"}:
             # Setup and slot inventory do not consume a story continuation.
             return _report_continuation_save_error(args, handler(args, client_state))
         if args.command in {"stop", "launch", "delegate"}:

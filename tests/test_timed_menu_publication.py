@@ -131,3 +131,67 @@ def test_withdrawn_timer_occurrence_is_not_resurrected_by_same_row():
     assert not bridge._act_decision_current_locked(command, require_binding=True)
     request(bridge, first)
     assert not bridge._act_decision_current_locked(command, require_binding=True)
+
+
+@pytest.mark.parametrize("stage", ["first", "matching", "delayed"])
+def test_menu_resolution_withdraws_timer_from_display_and_dispatch(stage):
+    q, bridge, command, first = setup()
+    request(bridge, menu_publication(q))
+    frame = dict(type="game_state", interactions=first, choice_request_id="request",
+                 interaction_owner="3:4", timeline_serial=3, timed_choice=q.ns["_vnf_timed_metadata"]())
+    if stage == "matching":
+        bridge.push_event(frame)
+    command["reset_generation"] = bridge.reset_generation
+    command["args"]["decision"] = bridge.get_state()["decision"]
+    assert bridge._act_decision_current_locked(command, require_binding=True)
+    bridge.push_event(dict(type="choice_resolved", request_id="request",
+                           label="Do not pick the checkpoint timer", timeline_serial=3))
+    if stage == "delayed":
+        bridge.push_event(frame)
+    assert not bridge._act_decision_current_locked(command, require_binding=True)
+    assert not bridge.get_state()["game_state"].get("timed_choice")
+    assert not bridge.get_state()["decision"]["target_occurrences"]
+    assert not bridge.submit_command_with_ack(command)[0]
+    assert bridge.consume_command() is None
+
+
+@pytest.mark.parametrize("change", ["owner", "timeline", "binding"])
+def test_an_unrelated_early_timer_is_not_withdrawn(change):
+    q, bridge, _, first = setup()
+    menu = menu_publication(q)
+    if change == "binding":
+        menu[0]["binding_revision"] += 1
+    else:
+        bridge.push_event(dict(type="game_state", interactions=first, choice_request_id=None,
+                               interaction_owner="3:5" if change == "owner" else "3:4",
+                               timeline_serial=2 if change == "timeline" else 3,
+                               timed_choice=q.ns["_vnf_timed_metadata"]()))
+    request(bridge, menu)
+    bridge.push_event(dict(type="choice_resolved", request_id="request", timeline_serial=3))
+    assert bridge.get_state()["game_state"]["timed_choice"]["held"]
+
+
+@pytest.mark.parametrize("ending", ["choice_resolved", "choice_withdrawn"])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_menu_end_retires_a_timer_on_an_earlier_wire_id(ending, delayed):
+    q, bridge, command, first = setup()
+    request(bridge, menu_publication(q))
+    frame = dict(type="game_state", interactions=first, choice_request_id="request",
+                 interaction_owner="3:4", timeline_serial=3, timed_choice=q.ns["_vnf_timed_metadata"]())
+    if not delayed:
+        bridge.push_event(frame)
+    original = dict(bridge.pending_request)
+    bridge.set_pending_request(dict(original, id="new", logical_request_id="request",
+                                    reissued_from_request_id="request", reissue_root_request_id="request"))
+    assert bridge._act_decision_current_locked(command, require_binding=True)
+    bridge.push_event(dict(type=ending, request_id="new", timeline_serial=3))
+    if delayed:
+        bridge.push_event(frame)
+    state = bridge.get_state()
+    assert not state["game_state"].get("timed_choice")
+    command["reset_generation"] = bridge.reset_generation
+    command["args"]["decision"] = state["decision"]
+    assert not bridge.submit_command_with_ack(command)[0]
+    assert bridge.consume_command() is None
+    bridge.set_pending_request(original)
+    assert bridge.pending_request is None

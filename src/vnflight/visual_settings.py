@@ -12,7 +12,10 @@ def byte_limit(name, default):
         raise ValueError(name + ' must be a positive byte size, e.g. 512 MiB or 1 GiB')
     units = {'b': 1, 'kib': 1024, 'mib': 1024**2, 'gib': 1024**3,
              'kb': 1000, 'mb': 1000**2, 'gb': 1000**3}
-    size = int(float(match[1]) * units[(match[2] or 'B').lower()])
+    try:
+        size = int(float(match[1]) * units[(match[2] or 'B').lower()])
+    except OverflowError:
+        raise ValueError(name + ' must be between 1 byte and 64 GiB') from None
     if not 0 < size <= 64 * 1024**3:
         raise ValueError(name + ' must be between 1 byte and 64 GiB')
     return size

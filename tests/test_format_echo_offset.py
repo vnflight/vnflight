@@ -59,3 +59,21 @@ def test_transcript_and_live_pending_share_numbers(kinds, enabled_choices_only):
     live = format_pending_text(_build_pending(event))
     assert _numbers(live) == expected
     assert _numbers(transcript) == expected
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_prompt_delta_is_shown_by_the_page_only_for_its_own_screen(fmt):
+    data = build_wait_data([
+        {"type": "narration", "text": "Blue", "_seq": 10},
+        {"type": "screen_text", "screens": ["other"], "texts": ["Blue"], "_seq": 11},
+        {"type": "screen_text", "screens": ["panel"], "texts": ["Blue"], "_seq": 12},
+    ])
+    data.update(_screen_texts=["Heading", "Blue"], _screen_text_owners=["panel", "panel"])
+    out = format_wait_text(data, fmt=fmt)
+    if fmt == "json":
+        assert [row["text"] for row in out["story"]] == ["Blue", "Blue"]
+        assert out["screen_text"] == ["Heading", "Blue"]
+    else:
+        assert out["text"].splitlines() == ["Blue", "Blue"]
+        assert out["screen_text"] == "Heading\nBlue"
+    assert len(data["story"]) == 3

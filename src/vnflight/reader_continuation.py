@@ -13,7 +13,7 @@ import sys
 
 from .credentials import CredentialRole, session_lock, write_private_document
 from .overlay_presentation import OverlayPresentationState
-from .shown_decision import check_shown_decision, restore_shown_decision, shown_decision_snapshot
+from .presented_table import check_shown_decision, restore_shown_decision, shown_decision_snapshot
 
 
 # Held rows and scoped-delivery receipts must travel with the cursor. Saving
@@ -23,9 +23,11 @@ _CLIENT_FIELDS = (
     '_abandoned_story_floor', '_load_parked_unread', '_reset_gap_cursor', '_reset_gap_held_min',
     '_reset_read_held_min', '_prefetched_events', '_action_delivery_reset_generation', '_state_poll_serial',
     '_delivered_input_results', 'rendered_receipts',
-    '_active_action_nonces', '_action_ids_by_nonce',
+    '_active_action_nonces', '_action_ids_by_nonce', '_action_numbers_by_nonce',
     '_action_boundary_floor_by_nonce', '_action_nonce_started',
     '_action_nonce_unknown_streak', '_auto_action_nonce_retired',
+    # An undelivered "reading position not restored" notice outlives a restart.
+    '_reading_position_lost',
 )
 _OVERLAY_MAPS = ('durable_receipts', 'recovered_occurrences',
                  'rendered_screen_event_receipts')
@@ -62,6 +64,9 @@ def _restore_overlay(saved):
             value = _tuple_tree(value)
         elif name in ('pending_deliveries', 'provisional_deliveries'):
             for record in value:
+                if (not isinstance(record, dict) or not isinstance(record.get('text'), str)
+                        or type(record.get('id')) is not int or record['id'] == 0):
+                    raise ValueError('Invalid overlay delivery')
                 for key in ('_durable_receipt', '_recovered_occurrence', 'screen_key'):
                     if key in record:
                         record[key] = _tuple_tree(record[key])
@@ -99,38 +104,24 @@ class ReaderContinuation:
             return client.attach_to_running_slot(**({'warn': warn} if warn else {})) if mark_new else True
         if checkpoint == self._attached:
             return True
-        path, binding = checkpoint
         try:
-            with path.open('rb') as stream:
-                raw = stream.read(self.MAX_BYTES + 1)
-            if len(raw) > self.MAX_BYTES:
-                raise ValueError('Reading checkpoint exceeds size limit')
-            saved = json.loads(raw)
-            if saved.get('version') != 1 or saved.get('binding') != binding:
+            restored = _read_checkpoint(checkpoint)
+            if restored is None:
                 return self._attach_new(ctx, checkpoint, warn, mark_new)
-            fields = saved['client']
-            if (set(fields) - set(_CLIENT_FIELDS) or type(fields.get('cursor')) is not int
-                    or fields['cursor'] < 0 or not isinstance(fields.get('instance_id'), str)
-                    or not isinstance(fields.get('_prefetched_events'), list)
-                    or any(not isinstance(e, dict) for e in fields['_prefetched_events'])):
-                raise ValueError('Invalid reading checkpoint')
-            # Without the decision last shown, a restarted reader could bind
-            # an old answer to a newer decision behind unread story.
-            shown = saved['shown_decision']
-            check_shown_decision(shown)
-            overlay = _restore_overlay(saved['overlay'])
-            ownership = {tuple(key) for key in saved['ownership']}
-            if any(len(k) != 3 or (k[0] is not None and type(k[0]) is not int)
-                   or any(type(n) is not int or n <= 0 for n in k[1:]) for k in ownership):
-                raise ValueError('Invalid delivery checkpoint')
+            saved, fields, shown, overlay, ownership = restored
         except FileNotFoundError:
             return self._attach_new(ctx, checkpoint, warn, mark_new)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             # No trustworthy continuation: use the ordinary fresh-reader attach,
             # not an unbounded replay of old narration into a new context.
             print('Reading checkpoint unavailable; attaching at current state: ' + str(exc),
                   file=sys.stderr)
-            return self._attach_new(ctx, checkpoint, warn, mark_new)
+            attached = self._attach_new(ctx, checkpoint, warn, True)
+            if attached:
+                # The fresh attach starts at the current decision: tell the
+                # reader that unread lines before it may have been skipped.
+                client._reading_position_lost = True
+            return attached
         for name, value in fields.items():
             setattr(client, name, value)
         client._delivered_action_event_ownership = ownership
@@ -242,7 +233,21 @@ def attach_reader(ctx, *, warn=None, mark_new=True):
             setting = False
         if type(setting) is not bool:
             checkpoint = ReaderContinuation.checkpoint(client)
-            if not _protects_reading_position(checkpoint):
+            damaged = False
+            try:
+                protected = _read_checkpoint(checkpoint) is not None
+            except FileNotFoundError:
+                protected = False
+            except OSError:
+                protected = True  # Retry a temporarily unavailable file.
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                # A corrupt file does not establish visual opt-in. Avoid
+                # starting image delivery or replacing its visual checkpoint.
+                print('Reading checkpoint unavailable; attaching at current state: ' + str(exc),
+                      file=sys.stderr)
+                protected = False
+                damaged = True
+            if not protected:
                 # No reading position to protect: the ordinary attach. Images
                 # start where narration starts: at the current point when the
                 # attach fast-forwarded it, else at the start with the story.
@@ -251,7 +256,10 @@ def attach_reader(ctx, *, warn=None, mark_new=True):
                 if visual is not None:
                     visual.reset()
                 ctx.reader_attach_pending = None
+                mark_new = mark_new or damaged
                 attached = client.attach_to_running_slot(**({'warn': warn} if warn else {})) if mark_new else True
+                if damaged and attached:
+                    client._reading_position_lost = True
                 if visual is not None:
                     visual._needs_baseline = bool(mark_new and attached)
                 return attached
@@ -290,22 +298,68 @@ def attach_reader(ctx, *, warn=None, mark_new=True):
     return attached
 
 
-def _protects_reading_position(checkpoint):
-    """A saved reading position for exactly this game binding."""
-    if checkpoint is None or not os.path.lexists(checkpoint[0]):
-        return False
-    try:
-        with checkpoint[0].open('rb') as stream:
-            raw = stream.read(ReaderContinuation.MAX_BYTES + 1)
-        saved = json.loads(raw)
-    except ValueError:
-        return False  # A corrupt checkpoint protects nothing.
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True  # Unreadable now: the next public call retries.
-    # Another game's position (e.g. an earlier launch) is not this reader's.
-    return isinstance(saved, dict) and saved.get('binding') == checkpoint[1]
+def _read_checkpoint(checkpoint):
+    """Distinguish another binding's file from a damaged reading position."""
+    if checkpoint is None:
+        return None
+    path, binding = checkpoint
+    with path.open('rb') as stream:
+        raw = stream.read(ReaderContinuation.MAX_BYTES + 1)
+    if len(raw) > ReaderContinuation.MAX_BYTES:
+        raise ValueError('Reading checkpoint exceeds size limit')
+    saved = json.loads(raw)
+    if (not isinstance(saved, dict) or saved.get('version') != 1
+            or not isinstance(saved.get('binding'), list) or len(saved['binding']) != len(binding)):
+        raise ValueError('Invalid reading checkpoint header')
+    if any(type(x) is not type(y) for x, y in zip(saved['binding'], binding)):
+        raise ValueError('Invalid reading checkpoint binding')
+    if saved['binding'] != binding:
+        return None
+    fields = saved['client']
+    if (set(fields) - set(_CLIENT_FIELDS) or type(fields.get('cursor')) is not int
+            or fields['cursor'] < 0 or not isinstance(fields.get('instance_id'), str) or not fields['instance_id']
+            or not isinstance(fields.get('_prefetched_events'), list)
+            or any(not isinstance(e, dict) or not isinstance(e.get('type'), str)
+                   or not e['type'] for e in fields['_prefetched_events'])
+            or type(fields.get('_reading_position_lost', False)) is not bool):
+        raise ValueError('Invalid reading checkpoint')
+    # Without the decision last shown, a restarted reader could bind
+    # an old answer to a newer decision behind unread story.
+    shown = saved['shown_decision']
+    check_shown_decision(shown)
+    overlay = _restore_overlay(saved['overlay'])
+    ownership = {tuple(key) for key in saved['ownership']}
+    if any(len(k) != 3 or (k[0] is not None and type(k[0]) is not int)
+           or type(k[1]) is not int or k[1] <= 0 or type(k[2]) is not int for k in ownership):
+        raise ValueError('Invalid delivery checkpoint')
+    for name in ('_instance_reset_generation', '_action_delivery_reset_generation',
+                 '_reset_gap_cursor', '_reset_gap_held_min', '_reset_read_held_min', '_abandoned_story_floor'):
+        if fields.get(name) is not None and type(fields[name]) is not int:
+            raise ValueError('Invalid reading checkpoint counter')
+    if type(fields.get('_state_poll_serial', 0)) is not int:
+        raise ValueError('Invalid poll serial')
+    for name in ('_active_action_nonces', '_delivered_input_results'):
+        if not isinstance(fields.get(name, []), list) or any(not isinstance(n, str) for n in fields.get(name, [])):
+            raise ValueError('Invalid reading checkpoint list')
+    # Validate before installing any state. Wait uses these values in
+    # arithmetic and can consume new events before encountering a bad row.
+    def positive_id(value):
+        return type(value) is int and value > 0
+
+    for name, valid in (
+            ('_action_ids_by_nonce', positive_id),
+            ('_action_numbers_by_nonce', positive_id),
+            ('_action_boundary_floor_by_nonce', positive_id),
+            ('_action_nonce_started', lambda v: type(v) in (int, float) and 0 <= v <= sys.float_info.max),
+            ('_action_nonce_unknown_streak', lambda v: type(v) is int and v >= 0),
+            ('_auto_action_nonce_retired', lambda v: isinstance(v, str) and bool(v))):
+        table = fields.get(name, {})
+        if not isinstance(table, dict) or any(not nonce or not valid(value) for nonce, value in table.items()):
+            raise ValueError('Invalid reading checkpoint action table')
+    parked = fields.get('_load_parked_unread')
+    if parked is not None and (not isinstance(parked, list) or any(type(n) is not int or n <= 0 for n in parked)):
+        raise ValueError('Invalid parked transcript rows')
+    return saved, fields, shown, overlay, ownership
 
 
 def forget_reader_attachment(ctx):

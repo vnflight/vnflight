@@ -25,7 +25,7 @@ Get vnflight in one of two layouts:
 
 Requirements:
 
-- Python 3.10 or newer.
+- Windows or Linux, and Python 3.10 or newer. macOS is not supported yet (see [Known issues](KNOWN_ISSUES.md#platforms)).
 - On NixOS, the repository's Nix flake provides a `vnflight` command that also runs SDK games directly; see [NixOS](docs/USER.md#nixos) in the user guide.
 - A locally installed Ren'Py game and a command that starts it. A built game (Steam, GOG, itch) starts from its own executable.
 - For a game distributed as a Ren'Py project, such as the two sample games ([Mystic Cafe](https://github.com/vnflight/mystic_cafe), [Echoes of Tomorrow](https://github.com/vnflight/echoes_of_tomorrow)), a Ren'Py SDK from [renpy.org](https://www.renpy.org/latest.html); the game then starts as `<sdk>/renpy.exe <project dir>` (`renpy.sh` on Linux and macOS).
@@ -127,7 +127,7 @@ Compatibility depends on the game and engine version. Image-only buttons or cust
 
 | Game | Ren'Py | Adapter needed |
 |---|---|---|
-| Slay the Princess | 8.0 | No |
+| Slay the Princess | 8.0 | No (optional, for choice pacing) |
 | Doki Doki Literature Club | 6.99.12 | No |
 | Roadwarden | 7.5 | Yes |
 | Long Live the Queen | 8.5 | Yes |
@@ -188,24 +188,3 @@ For a more in-depth guide, see [docs/USER.md](docs/USER.md) for the user-facing 
 # License
 
 MIT, see [LICENSE](LICENSE).
-
-### Native interaction safety
-
-An act belongs to the context in which its controls were published. Opening a
-nested shop or dialogue suspends the parent menu; returning publishes that menu
-again. A delayed choice whose menu no longer owns input refuses with
-`menu_not_current` without selecting a value. Entering a child context confirms
-navigation, not completion of the child's game logic.
-
-Remote `start` accepts `start` and an adapter's local `vnf_player.start_labels`.
-Other labels require the operator debug marker. Ordinary `advance` respects hard
-pauses and `_dismiss_pause`; explicit pacing settings retain their documented
-behaviour. Saves are refused during engine startup and splash screens.
-
-Agent preference claims apply live. Persistent serialization uses a separate
-snapshot with the player's values, preserving subsequent player edits. Removing
-the shim after a killed session therefore does not leave those agent claims on
-disk. Existing recovery stashes from earlier versions are still reconciled.
-
-Changes to the shim or decision ownership need the unit tests and a live check
-on both Ren'Py 7 and Ren'Py 8; see Testing in [the developer guide](docs/DEVELOPER.md#testing).

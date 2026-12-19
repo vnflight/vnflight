@@ -16,12 +16,12 @@ from test_session_runtime import running_bridge  # noqa: F401
 from vnflight import handlers
 
 REQUEST = "menu-in-place"
-CAPTION = "The spider skitters off and spits at you."
-BEFORE = ["Clean my eyes.", "Swing my blade.", "Wait, then dash at it.", "Grab it barehanded."]
+CAPTION = "A loose trolley rattles down the track."
+BEFORE = ["Ring the bell.", "Pull the brake.", "Wait, then follow it.", "Jump aboard."]
 AFTER = BEFORE[:3]
-HINT = "[knowledge] Do not touch the beast. (disabled)"
-TOGGLE = "KNOWLEDGE\nYour education could be of use here."
-TOGGLE_TARGET = "KNOWLEDGE Your education could be of use here."
+HINT = "[knowledge] Do not board a moving trolley. (disabled)"
+TOGGLE = "KNOWLEDGE\nYou remember the safety rules."
+TOGGLE_TARGET = "KNOWLEDGE You remember the safety rules."
 NAV = dict(id="quick_menu:Map", source="button", type="nav", screen="quick_menu",
            display_label="Map", action_strs=["Show screen=map"])
 GUIDANCE = handlers.UNBOUND_NUMBERS_GUIDANCE.split(".")[0]

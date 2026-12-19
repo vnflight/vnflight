@@ -51,6 +51,12 @@ SAMPLES = {
     "input_text": (dict(ok=True, text="Entered."),
                    dict(ok=False, success=False, error="No input prompt.", action_submitted=False)),
     "screenshot": ({"error": "Screenshot deadline expired"}, {"error": "No screenshot available"}),
+    "sections": (dict(note='Replies show "LIST" in full from now on.', buttons="--- LIST ---\n  1: Alpha"),
+                 dict(ok=False, success=False, reason="unknown_section", execution_applied=False,
+                      error='No section named "X" on this screen. Its sections: "LIST".')),
+    "info": (dict(text="--- STATS ---\nCoins: 12"),
+             dict(ok=False, success=False, reason="unknown_info_block", execution_applied=False,
+                  error='No block named "X". Blocks: "STATS".')),
     "transcript": (dict(text="Line one.\nLine two.", first_cursor="c1", last_cursor="c2",
                         has_more_before=True, has_more_after=True),
                    dict(error="transcript_unavailable", message="Transcript read failed; retry with the same cursor.")),
@@ -299,7 +305,7 @@ def test_cli_wording_names_cli_commands():
     text = render("save")
     assert "load(" not in text and "the CLI `load \"owned-slot\"` command" in text
     games = render("games")
-    assert "launch(" not in games and "info" in games
+    assert "launch(" not in games and "briefing" in games
 
 
 # ---------------------------------------------------------------------------

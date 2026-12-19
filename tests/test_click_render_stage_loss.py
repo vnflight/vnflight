@@ -158,7 +158,7 @@ def test_public_result_says_executed_observation_failed_and_never_safe_to_repeat
     assert result['ok'] is False and result['success'] is False
     assert result['execution_applied'] is True and result['click_executed'] is True
     assert result['observation_unconfirmed'] is True and result['retry_safe'] is False
-    assert 'do not repeat' in result['message'] and 'click executed' in result['message']
+    assert 'do not repeat' in result['message'].lower() and 'click ran' in result['message']
     assert not result.get('outcome_unconfirmed')
 
 
@@ -193,5 +193,5 @@ def test_public_act_returns_terminal_observation_failure_without_waiting_sixty_s
     result = handlers.handle_act(ctx, dict(target='Sword', timeout=20))
     assert result['transaction_state'] == 'failed', result
     assert result['execution_applied'] is True and result['retry_safe'] is False
-    assert 'do not repeat' in str(result)
+    assert 'do not repeat' in str(result).lower()
     assert now[0] < 1012

@@ -104,3 +104,11 @@ def test_transform_preserves_exact_native_exception(modern):
     with pytest.raises(signal_type) as caught:
         ns['_vnf_apply_screen_transforms'](frame())
     assert caught.value is signal
+
+
+def test_untagged_interactive_source_does_not_discard_a_valid_transform():
+    original = frame() + [dict(_other_interactive=True)]
+    ns = pipeline(lambda rows: [dict(_tag="say", texts=["Rebuilt"])])
+    result = ns["_vnf_apply_screen_transforms"](original)
+    assert len(result) == 1 and result[0]["texts"] == ["Rebuilt"]
+    assert not result[0].get("_other_interactive")

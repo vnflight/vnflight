@@ -113,25 +113,34 @@ def create_archive_retention_scope(directory):
         return None
 
 
+def retired_index_marker(row):
+    return (isinstance(row, dict) and row.get("retired") is True
+            and type(row.get("slot_id")) is int and row["slot_id"] > 0
+            and set(row) == {"slot_id", "retired"})
+
+
 def _retention_index(root):
     payload, identity = _retention_read(root, 'transaction_archives.jsonl', 8 * 1024 * 1024)
     if payload and not payload.endswith(b'\n'):
         raise ValueError('Incomplete archive index')
     slots = set()
+    high_water = 0
     for row_number, line in enumerate(payload.splitlines(), 1):
         row = _decode_archive_index_entry(line, root / 'transaction_archives.jsonl', row_number)
-        slots.add(row['slot_id'])
-    return slots, identity, hashlib.sha256(payload).hexdigest()
+        high_water = max(high_water, row["slot_id"])
+        if not retired_index_marker(row):
+            slots.add(row["slot_id"])
+    return slots, high_water, identity, hashlib.sha256(payload).hexdigest()
 
 
 def publish_archive_retirement(scope):
     """Publish proof only after the caller durably compacted verified archives."""
     try:
         root = _retention_scope_matches(scope)
-        slots, identity, digest = _retention_index(root)
+        slots, high_water, identity, digest = _retention_index(root)
         return write_owned_note(root / 'archive_retirement.json', dict(
             version=1, scope=scope['id'], complete=True,
-            retired_through=max(slots, default=0), index_identity=identity, index_sha256=digest))
+            retired_through=high_water, index_identity=identity, index_sha256=digest))
     except (OSError, ValueError, TypeError, KeyError, TransactionJournalError):
         return False
 
@@ -142,12 +151,12 @@ def archived_session_history_retired(scope, records):
         root = _retention_scope_matches(scope)
         payload, _ = _retention_read(root, 'archive_retirement.json', 4096)
         proof = json.loads(payload)
-        slots, identity, digest = _retention_index(root)
+        slots, high_water, identity, digest = _retention_index(root)
         if (not isinstance(proof, dict) or type(proof.get('version')) is not int or proof['version'] != 1
                 or proof.get('scope') != scope['id'] or proof.get('complete') is not True
                 or proof.get('index_identity') != identity or proof.get('index_sha256') != digest
                 or type(proof.get('retired_through')) is not int
-                or proof['retired_through'] != max(slots, default=0)):
+                or proof['retired_through'] != high_water):
             return False
         return bool(records) and all(
             record_is_settled(record) and record_has_no_handoff(record)

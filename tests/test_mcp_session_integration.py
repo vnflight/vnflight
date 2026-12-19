@@ -144,3 +144,261 @@ def test_client_setup_failure_cleans_private_bridge(tmp_path, monkeypatch):
         from vnflight.process_ownership import terminate_owned_process
         for record in records:
             terminate_owned_process(record)
+
+
+_FLAKY_PRIVATE_SERVER = """
+import sys
+import vnflight.mcp as server
+original = server.create_private_runtime
+calls = [0]
+def flaky(port):
+    calls[0] += 1
+    if calls[0] == 2:
+        raise server.CredentialError("fixture: private bridge did not become ready")
+    return original(port)
+server.create_private_runtime = flaky
+from vnflight.cli import main
+sys.argv = ["vnflight", "mcp", "--capabilities", "play,lifecycle"]
+raise SystemExit(main())
+"""
+
+
+def test_failed_bridge_start_keeps_the_current_bridge(tmp_path):
+    """A replacement bridge that fails to start leaves the server on its bridge, and a retry recovers."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from vnflight.credentials import build_child_env
+
+    script = tmp_path / "flaky_private_server.py"
+    script.write_text(_FLAKY_PRIVATE_SERVER, encoding="utf-8")
+    data_dir = tmp_path / "data"
+    environment = build_child_env(os.environ, kind="agent", data_dir=data_dir,
+                                  session_file=tmp_path / "unused.json")
+    environment.pop("VNFLIGHT_SESSION_ENVELOPE")
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    environment["PYTHONIOENCODING"] = "utf-8"
+    records = []
+    replies = {}
+
+    def owner_records():
+        for path in data_dir.rglob("*.bridge.json"):
+            record = json.loads(path.read_text(encoding="utf-8"))["process"]
+            if record not in records:
+                records.append(record)
+
+    async def exercise():
+        params = StdioServerParameters(command=sys.executable, args=[str(script)], env=environment)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                await session.call_tool("set_format", {"format": "json"})
+                owner_records()
+                assert len(records) == 1
+                failed = await session.call_tool("bridge_connect", {"start": True})
+                replies["failed"] = json.loads(failed.content[0].text)
+                replies["old_after_failure"] = owned_process_state(records[0])
+                state = await session.call_tool("state", {})
+                replies["state"] = state.content[0].text
+                retried = await session.call_tool("bridge_connect", {"start": True})
+                replies["retried"] = json.loads(retried.content[0].text)
+                owner_records()
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=60))
+        assert replies["failed"]["ok"] is False
+        assert "Nothing was stopped" in replies["failed"]["error"], replies["failed"]
+        assert replies["old_after_failure"] == "alive"
+        assert "No such file" not in replies["state"], replies["state"]
+        assert replies["retried"]["ok"] is True, replies["retried"]
+        assert len(records) == 2
+        assert all(owned_process_state(record) == "dead" for record in records)
+    finally:
+        from vnflight.process_ownership import terminate_owned_process
+        for record in records:
+            terminate_owned_process(record)
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_unconfirmed_launch_reservation_does_not_wedge_the_session(tmp_path, accepted):
+    """The slot-less row a lost reservation reply leaves: play tools refuse, stop() ends it."""
+    import hashlib
+    import secrets
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from vnflight.credentials import build_child_env, update_session
+
+    environment = build_child_env(os.environ, kind="agent", data_dir=tmp_path,
+                                  session_file=tmp_path / "unused.json")
+    environment.pop("VNFLIGHT_SESSION_ENVELOPE")
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    environment["PYTHONIOENCODING"] = "utf-8"
+    records = []
+    replies = {}
+    identity = secrets.token_hex(16)
+
+    async def exercise():
+        params = StdioServerParameters(command=sys.executable,
+            args=["-m", "vnflight.cli", "mcp", "--capabilities", "play,lifecycle"], env=environment)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                await session.call_tool("set_format", {"format": "json"})
+                owner = next(tmp_path.rglob("*.bridge.json"))
+                records.append(json.loads(owner.read_text(encoding="utf-8"))["process"])
+                path = owner.with_name(owner.name[:-len(".bridge.json")] + ".json")
+                shim_hash = hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
+
+                def pending(document):  # what reserve_game() saves before its POST
+                    document["reservations"][identity] = dict(
+                        game_id="fixture_game", slot_id=None, slot_token=secrets.token_urlsafe(32),
+                        shim_token_hash=shim_hash, status="pending")
+                    document["active_reservation"] = identity
+                document = update_session(path, pending)
+                if accepted:  # the bridge took the reservation; its reply was lost
+                    from vnflight.client import BridgeClient
+                    from vnflight.credentials import Credential, CredentialBinding
+                    url = document["bridge"]["url"]
+                    launcher = BridgeClient(url, credential=Credential("launcher", CredentialBinding(
+                        url, document["bridge"]["bridge_launch_id"]), document["launcher_token"]))
+                    row = document["reservations"][identity]
+                    code, _ = launcher._request("POST", url + "/reservations", dict(
+                        game_id="fixture_game", game_launch_id=identity, slot_token=row["slot_token"],
+                        shim_token_hash=shim_hash))
+                    assert code == 201
+                for name in ("state", "stop"):
+                    reply = await session.call_tool(name, {})
+                    replies[name] = json.loads(reply.content[0].text)
+                reply = await session.call_tool("bridge_connect", {"start": True})
+                replies["bridge_connect"] = json.loads(reply.content[0].text)
+                for path in tmp_path.rglob("*.bridge.json"):
+                    record = json.loads(path.read_text(encoding="utf-8"))["process"]
+                    if record not in records:
+                        records.append(record)
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=60))
+        assert replies["state"].get("reason") == "no_game_bound", replies["state"]
+        assert replies["stop"].get("ok") is True, replies["stop"]
+        assert replies["stop"].get("game_launch_id") == identity
+        assert replies["bridge_connect"].get("ok") is True, replies["bridge_connect"]
+    finally:
+        from vnflight.process_ownership import terminate_owned_process
+        for record in records:
+            terminate_owned_process(record)
+
+
+def test_mcp_stop_of_a_game_not_held_gives_mcp_advice(tmp_path):
+    """The stop child words its errors for the MCP agent: no CLI-only --slot."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from vnflight.credentials import build_child_env
+
+    environment = build_child_env(os.environ, kind="agent", data_dir=tmp_path,
+                                  session_file=tmp_path / "unused.json")
+    environment.pop("VNFLIGHT_SESSION_ENVELOPE")
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    environment["PYTHONIOENCODING"] = "utf-8"
+    records = []
+    replies = {}
+
+    async def exercise():
+        params = StdioServerParameters(command=sys.executable,
+            args=["-m", "vnflight.cli", "mcp", "--capabilities", "play,lifecycle"], env=environment)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                owner = next(tmp_path.rglob("*.bridge.json"))
+                records.append(json.loads(owner.read_text(encoding="utf-8"))["process"])
+                await session.call_tool("set_format", {"format": "json"})
+                reply = await session.call_tool("stop", {"game": "not_held_here"})
+                replies["stop"] = json.loads(reply.content[0].text)
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=60))
+        error = replies["stop"].get("error") or ""
+        assert "No unique reservation" in error, replies["stop"]
+        assert "--slot" not in error and "with game" in error, error
+    finally:
+        from vnflight.process_ownership import terminate_owned_process
+        for record in records:
+            terminate_owned_process(record)
+
+
+def test_session_selection_hint_follows_the_interface():
+    from vnflight import format as fmt
+    from vnflight.credentials import CredentialError
+    from vnflight.session_runtime import _session_selection
+    document = {"active_reservation": "a", "reservations": {
+        "a": {"game_id": "one", "slot_id": 1, "status": "claimed"},
+        "b": {"game_id": "two", "slot_id": 2, "status": "claimed"}}}
+    messages = {}
+    previous = fmt._TEXT_INTERFACE[0]
+    try:
+        for interface in ("cli", "mcp"):
+            fmt.set_text_interface(interface)
+            for selector in (None, "nothing"):
+                with pytest.raises(CredentialError) as raised:
+                    _session_selection(document, selector)
+                messages[interface, selector] = str(raised.value)
+    finally:
+        fmt.set_text_interface(previous)
+    assert "use --slot" in messages["cli", None]
+    assert "use a game ID or --slot" in messages["cli", "nothing"]
+    assert all("--slot" not in messages["mcp", selector] for selector in (None, "nothing"))
+    assert "stop(game=...)" in messages["mcp", None]
+
+
+def test_bare_stop_names_the_games_it_cannot_choose_between(tmp_path):
+    """A bare stop() whose attach failed says why, with the games and how to stop one."""
+    import hashlib
+    import secrets
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from vnflight.credentials import build_child_env, update_session
+
+    environment = build_child_env(os.environ, kind="agent", data_dir=tmp_path,
+                                  session_file=tmp_path / "unused.json")
+    environment.pop("VNFLIGHT_SESSION_ENVELOPE")
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    environment["PYTHONIOENCODING"] = "utf-8"
+    records = []
+    replies = {}
+    running, pending = secrets.token_hex(16), secrets.token_hex(16)
+
+    async def exercise():
+        params = StdioServerParameters(command=sys.executable,
+            args=["-m", "vnflight.cli", "mcp", "--capabilities", "play,lifecycle"], env=environment)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                await session.call_tool("set_format", {"format": "json"})
+                owner = next(tmp_path.rglob("*.bridge.json"))
+                records.append(json.loads(owner.read_text(encoding="utf-8"))["process"])
+                path = owner.with_name(owner.name[:-len(".bridge.json")] + ".json")
+
+                def two_games(document):  # a running game next to a lost-reply launch
+                    for identity, slot_id, status in ((running, 1, "claimed"), (pending, None, "pending")):
+                        document["reservations"][identity] = dict(
+                            game_id="fixture_game", slot_id=slot_id, slot_token=secrets.token_urlsafe(32),
+                            shim_token_hash=hashlib.sha256(secrets.token_bytes(8)).hexdigest(),
+                            status=status)
+                    document["active_reservation"] = running
+                update_session(path, two_games)
+                reply = await session.call_tool("stop", {})
+                replies["stop"] = json.loads(reply.content[0].text)
+                reply = await session.call_tool("stop", {"game": pending})
+                replies["named"] = json.loads(reply.content[0].text)
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=60))
+        error = replies["stop"].get("error") or ""
+        assert "Multiple games in this session" in error, replies["stop"]
+        assert "stop(game=...)" in error and "--slot" not in error, error
+        # Each game is named so that stop(game=...) selects exactly it.
+        assert "slot 1" in error and pending in error, error
+        assert replies["named"].get("ok") is True, replies["named"]
+        assert replies["named"].get("game_launch_id") == pending
+    finally:
+        from vnflight.process_ownership import terminate_owned_process
+        for record in records:
+            terminate_owned_process(record)

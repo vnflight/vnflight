@@ -224,8 +224,14 @@ def test_stdio_cancelled_wait_preserves_story_before_next_act(bridge, tmp_path, 
         state.set_pending_request(dict(type='choice_request', id='owned-menu', choices=['Go', 'Stay']))
         entered, release = threading.Event(), threading.Event()
         original = state.get_state
+        reads = []
         def blocked(*args, **kwargs):
             result = original(*args, **kwargs)
+            reads.append(1)
+            if len(reads) == 1:
+                # A caller's wait first checks for a rewind hold to release
+                # (a private read); cancel the wait's own read after it.
+                return result
             entered.set()
             assert release.wait(6)
             return result
@@ -244,6 +250,10 @@ def test_stdio_cancelled_wait_preserves_story_before_next_act(bridge, tmp_path, 
         assert previous['tool'] == 'wait'
         assert 'Owned story before cancellation.' in json.dumps(result)
         assert not state.pending_commands and not state._act_transactions
+        # Plain wait can release a held game, so it needs the fresh read too.
+        _, blocked_wait = call("wait", {"timeout": 1})
+        assert blocked_wait["reason"] == "cancelled_state_refresh_required"
+        assert blocked_wait["requested_tool_was_run"] is False
         # Retrieving a receipt is not a fresh state read. Several MCP requests
         # sent together must not let the second one act past the first reply.
         attempts = [call.start('act', {'target': str(i), 'wait': False}) for i in (1, 2)]
@@ -315,7 +325,8 @@ def test_stdio_cancelled_act_keeps_its_original_identity(bridge, tmp_path, fmt):
             assert 'controls' not in result
         else:
             assert 'Recovered observation' in result
-            assert 'state()' in result
+            # The recovery notice names the next step; the body only says it is old.
+            assert 'state()' not in result
             assert 'CHOICE REQUIRED' not in result
             assert '1: Go' not in result and '2: Stay' not in result
         assert len(state._act_transactions) == 1
@@ -357,8 +368,8 @@ def test_stdio_cancelled_screenshot_recovers_as_image_content(bridge, tmp_path, 
     state.push_event(dict(type="context", context="in_game"))
     entered, release, stop = threading.Event(), threading.Event(), threading.Event()
     original = state.get_screenshot_snapshot
-    def blocked():
-        result = original()
+    def blocked(capture_id=None):
+        result = original(capture_id)
         if result.get("screenshot") and not entered.is_set():
             entered.set()
             assert release.wait(6)
@@ -439,7 +450,8 @@ def test_cancelled_text_keeps_receipt_and_story_without_current_control_guidance
     result = _cancelled_public_result(original)
     shown = _mcp_result_text('act', {}, result, fmt)
     assert 'Selected 1: Go' in shown and shown.count('The gate opens.') == 1
-    assert 'Recovered observation' in shown and 'state()' in shown
+    # The recovery notice carries the next step; the body only says it is old.
+    assert 'Recovered observation' in shown and 'state()' not in shown
     for stale in ('CHOICE REQUIRED', '2: Stay', '3: Journal', 'Use act', 'Use advance',
                   'Type your answer', 'Press Confirm', 'Waiting for choice'):
         assert stale not in shown
@@ -448,6 +460,8 @@ def test_cancelled_text_keeps_receipt_and_story_without_current_control_guidance
 
 @pytest.mark.parametrize("tool,arguments,allowed", [
     ("state", {}, True), ("wait", {"action_nonce": "known"}, True),
+    ("wait", {}, False), ("wait", {"action_nonce": ""}, False),
+    ("wait", {"action_nonce": " "}, False), ("wait", {"action_nonce": None}, False),
     ("transcript", {}, True), ("command", {"command_nonce": "known"}, True),
     ("act", {"action_nonce": "known"}, False),  # act may still submit it
     ("command", {}, False), ("command", {"command_nonce": None}, False),
@@ -550,3 +564,286 @@ def test_a_recovered_text_reply_keeps_each_picture_next_to_its_lines(
                            ('text', 'B: the lantern breaks.'), ('image', 'Yg==')]
     assert all(kind == 'text' for kind, _ in blocks[:-4])
     assert 'Recovered result of wait():' in recovered.content[0].text
+
+
+
+def _scripted_server(monkeypatch, calls, results, *, cancelled=(0,), capabilities=None, tools=None,
+                     finish_before=None):
+    """Run the stdio server over a call script; the calls at the given indexes
+    are cancelled after their work finished (their reply is retained).
+    With finish_before (a call position), the cancelled workers are still
+    finishing until just before that call. results may take (ctx, name)."""
+    from contextlib import asynccontextmanager
+    from mcp import types
+    from mcp.server import Server, stdio
+    from vnflight import call_scope, mcp
+    import inspect as _inspect
+    replies, counter, unfinished = [], [0], []
+
+    @asynccontextmanager
+    async def streams():
+        yield None, None
+
+    async def dispatch(server, *args):
+        handler = server.request_handlers[types.CallToolRequest]
+        for position, (name, arguments) in enumerate(calls):
+            if position == finish_before:
+                while unfinished:
+                    unfinished.pop(0)()
+            request = types.CallToolRequest(params=types.CallToolRequestParams(name=name, arguments=arguments))
+            replies.append((await handler(request)).root)
+
+    async def scripted(callback, retain, *, on_cancelled, **options):
+        index = counter[0]
+        counter[0] += 1
+        value = callback()
+        if index in cancelled:
+            on_cancelled()
+            if finish_before is None:
+                retain(value)
+            else:
+                unfinished.append(lambda: retain(value))
+        return value
+
+    monkeypatch.setattr(call_scope, 'run_cancellable', scripted)
+    takes_ctx = len(_inspect.signature(results).parameters) == 2
+
+    def handle_tool(ctx, name, *a, admission_check=None, **k):
+        # As the real handler: the in-worker admission check runs first.
+        refused = admission_check() if admission_check is not None else None
+        if refused is not None:
+            return refused
+        return results(ctx, name) if takes_ctx else results(name)
+    monkeypatch.setattr(mcp, 'handle_tool', handle_tool)
+    monkeypatch.setattr(mcp.BridgeClient, '_get', lambda *args, **kwargs: (503, {}))
+    monkeypatch.setattr(stdio, 'stdio_server', streams)
+    monkeypatch.setattr(Server, 'run', dispatch)
+    mcp.run_server(bridge_url='http://127.0.0.1:9', capabilities=capabilities, tools=tools)
+    return [json.loads(reply.content[0].text) for reply in replies]
+
+
+def test_stop_after_a_cancelled_call_owes_no_further_state_read(monkeypatch, provisioned_mcp_runtime):
+    calls = [('set_format', {'format': 'json'}), ('wait', {}), ('stop', {}),
+             ('act', {'target': '1'}), ('act', {'target': '1'})]
+    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'success': True, 'tool': name},
+                               cancelled=(1,), capabilities='play,lifecycle')
+    # The recovered reply is still delivered, once; the stop already replaced
+    # what it described, so the next call runs.
+    assert replies[3]['reason'] == 'cancelled_call_recovered'
+    assert replies[4].get('reason') is None and replies[4]['tool'] == 'act', replies[4]
+
+
+def test_recovered_reply_names_the_refresh_step_this_server_offers(monkeypatch, provisioned_mcp_runtime):
+    calls = [('launch', {'game_id': 'owned', 'format': 'json'}),
+             ('launch', {'game_id': 'owned', 'format': 'json'})]
+    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'tool': name},
+                               capabilities='lifecycle')
+    recovered = replies[1]
+    assert recovered['reason'] == 'cancelled_call_recovered'
+    assert 'state' not in recovered['message'] and 'stop() the game' in recovered['message'], recovered
+
+
+def test_recovered_reply_after_stop_owes_no_refresh(monkeypatch, provisioned_mcp_runtime):
+    calls = [('set_format', {'format': 'json'}), ('wait', {}), ('stop', {}), ('act', {'target': '1'})]
+    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'success': True, 'tool': name},
+                               cancelled=(1,), capabilities='play,lifecycle')
+    recovered = replies[3]
+    assert recovered['reason'] == 'cancelled_call_recovered'
+    assert recovered['message'].endswith('The new request was not run.'), recovered['message']
+
+
+def test_lifecycle_only_refusal_names_a_tool_it_offers(monkeypatch, provisioned_mcp_runtime):
+    calls = [('launch', {'game_id': 'owned', 'format': 'json'}),
+             ('launch', {'game_id': 'owned', 'format': 'json'}),
+             ('launch', {'game_id': 'owned', 'format': 'json'})]
+    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'tool': name},
+                               capabilities='lifecycle')
+    assert replies[1]['reason'] == 'cancelled_call_recovered'
+    refused = replies[2]
+    assert refused['reason'] == 'cancelled_state_refresh_required'
+    assert 'state()' not in json.dumps(refused) and 'stop()' in json.dumps(refused)
+
+
+def test_recovered_pictured_json_reply_nests_its_object(monkeypatch, provisioned_mcp_runtime):
+    from mcp import types
+    original = types.CallToolResult(content=[
+        types.TextContent(type='text', text=json.dumps({'surface_current': True, 'text': 'The gate opens.'})),
+        types.ImageContent(type='image', data='YQ==', mimeType='image/png')])
+    prepared = original.model_dump(mode='json', by_alias=True, exclude_none=True)
+    calls = [('set_format', {'format': 'json'}), ('wait', {}), ('state', {})]
+    replies = _scripted_server(
+        monkeypatch, calls,
+        lambda name: {'ok': True, '_visual_observations': {'_prepared_reply': prepared}}, cancelled=(1,))
+    nested = replies[2]['recovered_cancelled_call']['result']
+    assert isinstance(nested, dict), nested
+    assert nested['surface_current'] is False and nested['text'] == 'The gate opens.'
+    assert nested['recovered_notes'] == ['Historical result; its controls are not current.']
+
+
+@pytest.mark.parametrize('fmt', ['text', 'quiet', 'json'])
+def test_an_empty_brief_state_still_carries_its_controls(fmt):
+    from test_handlers import MockClient
+    from vnflight.handlers import HandlerContext, handle_state
+    client = MockClient()
+    client._state = {'context': {'context': 'in_game'}, 'status': 'playing', 'gameplay_seen': True,
+                     'game_state': {'stats': {'_suppress_brief': True, 'hp': 3}}}
+    ctx = HandlerContext(client=client)
+    ctx.output_format = fmt
+    assert 'controls' in handle_state(ctx, {})
+
+
+
+def test_stop_while_a_cancelled_call_is_finishing_owes_no_state_read(monkeypatch, provisioned_mcp_runtime):
+    calls = [('set_format', {'format': 'json'}), ('wait', {}), ('stop', {}),
+             ('act', {'target': '1'}), ('act', {'target': '1'})]
+    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'success': True, 'tool': name},
+                               cancelled=(1,), capabilities='play,lifecycle', finish_before=3)
+    assert replies[3]['reason'] == 'cancelled_call_recovered'
+    assert replies[4].get('reason') is None and replies[4]['tool'] == 'act', replies[4]
+
+
+def test_launch_runs_once_no_game_is_bound(monkeypatch, provisioned_mcp_runtime):
+    def results(ctx, name):
+        ctx.client.slot_prefix = ''  # The cancelled stop detached the game.
+        return {'ok': True, 'success': True, 'tool': name}
+    calls = [('stop', {'format': 'json'}), ('launch', {'game_id': 'owned', 'format': 'json'}),
+             ('launch', {'game_id': 'owned', 'format': 'json'})]
+    replies = _scripted_server(monkeypatch, calls, results, cancelled=(0,), capabilities='lifecycle', tools='games,launch,stop')
+    assert replies[1]['reason'] == 'cancelled_call_recovered'
+    assert replies[2].get('reason') is None and replies[2]['tool'] == 'launch', replies[2]
+
+
+def test_refresh_advice_never_suggests_leaving_the_configured_bridge(monkeypatch, provisioned_mcp_runtime):
+    calls = [('launch', {'game_id': 'owned', 'format': 'json'})] * 3
+    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'tool': name},
+                               capabilities='lifecycle', tools='games,launch,stop')
+    assert replies[2]['reason'] == 'cancelled_state_refresh_required'
+    assert 'bridge_connect' not in json.dumps(replies[2]) and 'stop()' in json.dumps(replies[2])
+
+
+def test_a_relaunched_game_does_not_inherit_the_old_games_barrier(monkeypatch, provisioned_mcp_runtime):
+    def results(ctx, name):
+        ctx.client.slot_prefix = '' if name == 'stop' else '/slots/2'
+        return {'ok': True, 'success': True, 'tool': name}
+    calls = [('stop', {'format': 'json'}), ('launch', {'game_id': 'owned', 'format': 'json'}),
+             ('launch', {'game_id': 'owned', 'format': 'json'}), ('act', {'target': 'Start', 'format': 'json'})]
+    replies = _scripted_server(monkeypatch, calls, results, cancelled=(0,), capabilities='play,lifecycle')
+    assert replies[1]['reason'] == 'cancelled_call_recovered'
+    assert replies[2].get('reason') is None and replies[2]['tool'] == 'launch', replies[2]
+    assert replies[3].get('reason') is None and replies[3]['tool'] == 'act', replies[3]
+
+
+def test_launch_runs_after_the_bound_game_ended_on_its_own(monkeypatch, provisioned_mcp_runtime):
+    def results(ctx, name):
+        if name == 'wait':
+            ctx.client.slot_prefix = '/slots/1'
+            ctx.client.reservation_ended = True  # The game quit by itself.
+        return {'ok': True, 'success': True, 'tool': name}
+    calls = [('set_format', {'format': 'json'}), ('wait', {}),
+             ('launch', {'game_id': 'owned'}), ('launch', {'game_id': 'owned'})]
+    replies = _scripted_server(monkeypatch, calls, results, cancelled=(1,), capabilities='play,lifecycle')
+    assert replies[2]['reason'] == 'cancelled_call_recovered'
+    assert replies[3].get('reason') is None and replies[3]['tool'] == 'launch', replies[3]
+
+
+def test_a_recovered_pictured_text_reply_shows_no_current_menu(monkeypatch, provisioned_mcp_runtime):
+    from vnflight import call_scope
+    from test_mcp_format_window import _mcp_calls
+    from test_visual_history import PNG
+
+    def handler(ctx, name, params, **kwargs):
+        if name != 'wait':
+            return {'ok': True}
+        result = {'ok': True, 'text': 'The gate opens.',
+                  'pending': '--- CHOICE REQUIRED ---\n1: Go\n2: Stay\nUse act to choose.'}
+        page = {'visual_frames': [{'seq': 7, 'image': PNG, 'view_anchor': 'gate'}]}
+        page['_prepared_reply'] = ctx.visual_reply_prepare(name, params, result, page)
+        page['visual_frames'] = [{k: v for k, v in f.items() if k != 'image'} for f in page['visual_frames']]
+        return dict(result, _visual_observations=page)
+
+    async def completes_during_cancel(callback, retain, *, on_cancelled, **options):
+        value = callback()
+        on_cancelled()
+        retain(value)
+        return value
+
+    monkeypatch.setattr(call_scope, 'run_cancellable', completes_during_cancel)
+    ordinary, recovered = _mcp_calls(monkeypatch, [('wait', {}), ('state', {})], handler)
+    live = '\n'.join(p.text for p in ordinary.content if p.type == 'text')
+    assert '1: Go' in live  # the reply as prepared, before cancellation
+    text = '\n'.join(p.text for p in recovered.content if p.type == 'text')
+    assert 'The gate opens.' in text and 'not the current screen' in text, text
+    assert '1: Go' not in text and 'CHOICE REQUIRED' not in text, text
+    assert [p.data for p in recovered.content if p.type == 'image'] == [PNG]
+
+
+@pytest.mark.parametrize("check", ["pictures", "next_step"])
+def test_a_recovered_picture_reply_keeps_its_pictures_and_names_only_offered_tools(
+        monkeypatch, provisioned_mcp_runtime, check):
+    from vnflight import call_scope, mcp
+    from test_mcp_format_window import _mcp_calls
+    from test_visual_history import PNG
+    server = mcp.run_server
+    monkeypatch.setattr(mcp, "run_server",
+                        lambda **kw: server(capabilities="play,lifecycle", tools="wait,stop", **kw))
+
+    def handler(ctx, name, params, **kwargs):
+        result = {"ok": True, "text": "The lights come on."}
+
+        def prepare(budget):
+            page = {"next_cursor": "e:2", "reply_bytes": budget, "visual_frames": [
+                {"seq": n, "image": PNG, "before_story": True} for n in (1, 2)]}
+            page["_prepared_reply"] = ctx.visual_reply_prepare(name, params, result, page)
+            for frame in page["visual_frames"]:
+                frame.pop("image", None)
+            return page
+
+        # The smallest reply budget that still carries both pictures.
+        low, high = 1, 16000
+        while low < high:
+            middle = (low + high) // 2
+            if len(prepare(middle)["visual_frames"]) == 2:
+                high = middle
+            else:
+                low = middle + 1
+        page = prepare(low)
+        assert page["next_cursor"] == "e:2" and not page.get("deferred_frames")
+        return dict(result, _visual_observations=page)
+
+    async def cancel(callback, retain, *, on_cancelled, **options):
+        value = callback()
+        on_cancelled()
+        retain(value)
+        return value
+
+    monkeypatch.setattr(call_scope, "run_cancellable", cancel)
+    ordinary, recovered = _mcp_calls(monkeypatch, [("wait", {}), ("wait", {})], handler)
+
+    def pictures(reply):
+        return [part.data for part in reply.content if part.type == "image"]
+
+    assert pictures(ordinary) == [PNG, PNG]
+    if check == "pictures":
+        # The reader's cursor moved past both: recovery must not drop one.
+        assert pictures(recovered) == [PNG, PNG]
+    else:
+        text = "\n".join(part.text for part in recovered.content if part.type == "text")
+        assert "state()" not in text and "stop()" in text, text
+
+
+def test_cancelled_recovery_cannot_resubmit_a_lost_act_through_wait():
+    from vnflight.mcp import _cancelled_recovery_observation
+    lost = {"lost": {"name": "act"}}
+    assert not _cancelled_recovery_observation(
+        "wait", {"action_nonce": "lost"}, uncertain_actions=lost)
+    assert _cancelled_recovery_observation(
+        "wait", {"action_nonce": "observed"}, uncertain_actions=lost)
+
+
+def test_retained_load_outside_command_cache_requires_refresh_before_redelivery():
+    from vnflight.mcp import _cancelled_recovery_observation
+    args = {"name": "load", "command_nonce": "lost"}
+    pending = dict(nonce="lost", submission=dict(name="load", nonce="lost"), submission_unknown=True)
+    assert not _cancelled_recovery_observation("command", args, pending_load=pending)
+    pending.update(start_seq=2, submission_unknown=False)
+    assert _cancelled_recovery_observation("command", args, pending_load=pending)

@@ -98,6 +98,7 @@ class MockClient(ActionDeliveryOwnership):
         self.last_request_id = None
         self.last_choices = None
         self.last_actionable_snapshot = None
+        self.observed_actionable_snapshot = None
         self.cursor = 0
 
         # Configurable responses.
@@ -342,7 +343,8 @@ class MockClient(ActionDeliveryOwnership):
         if self._game_state:
             raw.setdefault("game_state", self._game_state)
         raw = _state_with_decision(raw)
-        self.last_actionable_snapshot = actionable_state_snapshot(raw)
+        # A read fills the read caches; only a published reply binds.
+        self.observed_actionable_snapshot = actionable_state_snapshot(raw)
         self.last_presentation = presentation_from_state(raw)
         return raw
 
@@ -1997,7 +1999,8 @@ def test_fresh_timeline_marker_resets_delivery_ledgers_once(ctx):
     assert ctx.overlay.pending_deliveries == []
     assert ctx.overlay.durable_receipts == {}
     assert ctx.overlay.transcript_rescued_seqs == {9}  # Bridge sequences are monotonic.
-    assert ctx.client._prefetched_events == []
+    # Unread story before a restart stays for the next wait, as one batch shows it.
+    assert ctx.client._prefetched_events == [{"type": "narration", "text": "old"}]
     assert ctx.client._delivered_action_events == {(7, 11)}
     assert ctx.client.last_request_id is None
 
@@ -2909,6 +2912,199 @@ def test_act_settle_verdict_table():
     assert verdict(_evidence(rescrape_expected=True)) == keep_going
     assert verdict(_evidence(story_flowing=True)) == keep_going
     assert verdict(_evidence(story_flowing=True, story_boundary=True)) == done
+
+    # A pause inside the act's story is not its outcome: the new story text
+    # is a changed surface and the bridge has gone quiet, but nothing to
+    # answer is on screen yet (Long Live the Queen's week change).
+    assert verdict(_evidence(
+        bridge_settled=True, surface_changed=True, story_pausing=True)) == keep_going
+    assert verdict(_evidence(
+        bridge_settled=True, post_action_sample=True, story_pausing=True)) == keep_going
+    assert verdict(_evidence(
+        bridge_settled=True, decision=True, story_pausing=True)) == done
+    assert verdict(_evidence(
+        bridge_settled=True, terminal=True, story_pausing=True)) == done
+
+
+def _paused_story(text="You spend the weekend in the gardens."):
+    return {"text": text, "_data": {"story": [{"type": "narration", "text": text}]}}
+
+
+def test_act_waits_through_a_story_pause_then_hands_back():
+    """Silence after the act's story keeps the act open up to the pause bound."""
+    from vnflight import act_settle, handlers
+
+    ctx, settle = _settle_observer(
+        ScriptedBridgeClient(), pre_surface_sig=("week menu",))
+    settle.note_transaction({"transaction_state": "settled"})
+    story = _paused_story()
+    start = time.monotonic()
+    settle.judge(story, now=start)
+    # Quiet past the burst window, story on screen, nothing to answer.
+    assert settle.judge(story, now=start + 6.0) == handlers._ACT_SETTLE_CONTINUE
+    assert not settle.preempts
+    # The pause has outlasted its bound: the act ends with what it has.
+    assert settle.judge(
+        story, now=start + handlers.ACT_STORY_PAUSE_SECONDS + 1.0) == act_settle._ACT_SETTLE_DONE
+
+
+def test_a_story_pause_ends_on_new_controls_but_not_on_the_hud():
+    """Something new to operate ends the pause; buttons shown before the act do not."""
+    from vnflight import act_settle, handlers
+
+    hud = [{"label": "History", "actions": ["ShowMenu"]}, {"label": "Save", "actions": ["ShowMenu"]}]
+    pre = {"buttons": hud + [{"label": "Visit the Gardens"}]}
+    start = time.monotonic()
+
+    def judged(later):
+        ctx, settle = _settle_observer(
+            ScriptedBridgeClient(), pre_surface_sig=("castle",), pre_rendered=pre)
+        settle.note_transaction({"transaction_state": "settled"})
+        settle.judge(_paused_story(), now=start)
+        return settle.evidence(later, now=start + 6.0).story_pausing
+
+    def shown(render, buttons):
+        # A reply carries its buttons at the top and in its data.
+        return dict(render, buttons=buttons, _data=dict(render.get("_data") or {}, buttons=buttons))
+
+    # The HUD stays up through the pause; a frame without story is the same pause.
+    assert judged(shown(_paused_story(), hud)) is True
+    assert judged(shown({"text": ""}, hud)) is True
+    # A new game button, a called screen's lone Continue, or a slider is
+    # something to answer.
+    assert judged(shown(_paused_story(), hud + [{"label": "Walk in the Gardens", "actions": ["Jump"]}])) is False
+    assert judged(shown(_paused_story(), [{"label": "Continue", "actions": ["Return"]}])) is False
+    assert judged(dict(shown(_paused_story(), hud), input_controls=[
+        {"label": "Volume", "operations": ["adjust"]}])) is False
+    # Navigation beside other buttons is not.
+    assert judged(shown(_paused_story(), hud + [{"label": "Continue", "actions": ["Return"]}])) is True
+
+
+def test_a_quick_menu_that_appears_with_the_story_does_not_end_its_pause():
+    # Hidden on the title, the quick menu shows once the opening plays: it is
+    # navigation, not the act's outcome.
+    from vnflight import handlers
+
+    quick = [{"label": label, "actions": ["ShowMenu"]} for label in ("History", "Save", "Prefs")]
+    ctx, settle = _settle_observer(ScriptedBridgeClient(), pre_surface_sig=("title",),
+                                   pre_rendered={"buttons": [{"label": "Start game", "actions": ["Start"]}]})
+    settle.note_transaction({"transaction_state": "settled"})
+    start = time.monotonic()
+    settle.judge(_paused_story(), now=start)
+    frame = dict(_paused_story(), buttons=quick, _data=dict(_paused_story()["_data"], buttons=quick))
+    assert settle.evidence(frame, now=start + 6.0).story_pausing is True
+
+
+@pytest.mark.parametrize("names,screen,action,should_wait", [
+    (["Save"], "quick_menu", "ShowMenu", True),
+    (["Save", "Prefs"], "quick_menu", "ShowMenu", True),
+    (["Continue"], "fixture_door", "Return", False),
+])
+def test_navigation_during_story_ends_the_pause_only_as_a_screens_own_answer(names, screen, action, should_wait):
+    from vnflight import act_settle
+    _, settle = _settle_observer(
+        ScriptedBridgeClient(), pre_surface_sig=("title",),
+        pre_rendered={"buttons": [{"label": "Start game", "actions": ["Start"]}]})
+    settle.note_transaction({"transaction_state": "settled"})
+    start = time.monotonic()
+    settle.judge(_paused_story(), now=start)
+    buttons = [{"label": name, "screen": screen, "actions": [action]} for name in names]
+    frame = _paused_story()
+    frame["buttons"] = frame["_data"]["buttons"] = buttons
+    result = settle.judge(frame, now=start + 6.0)
+    assert (result == act_settle._ACT_SETTLE_CONTINUE) is should_wait, result
+
+
+def test_folded_screen_text_does_not_extend_a_story_pause():
+    from vnflight import handlers
+
+    ctx, settle = _settle_observer(ScriptedBridgeClient(), pre_surface_sig=("terminal",))
+    settle.note_transaction({"transaction_state": "settled"})
+    start = time.monotonic()
+    line = {"type": "narration", "text": "The array hums."}
+    for tick in range(40):
+        readout = {"type": "narration", "text": "UPTIME 00:%02d" % tick, "source": "screen_text"}
+        settle.judge({"text": "x", "_data": {"story": [line, readout]}}, now=start + tick)
+    late = {"text": "x", "_data": {"story": [line, {"type": "narration", "text": "UPTIME 00:59",
+                                                    "source": "screen_text"}]}}
+    assert settle.evidence(late, now=start + handlers.ACT_STORY_PAUSE_SECONDS + 5).story_pausing is False
+
+
+def test_a_line_held_for_a_click_ends_a_story_pause_on_any_frame():
+    from vnflight import handlers
+
+    ctx, settle = _settle_observer(ScriptedBridgeClient(), pre_surface_sig=("castle",))
+    settle.note_transaction({"transaction_state": "settled"})
+    start = time.monotonic()
+    settle.judge(_paused_story(), now=start)
+    held = {"text": "", "playback_status": {"auto_advance_requested": False, "pause_reason": None,
+                                            "line_awaits_click": True}}
+    assert settle.evidence(held, now=start + 6.0).story_pausing is False
+
+
+def test_changing_screen_text_does_not_extend_a_story_pause():
+    """A ticking readout is not story: the pause runs from the last script line."""
+    from vnflight import act_settle, handlers
+
+    ctx, settle = _settle_observer(ScriptedBridgeClient(), pre_surface_sig=("terminal",))
+    settle.note_transaction({"transaction_state": "settled"})
+    start = time.monotonic()
+    settle.judge(_paused_story(), now=start)
+    later = start + handlers.ACT_STORY_PAUSE_SECONDS + 1.0
+    for tick in range(5):
+        # Each frame's readout differs; the script line does not.
+        frame = dict(_paused_story(), screen_text="UPTIME 00:0{}".format(tick))
+        settle.judge(frame, now=later - 4 + tick)
+    assert settle.evidence(dict(_paused_story(), screen_text="UPTIME 00:09"),
+                           now=later + 1).story_pausing is False
+
+
+def test_a_start_action_enters_the_story_whatever_its_label():
+    """A title button running Start() reads the opening, like "Start" does."""
+    from vnflight import handlers
+
+    # As a state read renders it: labels on the buttons, actions on the rows.
+    title = {"_data": {
+        "buttons": [{"label": "Start game"}, {"label": "Preferences"}],
+        "_interactions": [{"display_label": "Start game", "action_names": ["Start"]},
+                          {"display_label": "Preferences", "action_names": ["ShowMenu"]}],
+    }}
+    start = {"resolved_as": "button", "label": "Start game", "interaction_type": "nav"}
+    assert handlers._button_runs_start_action(start, title)
+    # The target as the agent typed it, while the receipt is still in flight.
+    assert handlers._button_runs_start_action({}, title, button_context=True, target="start game")
+    assert handlers._button_runs_start_action(
+        {"resolved_as": "button", "label": "Begin", "action_names": ["Start"]}, None)
+    assert not handlers._button_runs_start_action(
+        {"resolved_as": "button", "label": "Preferences", "interaction_type": "nav"}, title)
+    assert not handlers._button_runs_start_action(
+        {"resolved_as": "choice", "label": "Start game"}, title)
+    # Marked, the click takes the story-entry path instead of navigation's.
+    assert not handlers._button_action_uses_wait_path(dict(start))
+    assert handlers._button_action_uses_wait_path(dict(start, _story_entry=True))
+
+
+def test_a_story_pause_ends_on_the_decision_or_a_held_line():
+    from vnflight import act_settle, handlers
+
+    ctx, settle = _settle_observer(
+        ScriptedBridgeClient(), pre_surface_sig=("week menu",))
+    settle.note_transaction({"transaction_state": "settled"})
+    start = time.monotonic()
+    settle.judge(_paused_story(), now=start)
+    menu = dict(_paused_story(), pending={"request_id": "week-9", "choices": ["Skills"]})
+    assert settle.judge(menu, now=start + 6.0) == act_settle._ACT_SETTLE_DONE
+
+    ctx, settle = _settle_observer(
+        ScriptedBridgeClient(), pre_surface_sig=("week menu",))
+    settle.note_transaction({"transaction_state": "settled"})
+    # Auto-advance off: the line waits for the agent's advance, not a pause.
+    held = dict(_paused_story(), playback_status={
+        "auto_advance_requested": False, "pause_reason": None, "line_awaits_click": True})
+    assert handlers._line_held_for_click(held)
+    settle.judge(held, now=start)
+    assert settle.evidence(held, now=start + 6.0).story_pausing is False
+    assert settle.judge(held, now=start + 6.0) == act_settle._ACT_SETTLE_DONE
 
 
 def test_post_action_sample_must_be_stamped_after_acceptance():
@@ -4868,13 +5064,12 @@ def test_story_gap_drain_promotes_structured_json_story_chunks(ctx, monkeypatch)
     assert wait_results == []
 
 
-def test_act_without_timeout_drains_story_for_40_seconds(monkeypatch):
-    """Slay the Princess: 30 s handed 8/203 recorded acts back on the last voiced line."""
+def test_act_without_timeout_drains_story_until_the_shared_cap(monkeypatch):
     from vnflight import handlers
 
     monkeypatch.setattr(handlers.time, "monotonic", lambda: 100.0)
-    assert handlers._story_transition_drain_deadline({}) == pytest.approx(140.0)
-    assert handlers._story_transition_drain_deadline({"timeout": None}) == pytest.approx(140.0)
+    assert handlers._story_transition_drain_deadline({}) == pytest.approx(340.0)
+    assert handlers._story_transition_drain_deadline({"timeout": None}) == pytest.approx(340.0)
     # Still inside the act's own call budget.
     assert handlers._story_transition_drain_deadline({"_result_deadline": 125.0}) == pytest.approx(125.0)
 
@@ -4885,10 +5080,10 @@ def test_story_transition_drain_deadlines_are_tunable(monkeypatch):
     monkeypatch.setattr(handlers.time, "monotonic", lambda: 100.0)
 
     default_hard = handlers._story_transition_drain_deadline({"timeout": 120})
-    assert default_hard == pytest.approx(190.0)
+    assert default_hard == pytest.approx(220.0)
 
     default_idle = handlers._story_transition_idle_deadline({}, default_hard)
-    assert default_idle == pytest.approx(130.0)
+    assert default_idle == pytest.approx(120.0)
 
     hard = handlers._story_transition_drain_deadline(
         {"timeout": 120, "_story_transition_hard_timeout": 20}
@@ -4919,6 +5114,24 @@ def test_handle_transcript_formats_non_story_events(ctx):
     result = handle_transcript(ctx, {"last": 2})
 
     assert result["text"] == "[Returned to the title.]"
+
+
+def test_the_rewind_landing_cursor_pages_the_story_before_it(ctx):
+    from vnflight.handlers import _transcript_event_cursor, handle_transcript
+
+    events = [
+        {"type": "narration", "text": "The hall is quiet."},
+        {"type": "game_resumed", "reason": "rollback", "landed_after": {"who": None, "what": "Old."}},
+        {"type": "narration", "text": "Later."},
+        {"type": "game_resumed", "reason": "rollback", "landed_after": {"who": None, "what": "Come."}},
+    ]
+    # As the bridge serves it: last=0 is the whole retained transcript.
+    ctx.client.transcript = lambda last=20: list(events) if last == 0 else list(events[-last:])
+    # A rewind's cursor is its own rolled-back notice (here the later one):
+    # the page before it ends with "Later."
+    cursor = _transcript_event_cursor(events[3])
+    result = handle_transcript(ctx, {"before": cursor, "last": 1})
+    assert result["text"].strip() == "Later."
 
 
 def test_handle_transcript_formats_choice_request_details(ctx):
@@ -6110,7 +6323,7 @@ class TestHandleAct:
                 "type": "choice_request",
                 "id": "stale-story",
                 "full_items": [
-                    {"label": "I approach Foggy.", "is_disabled": False},
+                    {"label": "I approach Robin.", "is_disabled": False},
                     {"label": "I go outside.", "is_disabled": False},
                 ],
             },
@@ -6220,9 +6433,9 @@ class TestHandleAct:
                 "type": "choice_request",
                 "id": "stale-count",
                 "full_items": [
-                    {"label": "[Finish your adventure.] Ready?", "is_disabled": False},
-                    {"label": "(lie) I found Asterion.", "is_disabled": False},
-                    {"label": "I take another look at the main hall.", "is_disabled": False},
+                    {"label": "[Finish your shift.] Ready?", "is_disabled": False},
+                    {"label": "(lie) I found the key.", "is_disabled": False},
+                    {"label": "I check the timetables again.", "is_disabled": False},
                     {"label": "I go outside.", "is_disabled": False},
                 ],
             },
@@ -6244,10 +6457,10 @@ class TestHandleAct:
                 "type": "choice",
                 "id": "stale-count",
                 "choices": [
-                    {"label": "[Finish your adventure.] Ready?", "index": 1},
-                    {"label": "(lie) I found Asterion.", "index": 2},
-                    {"label": "I've been to your camp.", "index": 3},
-                    {"label": "I take another look at the main hall.", "index": 4},
+                    {"label": "[Finish your shift.] Ready?", "index": 1},
+                    {"label": "(lie) I found the key.", "index": 2},
+                    {"label": "I've been to the office.", "index": 3},
+                    {"label": "I check the timetables again.", "index": 4},
                     {"label": "I go outside.", "index": 5},
                 ],
             }
@@ -7363,15 +7576,15 @@ class TestHandleAct:
         stale_pending = {
             "type": "choice_request",
             "id": "opening",
-            "choices": ["Go to the cabin"],
+            "choices": ["Go to the depot"],
         }
         fresh_rendered = {
-            "pending": "--- CHOICE REQUIRED ---\n  1: Take the blade",
+            "pending": "--- CHOICE REQUIRED ---\n  1: Take the chalk",
             "_data": {
                 "pending": {
                     "type": "choice",
                     "id": "cabin",
-                    "choices": [{"label": "Take the blade", "index": 1}],
+                    "choices": [{"label": "Take the chalk", "index": 1}],
                 },
                 "_pending_raw": {"id": "cabin"},
             },
@@ -7401,8 +7614,8 @@ class TestHandleAct:
         )
 
         assert timeouts == [30.0]
-        assert "Take the blade" in result["pending"]
-        assert "Go to the cabin" not in result["pending"]
+        assert "Take the chalk" in result["pending"]
+        assert "Go to the depot" not in result["pending"]
 
     def test_choice_wait_keeps_small_timeout_for_stale_same_pending_settle(
         self, ctx, monkeypatch
@@ -7412,15 +7625,15 @@ class TestHandleAct:
         stale_pending = {
             "type": "choice_request",
             "id": "opening",
-            "choices": ["Go to the cabin"],
+            "choices": ["Go to the depot"],
         }
         fresh_rendered = {
-            "pending": "--- CHOICE REQUIRED ---\n  1: Take the blade",
+            "pending": "--- CHOICE REQUIRED ---\n  1: Take the chalk",
             "_data": {
                 "pending": {
                     "type": "choice",
                     "id": "cabin",
-                    "choices": [{"label": "Take the blade", "index": 1}],
+                    "choices": [{"label": "Take the chalk", "index": 1}],
                 },
                 "_pending_raw": {"id": "cabin"},
             },
@@ -7457,17 +7670,17 @@ class TestHandleAct:
         stale_pending = {
             "type": "choice_request",
             "id": "opening",
-            "choices": ["Go to the cabin"],
+            "choices": ["Go to the depot"],
         }
         fresh_pending = {
             "type": "choice_request",
             "id": "cabin",
-            "choices": ["Take the blade", "Enter the basement"],
+            "choices": ["Take the chalk", "Enter the workshop"],
         }
         wait_results = [
             MockWaitResult(events=[], pending=stale_pending),
             MockWaitResult(
-                events=[{"type": "narration", "text": "The cabin is bare."}],
+                events=[{"type": "narration", "text": "The depot is bare."}],
                 pending=fresh_pending,
             ),
         ]
@@ -7488,9 +7701,9 @@ class TestHandleAct:
 
         wait_calls = [call for call in ctx.client.calls if call[0] == "wait"]
         assert wait_calls[1][1]["timeout"] == 30.0
-        assert "The cabin is bare" in result["text"]
-        assert "Take the blade" in result["pending"]
-        assert "Go to the cabin" not in result["pending"]
+        assert "The depot is bare" in result["text"]
+        assert "Take the chalk" in result["pending"]
+        assert "Go to the depot" not in result["pending"]
 
     def test_deferred_act_marks_consumed_menu_not_rendered_successor(self, ctx):
         """A successor returned by act(wait=True) is immediately actionable.
@@ -8146,17 +8359,17 @@ class TestHandleAct:
         stale_pending = {
             "type": "choice_request",
             "id": "opening",
-            "choices": ["Go to the cabin"],
+            "choices": ["Go to the depot"],
         }
         fresh_pending = {
             "type": "choice_request",
             "id": "cabin",
-            "choices": ["Take the blade"],
+            "choices": ["Take the chalk"],
         }
         wait_results = [
             MockWaitResult(events=[], pending=stale_pending),
             MockWaitResult(
-                events=[{"type": "narration", "text": "The cabin is bare."}],
+                events=[{"type": "narration", "text": "The depot is bare."}],
                 pending=fresh_pending,
             ),
         ]
@@ -8186,33 +8399,33 @@ class TestHandleAct:
         stale_pending = {
             "type": "choice_request",
             "id": "opening",
-            "choices": ["Go to the cabin"],
+            "choices": ["Go to the depot"],
         }
         fresh_pending = {
             "type": "choice_request",
             "id": "cabin",
-            "choices": ["Take the blade"],
+            "choices": ["Take the chalk"],
         }
         stale_rendered = {
-            "pending": "--- CHOICE REQUIRED ---\n  1: Go to the cabin",
+            "pending": "--- CHOICE REQUIRED ---\n  1: Go to the depot",
             "_data": {
                 "pending": {
                     "type": "choice",
                     "id": "opening",
-                    "choices": [{"label": "Go to the cabin", "index": 1}],
+                    "choices": [{"label": "Go to the depot", "index": 1}],
                 },
                 "_pending_raw": stale_pending,
             },
         }
         fresh_rendered = {
-            "text": "[Narrator] The cabin appears.",
-            "story": [{"type": "dialogue", "character": "Narrator", "text": "The cabin appears."}],
-            "pending": "--- CHOICE REQUIRED ---\n  1: Take the blade",
+            "text": "[Narrator] The depot appears.",
+            "story": [{"type": "dialogue", "character": "Narrator", "text": "The depot appears."}],
+            "pending": "--- CHOICE REQUIRED ---\n  1: Take the chalk",
             "_data": {
                 "pending": {
                     "type": "choice",
                     "id": "cabin",
-                    "choices": [{"label": "Take the blade", "index": 1}],
+                    "choices": [{"label": "Take the chalk", "index": 1}],
                 },
                 "_pending_raw": fresh_pending,
             },
@@ -8244,9 +8457,9 @@ class TestHandleAct:
 
         assert drain_calls
         assert drain_calls[0][1]["timeout"] == 12.0
-        assert "The cabin appears" in result["text"]
-        assert "Take the blade" in result["pending"]
-        assert "Go to the cabin" not in result["pending"]
+        assert "The depot appears" in result["text"]
+        assert "Take the chalk" in result["pending"]
+        assert "Go to the depot" not in result["pending"]
 
     def test_choice_wait_never_replays_settled_act_on_stale_same_pending(
         self, ctx, monkeypatch
@@ -8257,17 +8470,17 @@ class TestHandleAct:
         stale_pending = {
             "type": "choice_request",
             "id": "opening",
-            "choices": [{"id": "cabin-row", "label": "Go to the cabin"}],
-            "interactions": [{"id": "cabin-row", "display_label": "Go to the cabin",
+            "choices": [{"id": "depot-row", "label": "Go to the depot"}],
+            "interactions": [{"id": "depot-row", "display_label": "Go to the depot",
                               "source": "choice", "type": "choice", "index": 1}],
         }
         stale_rendered = {
-            "pending": "--- CHOICE REQUIRED ---\n  1: Go to the cabin",
+            "pending": "--- CHOICE REQUIRED ---\n  1: Go to the depot",
             "_data": {
                 "pending": {
                     "type": "choice",
                     "id": "opening",
-                    "choices": [{"label": "Go to the cabin", "index": 1}],
+                    "choices": [{"label": "Go to the depot", "index": 1}],
                 },
                 "_pending_raw": stale_pending,
             },
@@ -8309,7 +8522,7 @@ class TestHandleAct:
         assert acted == [1]
         assert len(submissions) == 1
         selected = submissions[0][1]['expected_interaction']
-        assert selected['id'] == 'cabin-row' and selected['display_label'] == 'Go to the cabin'
+        assert selected['id'] == 'depot-row' and selected['display_label'] == 'Go to the depot'
         assert submissions[0][1]['expected_decision']['request_id'] == 'opening'
         assert result.get("_stale_pending_suppressed") is True
         assert "pending" not in result
@@ -8379,8 +8592,8 @@ class TestHandleAct:
             },
         }
         fresh_rendered = {
-            "text": "[Narrator] The cabin appears.",
-            "story": [{"type": "dialogue", "character": "Narrator", "text": "The cabin appears."}],
+            "text": "[Narrator] The depot appears.",
+            "story": [{"type": "dialogue", "character": "Narrator", "text": "The depot appears."}],
         }
         wait_results = [stale_rendered, fresh_rendered]
         calls = []
@@ -8406,7 +8619,7 @@ class TestHandleAct:
 
         assert len(calls) == 2
         assert calls[1]["_min_wait"] == 1
-        assert "The cabin appears" in result["text"]
+        assert "The depot appears" in result["text"]
         assert "Old choice" not in result.get("pending", "")
 
     def test_act_wait_keeps_consumed_menu_hidden_at_deadline(self, ctx):
@@ -9201,8 +9414,8 @@ class TestHandleAct:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "foggy-room",
-                "choices": ["I approach Foggy.", "I go outside."],
+                "id": "robin-room",
+                "choices": ["I approach Robin.", "I go outside."],
             },
             "screen": {
                 "buttons": [
@@ -9246,7 +9459,7 @@ class TestHandleAct:
         result = handle_act(ctx, {"target": "Inventory", "wait": True})
 
         assert "Small Healing Potion" in result["buttons"]
-        assert "I approach Foggy" not in result.get("pending", "")
+        assert "I approach Robin" not in result.get("pending", "")
 
     def test_button_wait_path_falls_back_to_rendered_state_change(self, ctx):
         from vnflight.handlers import handle_act
@@ -10020,9 +10233,9 @@ class TestHandleAct:
         from vnflight.handlers import handle_act
         pending = {
             "type": "choice_request",
-            "id": "navica",
+            "id": "rohan",
             "choices": [
-                "“I’m still interested in that boat.”",
+                "“I’m still looking for a seat.”",
                 "I walk away.",
             ],
         }
@@ -10032,12 +10245,12 @@ class TestHandleAct:
         }
         ctx.client._act_result = {
             "success": False,
-            "error": "No interaction matching u'Iuno'.",
+            "error": "No interaction matching u'Nell'.",
         }
         ctx.client._state = current_state
         ctx.client._wait_result = MockWaitResult(events=[], pending=pending)
 
-        result = handle_act(ctx, {"target": "Iuno", "wait": True, "timeout": 1})
+        result = handle_act(ctx, {"target": "Nell", "wait": True, "timeout": 1})
 
         assert result["success"] is False
         assert result['reason'] == 'target_not_visible'
@@ -10247,9 +10460,9 @@ class TestHandleAct:
             "status": "running",
             "screen": {
                 "buttons": [
-                    {"label": "Howler's Dell", "screen": "map",
+                    {"label": "Cooper's Mill", "screen": "map",
                      "actions": ["Jump"]},
-                    {"label": "Old Pagos", "screen": "map",
+                    {"label": "East Pier", "screen": "map",
                      "actions": ["Jump"]},
                 ],
             },
@@ -10259,7 +10472,7 @@ class TestHandleAct:
 
         assert result.get("ok") is True
         acted = [t for name, t in ctx.client.action_calls if name == "act"]
-        assert acted == ["Old Pagos"]  # label, not the raw index
+        assert acted == ["East Pier"]  # label, not the raw index
 
     def test_label_act_mid_narration_stays_valid(self, ctx):
         """The responsive-UI escape hatch: acting by label while narration
@@ -10811,12 +11024,12 @@ class TestHandleAct:
         }
         stale_map_buttons = [
             {
-                "label": "Howler's Dell",
+                "label": "Cooper's Mill",
                 "screen": "map",
                 "actions": ["Jump"],
             },
             {
-                "label": "Old Pagos",
+                "label": "East Pier",
                 "screen": "map",
                 "actions": ["Jump"],
             },
@@ -10831,7 +11044,7 @@ class TestHandleAct:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "howlers-dell",
+                "id": "coopers-mill",
                 "choices": [
                     "I go to the main square.",
                     "I go to Elpis, the druidess.",
@@ -10855,7 +11068,7 @@ class TestHandleAct:
         result = handle_act(ctx, {"target": "1", "wait": True})
 
         assert "I go to the main square" in result["pending"]
-        assert "Howler's Dell" not in result.get("buttons", "")
+        assert "Cooper's Mill" not in result.get("buttons", "")
         # The stale BUTTON SHELL is what must be replaced by the current
         # pending — the arrival narration the action produced is script
         # output and is kept.  (This assertion used to require the narration
@@ -10870,16 +11083,16 @@ class TestHandleAct:
             "resolved_as": "button",
             "interaction_type": "other",
             "screen": "map_display",
-            "label": "↓ [map: Howler's Dell — 30m]",
+            "label": "↓ [map: Cooper's Mill — 30m]",
         }
         stale_map_buttons = [
             {
-                "label": "Howler's Dell",
+                "label": "Cooper's Mill",
                 "screen": "map",
                 "actions": ["Jump"],
             },
             {
-                "label": "Old Pagos",
+                "label": "East Pier",
                 "screen": "map",
                 "actions": ["Jump"],
             },
@@ -10903,7 +11116,7 @@ class TestHandleAct:
         }
         new_pending = {
             "type": "choice_request",
-            "id": "howlers-dell",
+            "id": "coopers-mill",
             "choices": [
                 "I go to the main square.",
                 "I go to Elpis, the druidess.",
@@ -10942,7 +11155,7 @@ class TestHandleAct:
             stale_rendered_state_change,
         )
 
-        result = handlers.handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handlers.handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         wait_calls = [call for call in ctx.client.calls if call[0] == "wait"]
         assert len(wait_calls) == 2
@@ -10971,7 +11184,7 @@ class TestHandleAct:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "howlers-dell",
+                "id": "coopers-mill",
                 "choices": [
                     "I go to the main square.",
                     "I go to Elpis, the druidess.",
@@ -11002,8 +11215,8 @@ class TestHandleAct:
             "status": "running",
             "screen": {
                 "buttons": [
-                    {"label": "Howler's Dell", "screen": "map", "actions": ["Jump"]},
-                    {"label": "Old Pagos", "screen": "map", "actions": ["Jump"]},
+                    {"label": "Cooper's Mill", "screen": "map", "actions": ["Jump"]},
+                    {"label": "East Pier", "screen": "map", "actions": ["Jump"]},
                 ],
             },
         }
@@ -11019,7 +11232,7 @@ class TestHandleAct:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "howlers-dell",
+                "id": "coopers-mill",
                 "choices": [
                     "I go to the main square.",
                     "I go to Elpis, the druidess.",
@@ -11034,7 +11247,7 @@ class TestHandleAct:
 
         _script_button_states(ctx.client, *states)
 
-        result = handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         assert "I go to the main square" in result["pending"]
         assert "western signpost" not in result["pending"]
@@ -11049,8 +11262,8 @@ class TestHandleAct:
             "status": "running",
             "screen": {
                 "buttons": [
-                    {"label": "Howler's Dell", "screen": "map", "actions": ["Jump"]},
-                    {"label": "Old Pagos", "screen": "map", "actions": ["Jump"]},
+                    {"label": "Cooper's Mill", "screen": "map", "actions": ["Jump"]},
+                    {"label": "East Pier", "screen": "map", "actions": ["Jump"]},
                 ],
             },
         }
@@ -11066,7 +11279,7 @@ class TestHandleAct:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "howlers-dell",
+                "id": "coopers-mill",
                 "choices": [
                     "I go to the main square.",
                     "I go to Elpis, the druidess.",
@@ -11081,7 +11294,7 @@ class TestHandleAct:
 
         _script_button_states(ctx.client, *states)
 
-        result = handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         assert "I go to the main square" in result["pending"]
         assert "western signpost" not in result["pending"]
@@ -11097,8 +11310,8 @@ class TestHandleAct:
             "status": "running",
             "screen": {
                 "buttons": [
-                    {"label": "Howler's Dell", "screen": "map", "actions": ["Jump"]},
-                    {"label": "Old Pagos", "screen": "map", "actions": ["Jump"]},
+                    {"label": "Cooper's Mill", "screen": "map", "actions": ["Jump"]},
+                    {"label": "East Pier", "screen": "map", "actions": ["Jump"]},
                 ],
             },
         }
@@ -11112,7 +11325,7 @@ class TestHandleAct:
         }
         new_pending = {
             "type": "choice_request",
-            "id": "howlers-dell",
+            "id": "coopers-mill",
             "choices": [
                 "I go to the main square.",
                 "I go to Elpis, the druidess.",
@@ -11151,7 +11364,7 @@ class TestHandleAct:
         ctx.client.wait = delayed_wait
         _script_button_states(ctx.client, *states)
 
-        result = handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         wait_calls = [call for call in ctx.client.calls if call[0] == "wait"]
         assert len(wait_calls) == 2
@@ -11171,7 +11384,7 @@ class TestHandleAct:
         }
         new_pending = {
             "type": "choice_request",
-            "id": "howlers-dell",
+            "id": "coopers-mill",
             "choices": [
                 "I go to the main square.",
                 "I go to Elpis, the druidess.",
@@ -11190,7 +11403,7 @@ class TestHandleAct:
             "resolved_as": "button",
             "interaction_type": "other",
             "screen": "map_display",
-            "label": "↓ [map: Howler's Dell — 30m]",
+            "label": "↓ [map: Cooper's Mill — 30m]",
         }
         wait_results = [
             MockWaitResult(
@@ -11214,14 +11427,14 @@ class TestHandleAct:
 
         ctx.client.wait = delayed_wait
         _script_button_states(ctx.client, dict(stale_state, screen={'buttons': [
-            {'label': "Howler's Dell", 'screen': 'map_display'}]}), *states[1:])
+            {'label': "Cooper's Mill", 'screen': 'map_display'}]}), *states[1:])
         monkeypatch.setattr(
             handlers,
             "_wait_for_rendered_state_change",
             stale_rendered_state_change,
         )
 
-        result = handlers.handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handlers.handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         wait_calls = [call for call in ctx.client.calls if call[0] == "wait"]
         assert len(wait_calls) == 2
@@ -11241,7 +11454,7 @@ class TestHandleAct:
         }
         new_pending = {
             "type": "choice_request",
-            "id": "howlers-dell",
+            "id": "coopers-mill",
             "choices": [
                 "I go to the main square.",
                 "I go to Elpis, the druidess.",
@@ -11260,7 +11473,7 @@ class TestHandleAct:
             "resolved_as": "button",
             "interaction_type": "other",
             "screen": "map_display",
-            "label": "[map: Howler's Dell]",
+            "label": "[map: Cooper's Mill]",
         }
         drained = {"value": False}
         wait_calls = {"count": 0}
@@ -11287,7 +11500,7 @@ class TestHandleAct:
                 {"type": "narration", "text": "You ride south."},
                 {
                     "type": "choice_request",
-                    "id": "howlers-dell",
+                    "id": "coopers-mill",
                     "choices": new_pending["choices"],
                 },
             ]
@@ -11300,7 +11513,7 @@ class TestHandleAct:
             ctx.client.calls.append(("state", {}))
             if not any(name == 'act' for name, _ in ctx.client.calls):
                 return _scraped_button_state(dict(stale_state, screen={'buttons': [
-                    {'label': "Howler's Dell", 'screen': 'map_display'}]}))
+                    {'label': "Cooper's Mill", 'screen': 'map_display'}]}))
             if drained["value"]:
                 return _state_with_decision({
                     "status": "waiting_for_input",
@@ -11318,7 +11531,7 @@ class TestHandleAct:
             lambda *args, **kwargs: handlers.handle_state(ctx, {"brief": False}),
         )
 
-        result = handlers.handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handlers.handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         assert [call[0] for call in ctx.client.calls].count("poll") == 1
         wait_call_args = [call[1] for call in ctx.client.calls if call[0] == "wait"]
@@ -11953,8 +12166,8 @@ class TestHandleAct:
             "status": "running",
             "screen": {
                 "buttons": [
-                    {"label": "Howler's Dell", "screen": "map", "actions": ["Jump"]},
-                    {"label": "Old Pagos", "screen": "map", "actions": ["Jump"]},
+                    {"label": "Cooper's Mill", "screen": "map", "actions": ["Jump"]},
+                    {"label": "East Pier", "screen": "map", "actions": ["Jump"]},
                 ],
             },
         }
@@ -11973,7 +12186,7 @@ class TestHandleAct:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "howlers-dell",
+                "id": "coopers-mill",
                 "choices": [
                     "I go to the main square.",
                     "I go to Elpis, the druidess.",
@@ -11993,7 +12206,7 @@ class TestHandleAct:
 
         _script_button_states(ctx.client, *states)
 
-        result = handle_act(ctx, {"target": "Howler's Dell", "wait": True})
+        result = handle_act(ctx, {"target": "Cooper's Mill", "wait": True})
 
         assert ("wait", {"timeout": 60, "_min_wait": 8}) not in ctx.client.calls
         assert "I go to the main square" in result["pending"]
@@ -12394,7 +12607,8 @@ class TestHandleInputText:
 
         def before_action(tool_name, payload):
             calls.append((tool_name, payload))
-            calls.append(("client_calls_before", list(ctx.client.action_calls)))
+            # Reading the prompt (the unread-story fence) is not an input.
+            calls.append(("client_calls_before", [c for c in ctx.client.action_calls if c[0] != "state"]))
 
         ctx.hooks.before_action = before_action
 
@@ -12402,7 +12616,7 @@ class TestHandleInputText:
 
         assert calls[0] == ("input_text", {"text": "Alex", "wait": True})
         assert calls[1] == ("client_calls_before", [])
-        assert ctx.client.action_calls[0] == ("input_text", "Alex")
+        assert [c for c in ctx.client.action_calls if c[0] != "state"][0] == ("input_text", "Alex")
 
     def test_input_text_waits_by_default(self, ctx):
         from vnflight.handlers import handle_input_text
@@ -12433,12 +12647,12 @@ class TestHandleInputText:
             "label": "Confirm",
         }
 
-        result = handle_input_text(ctx, {"text": "Tatius"})
+        result = handle_input_text(ctx, {"text": "Nadia"})
 
         assert result["auto_confirmed"] is True
-        assert ("input_text", "Tatius") in ctx.client.calls
+        assert ("input_text", "Nadia") in ctx.client.calls
         assert ("command", ("after_input_text", {
-            "text": "Tatius", "_deadline": ANY, "_fresh_nonce": "input-hook-input-attempt-0",
+            "text": "Nadia", "_deadline": ANY, "_fresh_nonce": "input-hook-input-attempt-0",
         })) in ctx.client.calls
         assert result["_after_input_text"]["label"] == "Confirm"
 
@@ -12497,7 +12711,7 @@ class TestHandleInputText:
             "error": "boom",
         }
 
-        result = handle_input_text(ctx, {"text": "Tatius"})
+        result = handle_input_text(ctx, {"text": "Nadia"})
 
         assert result["_after_input_text_error"] == "boom"
 
@@ -12568,13 +12782,13 @@ class TestHandleInputText:
         monkeypatch.setattr(ctx.client, "command", command)
         monkeypatch.setattr(ctx.client, "poll", poll)
 
-        result = handle_input_text(ctx, {"text": "Tatius"})
+        result = handle_input_text(ctx, {"text": "Nadia"})
 
         assert result["auto_confirmed"] is True
         assert [args for name, args in ctx.client.calls if name == 'command'] == [
-            ("after_input_text", {"text": "Tatius", "_deadline": ANY,
+            ("after_input_text", {"text": "Nadia", "_deadline": ANY,
                                   "_fresh_nonce": "input-hook-input-attempt-0"}),
-            ("after_input_text", {"text": "Tatius", "_deadline": ANY,
+            ("after_input_text", {"text": "Nadia", "_deadline": ANY,
                                   "_fresh_nonce": "input-hook-input-attempt-1"}),
         ]
         assert ctx.client._prefetched_events == [
@@ -12676,7 +12890,7 @@ class TestHandleInputText:
             final_state,
         ]
         poll_batches = [
-            [{"type": "narration", "text": "Creeks is my home."}],
+            [{"type": "narration", "text": "I live in Bracken."}],
         ]
 
         def state():
@@ -12693,18 +12907,18 @@ class TestHandleInputText:
         monkeypatch.setattr(ctx.client, "state", state)
         monkeypatch.setattr(ctx.client, "poll", poll)
 
-        result = handle_input_text(ctx, {"text": "Creeks"})
+        result = handle_input_text(ctx, {"text": "Bracken"})
 
         assert result["auto_confirmed"] is True
         assert ctx.client._prefetched_events == [
-            {"type": "narration", "text": "Creeks is my home."},
+            {"type": "narration", "text": "I live in Bracken."},
         ]
 
     @staticmethod
     def _topics_state(modal=()):
         # Roadwarden: the answer ran into narration and a TOPICS screen
         # (no menu), while the hook kept probing for a confirm screen.
-        topic = {"label": "“How can I reach White Marshes?”", "category": "topics",
+        topic = {"label": "“Which train stops at Cedar Junction?”", "category": "topics",
                  "_category": "topics", "is_disabled": False, "screen": "nvl"}
         return {"custom_commands": ["after_input_text"], "game_state": {
             "modal_screens": list(modal), "screen_buttons": [
@@ -12725,7 +12939,7 @@ class TestHandleInputText:
 
         monkeypatch.setattr(ctx.client, "command", command)
         monkeypatch.setattr(ctx.client, "poll", lambda timeout=0, include_prefetched=True: [])
-        return handle_input_text(ctx, {"text": "White Marshes", "wait": False}), nonces
+        return handle_input_text(ctx, {"text": "Cedar Junction", "wait": False}), nonces
 
     def test_a_topics_screen_ends_the_confirm_probe(self, ctx, monkeypatch):
         result, nonces = self._probe_input_hook(ctx, monkeypatch, self._topics_state())
@@ -12751,7 +12965,7 @@ class TestHandleInputText:
 
         monkeypatch.setattr(ctx.client, "poll", poll)
 
-        result = handle_input_text(ctx, {"text": "Tatius"})
+        result = handle_input_text(ctx, {"text": "Nadia"})
 
         assert result["_auto_confirm_skipped"] == "no_confirm_screen"
 
@@ -12794,8 +13008,8 @@ class TestHandleSaveLoad:
 
     def test_name_only_save_slot_derivation_is_stable_and_bounded(self):
         from vnflight.handlers import _save_slot_from_display_name
-        assert _save_slot_from_display_name("  Leto - Day 5, Eudocia's home  ").startswith(
-            "namedh-leto-day-5-eudocia-s-home-")
+        assert _save_slot_from_display_name("  Ari - Day 5, Morgan's shed  ").startswith(
+            "namedh-ari-day-5-morgan-s-shed-")
         assert _save_slot_from_display_name("!!!") != _save_slot_from_display_name("checkpoint")
         assert len(_save_slot_from_display_name("x" * 200)) <= 78
 
@@ -13259,7 +13473,9 @@ class TestHandleStoryNavigation:
         handler = getattr(handlers, handler_name)
         result = handler(ctx, {})
 
-        assert ctx.client.calls[-1] == ("command", (command_name, {}))
+        commands = [call for call in ctx.client.calls if call[0] == "command"]
+        # A rewind then reads where it landed (state reads, no other command).
+        assert commands == [("command", (command_name, {}))]
         assert result["ok"] is True
 
     def test_story_navigation_calls_before_action_hook(self, ctx):
@@ -13418,7 +13634,7 @@ class TestHandleState:
         assert result.get("status") != "playing"
         assert "Config:" not in result.get("_footer", "")
 
-    def test_state_footer_reports_only_non_default_config(self, ctx):
+    def test_state_footer_reports_no_config(self, ctx):
         from vnflight.handlers import handle_state
         ctx.client._state = {
             "status": "running",
@@ -13438,9 +13654,7 @@ class TestHandleState:
 
         footer = handle_state(ctx, {"brief": False}).get("_footer", "")
 
-        assert "Config: auto_advance: False" in footer
-        assert "auto_advance_delay" not in footer
-        assert "infer_endings" not in footer
+        assert footer == "  Evidence: 0"
 
     def test_pre_game_state_does_not_claim_playing_before_screen_arrives(self, ctx):
         from vnflight.handlers import handle_state
@@ -13561,7 +13775,9 @@ class TestHandleTool:
 
         result = handle_tool(ctx, tool_name, {})
 
-        assert ctx.client.calls[-1] == ("command", (tool_name, {}))
+        commands = [call for call in ctx.client.calls if call[0] == "command"]
+        # A rewind then reads where it landed (state reads, no other command).
+        assert commands == [("command", (tool_name, {}))]
         assert result["ok"] is True
 
     def test_unknown_tool(self, ctx):
@@ -13739,9 +13955,9 @@ class TestHandleWait:
             pending={
                 "type": "choice_request",
                 "id": "rw-potion",
-                "choices": ["I approach Foggy.", "I go outside."],
+                "choices": ["I approach Robin.", "I go outside."],
                 "full_items": [
-                    {"label": "I approach Foggy.", "is_disabled": False},
+                    {"label": "I approach Robin.", "is_disabled": False},
                     {
                         "label": "I’m too exhausted to brew potions. (Required vitality: 1) (disabled)",
                         "is_disabled": True,
@@ -13752,12 +13968,12 @@ class TestHandleWait:
         )
         ctx.client._game_state = {
             "choices": [
-                "I approach Foggy.",
+                "I approach Robin.",
                 "I go outside.",
                 "[cost] I go downstairs, to the alchemy set.",
             ],
             "full_items": [
-                {"label": "I approach Foggy.", "is_disabled": False},
+                {"label": "I approach Robin.", "is_disabled": False},
                 {"label": "I go outside.", "is_disabled": False},
                 {
                     "label": "[cost] I go downstairs, to the alchemy set.",
@@ -13843,7 +14059,7 @@ class TestHandleWait:
             "status": "waiting_for_input",
             "pending_request": {
                 "type": "choice_request",
-                "id": "howlers-dell",
+                "id": "coopers-mill",
                 "choices": [
                     "I go to the main square.",
                     "I go to Elpis, the druidess.",
@@ -13865,7 +14081,7 @@ class TestHandleWait:
 
         assert "I go to the main square" in result["pending"]
         assert "western signpost" not in result["pending"]
-        assert result["_data"]["pending"]["id"] == "howlers-dell"
+        assert result["_data"]["pending"]["id"] == "coopers-mill"
 
     def test_stream_closed(self, ctx):
         from vnflight.handlers import handle_wait
@@ -14300,12 +14516,12 @@ class TestHandleWait:
                 "type": "choice_request",
                 "choices": ["How about...", "Thanks."],
             },
-            {"_seq": 12, "type": "narration", "text": "Creeks is my home."},
+            {"_seq": 12, "type": "narration", "text": "I live in Bracken."},
         ]
 
         result = handle_wait(ctx, {"timeout": 5})
 
-        assert "Creeks is my home." in result["text"]
+        assert "I live in Bracken." in result["text"]
         assert "How about" in result["pending"]
 
     def test_wait_delivers_prefetched_story_before_later_transcript_rescue(
@@ -14586,7 +14802,7 @@ class TestHandleWait:
         ctx.client._wait_result = MockWaitResult(
             events=[{
                 "type": "screen_text",
-                "texts": ["Visited locations:\n  - Howler's Dell"],
+                "texts": ["Visited locations:\n  - Cooper's Mill"],
             }],
             pending=None,
         )
@@ -14629,7 +14845,7 @@ class TestHandleWait:
         ctx.client._wait_result = MockWaitResult(
             events=[{
                 "type": "screen_text",
-                "texts": ["Visited locations:\n  - Howler's Dell"],
+                "texts": ["Visited locations:\n  - Cooper's Mill"],
             }],
             pending=None,
             screen={
@@ -16136,7 +16352,7 @@ class TestTransactionalActRegressions:
 
     # -- Live fixture 1: lines 92-106, false timeout on success -----------
 
-    def test_false_timeout_on_a_succeeded_act(self):
+    def test_false_timeout_on_a_succeeded_act(self, simulated_story_time):
         """act("LOG") reported a timeout for an action that had landed.
 
         Recorded event log, lines 92-106.
@@ -23539,3 +23755,17 @@ def test_failed_act_drains_receipt_in_its_original_response(ctx, monkeypatch, ha
     ctx.client._next_auto_action_nonce = lambda: next(iter(ctx.client._active_action_nonces), None)
     assert handlers._drain_previous_action_before_act(
         ctx, handlers._ActCall(params={}, target="Start", act_deadline=time.monotonic() + 5)) is None
+
+
+
+@pytest.mark.parametrize("fmt", ["debug", "html"])
+def test_handle_tool_never_composes_for_a_format_no_reply_renders(fmt):
+    from vnflight.handlers import HandlerContext, handle_tool
+    client = MockClient()
+    client._wait_result = MockWaitResult(events=[{"type": "narration", "text": "A line.", "_seq": 1}])
+    result = handle_tool(HandlerContext(client=client), "wait", {"timeout": 0, "format": fmt})
+    if fmt == "debug":
+        # Composed as json, its full envelope: the line is delivered in it.
+        assert "A line." in str(result.get("story"))
+    else:
+        assert result["reason"] == "invalid_argument" and not client.calls

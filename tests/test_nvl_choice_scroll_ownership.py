@@ -25,8 +25,10 @@ NAMES = {'_VNFRequestState', '_VNFPreResolveState', '_vnf_begin_observation',
     '_vnf_action_is_sensitive', '_vnf_button_is_sensitive',
     '_vnf_external_action_urls', '_vnf_binding_type_name', '_VNFExternalLinkReturned',
     '_vnf_is_sequence', '_vnf_is_list', '_vnf_is_displayable', '_vnf_displayable_children',
+    '_vnf_masked_form', '_vnf_visual_input_masked',
     '_vnf_collect_button_actions', '_vnf_is_action_widget', '_vnf_pointer_target_verdict',
-    '_vnf_input_type', '_vnf_slider_number', '_vnf_complete_click', '_vnf_release_mouse_claim'}
+    '_vnf_input_type', '_vnf_slider_number', '_vnf_complete_click', '_vnf_release_mouse_claim',
+    '_vnf_same_return_value', '_vnf_is_plain_value'}
 CODE = compile(ast.Module(body=[n for n in _MODULE.body
     if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in NAMES],
     type_ignores=[]), '<actual observation producers>', 'exec')

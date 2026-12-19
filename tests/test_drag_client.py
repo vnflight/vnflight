@@ -532,3 +532,36 @@ def test_drag_retry_with_a_different_by_mode_is_refused(monkeypatch):
     sent = len(posts)
     result = handle_tool(ctx, 'drag', dict(source='4', target='5', by='label', action_nonce='same', wait=False))
     assert result['reason'] == 'nonce_payload_mismatch' and len(posts) == sent
+
+
+def test_applied_drag_without_waiting_is_still_pending():
+    from vnflight.action_outcome import action_verdict
+    from vnflight.act_settle import drag_receipt_completed
+    ctx = context()
+    call = handlers._ActCall(params={}, target='drag:gem', operation='drag', act_deadline=0, do_wait=False)
+    receipt = dict(ok=True, success=True, operation='drag', resolved_as='input', action_nonce='owned-drag',
+                   transaction_state='applied', execution_applied=True, release_delivered=True,
+                   gesture_completed=True)
+    answer = handlers._settle_drag_after_submission(ctx, call, dict(receipt))
+    # The release arrived, but the drag's completion check (its render) has not.
+    assert not drag_receipt_completed(answer)
+    assert action_verdict(answer).kind == 'pending'
+
+
+
+def test_a_wait_on_an_applied_drag_transaction_is_still_pending():
+    from vnflight.action_outcome import action_verdict
+    waited = dict(ok=True, success=True, action_nonce='owned-drag', transaction_state='applied',
+                  transaction=dict(action_nonce='owned-drag', operation='drag', transaction_state='applied',
+                                   execution_applied=True, release_delivered=True, gesture_completed=True))
+    assert action_verdict(waited).kind == 'pending'
+
+
+def test_drag_without_waiting_names_the_wait_that_observes_it():
+    ctx = context()
+    call = handlers._ActCall(params={}, target='drag:gem', operation='drag', act_deadline=0, do_wait=False)
+    answer = handlers._settle_drag_after_submission(ctx, call, dict(
+        ok=True, success=True, operation='drag', action_nonce='owned-drag', transaction_state='applied',
+        execution_applied=True, release_delivered=True, gesture_completed=True))
+    assert 'owned-drag' in answer['warning'] and 'wait' in answer['warning']
+    assert not answer.get('observation_unconfirmed')

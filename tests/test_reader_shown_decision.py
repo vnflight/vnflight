@@ -66,7 +66,7 @@ def test_restart_with_nothing_new_acts_on_the_shown_decision(running_bridge, tmp
 
 
 def test_unverified_restore_keeps_the_fence_but_not_the_numbered_table():
-    from vnflight.shown_decision import restore_shown_decision, shown_decision_snapshot
+    from vnflight.presented_table import restore_shown_decision, shown_decision_snapshot
     shown = {'request_id': 'r1', 'decision': {'kind': 'screen', 'seq': 4}}
     saved = shown_decision_snapshot(NS(presented_decision=shown, last_shown_decision=shown['decision'],
                                        last_rendered_epoch=('game-1', 0)))

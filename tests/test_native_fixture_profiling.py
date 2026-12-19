@@ -47,7 +47,11 @@ def test_fixture_dispatch_profiles_only_when_observers_are_needed(driver, select
         nd_control_key=lambda *args, **kwargs: None,
         nd_nvl_wait_for_stimulus=lambda: None, nd_skip_setup=lambda: None,
         nd_hovered=1, nd_unhovered=1, nd_selected=1, nd_hover_child_seen=True)
-    renpy = NS(version_tuple=(7, 5, 2), game=NS(context=lambda: object()),
+    player = namespace['vnf_player']
+    player.enabled = driver != 'native'
+    player.auto_skip_single_choice = True
+    renpy = NS(store=NS(vnf_player=player) if player.enabled else NS(),
+        version_tuple=(7, 5, 2), game=NS(context=lambda: object()),
         show_screen=lambda name: None, hide_screen=lambda name: None,
         pause=lambda seconds, **kwargs: state.pauses.append((seconds, kwargs)))
     namespace['renpy'] = renpy
@@ -72,6 +76,7 @@ def test_fixture_dispatch_profiles_only_when_observers_are_needed(driver, select
     namespace.update(nd_begin=begin, nd_finish=lambda result: None, nd_write=lambda: None)
     renpy.call_screen = renpy.display_menu = boundary
     _execute(dispatch.body, namespace)
+    assert player.auto_skip_single_choice is (driver == 'native')
     assert state.calls == namespace['nd_cases']
     assert state.changes == ([] if expected is None else [namespace['nd_profile'], None])
     assert state.profile is None

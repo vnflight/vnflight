@@ -98,21 +98,24 @@ def test_registration_of_the_captured_launcher_is_adopted(proc, tmp_path, monkey
     session = LaunchSession(tmp_path / 'session.json', 'one')
     session.document['reservations']['one']['process'] = launcher
     monkeypatch.setattr(execution, 'owned_process_state', ownership.owned_process_state)
-    status = dict(game_pid=PID, game_process=registered, registered_at=BTIME + TICKS / 100 + 5)
+    status = dict(game_pid=PID, game_process=registered, registered_at=BTIME + TICKS / 100 + 5,
+                  process_verified=True)
     assert execution.registered_plan_process(session, 'one', status) == (registered, 'alive')
 
 
 @pytest.mark.parametrize('executable', [None, '/elsewhere/other-program'])
-def test_another_incarnation_is_refused_with_or_without_its_executable(tmp_path, monkeypatch, executable):
+def test_verified_registration_is_adopted_with_or_without_executable(tmp_path, monkeypatch, executable):
     launcher = dict(pid=PID, created_at=100.0, executable='/sdk/renpy.sh',
                     linux_start_ticks=TICKS, linux_boot_id=BOOT, linux_uid=1000)
     registered = dict(launcher, executable=executable, linux_start_ticks=TICKS + 1)
     session = LaunchSession(tmp_path / 'session.json', 'one')
     session.document['reservations']['one']['process'] = launcher
     monkeypatch.setattr(execution, 'owned_process_state', lambda record: 'alive')
-    status = dict(game_pid=PID, game_process=registered, registered_at=1000)
-    with pytest.raises(CredentialError, match='unavailable' if executable is None else 'outside the launch runtime'):
-        execution.registered_plan_process(session, 'one', status)
+    status = dict(game_pid=PID, game_process=registered, registered_at=1000, process_verified=True)
+    assert execution.registered_plan_process(session, 'one', status) == (registered, 'alive')
+    for verified in (None, False):
+        with pytest.raises(CredentialError, match='no process adopted'):
+            execution.registered_plan_process(session, 'one', dict(status, process_verified=verified))
 
 
 def test_stop_signals_the_owned_process(proc):

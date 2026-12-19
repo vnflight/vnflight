@@ -27,7 +27,8 @@ def provisioned_mcp_runtime(monkeypatch, tmp_path):
         runtime = types.SimpleNamespace(
             path=tmp_path / "agent-session.json",
             binding=scripted_credential(url).binding,
-            document={"active_reservation": "fixture"},
+            document={"active_reservation": "fixture", "reservations": {
+                "fixture": {"slot_id": 1, "game_id": "fixture", "status": "claimed"}}},
             credentials=types.SimpleNamespace(launcher=None),
         )
         def client(role="slot", selector=None):
@@ -1196,6 +1197,8 @@ def test_bridge_start_never_silently_stops_a_bound_game(monkeypatch, read_error)
     assert body["ok"] is False
     assert body["reason"] == ("bridge_inventory_unavailable" if read_error
                               else "bridge_has_reservations")
+    # A refusal (nothing was started), not a failure.
+    assert body["action_outcome"] == "refused"
     assert not calls
     assert "private text" not in str(body)
     if not read_error:
@@ -1229,7 +1232,9 @@ def test_bridge_start_checks_launcher_reservation_lifecycle(monkeypatch, status)
     if status in ("pending", "claimed"):
         assert not calls and body["reason"] == "bridge_has_reservations"
     else:
-        assert calls == ["spawn"] and body["error"] == "fixture reached authorized spawn"
+        assert calls == ["spawn"] and body["error"] == (
+            "Starting a new private bridge failed: fixture reached authorized spawn. "
+            "Nothing was stopped: this server still uses its current bridge.")
 
 
 def test_mcp_act_carries_the_result_deadline_like_wait(monkeypatch):

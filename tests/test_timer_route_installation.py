@@ -9,7 +9,8 @@ import pytest
 
 from python_runtime_helpers import python_script_command, sdk_python
 from test_shim_static import SHIM, load_shim_functions, shim_nodes
-from test_timed_choices import ENGINES, SDK_ROOT, native_timer
+from engine_inventory import sdk_fact
+from test_timed_choices import ENGINES, native_timer
 
 
 def timer_route(engine):
@@ -153,9 +154,8 @@ def test_exact_unbound_delegate_and_reload_in_actual_sdk_python2(tmp_path, engin
     source = SHIM.read_text(encoding='utf-8')
     start = source.index('    _vnf_timer_type = renpy.display.behavior.Timer')
     end = source.index('    _vnf_runtime._vnf_auto_advance_say_time = None', start)
-    sdk = (SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/display/behavior.py').read_text(encoding='utf-8-sig')
     payload = dict(shim=str(SHIM), install=textwrap.dedent(source[start:end]),
-        timer=sdk[sdk.index('class TimerState('):sdk.index('class MouseArea(')],
+        timer=sdk_fact(engine, 'display/behavior.py:timer_classes'),
         functions='\n\n'.join(ast.unparse(node) for node in shim_nodes(
             '_vnf_capture_key_route_types', '_vnf_key_function', '_vnf_key_same_function',
             '_vnf_key_class_attr', '_vnf_key_route_event_current', '_vnf_key_route_type',

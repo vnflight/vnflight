@@ -131,3 +131,81 @@ def test_receipt_publish_failure_rolls_back_shim_and_adapters(tmp_path, monkeypa
     monkeypatch.setattr(cli.os, 'replace', fail_receipt)
     assert cli.cmd_install_shim(args, FakeClientState()) == 1
     assert {path.name: path.read_bytes() for path in game.iterdir()} == before
+
+
+class _HeldOpen:
+    """Keep one file from being removed, as a running game does on Windows.
+
+    On Windows a separate process holds the file open, and the real unlink
+    fails. POSIX lets anyone remove an open file, so there the same refusal
+    is injected for that one path.
+    """
+
+    def __init__(self, path, monkeypatch):
+        self.path, self.monkeypatch, self.process = path, monkeypatch, None
+
+    def __enter__(self):
+        if os.name == 'nt':
+            import subprocess
+            import sys
+            self.process = subprocess.Popen(
+                [sys.executable, '-c', 'import sys; f = open(sys.argv[1], "rb"); '
+                 'print("held", flush=True); sys.stdin.read()', str(self.path)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            assert self.process.stdout.readline().strip() == 'held'
+        else:
+            import pathlib
+            original = pathlib.Path.unlink
+            held = os.path.abspath(self.path)
+            def unlink(path, *args, **kwargs):
+                if os.path.abspath(path) == held:
+                    raise PermissionError(13, 'The file is in use', str(path))
+                return original(path, *args, **kwargs)
+            self.monkeypatch.setattr(pathlib.Path, 'unlink', unlink)
+        return self
+
+    def __exit__(self, *exc):
+        if self.process is not None:
+            self.process.stdin.close()
+            self.process.wait(timeout=10)
+        else:
+            self.monkeypatch.undo()
+
+
+@pytest.mark.parametrize('held_name', ['vnflight.rpyc', 'cache/bytecode-312.rpyb'])
+def test_an_uncleared_compiled_cache_refuses_the_install_and_a_rerun_retries(
+        tmp_path, monkeypatch, capsys, held_name):
+    # A running game on Windows kept the old vnflight.rpyc open: the install
+    # replaced the shim, could not remove the compiled copy, and exited 0;
+    # the rerun then said "already up to date" and left the stale file.
+    root, install = install_fixture(tmp_path)
+    args = _install_args('mygame', root)
+    assert cli.cmd_install_shim(args, FakeClientState()) == 0
+    game = install / 'game'
+    with (root / 'vnflight.rpy').open('a', encoding='utf-8') as output:
+        output.write('# upgraded shim\n')
+    compiled = {name: game / name for name in ('vnflight.rpyc', 'cache/bytecode-312.rpyb', 'cache/screens.rpyb')}
+    (game / 'cache').mkdir()
+    for path in compiled.values():
+        path.write_bytes(b'stale compiled code')
+    installed = (game / 'vnflight.rpy').read_bytes()
+    receipt = (game / lib.INSTALL_RECEIPT_NAME).read_bytes()
+    capsys.readouterr()
+
+    with _HeldOpen(compiled[held_name], monkeypatch):
+        assert cli.cmd_install_shim(args, FakeClientState()) == 1
+    out = capsys.readouterr().out
+    assert held_name in out and 'Close the game' in out and 'install-shim mygame again' in out, out
+    # Nothing was replaced, so the old install still describes the game.
+    assert (game / 'vnflight.rpy').read_bytes() == installed
+    assert (game / lib.INSTALL_RECEIPT_NAME).read_bytes() == receipt
+    assert compiled[held_name].exists()
+
+    assert cli.cmd_install_shim(args, FakeClientState()) == 0
+    out = capsys.readouterr().out
+    assert 'already up to date' not in out and held_name in out, out
+    assert not any(path.exists() for path in compiled.values())
+    assert (game / 'vnflight.rpy').read_bytes() != installed
+    assert lib.shim_status('mygame', str(root))['ok']
+    assert cli.cmd_install_shim(args, FakeClientState()) == 0
+    assert 'already up to date' in capsys.readouterr().out

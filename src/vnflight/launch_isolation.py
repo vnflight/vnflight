@@ -6,6 +6,7 @@ import shutil
 import json
 import re
 import zipfile
+import zlib
 from fnmatch import fnmatchcase
 
 from .credentials import CredentialError, validate_save_slot, is_path_link, game_base_environment
@@ -17,6 +18,12 @@ _LAUNCH_HANDOFF = {
     'store_url': 'launch_file',
 }
 _NATIVE_SUFFIXES = {'nt': {'.exe', '.py'}, 'posix': {'.exe', '.sh', '.py', ''}}
+# Scripts a Windows spawn hands to an interpreter: Python (only a named script,
+# never one found on PATH) through plan_launch,
+# a batch file through CreateProcess's command interpreter. Any other target,
+# whatever its suffix, runs only if it is a program image (.vbs and other
+# PATHEXT types need a shell association, which a direct spawn never uses).
+_WINDOWS_INTERPRETED = frozenset(('.py', '.bat', '.cmd'))
 # Include URLs passed as options or inside a quoted shell command. Colons in
 # ordinary values (lang:en, file:data) and Windows drive letters are not URLs.
 _PROTOCOL_ARGUMENT = re.compile(
@@ -41,6 +48,7 @@ def classify_launch(command, *, handoff=None, project_root='.', private=False):
                               'protocol URLs in launch arguments cannot preserve private isolation')
     first = Path(os.path.abspath(Path(project_root) / parts[0])) if parts else None
     exists = bool(first and first.is_file())
+    program = None  # A bare program name's file on PATH, which the spawn runs.
     if _protocol_launch_url(command) is not None:
         if handoff == 'environment':
             raise CredentialError('A store URL requires launch_file handoff')
@@ -48,26 +56,92 @@ def classify_launch(command, *, handoff=None, project_root='.', private=False):
     else:
         if handoff == 'launch_file':
             raise CredentialError('launch_file handoff requires a single store URL')
-        if (handoff is None and parts and not exists and ('/' in parts[0] or '\\' in parts[0])
-                and not re.match(r'^[A-Za-z][A-Za-z0-9+.-]+:', parts[0])):
+        scheme = bool(parts and re.match(r'^[A-Za-z][A-Za-z0-9+.-]+:', parts[0]))
+        path_shaped = bool(parts and ('/' in parts[0] or '\\' in parts[0]))
+        if parts and not exists and path_shaped and not scheme:
             # A path that names no file: say so, rather than refusing the
-            # command's shape (a typo then read as a handoff problem). Bare
-            # program names and declared handoffs keep their own checks.
+            # command's shape (a typo then read as a handoff problem). This
+            # holds for a declared environment handoff too: the spawn resolves
+            # a relative path against the same project root, so a command
+            # checked here never fails later for a missing executable, after
+            # a replacement launch has already stopped the running game.
             raise CredentialError(
                 "Launch executable not found: '{}'. Check the launch path in vnflight.json, "
                 "and quote a path that contains spaces.".format(first))
-        native = bool(exists and first.suffix.lower() in _NATIVE_SUFFIXES[os.name]
+        if handoff == 'environment' and not private and parts and not exists and not path_shaped and not scheme:
+            # A bare program name is looked up on PATH now, and the spawn runs
+            # exactly the file found here (plan_launch): the operating
+            # system's own lookup differs (Windows CreateProcess adds only
+            # .exe, never a PATHEXT .cmd), and a spawn that cannot run its
+            # program fails after a replacement launch has already stopped
+            # the running game. A script is opened by the interpreter in the
+            # project root, where it is not. (A private launch needs an
+            # existing file; it is refused below.)
+            program = None if first.suffix.lower() == '.py' else shutil.which(parts[0])
+            if program is None:
+                raise CredentialError(
+                    "Launch executable not found: '{}' is neither in the project folder nor on PATH. "
+                    "Check the launch command in vnflight.json.".format(parts[0]))
+            program = os.path.abspath(program)
+            if Path(program).suffix.lower() == '.py':
+                # A Windows PATHEXT that lists .py finds a script for a bare
+                # name; scripts are never looked up on PATH (above).
+                raise CredentialError(
+                    "Launch executable '{}' is the Python script {} on PATH; a script is run only from "
+                    "the project folder. Name the script by its path in the launch command in "
+                    "vnflight.json.".format(parts[0], program))
+        native = bool(exists and first.suffix.lower() in _NATIVE_SUFFIXES['nt' if _WINDOWS_PATHS else 'posix']
                       and (first.suffix or os.access(first, os.X_OK))
                       and ((first.parent / 'game').is_dir() or (first.parent / 'renpy').is_dir()))
         if not parts or (handoff is None and not native):
             raise CredentialError('Unsupported launcher command. Configure handoff=environment for a direct game executable, or use a single store URL.')
+        # The file the spawn runs, named or found on PATH, is checked here: a
+        # suffix says nothing about the contents (a text file named .exe, a
+        # DOS .com image 64-bit Windows refuses), and a spawn Windows refuses
+        # fails after a replacement launch has already stopped the running game.
+        # POSIX runs every target but a Python script itself, which needs the
+        # execute permission (a Demo.sh without it failed with EACCES).
+        target = Path(program) if program else (first if exists else None)
+        if target is not None and not _directly_runnable(target):
+            if _WINDOWS_PATHS:
+                raise CredentialError(
+                    "Launch executable '{}'{} is a file Windows cannot start as a program. "
+                    "Name a game executable, or a .bat or .cmd file, in the launch command in vnflight.json.".format(
+                        parts[0] if program else target, ' ({} on PATH)'.format(program) if program else ''))
+            raise CredentialError(
+                "Launch executable '{}' is not executable: it lacks the execute permission. "
+                "Run chmod +x on it, or name another file in the launch command in vnflight.json.".format(target))
         if re.match(r'^[A-Za-z][A-Za-z0-9+.-]+:', parts[0]) and not exists:
             raise CredentialError('Unsupported launcher command: expected a direct executable')
         kind = 'native_executable' if native else 'declared_custom'
     selected = _LAUNCH_HANDOFF[kind]
     if private and (selected != 'environment' or not exists):
         raise CredentialError('Isolated launches require environment handoff to an existing shipped executable')
-    return dict(kind=kind, handoff=selected, parts=parts, executable=first)
+    return dict(kind=kind, handoff=selected, parts=parts, executable=first, program=program)
+
+
+def _directly_runnable(path):
+    """Whether the spawn can start this resolved target: a script handed to
+    its interpreter, else a file the platform itself executes."""
+    suffix = Path(path).suffix.lower()
+    if _WINDOWS_PATHS:
+        return suffix in _WINDOWS_INTERPRETED or _windows_program_image(path)
+    return suffix == '.py' or _posix_executable(path)
+
+
+def _posix_executable(path):
+    """Whether POSIX grants this process the permission to execute the file."""
+    return os.access(path, os.X_OK)
+
+
+def _windows_program_image(path):
+    """Whether Windows can start this file as a 32- or 64-bit program image."""
+    if os.name != 'nt':
+        return False
+    import ctypes
+    image_type = ctypes.c_uint32()
+    return bool(ctypes.windll.kernel32.GetBinaryTypeW(str(path), ctypes.byref(image_type))
+                and image_type.value in (0, 6))  # SCS_32BIT_BINARY, SCS_64BIT_BINARY
 
 
 def launch_channel(command, *, handoff=None, project_root='.'):
@@ -118,16 +192,17 @@ def prepare_direct_project(parts, save_container, environment, project_root):
 
 
 def _process_scopes(plan, native_roots, python_roots, script, project):
-    """Adoption proves the runtime; recovery also distinguishes Python projects.
+    """Recovery census scopes: distinguish this install's game after a crash.
 
-    An ordinary shipped runtime may leave a native child with no project argv.
-    Shared SDK runtimes and interpreters need an exact argv path, or another
-    project (or the recovering CLI) would look like a surviving game. Use the
-    final project path for both private and in-place SDK launches. None of
-    these census scopes grants signal authority.
+    These scopes serve only claim recovery (is a game from this install still
+    running?), never adoption: a registered process is adopted by its launch
+    ID. An ordinary shipped runtime may leave a native child with no project
+    argv. Shared SDK runtimes and interpreters need an exact argv path, or
+    another project (or the recovering CLI) would look like a surviving game.
+    Use the final project path for both private and in-place SDK launches.
+    None of these census scopes grants signal authority.
     """
     private_project = plan.get('copy_project')
-    plan['adoption_roots'] = list(dict.fromkeys(native_roots + python_roots))
     plan['census_scopes'] = [dict(roots=native_roots, project=private_project or project)]
     if python_roots:
         plan['census_scopes'].append(dict(roots=python_roots,
@@ -197,6 +272,34 @@ def _refuse_unreadable_private_paths(executable, paths):
                 "whose path uses only those characters, then launch again.") from None
 
 
+# The longest file the engine itself writes in a save folder: persistent data
+# staged as persistent.<seconds>.tmp (renpy/savelocation.py). A project copy
+# keeps the engine's own save locations, so also the sync folder Ren'Py 8.1+
+# adds under the save folder (common/00sync.rpy); a store install's slot folder
+# is the one location the shim keeps (_vnf_isolate_save_locations).
+_ENGINE_PERSISTENT_WRITE = 'persistent.0000000000.tmp'
+_WINDOWS_MAX_PATH = 260  # Including the terminating NUL.
+_WINDOWS_PATHS = os.name == 'nt'
+
+
+def _refuse_long_private_paths(save_root, *, sync_folder):
+    """Refuse a private save folder whose engine writes Windows cannot open.
+
+    Past MAX_PATH the game crashed on its first persistent write (a save, a
+    return to the title) with "No such file or directory", or failed to start.
+    """
+    if not _WINDOWS_PATHS or str(save_root).startswith('\\\\?\\'):
+        return
+    deepest = Path(save_root, *(('sync',) if sync_folder else ()), _ENGINE_PERSISTENT_WRITE)
+    length = len(str(deepest).encode('utf-16-le')) // 2
+    if length >= _WINDOWS_MAX_PATH:
+        raise CredentialError(
+            "The private save folder {} is too long for Windows: the game writes files there with "
+            "paths of {} characters, and Windows allows {}. Set VNFLIGHT_DATA_DIR to a folder whose "
+            "path is shorter by at least {}, then launch again.".format(
+                save_root, length, _WINDOWS_MAX_PATH - 1, length - _WINDOWS_MAX_PATH + 1))
+
+
 def plan_launch(command, *, configured=None, environment=None, project_root='.',
                 save_slot=None, multipersistent_directory=None, project_container=None,
                 install_root=None, handoff=None, isolated_handoff=None):
@@ -211,6 +314,8 @@ def plan_launch(command, *, configured=None, environment=None, project_root='.',
         if env.get('RENPY_SEARCHPATH'):
             raise CredentialError('Isolated launch cannot share an external RENPY_SEARCHPATH')
         env['PYTHONDONTWRITEBYTECODE'] = '1'
+        # The shim keeps this launch's save store to native file locations.
+        env['VNFLIGHT_PRIVATE_SAVES'] = '1'
         save_slot = validate_save_slot(save_slot)
         command = isolated_launch_command(command, configured)
         if configured is not None:
@@ -223,11 +328,14 @@ def plan_launch(command, *, configured=None, environment=None, project_root='.',
     executable = launch['executable']
     if launch['handoff'] == 'environment' and executable.is_file():
         parts[0] = str(executable)
-    if launch['handoff'] == 'environment' and executable.suffix.lower() == '.py':
+    elif launch['program']:
+        parts[0] = launch['program']  # The file preflight found on PATH, never a second lookup.
+    # The file the spawn runs, as preflight resolved it, decides its interpreter.
+    script = launch['handoff'] == 'environment' and Path(parts[0]).suffix.lower() == '.py'
+    if script:
         parts.insert(0, sys.executable)
     python_roots = ([str(Path(name).resolve().parent) for name in
-                    (sys.executable, getattr(sys, '_base_executable', None)) if name]
-                    if launch['handoff'] == 'environment' and executable.suffix.lower() == '.py' else [])
+                    (sys.executable, getattr(sys, '_base_executable', None)) if name] if script else [])
     project_argument = _project_argument(parts, project_root) if launch['handoff'] == 'environment' else None
     if project_argument is not None:
         # Recovery can run from another cwd. Its argv discriminator must match
@@ -287,6 +395,7 @@ def plan_launch(command, *, configured=None, environment=None, project_root='.',
         plan['source_game_dir'] = str(source / 'game')
         plan['parts'] = parts + ['--savedir', str(primary)]
         preflight_packaged_saves(source)
+    _refuse_long_private_paths(plan['save_root'], sync_folder=plan['save_isolation'] == 'full')
     plan['installation'] = os.path.normcase(os.path.realpath(source / 'game'))
     if prepared is not None:
         plan['copy_source'] = str(source)
@@ -303,17 +412,9 @@ def plan_launch(command, *, configured=None, environment=None, project_root='.',
     return plan
 
 
-def engine_save_signing(source):
-    """Read engine metadata only; unknown packaging gets the protective check.
-
-    Never import engine/game Python or deserialize compiled code. Older dual
-    Python engines can declare both 7.x and 8.x tuples; either signing-capable
-    version means the guard applies.
-    """
+def engine_versions(source):
+    """Declared major/minor pairs from SDK metadata, without importing it."""
     engine = Path(source)/'renpy'
-    if (any((engine/('savetoken'+suffix)).exists() for suffix in ('.py', '.pyc', '.pyo'))
-            or any((engine/'__pycache__').glob('savetoken.*.pyc'))):
-        return True
     versions = []
     for name in ('vc_version.py', '__init__.py'):
         try:
@@ -324,6 +425,21 @@ def engine_save_signing(source):
             r"(?m)^\s*version\s*=\s*['\"](\d+)\.(\d+)\.", text))
         versions.extend((int(a), int(b)) for a,b in re.findall(
             r'(?m)^\s*version_tuple\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*,', text))
+    return versions
+
+
+def engine_save_signing(source, *, unknown=True):
+    """Read engine metadata only; unknown packaging gets the protective check.
+
+    Never import engine/game Python or deserialize compiled code. Older dual
+    Python engines can declare both 7.x and 8.x tuples; either signing-capable
+    version means the guard applies.
+    """
+    engine = Path(source)/'renpy'
+    if (any((engine/('savetoken'+suffix)).exists() for suffix in ('.py', '.pyc', '.pyo'))
+            or any((engine/'__pycache__').glob('savetoken.*.pyc'))):
+        return True
+    versions = engine_versions(source)
     if versions:
         return any(v >= (8, 1) or (7, 6) <= v < (8, 0) for v in versions)
     # Compiled-only pre-signing distributions have no savetoken module. Do
@@ -332,28 +448,83 @@ def engine_save_signing(source):
     compiled_engine = (any((engine/('__init__'+suffix)).is_file()
                            for suffix in ('.pyc', '.pyo'))
                        or any((engine/'__pycache__').glob('__init__.*.pyc')))
-    return not compiled_engine
+    return False if compiled_engine else unknown
+
+
+def _mirrored_save(path, archive):
+    """Recognise only a slot-tagged save from a pre-signing SDK.
+
+    Older engines can copy the same save record into game/saves. The
+    original slot may be gone. Use the same ownership mark as the shim
+    and never load the game log or infer ownership from a name alone.
+    """
+    # Native rotation names and the shim's full/compact display-name slots.
+    if (not re.fullmatch(
+            r'(?:(?:auto|quick)-[1-9][0-9]*|1-(?:vnf[0-9a-f]{32}_)?'
+            r'(?:named_[a-z0-9_]{1,72}|namedh_[a-z0-9_]{1,38}_[0-9a-f]{32}|n[0-9a-f]{32}))-LT1[.]save',
+            path.name)
+            or is_path_link(path) or path.stat().st_nlink != 1):
+        return False
+    members = archive.namelist()
+    if members.count('json') != 1 or members.count('log') != 1:
+        return False
+    member = archive.getinfo('json')
+    limit = 64 * 1024
+    if (member.file_size > limit or member.compress_size > limit or member.flag_bits & 1
+            or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+        return False
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate save metadata field")
+        return fields
+
+    with archive.open(member) as stream:
+        metadata = json.loads(stream.read(limit + 1).decode('utf-8'), object_pairs_hook=unique_fields)
+    if not isinstance(metadata, dict):
+        return False
+    owner = metadata.get('_vnf_owner')
+    version = metadata.get('_renpy_version')
+    return (isinstance(owner, str) and re.fullmatch('[0-9a-f]{32}', owner) is not None
+            and isinstance(version, list) and len(version) == 4
+            and all(type(n) is int and n >= 0 for n in version)
+            and (version[0] == 6 or version[0] == 7 and version[1] < 6
+                 or version[:2] == [8, 0]))
 
 
 def preflight_packaged_saves(source):
     """Do not let a fresh signing key upgrade the player's local saves.
 
-    Inspect ZIP member names only, never deserialize saves or inspect game code.
-    Unknown/unreadable local saves refuse conservatively before starting a game.
+    A known signing engine always requires signatures. With unknown packaging
+    only a proven engine mirror gets an exception, checked per file.
     """
     source = Path(source)
-    if not engine_save_signing(source):
+    signing = engine_save_signing(source, unknown=None)
+    if signing is False:
         return
     local = source/'game/saves'
     if is_path_link(local):
         raise CredentialError('Player save directory is linked; isolated startup cannot verify it safely')
-    for path in local.glob('*.save'):
+    try:
+        # Path.glob suppresses directory read errors. Only a missing
+        # directory proves that there are no installed saves to verify.
+        try:
+            entries = os.scandir(local)
+        except FileNotFoundError:
+            return
+        with entries:
+            saves = [local / entry.name for entry in entries if entry.name.lower().endswith(".save")]
+    except OSError as exc:
+        raise CredentialError("Cannot verify installed saves in " + str(local)) from exc
+    for path in saves:
         try:
             with zipfile.ZipFile(path) as archive:
-                signed = 'signatures' in archive.namelist()
-        except (OSError, zipfile.BadZipFile):
-            signed = False
-        if not signed:
+                verified = ('signatures' in archive.namelist()
+                            or signing is None and _mirrored_save(path, archive))
+        except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error):
+            verified = False
+        if not verified:
             raise CredentialError('unsigned_install_saves: startup could re-sign a player save in ' +
                 str(local) + '; nothing launched or changed. Use a separate operator-managed install.')
 
@@ -382,11 +553,15 @@ _RUNTIME_OUTPUT_PATTERNS = (
 )
 
 
-# Private trees a refresh never copies over or removes, as folded path parts.
-# Ren'Py's own save, backup and cache folders sit at the project root and in
-# game/; engine and library folders are the SDK's, not the project's inputs.
-_PROTECTED_PREFIXES = (('renpy',), ('lib',), ('saves',), ('saves_backup',), ('cache',),
-                       ('game', 'saves'), ('game', 'saves_backup'), ('game', 'cache'))
+# The player's save directories inside a project, as folded path parts:
+# Ren'Py's own save and backup folders at the project root and in game/.
+# Refresh never copies over or removes them and project pruning keeps them,
+# both through this one definition.
+PLAYER_SAVE_PREFIXES = (('saves',), ('saves_backup',), ('game', 'saves'), ('game', 'saves_backup'))
+# Private trees a refresh never copies over or removes: the player's saves,
+# Ren'Py's caches, and the SDK's engine and library folders, which are not
+# the project's inputs.
+_PROTECTED_PREFIXES = PLAYER_SAVE_PREFIXES + (('renpy',), ('lib',), ('cache',), ('game', 'cache'))
 _PROTECTED_ANYWHERE = frozenset(('.git', '.vnflight', '__pycache__'))
 _RUNTIME_OUTPUT_FOLDED = tuple(pattern.casefold() for pattern in _RUNTIME_OUTPUT_PATTERNS)
 
@@ -440,6 +615,12 @@ def private_protected_prefixes(plan):
         if parts[0] != '..':
             prefixes.add(parts)
     return frozenset(prefixes)
+
+
+def is_player_save_path(relative):
+    """Is this project-relative path in or one of the player's save directories?"""
+    parts = _folded_parts(relative)
+    return any(parts[:len(prefix)] == prefix for prefix in PLAYER_SAVE_PREFIXES)
 
 
 def refresh_may_manage(relative, protected=_PROTECTED_PREFIXES):

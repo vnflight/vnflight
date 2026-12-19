@@ -63,13 +63,14 @@ def test_true_later_boundary_supersedes_even_if_observer_already_read_it(bridge,
     assert shim(peer.client, 'GET', 'command')[1]['command'] == command
     observer = fresh(peer)
     assert observe(observer, command, 'client')['pending']
-    # A dispatched load gets no unconsumed-load tombstone. The retained event
-    # must prove supersession against its admission boundary, not cursor.
+    # The boundary survives cursor movement without falsely claiming
+    # cancellation before dispatch.
     event = dict(type='game_started') if later == 'start' else dict(type='game_resumed', reason='rollback')
     assert shim(peer.client, 'POST', 'event', event)[0] == 200
     state = peer.client.state()
-    assert not any(row.get('command_nonce') == command['nonce']
-                   for row in state.get('restoration_invalidations', []))
+    record, = (row for row in state['restoration_invalidations']
+               if row.get('command_nonce') == command['nonce'])
+    assert record['dispatch_started'] is True
     observer.cursor = state['event_counter']
     result = observe(observer, command, 'client')
     assert result['reason'] == 'load_superseded'

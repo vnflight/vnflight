@@ -176,3 +176,19 @@ def test_reset_before_terminal_render_does_not_manufacture_settlement(monkeypatc
     assert tx['transaction_state'] == 'failed'
     assert tx['release_delivered'] is True and tx['retry_safe'] is False
     assert not drag_receipt_completed(tx) and 'click_executed' not in tx
+
+
+@pytest.mark.parametrize('caught', [True, False])
+def test_drag_link_retains_partial_execution_and_urls(caught):
+    p = scenario()
+    p.admit()
+    url = 'https://example.invalid/drop'
+    p.result('completed' if caught else 'cancelled', execution_pending=False, success=caught,
+             input_started=True, press_delivered=True, movement_observed=True, release_delivered=True,
+             execution_applied=True, gesture_completed=caught, drag_render_pending=caught,
+             external_link_returned=True, opened=False, urls=[url], outcome_unconfirmed=True,
+             **({} if caught else dict(reason='drag_external_link_returned', cancellation_reason='drag_external_link_returned')))
+    tx = p.game.get_action_transaction('one')
+    assert tx['urls'] == [url] and tx['external_link_returned'] and not tx['opened']
+    assert tx['outcome_unconfirmed'] and not tx['retry_safe'] and tx['execution_applied']
+    assert tx['gesture_completed'] == caught

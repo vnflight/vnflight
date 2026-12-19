@@ -162,11 +162,11 @@ def test_image_only_quick_menu_focus_widget_is_not_a_control():
     # toggle) entered the story menu as "[unlabelled]" plus a right-click row
     # whenever it held focus, and numbered acts refused as "decision changed".
     toggle, history = Button('', Function('afm')), Button('History', Function('history'))
-    story = Button('[Take the blade.]', Return('blade'))
+    story = Button('[Take the chalk.]', Return('chalk'))
     rows = focused_story([(story, 'choice'), (toggle, 'quick_menu'), (history, 'quick_menu')])
     labels = [row['display_label'] for row in rows]
     assert '[unlabelled]' not in labels and not any('right click' in label for label in labels)
-    assert '[Take the blade.]' in labels and 'History' in labels
+    assert '[Take the chalk.]' in labels and 'History' in labels
 
 
 def test_image_only_focus_widget_elsewhere_still_publishes():

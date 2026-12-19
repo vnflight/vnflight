@@ -46,3 +46,16 @@ def test_unknown_panel_target_does_not_invent_a_covered_choice():
     }}
     result = handlers._modal_overlay_hidden_label_refusal("nonexistent", rendered, unresolved=True)
     assert "visible controls" in result["error"] and "hidden behind" not in result["error"]
+
+
+def test_empty_startup_panel_does_not_send_the_player_to_back():
+    from test_handlers import ScriptedBridgeClient
+
+    client = ScriptedBridgeClient(state={"status": "starting", "game_state": {"interactions": []}})
+    client.set_screen(dict(type="screen_content", screens=["menu"], overlay_active=True,
+                           overlay_screens=["menu"], buttons=[], interactions=[]))
+    result = handlers.handle_tool(handlers.HandlerContext(client=client), "act",
+                                  {"target": "Route B", "wait": False})
+    assert result["reason"] == "target_not_visible"
+    assert "No controls" in result["error"] and "wait" in result["error"]
+    assert "back" not in result["error"] and "visible option" not in result["error"]

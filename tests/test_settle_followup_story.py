@@ -58,3 +58,33 @@ def test_story_from_the_first_wait_survives_follow_ups(later):
     if later:
         assert public.index('The first passage arrives.') < public.index('The second passage arrives.')
     assert '--- CHOICE REQUIRED ---' in public and '1: Next' in public
+
+
+def test_a_load_slot_click_reads_on_into_the_loaded_save():
+    """A load page's slot (FileLoad) enters the story like Start(): its
+    click's render settles before the load's story arrives, and the act
+    reads on to the load notice and the loaded decision instead of
+    answering "Nothing new since your last action"."""
+    empty = _render([])
+    empty['transaction'] = dict(action_nonce='owned', action_id=1, transaction_state='settled',
+                                settled_by='click_render_completed', resolved_as='button',
+                                click_executed=True)
+    loaded = _render([dict(type='narration', text='The loaded save opens here.', _seq=12)], MENU)
+    queue = [empty, loaded, _render([], MENU), _render([], MENU)]
+    client = BridgeClient('http://127.0.0.1:1')
+    client.action_transaction = lambda *a, **kw: dict(empty['transaction'])
+    result = dict(success=True, action_nonce='owned', action_id=1, resolved_as='button',
+                  label='Thursday, 14:37', action_names=['FileLoad'], _story_entry=True)
+
+    def wait(ctx, params):
+        return queue.pop(0) if queue else _render([], MENU)
+
+    with patch.object(h, 'handle_wait', wait):
+        h._settle_wait_after_action(
+            h.HandlerContext(client), result,
+            dict(timeout=3, action_nonce='owned', _result_deadline=time.monotonic() + 3),
+            button_context=True, pre_state_sig=None, pre_rendered=None, pre_visible_sig=None,
+            pre_pending_id=None, pre_was_button_only=True, acted_request_id=None)
+    public = h.render_tool_result_text(result)
+    assert 'The loaded save opens here.' in public, public
+    assert '1: Next' in public, public

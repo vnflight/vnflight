@@ -326,3 +326,45 @@ def test_link_pacing_is_a_decision_with_an_explicit_way_to_continue(fmt, monkeyp
         assert 'Waiting alone keeps the line open' in result['pacing_guidance']
     raw['status'] = 'ended'
     assert not held_for_advance(raw)
+
+
+@pytest.mark.parametrize('version', ['6.99.12', '7.5.2', '8.5.2'])
+def test_link_whose_callback_changed_in_place_is_a_new_control(version, monkeypatch):
+    """A game can change the destination of the same SDK callback object."""
+    from sdk_action_bindings import install
+    p = environment(legacy=version == '6.99.12')
+    sdk = install(p.ns, version)
+    if not hasattr(sdk, 'Partial'):
+        # The 6.99 Curry call is Python 2 code; only its call runs differently here.
+        monkeypatch.setattr(sdk.Curry, '__call__', lambda self, *args, **kwargs: self.callable(
+            *(self.args + args), **dict(self.kwargs, **kwargs)))
+    effects = []
+
+    def show_entry(target, chapter=None):
+        effects.append((chapter, target))
+
+    curried = getattr(sdk, 'Partial', None) or sdk.Curry
+    callback = curried(show_entry, chapter='one')
+    p.widget.style.hyperlink_functions = (None, callback, None)
+
+    def click(row):
+        refused = []
+        action = p.ns['_vnf_live_button_action'](
+            row['_action_obj'], 'say', row['_native_locator'], refusal=refused)
+        if action is None:
+            return refused
+        action()
+        return 'clicked'
+
+    first = p.rows()[0]
+    assert p.rows()[0]['id'] == first['id']  # Unchanged: the same control.
+    assert click(first) == 'clicked'
+    getattr(callback, 'keywords', None) is not None and callback.keywords.update(chapter='two')
+    getattr(callback, 'keywords', None) is None and callback.kwargs.update(chapter='two')
+    assert click(first) == ['binding_changed']
+    fresh = p.rows()[0]
+    assert fresh['id'] != first['id']
+    assert [click(p.rows()[0]) for _ in range(2)] == ['clicked', 'clicked']
+    assert p.rows()[0]['id'] == fresh['id']
+    assert click(first) == ['binding_changed']  # The old ID stays invalid.
+    assert effects == [('one', 'glossary'), ('two', 'glossary'), ('two', 'glossary')]

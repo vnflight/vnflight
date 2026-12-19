@@ -17,7 +17,7 @@ from __future__ import annotations
 from .game_ids import game_identity_key
 from .process_ownership import (
     pid_state, read_owned_process, owned_process_state,
-    capture_registered_process, process_lifetime_state,
+    capture_registered_process, process_lifetime_state, tcp_connection_owned_by, ConnectionNotListed,
 )
 from .shim_transport import ShimTransportWindow
 from .input_contract import public_input_record
@@ -49,7 +49,8 @@ from socketserver import ThreadingMixIn
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .decision import BINDING_FIELDS, decision_interactions, DecisionRef, decision_still_valid, decision_target_key
+from .decision import (BINDING_FIELDS, decision_interactions, DecisionRef, decision_still_valid,
+                       decision_target_key)
 from .action_outcome import TERMINAL_UNKNOWN_COMMAND_REASONS
 from .shim_schema import ADJUSTMENT_RESULT_FIELDS, DRAG_RESULT_FIELDS, DRAG_READBACK_FIELDS, DRAG_PHASES, drag_result_error, transport_health, TRANSPORT_HEALTH, bridge_error_payload
 from . import __version__
@@ -60,7 +61,7 @@ from .passive_storage import PassiveSnapshotStore
 from .visual_history import VisualHistory
 from .archive_retention import (
     ArchivedTranscript, note_journal_owner, prune_orphan_journals, retire_journal_marker,
-    create_archive_retention_scope, publish_archive_retirement,
+    create_archive_retention_scope, publish_archive_retirement, retired_index_marker,
     _decode_archive_index_entry,
 )
 from .delivery_ownership import _DECISION_EVENT_TYPES, _VISIBLE_STORY_EVENT_TYPES
@@ -95,6 +96,7 @@ from .action_surface import (
     project_presented_actionable_items,
     decision_surface_rows,
     choice_screen_content_signature,
+    enabled_button_content,
     enabled_button_content_signature,
     has_new_actionable_button,
     has_new_actionable_choice_button,
@@ -167,9 +169,8 @@ def _transaction_without_process_clocks(record):
 def _command_replay_signature(command):
     """A nonce's payload identity: the command without its nonce.
 
-    A load is identified by its slot alone (``save_names.load_identity``),
-    so resuming a named load by its slot, or a slot load by the name that
-    derives it, replays the same admission (R1-2).
+    A load keeps its original selector even if the engine later reports
+    a different physical slot.
     """
     command = {key: value for key, value in command.items() if key != "nonce"}
     if "args" in command:
@@ -178,9 +179,9 @@ def _command_replay_signature(command):
 
 
 def _command_replay_args(name, args):
-    from .save_names import load_identity
-    if name == "load" and load_identity(args) is not None:
-        return {"slot": load_identity(args)}
+    from .save_names import load_retry_args
+    if name == "load":
+        return load_retry_args(args) or args
     return args
 
 
@@ -191,6 +192,12 @@ class GenerationFence:
     record is synced, neither the old generation nor the new one admits work.
     The slot writer retries it; a successful unrelated write cannot release it.
     """
+    def matches_reset(self, request_id, source):
+        # A shim occurrence and an unscoped operator reset both lack a
+        # client request ID. Only the same source can resume a staged reset.
+        return (self.kind == "reset" and self.record.get("reset_request_id") == request_id
+                and self.source == source)
+
     def __init__(self, generation, next_action_id, *, snapshots=(), changes=None,
                  load_event=None, source=None, request_id=None, issued_against=None):
         self.record = dict(reset_generation=generation, next_action_id=next_action_id,
@@ -303,6 +310,9 @@ class GameState:
         # Last successful /slots/assign provenance. Reservation ownership by
         # itself is not registration proof: a dead slot can retain its token.
         self.registration_launch_id: str | None = None
+        # True only when the bridge saw the reported PID hold the registering
+        # connection; the launcher adopts no other registration.
+        self.process_verified = False
         self.registered_at: float | None = None
         # Full ordered list of game events (capped to prevent unbounded growth).
         self.transcript: list[dict[str, Any]] = []
@@ -373,6 +383,14 @@ class GameState:
         self.game_id: str | None = None
         self._next_action_id: int = 1
         self._act_transactions: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        # Each agent rewind's landing as the game showed it, by command nonce:
+        # its rolled-back notice, the page up to the frame held for it, and
+        # that frame's hold; or, for a landing that will not be kept,
+        # abandoned=True. _rewind_capture is the landing being collected and
+        # _rewind_awaiting the applied rewind whose notice has not come.
+        self._rewind_landings: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._rewind_capture: dict[str, Any] | None = None
+        self._rewind_awaiting: str | None = None
         self._active_action_nonce: str | None = None
         # Post-settle attribution: trailing story output still belongs to the
         # action that caused it, but only for a bounded window (see
@@ -427,6 +445,7 @@ class GameState:
         # The latest screenshot bytes (PNG), base64-encoded.
         self.latest_screenshot: str | None = None
         self.latest_screenshot_capture_id: str | None = None
+        self._requested_frame = None
         self._visual_history = VisualHistory(read_settings=False)
         self._reported_see_visuals: bool | None = None
 
@@ -483,6 +502,7 @@ class GameState:
         # The terminal snapshot may outlive its timeline. Only a sample from
         # this timeline may fill an unavailable live observation.
         self._live_progress_current: bool = False
+        self._progress_positions: dict[str, dict] = {}
         # Capture hold: Ren'Py fires config.start_callbacks (-> game_started)
         # as part of the return-to-menu RESTART itself, before any context /
         # screen scrape has been reclassified as the menu.  Scrapes arriving in
@@ -543,6 +563,9 @@ class GameState:
         # One-shot latch so a permanently-broken log file (buffer capped and
         # dropping oldest lines) is only noted once, not every flush.
         self._log_buffer_overflow_noted: bool = False
+        # Per surface type, when its last full row was logged (and for which
+        # request). One map per log file: a digest needs its full row there.
+        self._log_full_surface: dict = {}
 
         # Track all requests by ID (both pending and resolved).
         # Replay identities and terminal receipts; live payload is pending_request.
@@ -568,6 +591,8 @@ class GameState:
         "_source_id", "_source_seq", "_source_ts", "_shim_instance", "_source_lane",
         "_applied_source_id", "_applied_source_seq",
         "click_render_floor", "choice_render_floor", "drag_render_floor", "settled_by",
+        # Bridge-owned receipt bookkeeping.
+        "receipt_position", "late_outcome_confirmed", "retired_reason",
     }) | _ACT_PROCESS_CLOCK_FIELDS
 
     # -- act transaction lifecycle tuning ------------------------------------
@@ -669,6 +694,8 @@ class GameState:
         "reason", "retired_reason", "late_outcome_confirmed", "success",
         "click_executed", "execution_applied", "observation_unconfirmed",
         "retry_safe", "observation_reason", "delivery",
+        "mutation_may_have_applied", "target_hovered", "receipt_position",
+        "click_render_pending", "story_entry",
     }) | ADJUSTMENT_RESULT_FIELDS | DRAG_RESULT_FIELDS | EXTERNAL_LINK_RESULT_FIELDS | TIMER_RESULT_FIELDS
 
     @staticmethod
@@ -1034,15 +1061,26 @@ class GameState:
         transaction from replaying duplicated story text and from mis-numbering
         the drain cursor.
         """
-        ordered = sorted(events, key=lambda event: int(event.get("_seq", 0) or 0))
+        # A retired shim instance's receipt has no bridge sequence: it stays
+        # after the row journalled before it and is identified by its source.
+        placed, last = [], 0
+        for index, event in enumerate(events):
+            if event.get("_seq") is not None:
+                last = int(event.get("_seq") or 0)
+            placed.append(((last, index), event))
+        ordered = [event for _, event in sorted(placed, key=lambda item: item[0])]
         deduplicated: list[dict[str, Any]] = []
-        seen: set[tuple[int, int, Any]] = set()
+        seen: set[tuple[Any, ...]] = set()
         for event in ordered:
-            key = (
+            key = ((
                 int(event.get("action_id", 0) or 0),
                 int(event.get("_seq", 0) or 0),
                 event.get("type"),
-            )
+            ) if event.get("_seq") is not None else (
+                int(event.get("action_id", 0) or 0),
+                "source", event.get("_shim_instance"), event.get("_source_seq"),
+                event.get("type"),
+            ))
             if key in seen:
                 continue
             seen.add(key)
@@ -1588,6 +1626,10 @@ class GameState:
                             snapshot.pop("final_position", None)
                         else:
                             snapshot.update(transaction_state="settled", settled_by="drag_render_completed")
+                    elif state == "applied" and self._click_render_unconfirmed(snapshot):
+                        snapshot.update(self._click_render_failure(snapshot, "slot_free"),
+                                        transaction_state="failed", delivery=DELIVERY_SENT)
+                        snapshot.pop("error_cli", None)
                     elif state == "applied":
                         snapshot["transaction_state"] = "settled"
                         snapshot["settled_by"] = "slot_free"
@@ -2327,6 +2369,13 @@ class GameState:
         self._post_settle_events += 1
         return nonce
 
+    def _dispatch_exit_error_locked(self) -> str | None:
+        if self._process_knowledge == "gone":
+            return "The game exited before this action could be sent."
+        if self._process_knowledge == "exiting":
+            return "The game is exiting. This action was cancelled before dispatch."
+        return None
+
     def _fail_stale_queued_acts_locked(self) -> list[dict[str, Any]]:
         """Cancel every accepted act whose target changed before dispatch.
 
@@ -2357,19 +2406,14 @@ class GameState:
                 and str(command.get("nonce")) in stale_nonces
             )
         ]
+        error = self._dispatch_exit_error_locked() or (
+            "Did not act: the screen changed. Read the state again and wait for any unfinished action before retrying.")
         canceled_snapshots: list[dict[str, Any]] = []
         for action_nonce in stale_nonces:
             canceled_snapshots.append(self._retire_act_locked(
                 self._act_transactions[action_nonce], "failed",
                 reason="admission_revoked_before_dispatch", delivery=DELIVERY_NOT_SENT,
-                error=(
-                    "This action was cancelled before dispatch because the "
-                    "interaction surface it targeted changed. Retrying with the "
-                    "same action_nonce returns this cancelled transaction; a NEW "
-                    "act may be submitted after re-reading the current state. If "
-                    "another action remains in flight, wait for its observed story "
-                    "boundary or until admission reopens after its idle budget."
-                )))
+                error=error))
         return canceled_snapshots
 
     def _revoke_released_admission_locked(
@@ -2420,32 +2464,234 @@ class GameState:
                 snapshots.append(dict(record))
         return snapshots
 
-    def _confirm_retired_act_locked(self, event: dict) -> dict | None:
-        """A final receipt resolves uncertainty without reviving an old queue."""
-        if (event.get("type") != "command_result" or event.get("command") != "act"
-                or type(event.get("success")) is not bool or event.get("execution_pending")):
+    def confirm_retired_instance_act(self, event: dict) -> bool:
+        """A replaced shim instance's late act receipt confirms only that act.
+
+        The instance's outbox is otherwise retired: nothing else it sends
+        reaches the stream, but the game did run (or refuse) the act.
+        """
+        from .shim_schema import shim_payload_error
+        if shim_payload_error(event):
+            return False
+        if self._durability.current is not None:
+            # Admitted as a replay (a read): reserve before changing state.
+            self._durability.reserve()
+        with self._lock:
+            # A reset stages the next transaction table. Keep the receipt
+            # in the outbox until that table has been published.
+            if self._generation_fence is not None and self._generation_fence.changes is not None:
+                raise Busy(not_applied=True)
+            # The new instance may not have reset yet: the act can still be
+            # open. Record its outcome now, so reset and slot archival read
+            # the same result whichever comes next.
+            record = self._act_transactions.get(str(event.get("nonce") or ""))
+            snapshot = (self._apply_act_receipt_locked(record, dict(event), late=True)
+                        if self._act_receipt_mode_locked(record, event, retired_instance=True) == "late"
+                        else None)
+            row = (None if snapshot is None or snapshot.get("compacted")
+                   else dict(record["events"][-1]))
+        if snapshot is None:
+            return False
+        if row is not None:
+            # Like push_event: the receipt row, then the snapshot.
+            self._persist_transaction_event(snapshot["action_nonce"], row)
+        self._persist_transaction_snapshot(snapshot)
+        return True
+
+    @staticmethod
+    def _is_final_act_receipt(event: dict) -> bool:
+        """An act's command_result that reports its outcome (not pending)."""
+        return (event.get("type") == "command_result" and event.get("command") == "act"
+                and type(event.get("success")) is bool and not event.get("execution_pending"))
+
+    @staticmethod
+    def _receipt_position(event: dict) -> list | None:
+        """A receipt's source position: its shim instance and outbox sequence."""
+        source, position = event.get("_shim_instance"), event.get("_source_seq")
+        return [source, position] if isinstance(source, str) and type(position) is int else None
+
+    def _act_receipt_mode_locked(self, record, event: dict, *, retired_instance: bool) -> str | None:
+        """How an act receipt applies to its transaction: "live", "late" or not at all.
+
+        live: the current instance's receipt for an act of the current
+        generation; the act can still settle from what the game shows next.
+        late: the act's timeline is gone (a reset or supersession retired it
+        as unconfirmed, or a replaced instance sends the receipt), so only a
+        final receipt applies and its outcome is final. Both accept a later
+        failure that corrects a recorded success (a menu click that opened,
+        then failed on return), including an observation that fails while
+        the click's frame is still pending. A receipt at a position already
+        applied is a repeat and changes nothing.
+        """
+        if (record is None or not record.get("dispatched")
+                or event.get("type") != "command_result" or event.get("command") != "act"):
             return None
-        record = self._act_transactions.get(str(event.get("nonce") or ""))
-        if not (record and record.get("dispatched") and record.get("outcome_unconfirmed")
-                and record.get("transaction_state") == "failed"):
+        position = self._receipt_position(event)
+        prior = record.get("receipt_position")
+        if (position is not None and isinstance(prior, list) and len(prior) == 2
+                and type(prior[1]) is int and prior[0] == position[0] and position[1] <= prior[1]):
             return None
-        # An acknowledged failure is still an uncertain execution. Correct its
-        # outcome without reopening drained history (including disk spills).
+        state = record.get("transaction_state")
+        correction = (event.get("success") is False and state in ("applied", "settled")
+                      and event.get("nonce") == record.get("action_nonce")
+                      and not (state == "settled" and event.get("observation_unconfirmed") is True
+                               and record.get("click_render_pending") is not True))
+        current = (not retired_instance
+                   and int(record.get("reset_generation", -1)) == self.reset_generation)
+        if current and (state == "accepted" or correction):
+            return "live"
+        if not self._is_final_act_receipt(event):
+            return None
+        if state == "failed" and record.get("outcome_unconfirmed"):
+            return "late"
+        if (state == "failed" and record.get("observation_reason") == "timeline_retired"
+                and event.get("success") is False):
+            # The bridge failed the act's observation when its timeline was
+            # retired; the shim's own report of that observation refines it.
+            return "late"
+        if retired_instance and (state == "accepted" or correction):
+            return "late"
+        return None
+
+    def _apply_act_receipt_locked(self, record: dict, event: dict, *, late: bool) -> dict:
+        """Apply an admitted act receipt to its transaction; return its snapshot.
+
+        One rule for the current instance and a replaced one. A late receipt
+        only differs in what its timeline can no longer give: no later frame
+        can settle it, so a success settles at once, and it carries the late
+        markers (late_outcome_confirmed, retired_reason).
+        """
+        nonce = event.get("nonce")
+        position = self._receipt_position(event)
+        if position is not None:
+            record["receipt_position"] = position
+        self.pending_commands[:] = [
+            queued for queued in self.pending_commands
+            if not (queued.get("nonce") == nonce and queued.get("name") == "act")
+        ]
+        if record.get("reason") == "shim_result_unconfirmed":
+            record.pop("reason", None)
+        # The shim's own receipt: the act reached the game, even
+        # when the shim reports that it did not execute.
+        record["delivery"] = DELIVERY_SENT
+        if late:
+            return self._apply_late_act_receipt_locked(record, event)
+        source_id, source_seq = event.get("_source_id"), event.get("_source_seq")
+        if record.get("operation") == "drag":
+            self._apply_drag_result_locked(record, event)
+        elif event.get("success") is False:
+            record["execution_pending"] = False
+            self._copy_failed_receipt_fields(record, event)
+            if self._active_action_nonce == nonce:
+                self._active_action_nonce = None
+            self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT,
+                reason=event.get("reason") or None)
+        else:
+            had_pending_receipt = bool(record.get("execution_pending"))
+            record["transaction_state"] = "accepted" if event.get("execution_pending") else "applied"
+            if not event.get("execution_pending") and record.get("execution_pending"):
+                if any(e.get("type") in self._ACTION_OUTCOME_EVENT_TYPES
+                       for e in record.get("events", [])):
+                    record["settle_observed"] = True
+                    record["settle_observed_by"] = "execution_completed_after_output"
+                    record["settle_observed_at"] = record["settle_observed_first_at"] = time.monotonic()
+            if (event.get("navigation_entered") is True
+                    and record["transaction_state"] == "applied"
+                    and (not record.get("settle_observed")
+                         or record.get("settle_observed_by") == "attributed_state_change")):
+                # The shim sends this receipt only once the entered
+                # menu is showing, so it is the boundary itself.
+                # The menu's first frame may reach the bridge
+                # before or after it; either order settles.
+                record["settle_observed"] = True
+                record["settle_observed_by"] = "navigation_entered"
+                record["settle_observed_at"] = time.monotonic()
+                record.setdefault("settle_observed_first_at", record["settle_observed_at"])
+            # Spec criterion 8: the applied event adds the ACTUAL
+            # resolution.  Copy every payload key the shim reported
+            # (resolved_as, interaction_type, wait_after_action,
+            # label, screen, index, plus anything a mod adds)
+            # rather than a whitelist that silently drops the
+            # fields post-act routing needs.
+            for key, value in event.items():
+                if key in self._ACT_RESULT_ENVELOPE_KEYS:
+                    continue
+                record[key] = value
+            if event.get("external_link_returned") and event.get("opened") is False:
+                record["settled_by"] = "external_link_returned"
+                self._settle_transaction_locked(record)
+            self._retire_request_ended_by_story_entry_locked(
+                record, event)
+            if record["transaction_state"] == "applied" and had_pending_receipt:
+                # The act announced itself (execution_pending) and
+                # then ran after a highlight delay. The outbox is
+                # ordered, so screen changes seen during that
+                # delay (a HUD tick) are the baseline, not the
+                # outcome.
+                record["initial_screen_signature"] = self._action_screen_signature(
+                    self.current_game_state)
+                record["initial_screen_choice_content_signature"] = (
+                    self._choice_screen_content_signature(self.current_game_state))
+                record["initial_button_content_signature"] = (
+                    enabled_button_content_signature(self.current_game_state))
+                record["initial_interaction_serial"] = (
+                    self.current_game_state or {}).get("interaction_serial")
+                if (source_id == event.get("_shim_instance") == self._shim_transport.instance
+                        and event.get("_source_lane") == "story"
+                        and type(source_seq) is int
+                        and event.get("timeline_serial") == self._shim_timeline_serial):
+                    if event.get("click_executed") is True:
+                        record["click_render_floor"] = (source_id, source_seq, self._shim_timeline_serial)
+                    elif record.get("resolved_as") == "choice":
+                        record["choice_render_floor"] = (source_id, source_seq, self._shim_timeline_serial)
+            elif (record["transaction_state"] == "applied"
+                  and self._active_action_nonce == nonce):
+                # No announced delay: a successor REQUEST already
+                # present (a lost receipt replayed after the
+                # outcome) is this act's outcome. Check it now,
+                # since it will not arrive again. A changed screen
+                # alone is not enough here: a HUD re-render can
+                # differ from the acceptance baseline too.
+                self._observe_transaction_settle_locked(
+                    pending=self.pending_request)
+        if (record.get("transaction_state") in {"applied", "settled"}
+                and isinstance(source_id, str) and type(source_seq) is int):
+            record["_applied_source_id"], record["_applied_source_seq"] = source_id, source_seq
+        record["applied_at"] = time.time()
+        record["applied_elapsed_at"] = time.monotonic()
+        self._touch_transaction_locked(record)
+        return dict(record)
+
+    def _apply_late_act_receipt_locked(self, record: dict, event: dict) -> dict:
+        """A final receipt whose timeline is gone: its outcome is final."""
+        if record.get("transaction_state") == "accepted" and self._active_action_nonce == event.get("nonce"):
+            # Still open (its instance was replaced before a reset): nothing
+            # can settle it any more. An already retired act's admission
+            # bookkeeping stays as its retirement left it.
+            self._active_action_nonce = None
+        # Correct the outcome without reopening drained history (including
+        # disk spills).
         event["action_id"] = record["action_id"]
         if not record.get("compacted"):
             record.setdefault("events", []).append(dict(event))
-        record["retired_reason"] = record.get("reason")
+        # A second late receipt keeps the reason the first one retired.
+        record.setdefault("retired_reason", record.get("reason"))
+        record["execution_pending"] = False
         for key, value in event.items():
             if key not in self._ACT_RESULT_ENVELOPE_KEYS:
                 record[key] = value
-        record["outcome_unconfirmed"] = False
-        record["late_outcome_confirmed"] = True
         record["success"] = event["success"]
         if event["success"]:
             record.pop("error", None)
             record.pop("error_cli", None)
         else:
             _copy_receipt_error(record, event)
+        # The shim can itself report an uncertain outcome (a click that may
+        # have taken effect, or a failed click whose hover already ran): that
+        # receipt keeps the act unconfirmed, as action_outcome reads it.
+        uncertain = (event.get("outcome_unconfirmed") is True
+                     or (event["success"] is False and event.get("mutation_may_have_applied") is True))
+        record["outcome_unconfirmed"] = uncertain
         self._retire_act_locked(
             record, "settled" if event["success"] else "failed",
             reason=event.get("reason") or "outcome_confirmed_after_supersession",
@@ -2453,10 +2699,28 @@ class GameState:
         if record.get("operation") == "drag" and event["success"]:
             # A late release cannot prove a render in a retired timeline.
             self._fail_drag_observation_locked(record, "timeline_retired")
+        elif event["success"] and self._click_render_unconfirmed(record):
+            # The click ran, but no frame of a retired timeline can show its
+            # result (the live bridge fails it the same way when none comes).
+            self._fail_click_observation_locked(record, "timeline_retired")
+        record["late_outcome_confirmed"] = not (uncertain or record.get("observation_unconfirmed") is True)
         return dict(record)
 
+    _FAILED_RECEIPT_FIELDS = ("binding_validation", "binding_counts", "target_hovered", "click_executed",
+                              "execution_applied", "observation_unconfirmed", "retry_safe",
+                              "outcome_unconfirmed", "mutation_may_have_applied",
+                              "click_render_pending", "observation_reason",
+                              *ADJUSTMENT_RESULT_FIELDS, *TIMER_RESULT_FIELDS)
+
+    @classmethod
+    def _copy_failed_receipt_fields(cls, record: dict, event: dict) -> None:
+        for key in cls._FAILED_RECEIPT_FIELDS:
+            if key in event:
+                record[key] = event[key]
+        _copy_receipt_error(record, event)
+
     def _record_transaction_event_locked(
-        self, event: dict[str, Any],
+        self, event: dict[str, Any], *, receipt_mode: Any = False,
     ) -> tuple[str | None, bool]:
         event_type = event.get("type")
         if event_type not in self._ACTION_EVENT_TYPES or event.get("late_delivery"):
@@ -2480,31 +2744,24 @@ class GameState:
         record = self._act_transactions.get(nonce or "")
         if not record or record.get("transaction_state") in {"failed", "rejected"}:
             return None, False
-        if (
-            event_type == "command_result"
-            and event.get("command") == "act"
-            and not record.get("dispatched")
-        ):
+        receipt = event_type == "command_result" and event.get("command") == "act"
+        if receipt and not record.get("dispatched"):
             event["ignored_reason"] = "act_not_dispatched"
             return None, False
-        if (
-            event_type == "command_result"
-            and event.get("command") == "act"
-            and record.get("transaction_state") != "accepted"
-            and not (event.get("success") is False
-                     and (record.get("transaction_state") == "applied"
-                          or record.get("transaction_state") == "settled")
-                     and event.get("nonce") == record.get("action_nonce"))
-        ):
+        if receipt_mode is False:
+            receipt_mode = (self._act_receipt_mode_locked(record, event, retired_instance=False)
+                            if receipt else None)
+        if receipt and receipt_mode != "live":
+            # The one receipt rule decides; a row it would not apply is not
+            # the transaction's either.
             event["ignored_reason"] = "act_result_already_recorded"
             return None, False
         if record.get("compacted"):
             return None, False
         if (
-            record.get("transaction_state") == "settled"
+            not receipt
+            and record.get("transaction_state") == "settled"
             and nonce != self._last_settled_action_nonce
-            and not (event_type == "command_result" and event.get("success") is False
-                     and record.get("navigation_entered") is True)
         ):
             return None, False
         event["action_id"] = record["action_id"]
@@ -2622,6 +2879,10 @@ class GameState:
                     or screen["_source_seq"] <= sequence):
                 return None  # A late pre-click scrape is not an outcome.
         self._withdraw_held_line_settle_locked(record, screen)
+        # An automatic frame is transient even when it opens a modal,
+        # advances the interaction serial or returns from a custom screen.
+        if not ended and not pending and (screen or {}).get("_auto_advancing"):
+            return None
         pending_id = (pending or {}).get("id")
         pending_boundary = bool(
             pending_id
@@ -2717,15 +2978,23 @@ class GameState:
                 and choice_content != initial_choice_content
             )
             # A native menu may return to an adapter-classified map instead
-            # of another Ren'Py request. Only genuinely new enabled choices,
-            # ordered after its execution receipt, establish that boundary.
+            # or a title instead of another request. Both need an actionable
+            # frame ordered after the execution receipt.
             completed_native_choice = bool(
                 record.get("resolved_as") == "choice"
                 and screen_boundary
-                and record.get("choice_render_floor") is not None
-                and has_new_actionable_choice_button(screen,
-                    record.get("initial_screen_signature"),
-                    record.get("initial_request_content_signature"))
+                # A native pick that ran reports click_executed. Both
+                # receipt shapes have passed the same ordering fence above.
+                and render_floor is not None
+                # A drawn title is itself the next decision, even if all
+                # its buttons are navigation. A bare menu tag is not proof.
+                and ((screen.get("title_showing") is True
+                      and not self.pending_request
+                      and any(row["screen"] != "quick_menu" and row["type"] != "info"
+                              for row in enabled_button_content(screen)))
+                     or has_new_actionable_choice_button(screen,
+                         record.get("initial_screen_signature"),
+                         record.get("initial_request_signature")))
             )
             if completed_native_choice:
                 record["settled_by"] = "native_choice_screen_successor"
@@ -2834,6 +3103,17 @@ class GameState:
     def _transaction_settle_grace(self, record: dict[str, Any]) -> float:
         """How much quiet this record's observed boundary needs to settle."""
         if record.get("settle_observed_by") != "attributed_state_change":
+            # A native ChoiceReturn can draw as a button before the menu
+            # publishes its prompt and owns the numbers. Give that preview
+            # up to four seconds, ending immediately on the request. Custom
+            # topic buttons keep their usual short settle.
+            if (record.get("settled_by") == "native_choice_screen_successor"
+                    and not record.get("settled_pending") and not record.get("ended")
+                    and any(row.get("source") == "button" and row.get("type") == "choice"
+                            and "ChoiceReturn" in (row.get("action_names") or ())
+                            for row in (record.get("settled_screen") or {}).get("interactions") or ()
+                            if isinstance(row, dict))):
+                return 4.0
             return self._ACTION_SETTLE_GRACE
         interaction_type = record.get("interaction_type")
         choice_resolution = (
@@ -2914,19 +3194,40 @@ class GameState:
             return True
         return time.monotonic() < hold_until
 
-    def _fail_click_observation_locked(self, record: dict, reason: str) -> None:
+    @staticmethod
+    def _click_render_unconfirmed(record: dict) -> bool:
+        """A button click ran and its rendered result is still unobserved.
+
+        Only a frame after the click can confirm it; once its timeline ends
+        (timeout, retired instance, reset, slot free) the click is
+        unconfirmed, never applied.
+        """
+        return (record.get("click_render_pending") is True
+                and record.get("click_executed") is True
+                and record.get("resolved_as") == "button"
+                and record.get("interaction_type") != "choice"
+                and record.get("story_entry") is not True
+                and not record.get("settle_observed"))
+
+    @staticmethod
+    def _click_render_failure(record: dict, reason: str) -> dict:
+        """The fields that end an unobserved click's observation."""
         if record.get("operation") == "adjust":
             record.update(readback_status="unavailable", readback_reason=reason)
             record.pop("observed_value", None)
-        if self._active_action_nonce == record.get("action_nonce"):
-            self._active_action_nonce = None
-        self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT,
+        return dict(
             reason="click_render_unconfirmed",
-            error="The click executed, but its rendered result could not be confirmed. "
-                  "Read the current state before acting again; do not repeat this click.",
+            error="The click ran, but its result was not observed directly. Do not repeat "
+                  "it; read the story that follows.",
             execution_pending=False, click_render_pending=False, click_executed=True,
             execution_applied=True, observation_unconfirmed=True, retry_safe=False,
             observation_reason=reason)
+
+    def _fail_click_observation_locked(self, record: dict, reason: str) -> None:
+        if self._active_action_nonce == record.get("action_nonce"):
+            self._active_action_nonce = None
+        fields = self._click_render_failure(record, reason)
+        self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT, **fields)
 
     def _fail_drag_observation_locked(self, record: dict, reason: str) -> None:
         record.pop("final_position", None)
@@ -2964,7 +3265,8 @@ class GameState:
     def _apply_drag_result_locked(self, record: dict, event: dict) -> None:
         # Admission fixed both endpoint IDs. The guard above checked them;
         # receipts cannot replace requested identity or receipt provenance.
-        for key in (*DRAG_RESULT_FIELDS, "execution_pending", "observation_unconfirmed", "reason", "error"):
+        for key in (*DRAG_RESULT_FIELDS, *EXTERNAL_LINK_RESULT_FIELDS, "execution_pending",
+                    "outcome_unconfirmed", "observation_unconfirmed", "reason", "error"):
             if key in event:
                 record[key] = copy.deepcopy(event[key])
         record.pop("click_executed", None)
@@ -3038,13 +3340,8 @@ class GameState:
                 self._fail_drag_observation_locked(record, "render_observation_timeout")
                 return True
             return False
-        if (record.get("click_render_pending") is True
-                and record.get("click_executed") is True
+        if (self._click_render_unconfirmed(record)
                 and record.get("click_render_floor") is not None
-                and record.get("resolved_as") == "button"
-                and record.get("interaction_type") != "choice"
-                and record.get("story_entry") is not True
-                and not record.get("settle_observed")
                 and now - float(record.get("applied_elapsed_at", now)) >= self._CLICK_RENDER_OBSERVATION_TIMEOUT):
             self._fail_click_observation_locked(record, "render_observation_timeout")
             return True
@@ -3496,9 +3793,7 @@ class GameState:
     _LOG_FULL_SURFACE_SECONDS: float = 5.0
 
     def _logged_surface_line(self, event: dict, line: str) -> str:
-        last = getattr(self, "_log_full_surface", None)
-        if last is None:
-            last = self._log_full_surface = {}
+        last = self._log_full_surface
         etype = event["type"]
         now = time.monotonic()
         request = event.get("choice_request_id")
@@ -3522,11 +3817,24 @@ class GameState:
         with self._log_write_lock:
             # Brief, I/O-free hold to snapshot & clear the pending buffer;
             # the slow write below runs with the state lock released.
+            try:
+                size = self._log_file.tell() if self._log_file is not None else 0
+            except Exception:
+                size = 0  # A failing file keeps its lines queued below.
             with self._lock:
                 if not self._log_buffer:
                     return
                 pending = self._log_buffer
                 self._log_buffer = []
+                # Rotate after this batch if it fills the file. Decide it with
+                # the batch taken: a digest row needs its full row in the same
+                # file, so every row queued from now on is logged against the
+                # next file's (empty) map and a new file starts in full.
+                # Lines are ASCII; text mode writes each newline as os.linesep.
+                rotate = size + sum(len(line) + line.count("\n") * (len(os.linesep) - 1)
+                                    for line in pending) > self._MAX_LOG_BYTES
+                if rotate:
+                    self._log_full_surface = {}
             written = 0
             try:
                 self._open_log()
@@ -3535,8 +3843,7 @@ class GameState:
                     written += 1
                 self._log_file.flush()  # type: ignore[union-attr]
 
-                # Rotate if file exceeds size limit.
-                if self._log_file.tell() > self._MAX_LOG_BYTES:  # type: ignore[union-attr]
+                if rotate:
                     self._log_file.close()  # type: ignore[union-attr]
                     self._log_file = None
                     # _open_log creates a new timestamped file on next call.
@@ -3592,6 +3899,17 @@ class GameState:
         # event, so only that explicit bit can close the ordering window.
         return (self.current_screen or {}).get("main_menu") is True
 
+    def _progress_sample_current_locked(self, event, key):
+        # A newer line may have overtaken the latest inventory or stats.
+        # Compare each sample with its own field and timeline.
+        serial = event.get("timeline_serial")
+        if type(serial) is int and serial < (self._shim_timeline_serial or 0):
+            return False
+        previous = self._progress_positions.get(key)
+        if event.get("late_delivery") and previous and previous.get("_source_id") != event.get("_source_id"):
+            return False
+        return not self._older_sample(event, previous)
+
     def _capture_live_progress_locked(self, event: dict) -> None:
         """Remember a valid stats/inventory sample from any live shim surface.
 
@@ -3605,13 +3923,22 @@ class GameState:
             return
         if self._at_menu_screen_locked():
             return
-        progress = {k: event[k] for k in self._PROGRESS_KEYS if k in event and event[k] is not None}
+        progress = {k: event[k] for k in self._PROGRESS_KEYS if k in event and event[k] is not None
+                    and self._progress_sample_current_locked(event, k)}
         if progress:
+            position = {k: event.get(k) for k in ("_source_id", "_source_seq")}
+            self._progress_positions.update(dict.fromkeys(progress, position))
             # Missing fields mean an unavailable observation, not an empty
             # inventory/stat set. Keep each last valid sample independently.
             previous = self._live_progress if self._live_progress_current else None
             self._live_progress = dict(previous or {}, **progress)
             self._live_progress_current = True
+            # A periodic sample can be newer than the last full frame.
+            # Serve it without mutating that frame's historical record.
+            frame = self.current_game_state
+            if (event.get("type") in ("inventory_update", "stats_update")
+                    and frame and self._older_sample(frame, event)):
+                self.current_game_state = dict(frame, **progress)
             # /state, /inventory and inspect read the same live sample.
             inventory = progress.get("inventory")
             if isinstance(inventory, list) and inventory != self.current_inventory:
@@ -3632,6 +3959,171 @@ class GameState:
         if not self._live_progress_current:
             self._live_progress = None
         self._progress_capture_suspended = False
+
+    def _choice_aliases_locked(self, logical_id):
+        """Wire records for one decision, even if its first publication was lost."""
+        if not isinstance(logical_id, str) or not logical_id:
+            return
+        for entry in self.requests_by_id.values():
+            request = entry.get("request") or {}
+            if request.get("logical_request_id") == logical_id and request.get("type") == "choice_request":
+                yield entry
+
+    def _choice_resolution_locked(self, logical_id) -> dict | None:
+        if not isinstance(logical_id, str):
+            return None
+        root = self.requests_by_id.get(logical_id)
+        if root is not None:
+            return root.get("resolution")
+        # An ending may be the only publication of its wire id. Its
+        # retained logical identity closes the missing original as well.
+        return next((entry["resolution"] for entry in self._choice_aliases_locked(logical_id)
+                     if entry.get("resolution")), None)
+
+    def _resolve_request_locked(self, request: dict, event: dict) -> None:
+        """Retire the identified request even if a successor is already live."""
+        req_id = request["id"]
+        pending = self.pending_request
+        if request is pending or (pending and request.get("type") == pending.get("type") == "choice_request"
+                                  and request_decision_id(pending) == request_decision_id(request)):
+            self.pending_request = None
+            self.pending_action = None
+            if self.status == "waiting_for_input":
+                self.status = "running"
+        entry = self.requests_by_id.setdefault(req_id, {
+            "resolution": None,
+        })
+        if entry.get("request") is not request:
+            entry["request"] = self._request_identity(request)
+        entry["resolution"] = event
+        retired = [entry["request"]]
+        if request.get("type") == "choice_request":
+            # A resync gives one menu several wire ids. Its last frame
+            # (or a delayed retry) can name any of them.
+            for alias in self._choice_aliases_locked(request_decision_id(request)):
+                if not alias.get("resolution"):
+                    alias["resolution"] = event
+                    retired.append(alias["request"])
+        self._retire_menu_controls_locked(retired)
+
+    @staticmethod
+    def _early_timer_key(publication: dict):
+        owner = publication.get("interaction_owner")
+        timeline = publication.get("timeline_serial")
+        if not owner or timeline is None:
+            return None
+        timers = [row for row in publication.get("interactions") or ()
+                  if row.get("screen") == "_timed_choice"]
+        if len(timers) == 1:
+            return owner, timeline, decision_target_key(timers[0])
+        return None
+
+    @staticmethod
+    def _older_sample(sample, current):
+        source, seq = sample.get("_source_id"), sample.get("_source_seq")
+        return bool(current and source and type(seq) is int
+                    and current.get("_source_id") == source
+                    and type(current.get("_source_seq")) is int and current["_source_seq"] > seq)
+
+    def _predecessor_frame_locked(self, frame: dict) -> bool:
+        """A delayed scrape cannot replace a newer decision's rendered frame."""
+        pending = self.pending_request
+        current = self.current_game_state or {}
+        rid = frame.get("choice_request_id")
+        different_menu = pending and rid and rid != pending.get("id")
+        if (different_menu and current.get("choice_request_id") == pending.get("id")
+                and self._choice_resolution_locked(rid)):
+            return True
+        # A later frame from this publisher supersedes even an untagged
+        # scrape or a redraw of the same menu. A request alone can overtake
+        # its own first frame, so use its position only for a different menu.
+        comparisons = (pending, current) if different_menu else (current,)
+        return any(self._older_sample(frame, newer) for newer in comparisons)
+
+    def _retire_menu_controls_locked(self, retired=()) -> None:
+        """Withdraw a spent menu from both presentation and dispatch.
+
+        A timer can appear just before the request acquires an id. In that
+        frame require the same interaction and the same synthetic binding.
+        Never edit the original event, which belongs to the event journal.
+        """
+        frame = self.current_game_state
+        if not frame:
+            return
+        rid = frame.get("choice_request_id")
+        if rid is None and retired:
+            # Resync can refresh a timer binding. Only the exact early
+            # binding of a just-retired alias can withdraw this frame.
+            successor = self.pending_request
+            if successor is None or frame.get("_seq", 0) < successor.get("_seq", self.event_counter + 1):
+                key = self._early_timer_key(frame)
+                if key is not None:
+                    rid = next((r["id"] for r in retired if r.get("early_timer_key") == key), None)
+        # A successor can be published before its first frame and before
+        # the previous request's end event. Never include a known predecessor
+        # in the successor's dispatch signature, even on a delayed scrape.
+        if not isinstance(rid, str):
+            return
+        entry = self.requests_by_id.get(rid)
+        if entry is None:
+            # The root frame can arrive even if only its resync was delivered.
+            entry = next(self._choice_aliases_locked(rid), None)
+        if not entry:
+            return
+        known = entry["request"]
+        superseded = (known.get("type") == "choice_request" and self.pending_request
+                      and request_decision_id(known) != request_decision_id(self.pending_request))
+        if not superseded and not entry.get("resolution"):
+            return
+        self.current_game_state = self._without_menu_controls(frame, rid)
+
+    @staticmethod
+    def _without_menu_controls(frame: dict, rid: str) -> dict:
+        frame = dict(frame, choices=[], full_items=[], choice_request_id=None, ended_choice_request_id=rid,
+                     interactions=[row for row in frame.get("interactions") or ()
+                                   if row.get("source") != "choice" and row.get("screen") != "_timed_choice"])
+        frame.pop("timed_choice", None)
+        if "screen_buttons" in frame:
+            frame["screen_buttons"] = [row for row in frame["screen_buttons"] or ()
+                                       if row.get("screen") != "_timed_choice"]
+        return frame
+
+    def _terminal_input_locked(self, request_id: str) -> bool:
+        retained = self._input_results.get(request_id)
+        prior = self.requests_by_id.get(request_id)
+        return bool((retained and retained["status"] != "pending") or (prior and prior.get("resolution")))
+
+    def _retire_nested_request_locked(self, event: dict) -> bool:
+        """Strip a closed request and report if its successor already owns the frame."""
+        request = event.get("pending_request") or {}
+        if request.get("type") == "input_request" and self._terminal_input_locked(request["id"]):
+            # Reissued inputs can share a logical id. Each wire id owns a
+            # different submission contract and its own terminal outcome.
+            event["pending_request"] = None
+            if self.pending_request and self.pending_request.get("id") != request["id"]:
+                return True
+        frame = event.get("game_state") or {}
+        rid = frame.get("choice_request_id")
+        retired_id = None
+        if request.get("type") == "choice_request":
+            logical_id = request_decision_id(request)
+            prior = self.requests_by_id.get(request["id"]) or {}
+            resolution = prior.get("resolution") or self._choice_resolution_locked(logical_id)
+            if resolution:
+                # A resync's wire id can surface here for the first time.
+                self.requests_by_id.setdefault(request["id"], dict(
+                    request=self._request_identity(request), resolution=resolution))
+                event["pending_request"] = None
+                retired_id = logical_id
+                if rid is None:
+                    rid = request["id"]
+        if rid and self._choice_resolution_locked(rid):
+            event["game_state"] = self._without_menu_controls(frame, rid)
+            if not request:
+                known = (self.requests_by_id.get(rid) or {}).get("request")
+                retired_id = request_decision_id(known) or rid
+        return bool(retired_id and self.pending_request
+                    and request_decision_id(self.pending_request) != retired_id)
 
     def _effective_game_state_locked(self) -> dict | None:
         """The game_state to serve clients: live, or the held final snapshot.
@@ -3713,14 +4205,18 @@ class GameState:
             self._passive_store.retire(self.transcript[:-self._max_transcript])
             del self.transcript[:-self._max_transcript]
         # requests_by_id accrues one entry per request forever; keep a
-        # generous recent window. Pending/in-flight requests are the most
-        # recent insertions, so they are never pruned. dict preserves
-        # insertion order (py3.7+).
+        # generous recent window. Late aliases can arrive while a different
+        # request is still pending. Keep its identity even under such churn.
         _max_req = max(self._max_transcript, 1000)
         if len(self.requests_by_id) > _max_req:
             _excess = len(self.requests_by_id) - _max_req
-            for _old_key in list(self.requests_by_id)[:_excess]:
-                del self.requests_by_id[_old_key]
+            pending_id = (self.pending_request or {}).get("id")
+            for _old_key in list(self.requests_by_id)[:_excess + 1]:
+                if _old_key != pending_id:
+                    del self.requests_by_id[_old_key]
+                    _excess -= 1
+                    if not _excess:
+                        break
 
     @staticmethod
     def _passive_rows_delta(
@@ -4224,73 +4720,120 @@ class GameState:
     def _restoration_pending_locked(self) -> bool:
         return bool(self.restoration and not self.restoration["ready"])
 
-    def _invalidate_restoration_locked(self, reason: str, *, generation: int | None = None) -> None:
-        """Retain proof that a begun load was superseded, even across reset.
+    def _known_restoration_locked(self, restore_id: str) -> bool:
+        # A receipt interrupted before its begin has only an invalidation.
+        # Its delayed begin must not commit another generation barrier.
+        return restore_id in self._seen_restorations or restore_id in self._restoration_invalidations
 
-        A mere applied receipt is deliberately insufficient: the shim's load
-        reset can precede its begin. Only an actual restoration gets a tombstone.
-        """
+    def _load_identity_locked(self, nonce: str) -> dict:
+        return (self._recent_command_nonces.get(nonce) or {}).get("load_identity", {})
+
+    def _retain_superseded_restoration_locked(self, restoration: dict, reason: str, generation: int) -> None:
+        restore_id = restoration["restore_id"]
+        self._restoration_invalidations[restore_id] = dict(
+            restoration, superseded=True, superseded_by=reason,
+            superseded_seq=self.event_counter, superseded_generation=generation)
+        self._restoration_invalidations.move_to_end(restore_id)
+        while len(self._restoration_invalidations) > self._MAX_COMMAND_RESULT_NONCES:
+            self._restoration_invalidations.popitem(last=False)
+
+    def _invalidate_restoration_locked(self, reason: str, *, generation: int | None = None) -> None:
         if self.restoration is not None:
-            record = dict(self.restoration, superseded=True, superseded_by=reason,
-                          superseded_seq=self.event_counter,
-                          superseded_generation=self.reset_generation if generation is None else generation)
-            restore_id = record["restore_id"]
-            self._restoration_invalidations[restore_id] = record
-            self._restoration_invalidations.move_to_end(restore_id)
-            while len(self._restoration_invalidations) > self._MAX_COMMAND_RESULT_NONCES:
-                self._restoration_invalidations.popitem(last=False)
+            self._retain_superseded_restoration_locked(self.restoration, reason,
+                self.reset_generation if generation is None else generation)
             self.restoration = None
+
+    def _replace_uncertain_load_boundary_locked(self, nonce: str) -> dict | None:
+        # A native result or restoration can still arrive after a timeline
+        # boundary. Keep proven pre-dispatch cancellation authoritative.
+        key = ("queued_load", nonce)
+        prior = self._restoration_invalidations.get(key)
+        if prior and prior.get("dispatch_started"):
+            return self._restoration_invalidations.pop(key)
+        return None
 
     def _remember_load_receipt_locked(self, event: dict) -> None:
         restore_id, nonce = event.get("restore_id"), event.get("nonce")
+        interrupted = None
+        if event.get("command") == "load" and isinstance(nonce, str) and not event.get("execution_pending"):
+            interrupted = self._replace_uncertain_load_boundary_locked(nonce)
         if (event.get("command") != "load" or event.get("success") is not True
                 or event.get("execution_pending")
                 or not isinstance(restore_id, str) or not restore_id
                 or not isinstance(nonce, str) or not nonce):
             return
-        receipt = {"command_nonce": nonce}
+        # Before the matching begin, native success is the only proven
+        # application boundary. It does not certify a rendered frame.
+        receipt = dict(command_nonce=nonce, restore_id=restore_id, boundary_seq=event["_seq"],
+                       instance_id=self.instance_id, reset_generation=self.reset_generation,
+                       ready=False, ready_seq=None, applied=True, **self._load_identity_locked(nonce))
         # The shim reports the engine-normalized slot after applying the load.
-        # Retain it so stateless retries cannot reuse a nonce for another slot.
+        # It describes the outcome, never the requested selector.
         if isinstance(event.get("slot"), str) and event["slot"]:
             receipt["slot"] = event["slot"]
-        prior = self._load_applied_receipts.get(restore_id)
-        if prior is not None and prior.get("command_nonce") != nonce:
+        # Once a begin has arrived, its boundary and readiness outrank
+        # the receipt. Late application evidence can still confirm it.
+        known = (self.restoration if self.restoration and self.restoration["restore_id"] == restore_id
+                 else self._restoration_invalidations.get(restore_id))
+        if known is not None:
+            if known.get("command_nonce") == nonce:
+                known["applied"] = True
+                if "slot" in receipt:
+                    known["slot"] = receipt["slot"]
             return
-        self._load_applied_receipts[restore_id] = receipt
-        self._load_applied_receipts.move_to_end(restore_id)
-        while len(self._load_applied_receipts) > self._MAX_COMMAND_RESULT_NONCES:
-            self._load_applied_receipts.popitem(last=False)
-        if (self.restoration and self.restoration["restore_id"] == restore_id
-                and self.restoration["command_nonce"] == nonce):
-            self.restoration["applied"] = True
+        if interrupted is not None:
+            # Late proof of application cannot reopen a timeline that ended.
+            # Keep its original interruption, including the pre-reset identity.
+            interrupted.update(restore_id=restore_id, applied=True, boundary_seq=receipt["boundary_seq"])
             if "slot" in receipt:
-                self.restoration["slot"] = receipt["slot"]
+                interrupted["slot"] = receipt["slot"]
+            self._restoration_invalidations[restore_id] = interrupted
+            return
+        if restore_id not in self._load_applied_receipts:
+            self._load_applied_receipts[restore_id] = receipt
+            while len(self._load_applied_receipts) > self._MAX_COMMAND_RESULT_NONCES:
+                self._load_applied_receipts.popitem(last=False)
 
-    def _discard_queued_loads_locked(self, reason: str, *, generation: int | None = None) -> None:
-        """Cancel known unconsumed loads without guessing about in-flight ones.
+    def _discard_queued_loads_locked(self, reason: str, *, generation: int | None = None,
+                                     restoring_nonce: str | None = None) -> None:
+        """Keep cancellation evidence only for commands never handed to the shim.
 
-        A retry may have put an already-dispatched nonce back in the queue.
-        Removing that copy cannot establish cancellation of the original, so
-        only commands never handed to the shim acquire cancellation evidence.
+        A reset or restoration may belong to the dispatched load itself.
+        Other timeline boundaries end observation, even if a later reset
+        or transcript trimming hides the row. Dispatch remains uncertain.
         """
-        for command in self.pending_commands:
-            if command.get("name") != "load":
-                continue
-            nonce = command.get("nonce")
+        loads = {cmd.get("nonce"): cmd for cmd in self.pending_commands if cmd.get("name") == "load"}
+        if reason != "reset":
+            # A lease retry may have acknowledged handoff and removed the
+            # load from the queue while the outcome was still pending.
+            for nonce, accepted in self._recent_command_nonces.items():
+                if accepted.get("execution_pending") and "load_identity" in accepted:
+                    loads.setdefault(nonce, json.loads(accepted["signature"]))
+        for nonce, command in loads.items():
             accepted = self._recent_command_nonces.get(nonce)
-            if accepted is None or accepted.get("dispatched"):
+            if accepted is None:
                 continue
-            if any(receipt.get("command_nonce") == nonce for receipt in self._load_applied_receipts.values()):
+            dispatched = bool(accepted.get("dispatched") or accepted.get("execution_pending"))
+            if dispatched and (reason == "reset" or nonce == restoring_nonce):
+                # The load's own reset can clear the queue before its
+                # receipt. Retain handoff until the next real boundary.
+                if reason == "reset":
+                    accepted["execution_pending"] = True
                 continue
+            if ((self.restoration and self.restoration.get("command_nonce") == nonce)
+                    or any(receipt.get("command_nonce") == nonce for receipt in self._load_applied_receipts.values())):
+                continue
+            accepted.pop("execution_pending", None)
             self._restoration_invalidations[("queued_load", nonce)] = {
                 "restore_id": None, "command_nonce": nonce,
                 "instance_id": command.get("instance_id"),
                 "reset_generation": command.get("reset_generation"),
                 "boundary_seq": None, "ready": False, "ready_seq": None,
-                "applied": False, "dispatch_started": False,
+                "applied": False, "dispatch_started": dispatched,
                 "superseded": True, "superseded_by": reason,
                 "superseded_seq": self.event_counter,
                 "superseded_generation": self.reset_generation if generation is None else generation,
+                **self._load_identity_locked(nonce),
             }
             while len(self._restoration_invalidations) > self._MAX_COMMAND_RESULT_NONCES:
                 self._restoration_invalidations.popitem(last=False)
@@ -4300,10 +4843,15 @@ class GameState:
         restore_id, nonce = event["restore_id"], event.get("command_nonce")
         self.reset_generation += 1  # barrier was persisted before event admission
         self._invalidate_restoration_locked("load")
+        if nonce:
+            self._replace_uncertain_load_boundary_locked(nonce)
+            # Restoration now owns observation, including its invalidation.
+            if nonce in self._recent_command_nonces:
+                self._recent_command_nonces[nonce].pop("execution_pending", None)
         self._seen_restorations[restore_id] = None
         while len(self._seen_restorations) > self._MAX_COMMAND_RESULT_NONCES:
             self._seen_restorations.popitem(last=False)
-        receipt = self._load_applied_receipts.get(restore_id) or {}
+        receipt = self._load_applied_receipts.pop(restore_id, None) or {}
         applied = bool(nonce and receipt.get("command_nonce") == nonce)
         self.restoration = {
             "restore_id": restore_id, "command_nonce": nonce,
@@ -4313,8 +4861,12 @@ class GameState:
         }
         self.timeline_boundary = {key: self.restoration[key] for key in
                                   ("boundary_seq", "instance_id", "reset_generation")}
-        if applied and "slot" in receipt:
-            self.restoration["slot"] = receipt["slot"]
+        if nonce:
+            self.restoration.update(self._load_identity_locked(nonce))
+        if applied:
+            self.restoration.update({key: receipt[key] for key in
+                                     ("slot", "requested_slot", "name_derived", "other", "load_latest")
+                                     if key in receipt})
         # Request identities and inventory belong to the abandoned timeline.
         self.requests_by_id.clear()
         self.current_inventory = []
@@ -4334,18 +4886,43 @@ class GameState:
         self._mark_settled_locked(None)
         return snapshots
 
-    def _apply_load_ready_locked(self, event: dict) -> None:
-        """Commit all restored presentation fields under one state lock."""
+    def _observe_surface_identity_locked(self, publication: dict) -> None:
+        if publication.get("interaction_owner") is not None:
+            self._shim_interaction_owner = publication["interaction_owner"]
+        serial = publication.get("timeline_serial")
+        if type(serial) is int:
+            self._shim_timeline_serial = max(self._shim_timeline_serial or 0, serial)
+
+    @staticmethod
+    def _inherit_source(sample, source):
+        # The envelope observes the whole restored/synthetic frame. Its
+        # producer position fences delayed samples from before the restore.
+        if source and source.get("_source_id") and type(source.get("_source_seq")) is int:
+            sample.update(_source_id=source["_source_id"], _source_seq=source["_source_seq"])
+
+    def _apply_restored_frame_locked(self, event: dict) -> None:
+        """Load and back both replace the visible frame and its native owner."""
         screen = dict(copy.deepcopy(event["screen_content"]), type="screen_content", _seq=event["_seq"])
         state = dict(copy.deepcopy(event["game_state"]), type="game_state", _seq=event["_seq"])
+        self._inherit_source(screen, event)
+        self._inherit_source(state, event)
         self._prepare_screen_content_locked(screen)
         self.current_screen = screen
+        # A request may be suspended behind another screen. Prefer the
+        # rendered frame's owner whenever the frame supplies one.
+        self._shim_interaction_owner = None
+        if event["pending_request"] is not None:
+            self._observe_surface_identity_locked(event["pending_request"])
         self._apply_game_state_locked(state)
         if "snapshot_texts" in event["game_state"]:
             event["game_state"] = dict(event["game_state"])
             event["game_state"].pop("snapshot_texts")
         self.current_inventory = list(state.get("inventory") or [])
         self.inventory_version += 1
+
+    def _apply_load_ready_locked(self, event: dict) -> None:
+        """Commit all restored presentation fields under one state lock."""
+        self._apply_restored_frame_locked(event)
         request = event["pending_request"]
         self.pending_action = None
         self.pending_request = None
@@ -4360,24 +4937,48 @@ class GameState:
         self.restoration["ready_seq"] = event["_seq"]
         self._refresh_target_occurrences_locked()
 
-    @staticmethod
-    def _request_identity(request):
+    def _request_identity(self, request):
         """Replay history owns identity, never the live screen's payload."""
-        return dict(id=request.get("id"), type=request.get("type"),
-                    logical_request_id=request_decision_id(request),
-                    masked=request.get("masked") is True)
+        identity = dict(id=request.get("id"), type=request.get("type"),
+                        logical_request_id=request_decision_id(request),
+                        masked=request.get("masked") is True)
+        if request.get("type") == "choice_request":
+            prior = (self.requests_by_id.get(identity["id"]) or {}).get("request") or {}
+            key = prior.get("early_timer_key") or self._early_timer_key(request)
+            if key is not None:
+                identity["early_timer_key"] = key
+        return identity
 
-    def _request_ending_id_locked(self, event):
-        """Resync changes the wire id, never the native interaction's owner."""
+    def _ending_request_locked(self, event: dict) -> dict | None:
+        """Keep the wire id from the ending, even if its request was lost."""
         request_id = event.get("request_id")
+        if not request_id:
+            return None
         pending = self.pending_request
-        if not pending or pending.get("id") == request_id:
-            return request_id
-        prior = (self.requests_by_id.get(request_id) or {}).get("request")
-        logical = event.get("logical_request_id") or request_decision_id(prior)
-        if logical is not None and logical == request_decision_id(pending):
-            return pending.get("id")
-        return request_id
+        if pending and pending.get("id") == request_id:
+            return pending
+        if event["type"] == "input_resolved":
+            return None
+        entry = self.requests_by_id.get(request_id)
+        if entry:
+            prior = entry.get("request") or {}
+            if prior.get("type") == "choice_request" and not entry.get("resolution"):
+                return prior
+            return None
+        # Closing the menu can cancel its outstanding /request, while a
+        # frame carrying that same wire id can still arrive on either side
+        # of this event. Retain only identity, never a new pending request.
+        return dict(type="choice_request", id=request_id,
+                    logical_request_id=event.get("logical_request_id") or request_id)
+
+    def _public_input_request_locked(self, request: dict) -> dict:
+        """A reissued presentation cannot remove an existing input mask."""
+        request_id = request.get("id")
+        prior = (self.requests_by_id.get(request_id) or {}).get("request") or {}
+        result = self._input_results.get(request_id) or {}
+        if prior.get("masked") is True or result.get("masked") is True:
+            request = dict(request, masked=True)
+        return public_input_record(request)
 
     def _decision_interactions_locked(self) -> list:
         # Raw metadata can suspend a request, but executable controls must
@@ -4404,7 +5005,92 @@ class GameState:
                 occurrences[key] = self._target_occurrences[key]
         self._target_occurrences = occurrences
 
+    _MAX_REWIND_LANDINGS = 32
+    _REWIND_LANDING_ROWS = 64
+
+    def _capture_rewind_landing_locked(self, event: dict) -> None:
+        """Keep an agent rewind's landing on its command, once, as shown.
+
+        The landing starts at the rolled-back notice the shim tags with the
+        rewind's command nonce and ends at the first frame: a frame held for
+        that same command completes it; any other frame (the hold already
+        released), another notice or a lifecycle boundary abandons it. An
+        applied rewind whose notice is not the next one is abandoned too.
+        An abandoned landing is recorded as such, so a reply waiting for it
+        stops at once. The record never changes after that, whatever the
+        game does next.
+        """
+        etype = event.get("type")
+        nonce = event.get("rewind_nonce")
+        if etype == "command_result":
+            receipt_nonce = event.get("nonce")
+            if (event.get("command") == "rewind" and event.get("success") is True
+                    and not event.get("execution_pending") and isinstance(receipt_nonce, str)
+                    and receipt_nonce and receipt_nonce not in self._rewind_landings
+                    and (self._rewind_capture or {}).get("nonce") != receipt_nonce):
+                # The game runs the rollback right after this receipt.
+                self._abandon_rewind_landing_locked(self._rewind_awaiting)
+                self._rewind_awaiting = receipt_nonce
+        elif etype == "game_resumed" and event.get("reason") == "rollback" and isinstance(nonce, str) and nonce:
+            if self._rewind_awaiting != nonce:
+                self._abandon_rewind_landing_locked(self._rewind_awaiting)
+            self._rewind_awaiting = None
+            if self._rewind_capture is not None:
+                self._abandon_rewind_landing_locked(self._rewind_capture["nonce"])
+            self._rewind_capture = dict(nonce=nonce, rows=[dict(event)])
+            return
+        elif etype in ("game_resumed", "game_started", "left_to_title", "game_ended", "load_ready"):
+            # Another notice (a player's own rollback included) or a
+            # lifecycle boundary: neither landing is coming.
+            self._abandon_rewind_landing_locked(self._rewind_awaiting)
+            self._rewind_awaiting = None
+            if self._rewind_capture is not None:
+                self._abandon_rewind_landing_locked(self._rewind_capture["nonce"])
+            self._rewind_capture = None
+            return
+        capture = self._rewind_capture
+        if capture is None:
+            return
+        if etype == "game_state":
+            notice_serial = capture["rows"][0].get("timeline_serial")
+            if (type(notice_serial) is int and type(event.get("timeline_serial")) is int
+                    and event["timeline_serial"] < notice_serial):
+                return  # A frame from before the rollback, published late.
+            self._rewind_capture = None
+            status = event.get("playback_status")
+            if (isinstance(status, dict) and status.get("rewind_nonce") == capture["nonce"]
+                    and status.get("pause_reason") in ("held_for_advance", "fixed_rollback")):
+                self._keep_rewind_landing_locked(capture["nonce"], dict(
+                    rows=capture["rows"], status=dict(status), frame_seq=event.get("_seq"),
+                    truncated=bool(capture.get("truncated")),
+                    pending_type=(self.pending_request or {}).get("type")))
+            else:
+                self._abandon_rewind_landing_locked(capture["nonce"])
+            return
+        if len(capture["rows"]) < self._REWIND_LANDING_ROWS:
+            capture["rows"].append(dict(event))
+        else:
+            capture["truncated"] = True  # The rest is read by the next wait.
+
+    def _keep_rewind_landing_locked(self, nonce: str, record: dict) -> None:
+        self._rewind_landings[nonce] = record
+        self._rewind_landings.move_to_end(nonce)
+        while len(self._rewind_landings) > self._MAX_REWIND_LANDINGS:
+            self._rewind_landings.popitem(last=False)
+
+    def _abandon_rewind_landing_locked(self, nonce: str | None) -> None:
+        """No landing will be kept for this rewind: say so, once."""
+        if isinstance(nonce, str) and nonce and nonce not in self._rewind_landings:
+            self._keep_rewind_landing_locked(nonce, dict(abandoned=True))
+
+    def rewind_landing(self, nonce: str) -> dict | None:
+        """The landing kept for this rewind command, or None."""
+        with self._lock:
+            landing = self._rewind_landings.get(nonce) if isinstance(nonce, str) else None
+            return copy.deepcopy(landing) if landing is not None else None
+
     def _apply_game_state_locked(self, event: dict) -> None:
+        self._observe_surface_identity_locked(event)
         # Full observed texts are a separate read channel, never event story or
         # actionable metadata. Absence means unavailable/older producer.
         snapshot_texts = event.pop("snapshot_texts", None)
@@ -4417,6 +5103,7 @@ class GameState:
                 self._visual_history.note_visuals_enabled()
             self._reported_see_visuals = event["see_visuals"]
         self.current_game_state = event
+        self._retire_menu_controls_locked()
         playback = event.get("playback_config")
         if isinstance(playback, dict):
             enabled, delay = playback.get("auto_advance"), playback.get("auto_advance_delay")
@@ -4444,7 +5131,8 @@ class GameState:
         return bool(self._back_receipt_matches_locked(event)
                     and record.get("back_serial") == self._back_dispatch_serial)
 
-    _BACK_DECISION_IDENTITY = ("instance_id", "reset_generation", "epoch", "request_id", "surface")
+    _BACK_DECISION_IDENTITY = ("instance_id", "reset_generation", "epoch", "request_id", "surface",
+                               "interaction_owner", "timeline_serial", "shim_instance", "target_occurrences")
 
     def _back_decision_is_live_locked(self, event: dict) -> bool:
         """The receipt's frame is still the live decision, not just equally request-free.
@@ -4530,17 +5218,9 @@ class GameState:
 
     def _apply_back_presentation_locked(self, event: dict) -> None:
         """Expose native back completion and its rendered presentation together."""
-        screen = dict(copy.deepcopy(event["screen_content"]), type="screen_content", _seq=event["_seq"])
-        state = dict(copy.deepcopy(event["game_state"]), type="game_state", _seq=event["_seq"])
-        self._prepare_screen_content_locked(screen)
-        self.current_screen = screen
         self.current_context = dict(copy.deepcopy(event["context"]), type="context", _seq=event["_seq"])
-        self._apply_game_state_locked(state)
-        if "snapshot_texts" in event["game_state"]:
-            event["game_state"] = dict(event["game_state"])
-            event["game_state"].pop("snapshot_texts")
-        self.current_inventory = list(state.get("inventory") or [])
-        self.inventory_version += 1
+        self._inherit_source(self.current_context, event)
+        self._apply_restored_frame_locked(event)
         request = event["pending_request"]
         request_id = request.get("id") if request is not None else None
         old_id = self.pending_request.get("id") if self.pending_request is not None else None
@@ -4549,13 +5229,10 @@ class GameState:
             self.pending_action = None
         self.pending_request = None
         if request is not None:
-            retained = self._input_results.get(request_id)
-            if retained is None or retained["status"] == "pending":
-                request = dict(copy.deepcopy(request), _seq=event["_seq"], _set_at=time.time())
-                self.pending_request = request
-                entry = self.requests_by_id.setdefault(request_id, {
-                    "resolution": None})
-                entry["request"] = self._request_identity(request)
+            request = dict(copy.deepcopy(request), _seq=event["_seq"], _set_at=time.time())
+            self.pending_request = request
+            entry = self.requests_by_id.setdefault(request_id, {"resolution": None})
+            entry["request"] = self._request_identity(request)
         if self.status != "ended":
             self.status = "waiting_for_input" if self.pending_request is not None else "running"
         self._refresh_target_occurrences_locked()
@@ -4603,7 +5280,7 @@ class GameState:
                     with self._lock:
                         if not self._phase_open_locked():
                             return None
-                        if event["restore_id"] in self._seen_restorations:
+                        if self._known_restoration_locked(event["restore_id"]):
                             return self.event_counter
                         if (event.get("_source_id"), event.get("_source_seq")) in self._delivered_source_events:
                             return self.event_counter
@@ -4640,6 +5317,18 @@ class GameState:
             if not self._phase_open_locked():
                 return None
             etype = event.get("type", "")
+            if etype in ("context", "screen_content"):
+                current = self.current_context if etype == "context" else self.current_screen
+                if self._older_sample(event, current):
+                    return self.event_counter
+            historical_frame = etype == "game_state" and self._predecessor_frame_locked(event)
+            if historical_frame:
+                # The frame may still be the sole execution readback for an
+                # active click or drag. Keep the existing correlation checks
+                # below, but never install it as the live presentation.
+                active = self._active_action_nonce
+                if not active or active not in (event.get("click_completed_nonce"), event.get("drag_completed_nonce")):
+                    return self.event_counter
             historical_back = (etype == "command_result" and event.get("command") == "back"
                                and not self._back_presentation_is_current_locked(event))
             if (etype == "command_result" and event.get("command") == "back"
@@ -4681,13 +5370,10 @@ class GameState:
             if (source_key is not None and etype in self._LATE_ROW_TYPES
                     and self._source_high_water.get(source_id, 0) > source_seq):
                 event["late_delivery"] = "restart" if hint == "restart" else "connection"
-            if event.get("interaction_owner") is not None and etype == "game_state":
-                self._shim_interaction_owner = event["interaction_owner"]
-            if etype != 'screenshot' and type(event.get('timeline_serial')) is int:
+            if etype not in ("game_state", "screenshot") and type(event.get('timeline_serial')) is int:
                 self._shim_timeline_serial = max(self._shim_timeline_serial or 0, event['timeline_serial'])
             if etype in ("choice_resolved", "choice_withdrawn", "input_resolved"):
-                req_id = self._request_ending_id_locked(event)
-                record = self.requests_by_id.get(req_id)
+                record = self.requests_by_id.get(event.get("request_id"))
                 prior_resolution = (
                     record.get("resolution") if record is not None else None
                 )
@@ -4711,7 +5397,13 @@ class GameState:
                         and not event.get("command_retired")
                         and not event.get("execution_pending")
                         and prior_result.get("command") == event.get("command")
-                        and (self._recent_command_nonces.get(result_nonce) or {}).get("dispatched"))
+                        # The synthetic retirement also carries the dispatch
+                        # verdict when an earlier pending acknowledgment has
+                        # outlived the admission cache. A never-sent command
+                        # has neither uncertainty nor possible mutation.
+                        and ((self._recent_command_nonces.get(result_nonce) or {}).get("dispatched")
+                             or (prior_result.get("reason") == "timeline_superseded"
+                                 and prior_result.get("mutation_may_have_applied") is True)))
                     if prior_result is not None and not (completing or correcting):
                         self._delivered_command_result_nonces[result_nonce] = dict(prior_result)
                         self._delivered_command_result_nonces.move_to_end(
@@ -4733,6 +5425,21 @@ class GameState:
                         or record.get("input_nonce") != event["input_nonce"]):
                     return self.event_counter
                 record["blocked"] = str(event.get("reason") or "Dismiss the blocking modal to resume input.")
+            # Redact before state, receipt, transaction and log diverge.
+            nested = event.get("pending_request")
+            if isinstance(nested, dict) and nested.get("type") == "input_request":
+                event["pending_request"] = self._public_input_request_locked(nested)
+            superseded_frame = False
+            if etype == "load_ready" or (etype == "command_result" and event.get("command") == "back"
+                                          and event.get("success") is True and not historical_back):
+                superseded_frame = self._retire_nested_request_locked(event)
+                if superseded_frame:
+                    # Even a sanitized snapshot would clear the newer request
+                    # and restore the old interaction owner.
+                    historical_back = etype == "command_result"
+                    event = dict(event, presentation_ready=False, presentation_superseded=True)
+                    for key in ("game_state", "screen_content", "pending_request", "context", "decision"):
+                        event.pop(key, None)
             # What a queued act could still target, BEFORE this event mutates
             # anything.  Compared again at the end of the critical section: a
             # difference is the one thing that cancels a queued successor.
@@ -4752,7 +5459,7 @@ class GameState:
             confirmation_event = None
             if ((self._start_pending or not self._gameplay_seen)
                     and self._story_is_gameplay_evidence_locked(event)):
-                confirmation_event = self._confirm_gameplay_locked(etype)
+                confirmation_event = self._confirm_gameplay_locked(etype, event)
             self.event_counter += 1
             event["_seq"] = self.event_counter
             log_start = len(self._log_buffer)
@@ -4779,6 +5486,7 @@ class GameState:
                     and (self.status == "ended" or self._at_menu_screen_locked())):
                 event["post_terminal"] = True
             if (etype == "inventory_update" and not event.get("post_terminal")
+                    and self._progress_sample_current_locked(event, "inventory")
                     and event.get("replay") is not True and isinstance(event.get("inventory"), list)):
                 # A load resets the shim's delta baseline, so it publishes the
                 # whole inventory again. The same items as last published are
@@ -4786,7 +5494,13 @@ class GameState:
                 if event.get("changed") is None and event["inventory"] == getattr(self, "_published_inventory", None):
                     event["baseline_unchanged"] = True
                 self._published_inventory = list(event["inventory"])
-            confirmed_retired = self._confirm_retired_act_locked(event)
+            confirmed_retired = None
+            receipt_record = receipt_mode = None
+            if etype == "command_result" and event.get("command") == "act":
+                receipt_record = self._act_transactions.get(str(event.get("nonce") or ""))
+                receipt_mode = self._act_receipt_mode_locked(receipt_record, event, retired_instance=False)
+                if receipt_mode == "late":
+                    confirmed_retired = self._apply_act_receipt_locked(receipt_record, event, late=True)
             if confirmed_retired is not None:
                 transaction_snapshot = confirmed_retired
                 # The confirmation appended an event only while its history
@@ -4795,7 +5509,8 @@ class GameState:
                                else confirmed_retired["action_nonce"])
                 gate_revoked = False
             else:
-                event_nonce, gate_revoked = self._record_transaction_event_locked(event)
+                event_nonce, gate_revoked = self._record_transaction_event_locked(
+                    event, receipt_mode=receipt_mode if receipt_record is not None else False)
             if event_nonce:
                 transaction_event = (event_nonce, dict(event))
                 if gate_revoked:
@@ -4805,120 +5520,8 @@ class GameState:
             if confirmation_event is not None and confirmation_event[2] and transaction_snapshot is None:
                 transaction_snapshot = dict(self._act_transactions[confirmation_event[0]])
 
-            if etype == "command_result" and event.get("command") == "act":
-                nonce = event.get("nonce")
-                record = self._act_transactions.get(str(nonce or ""))
-                if (
-                    record is not None
-                    and (record.get("transaction_state") == "accepted" or (
-                        event.get("success") is False
-                        and (record.get("transaction_state") == "applied"
-                             or record.get("transaction_state") == "settled")
-                        and event.get("nonce") == record.get("action_nonce")))
-                    and record.get("dispatched")
-                    and int(record.get("reset_generation", -1)) == self.reset_generation
-                    and not (record.get("transaction_state") == "settled"
-                             and event.get("observation_unconfirmed") is True)
-                ):
-                    self.pending_commands[:] = [
-                        queued for queued in self.pending_commands
-                        if not (queued.get("nonce") == nonce and queued.get("name") == "act")
-                    ]
-                    if record.get("reason") == "shim_result_unconfirmed":
-                        record.pop("reason", None)
-                    # The shim's own receipt: the act reached the game, even
-                    # when the shim reports that it did not execute.
-                    record["delivery"] = DELIVERY_SENT
-                    if record.get("operation") == "drag":
-                        self._apply_drag_result_locked(record, event)
-                    elif event.get("success") is False:
-                        record["execution_pending"] = False
-                        for key in ("binding_validation", "binding_counts", "target_hovered", "click_executed",
-                                    "execution_applied", "observation_unconfirmed", "retry_safe",
-                                    "outcome_unconfirmed", "mutation_may_have_applied",
-                                    "click_render_pending", "observation_reason", *ADJUSTMENT_RESULT_FIELDS, *TIMER_RESULT_FIELDS):
-                            if key in event:
-                                record[key] = event[key]
-                        _copy_receipt_error(record, event)
-                        if self._active_action_nonce == nonce:
-                            self._active_action_nonce = None
-                        self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT,
-                            reason=event.get("reason") or None)
-                    else:
-                        had_pending_receipt = bool(record.get("execution_pending"))
-                        record["transaction_state"] = "accepted" if event.get("execution_pending") else "applied"
-                        if not event.get("execution_pending") and record.get("execution_pending"):
-                            if any(e.get("type") in self._ACTION_OUTCOME_EVENT_TYPES
-                                   for e in record.get("events", [])):
-                                record["settle_observed"] = True
-                                record["settle_observed_by"] = "execution_completed_after_output"
-                                record["settle_observed_at"] = record["settle_observed_first_at"] = time.monotonic()
-                        if (event.get("navigation_entered") is True
-                                and record["transaction_state"] == "applied"
-                                and (not record.get("settle_observed")
-                                     or record.get("settle_observed_by") == "attributed_state_change")):
-                            # The shim sends this receipt only once the entered
-                            # menu is showing, so it is the boundary itself.
-                            # The menu's first frame may reach the bridge
-                            # before or after it; either order settles.
-                            record["settle_observed"] = True
-                            record["settle_observed_by"] = "navigation_entered"
-                            record["settle_observed_at"] = time.monotonic()
-                            record.setdefault("settle_observed_first_at", record["settle_observed_at"])
-                        # Spec criterion 8: the applied event adds the ACTUAL
-                        # resolution.  Copy every payload key the shim reported
-                        # (resolved_as, interaction_type, wait_after_action,
-                        # label, screen, index, plus anything a mod adds)
-                        # rather than a whitelist that silently drops the
-                        # fields post-act routing needs.
-                        for key, value in event.items():
-                            if key in self._ACT_RESULT_ENVELOPE_KEYS:
-                                continue
-                            record[key] = value
-                        if event.get("external_link_returned") and event.get("opened") is False:
-                            record["settled_by"] = "external_link_returned"
-                            self._settle_transaction_locked(record)
-                        self._retire_request_ended_by_story_entry_locked(
-                            record, event)
-                        if record["transaction_state"] == "applied" and had_pending_receipt:
-                            # The act announced itself (execution_pending) and
-                            # then ran after a highlight delay. The outbox is
-                            # ordered, so screen changes seen during that
-                            # delay (a HUD tick) are the baseline, not the
-                            # outcome.
-                            record["initial_screen_signature"] = self._action_screen_signature(
-                                self.current_game_state)
-                            record["initial_screen_choice_content_signature"] = (
-                                self._choice_screen_content_signature(self.current_game_state))
-                            record["initial_button_content_signature"] = (
-                                enabled_button_content_signature(self.current_game_state))
-                            record["initial_interaction_serial"] = (
-                                self.current_game_state or {}).get("interaction_serial")
-                            if (source_id == event.get("_shim_instance") == self._shim_transport.instance
-                                    and event.get("_source_lane") == "story"
-                                    and type(source_seq) is int
-                                    and event.get("timeline_serial") == self._shim_timeline_serial):
-                                if event.get("click_executed") is True:
-                                    record["click_render_floor"] = (source_id, source_seq, self._shim_timeline_serial)
-                                elif record.get("resolved_as") == "choice":
-                                    record["choice_render_floor"] = (source_id, source_seq, self._shim_timeline_serial)
-                        elif (record["transaction_state"] == "applied"
-                              and self._active_action_nonce == nonce):
-                            # No announced delay: a successor REQUEST already
-                            # present (a lost receipt replayed after the
-                            # outcome) is this act's outcome. Check it now,
-                            # since it will not arrive again. A changed screen
-                            # alone is not enough here: a HUD re-render can
-                            # differ from the acceptance baseline too.
-                            self._observe_transaction_settle_locked(
-                                pending=self.pending_request)
-                    if (record.get("transaction_state") in {"applied", "settled"}
-                            and isinstance(source_id, str) and type(source_seq) is int):
-                        record["_applied_source_id"], record["_applied_source_seq"] = source_id, source_seq
-                    record["applied_at"] = time.time()
-                    record["applied_elapsed_at"] = time.monotonic()
-                    self._touch_transaction_locked(record)
-                    transaction_snapshot = dict(record)
+            if receipt_mode == "live":
+                transaction_snapshot = self._apply_act_receipt_locked(receipt_record, event, late=False)
 
             if etype == "navigation_completed":
                 record = self._act_transactions.get(str(event.get("nonce") or ""))
@@ -4943,6 +5546,9 @@ class GameState:
             if etype == "screenshot":
                 self.latest_screenshot = event.get("image")
                 self.latest_screenshot_capture_id = event.get("capture_id")
+                if self.latest_screenshot_capture_id and (
+                        not self._requested_frame or self._requested_frame[0] != self.latest_screenshot_capture_id):
+                    self._requested_frame = self.latest_screenshot_capture_id, self.latest_screenshot
                 try:
                     self._visual_history.append(event)
                 except ValueError as exc:
@@ -4954,15 +5560,23 @@ class GameState:
                 if event.get("passive_overlay_snapshot"):
                     self.transcript.append(self._passive_store.compact(event))
             elif etype == "game_state":
-                self._apply_game_state_locked(event)
-                self._record_post_render_items_locked(event)
+                if historical_frame:
+                    event.pop("snapshot_texts", None)
+                else:
+                    self._apply_game_state_locked(event)
+                    self._record_post_render_items_locked(event)
+                    self._capture_rewind_landing_locked(event)
             else:
                 # An adapter's game_terminal node is a progress property; its
                 # ending is the separate `ending` event, which changes nothing.
                 if etype in ('stats_update', 'inventory_update'):
                     self._capture_live_progress_locked(event)
                 self.transcript.append(event)
+                self._capture_rewind_landing_locked(event)
 
+            if etype in ("game_started", "game_resumed") and event.get("replay") is not True:
+                position = {k: event.get(k) for k in ("_source_id", "_source_seq")}
+                self._progress_positions = dict.fromkeys(self._PROGRESS_KEYS, position)
             if etype == "game_started" and event.get("replay") is not True:
                 self._live_progress_current = False
                 boundary_seq = event["_seq"]
@@ -5038,6 +5652,7 @@ class GameState:
                     "available_commands": ["save", "load", "quit"],
                     "inferred": f"{event.get('reason', 'unknown')}_resume",
                 }
+                self._inherit_source(self.current_context, event)
                 if event.get("replay") is True:
                     self.current_context["replay"] = True
                 if event.get("reason") == "load" and event.get("restore_id"):
@@ -5053,7 +5668,10 @@ class GameState:
                         if copied.get("_seq") == event.get("_seq") and copied.get("type") == "game_resumed":
                             copied["reset_generation"] = self.reset_generation
             elif etype == "load_ready":
-                self._apply_load_ready_locked(event)
+                if superseded_frame:
+                    self._invalidate_restoration_locked("presentation_superseded")
+                else:
+                    self._apply_load_ready_locked(event)
             elif etype == "left_to_title":
                 if event.get("replay") is not True:
                     # Ren'Py resets the store at the title: hold the previous
@@ -5076,22 +5694,9 @@ class GameState:
                 canceled_command_results.extend(retired_commands)
                 canceled_transaction_snapshots.extend(retired_acts)
             elif etype in ("choice_resolved", "choice_withdrawn", "input_resolved"):
-                req_id = self._request_ending_id_locked(event)
-                if (
-                    self.pending_request is not None
-                    and req_id is not None
-                    and self.pending_request.get("id") == req_id
-                ):
-                    request = self.pending_request
-                    self.pending_request = None
-                    self.pending_action = None
-                    if self.status == "waiting_for_input":
-                        self.status = "running"
-                    entry = self.requests_by_id.setdefault(req_id, {
-                        "resolution": None,
-                    })
-                    entry["request"] = self._request_identity(request)
-                    entry["resolution"] = event
+                request = self._ending_request_locked(event)
+                if request is not None:
+                    self._resolve_request_locked(request, event)
             if etype == "command_result":
                 self._remember_load_receipt_locked(event)
             if etype == "context":
@@ -5221,11 +5826,11 @@ class GameState:
                     self._touch_transaction_locked(record)
                     transaction_snapshot = dict(record)
                 interactions = event.get("interactions") or event.get("screen_buttons")
-                if interactions:
+                if interactions and not historical_frame:
                     settled = self._observe_transaction_settle_locked(screen=event)
                     if settled is not None:
                         transaction_snapshot = dict(settled)
-                else:
+                elif not historical_frame:
                     # A frame without controls (a 6.99 template's bare pause)
                     # is a boundary only as a held line; otherwise it can
                     # still show the game left an earlier held line.
@@ -5274,6 +5879,11 @@ class GameState:
                             accepted["execution_pending"] = True
                         else:
                             accepted.pop("execution_pending", None)
+                            # Do not let reset or cache eviction revive the
+                            # interruption this native completion corrected.
+                            if (not event.get("command_retired")
+                                    and (accepted.get("cancelled_result") or {}).get("outcome_unconfirmed")):
+                                accepted.pop("cancelled_result", None)
                     while (len(self._delivered_command_result_nonces)
                            > self._MAX_COMMAND_RESULT_NONCES):
                         self._delivered_command_result_nonces.popitem(last=False)
@@ -5363,22 +5973,33 @@ class GameState:
                 self._delivered_source_events.move_to_end(source_key)
                 return True
             prior = self.requests_by_id.get(request.get("id"))
-            if prior and prior.get("resolution") is not None:
+            if request.get("type") == "choice_request":
+                resolution = self._choice_resolution_locked(request_decision_id(request))
+                if resolution:
+                    # Even a dropped resync can own a frame, already here or
+                    # still in transit. Retain the wire id without reopening it.
+                    if request.get("id"):
+                        identity = self._request_identity(request)
+                        if not prior:
+                            self.requests_by_id[identity["id"]] = dict(request=identity, resolution=resolution)
+                            self._trim_memory_locked()
+                        elif "early_timer_key" in identity:
+                            # An ending retained the wire id before this
+                            # publication could identify its early timer.
+                            prior["request"]["early_timer_key"] = identity["early_timer_key"]
+                        frame = self.current_game_state
+                        self._retire_menu_controls_locked([identity])
+                        if self.current_game_state is not frame:
+                            self._refresh_target_occurrences_locked()
+                    return True
+            if request.get("type") == "input_request":
+                if self._terminal_input_locked(request.get("id")):
+                    return True
+                request = self._public_input_request_locked(request)
+            elif prior and prior.get("resolution") is not None:
                 # Neither a retry nor late enrichment can reopen a resolved menu.
                 return True
-            retained_input = self._input_results.get(request.get("id"))
-            if retained_input is not None and retained_input["status"] != "pending":
-                # A lost publication ACK can leave an old request in the
-                # shim outbox. A terminal input identity cannot be reopened.
-                return True
-            if request.get("type") == "input_request":
-                if ((prior or {}).get("request") or {}).get("masked") is True:
-                    request = dict(request, masked=True)
-                request = public_input_record(request)
-            if request.get("interaction_owner") is not None:
-                self._shim_interaction_owner = request["interaction_owner"]
-            if type(request.get('timeline_serial')) is int:
-                self._shim_timeline_serial = max(self._shim_timeline_serial or 0, request['timeline_serial'])
+            self._observe_surface_identity_locked(request)
             surface_before = self._queued_act_surface_signature_locked()
             # Same opportunistic lifecycle progress as push_event: a fresh
             # decision point is a settle observation, while idle fallback must
@@ -5391,7 +6012,13 @@ class GameState:
             if is_enrichment:
                 request["_seq"] = self.pending_request.get("_seq")
             request["_set_at"] = time.time()
+            previous = self.pending_request
             self.pending_request = request
+            if not is_enrichment and request_decision_id(previous) != request_decision_id(request):
+                retired = []
+                if previous and self.current_game_state and not self.current_game_state.get("choice_request_id"):
+                    retired = [entry["request"] for entry in self._choice_aliases_locked(request_decision_id(previous))]
+                self._retire_menu_controls_locked(retired)
             self._refresh_target_occurrences_locked()
             if not is_enrichment:
                 # A new menu or input prompt is the script running again:
@@ -5402,7 +6029,7 @@ class GameState:
                 )
             if self._request_is_gameplay_evidence(request):
                 if self._start_pending or not self._gameplay_seen:
-                    confirmation_event = self._confirm_gameplay_locked(str(request.get("type") or ""))
+                    confirmation_event = self._confirm_gameplay_locked(str(request.get("type") or ""), request)
                 self._resume_progress_capture_locked()
                 self._capture_live_progress_locked(request)
             if not is_enrichment:
@@ -5502,33 +6129,41 @@ class GameState:
         location (Roadwarden: a Gale Rocks menu over a Creeks footer, three
         times in one run).
 
-        Keyed on identity, not time: only the request the record captured at
-        acceptance (``initial_request_id``) is retired.  A request that
-        registered after acceptance carries a different id and survives, as
-        does anything with an accepted-but-unconsumed action.
+        Retire the decision captured at acceptance, including a resync
+        of it. A genuine successor and its action remain untouched.
         """
         if event.get("resolved_as") != "button":
             return
         if not (event.get("story_entry") or event.get("_story_entry")):
             return
-        pending = self.pending_request
-        if pending is None or self.pending_action is not None:
-            return
         initial_id = record.get("initial_request_id")
-        if not initial_id or pending.get("id") != initial_id:
+        if not initial_id:
             return
-        self.pending_request = None
-        if self.status == "waiting_for_input":
-            self.status = "running"
+        pending = self.pending_request
+        entry = self.requests_by_id.get(initial_id) or {}
+        request = entry.get("request")
+        if entry.get("resolution"):
+            return
+        if pending and (pending.get("id") == initial_id or (
+                pending.get("type") == "choice_request" and request
+                and request.get("type") == "choice_request"
+                and request_decision_id(pending) == request_decision_id(request))):
+            if self.pending_action is not None:
+                return
+            request = pending
+        elif not request or request.get("type") != "choice_request":
+            return
         self.event_counter += 1
-        self._log_event({
+        retirement = {
             "type": "pending_request_retired",
             "request_id": initial_id,
             "action_nonce": record.get("action_nonce"),
             "reason": "story_entry_button",
             "timestamp": time.time(),
             "_seq": self.event_counter,
-        })
+        }
+        self._resolve_request_locked(request, retirement)
+        self._log_event(retirement)
 
     def get_pending_request(self) -> dict | None:
         with self._lock:
@@ -5574,13 +6209,27 @@ class GameState:
             record = {"request_id": request_id, "input_nonce": None,
                       "instance_id": self.instance_id, "reset_generation": self.reset_generation,
                       "submitted_text": None}
-        if masked:
+        # A newly masked field can cancel an originally public attempt.
+        # Redact the completion without rewriting the accepted identity.
+        private = masked or event.get("masked") is True
+        if private:
             event["masked"] = True
             event.pop("value", None)
+        if masked:
             record["masked"] = True
+        if event.get("external_link_returned"):
+            if private:
+                event["urls"] = ["[masked]"]
+            record.update(external_link_returned=True, opened=False, urls=list(event["urls"]))
+            if event.get("outcome_unconfirmed") is True:
+                record["outcome_unconfirmed"] = True
         record.update(status="resolved" if event["success"] else "cancelled",
                       value=event.get("value"), resolved_by=event.get("resolved_by"),
                       reason=event.get("reason"))
+        if event["success"] and event.get("ended_while_typing") is True:
+            record["ended_while_typing"] = True
+        if event["success"] and private and event.get("text_altered") is True:
+            record["text_altered"] = True
         if event["success"] and event.get("screen_open") is True:
             # A screen input was filled but its screen is still open; the
             # agent must use the screen's own confirm control.
@@ -5745,7 +6394,7 @@ class GameState:
             restore_id = body.get('restore_id')
             fence_event = getattr(self._generation_fence, 'load_event', None) or {}
             if (isinstance(restore_id, str) and body.get('type') == 'game_resumed'
-                    and (restore_id in self._seen_restorations
+                    and (self._known_restoration_locked(restore_id)
                          or restore_id == fence_event.get('restore_id'))):
                 return 'replay'
             position = (body.get('_source_id'), body.get('_source_seq'))
@@ -5810,7 +6459,8 @@ class GameState:
         with self._lock:
             if 'nonce' in command and (not isinstance(command['nonce'], str) or not command['nonce'].strip()):
                 if ack is not None:
-                    ack.update(reason='invalid_command_nonce', accepted=False)
+                    ack.update(reason='invalid_command_nonce', accepted=False,
+                               delivery=DELIVERY_NOT_SENT, execution_applied=False)
                 return False, 'Command nonce must be a nonempty string when supplied.'
             cmd_name = command.get("name", "")
             if cmd_name == 'act':
@@ -5823,7 +6473,10 @@ class GameState:
                 command = dict(command, nonce=secrets.token_hex(16))
             def reject_load(reason: str, message: str) -> tuple[bool, str]:
                 if ack is not None:
-                    ack.update(reason=reason, command_nonce=command.get("nonce"), retry_safe=False)
+                    ack.update(reason=reason, command_nonce=command.get("nonce"), retry_safe=False,
+                               delivery=DELIVERY_NOT_SENT, accepted=False)
+                    if reason != "load_already_applied":
+                        ack["execution_applied"] = False
                 return False, message
 
             def reject_superseded_load(nonce: str) -> tuple[bool, str]:
@@ -5853,7 +6506,8 @@ class GameState:
             if nonce:
                 if self._command_nonce_conflict_locked(cmd_name, nonce):
                     if ack is not None:
-                        ack.update(reason='nonce_family_mismatch', command_nonce=nonce, retry_safe=False)
+                        ack.update(reason='nonce_family_mismatch', command_nonce=nonce, retry_safe=False,
+                                   delivery=DELIVERY_NOT_SENT, execution_applied=False, accepted=False)
                     return False, 'Command nonce was already used for an action transaction.'
                 prior_record = self._recent_command_nonces.get(nonce)
                 if prior_record is not None:
@@ -5946,6 +6600,7 @@ class GameState:
             if self._stream_closed_locked():
                 if ack is not None:
                     ack.update(reason='stream_closed', accepted=False, retry_safe=False,
+                               delivery=DELIVERY_NOT_SENT, execution_applied=False,
                                mutation_may_have_applied=False)
                 return False, self._STREAM_CLOSED_MESSAGE
             if cmd_name in {"input", "advance", "choose"} and self._restoration_pending_locked():
@@ -6000,29 +6655,47 @@ class GameState:
                     "dispatched": False,
                     "admission": self._command_replay_epoch,
                     "queued_at": time.monotonic(),
+                    "queued_behind": len(self.pending_commands) > 1,
                 }
                 if cmd_name == 'load':
                     # A later observer must distinguish retained history from
                     # boundaries that followed this original admission.
-                    self._recent_command_nonces[nonce]['start_seq'] = self.event_counter
+                    from .save_names import load_retry_args
+                    identity = load_retry_args(command.get("args"))
+                    if "slot" in identity:
+                        # Keep slot as the display fallback until the native
+                        # receipt supplies the actual filename.
+                        identity["requested_slot"] = identity["slot"]
+                    elif identity:
+                        identity["load_latest"] = True
+                    self._recent_command_nonces[nonce].update(
+                        start_seq=self.event_counter, load_identity=identity)
                     if ack is not None:
                         ack['start_seq'] = self.event_counter
                 if cmd_name == "back":
                     self._recent_command_nonces[nonce]["back_identity"] = (
                         self.instance_id, self.reset_generation, self._back_epoch)
-                while len(self._recent_command_nonces) > self._MAX_COMMAND_NONCES:
-                    pending_nonces = {item.get('nonce') for item in self.pending_commands}
-                    evictable = next((key for key in self._recent_command_nonces
-                                      if key not in pending_nonces
-                                      and key not in self._delivered_command_result_nonces), None)
-                    if evictable is None:
-                        # At most the receipt limit plus the pending-command limit.
-                        break
-                    forgotten = self._recent_command_nonces.pop(evictable)
-                    self._command_replay_floor = max(
-                        self._command_replay_floor,
-                        forgotten.get("admission", self._command_replay_epoch))
+                self._trim_command_admissions_locked()
             return result
+
+    def _trim_command_admissions_locked(self) -> None:
+        if len(self._recent_command_nonces) <= self._MAX_COMMAND_NONCES:
+            return
+        pinned = {item.get("nonce") for item in self.pending_commands}
+        pinned.update(self._delivered_command_result_nonces)
+        # A load handoff can outlive both its queue lease and its receipt,
+        # including across its preliminary reset. Bound its own window.
+        pending_loads = [key for key, record in self._recent_command_nonces.items()
+                         if record.get("execution_pending") and "load_identity" in record]
+        pinned.update(pending_loads[-self._MAX_COMMAND_RESULT_NONCES:])
+        for key in list(self._recent_command_nonces):
+            if len(self._recent_command_nonces) <= self._MAX_COMMAND_NONCES:
+                break
+            if key not in pinned:
+                forgotten = self._recent_command_nonces.pop(key)
+                self._command_replay_floor = max(
+                    self._command_replay_floor,
+                    forgotten.get("admission", self._command_replay_epoch))
 
     def submit_command_with_ack(
         self, command: dict, *, observe_only: bool = False,
@@ -6030,7 +6703,8 @@ class GameState:
         """Submit a command, or observe a generic command without replaying it."""
         if 'nonce' in command and (not isinstance(command['nonce'], str) or not command['nonce'].strip()):
             return False, 'Command nonce must be a nonempty string when supplied.', {
-                'reason': 'invalid_command_nonce', 'accepted': False}
+                'reason': 'invalid_command_nonce', 'accepted': False,
+                'delivery': DELIVERY_NOT_SENT, 'execution_applied': False}
         if observe_only:
             return self.observe_command_result(command)
         if command.get("name") == "load":
@@ -6131,6 +6805,7 @@ class GameState:
                     # it may resubmit with fresh admission pins.
                     load_identity = dict(command_args=accepted.get('args') or {},
                                          instance_id=accepted.get('instance_id'),
+                                         start_generation=accepted.get('reset_generation'),
                                          start_seq=prior.get('start_seq'))
             elif receipt is None and 'command_replay_epoch' in command:
                 if self._command_replay_window_matches_locked(command):
@@ -6147,9 +6822,22 @@ class GameState:
                 if receipt.get('command') != name:
                     return False, 'Command nonce was already used for a different command or argument set.', dict(
                         reason='command_retry_payload_mismatch', command_nonce=nonce, retry_safe=False)
+                landing = self._rewind_landings.get(nonce) if name == 'rewind' else None
                 return True, 'Retained command result.', dict(
-                    command_result=self._command_result_view_locked(dict(receipt)), **load_identity)
-            if prior is not None and any(item.get('nonce') == nonce for item in self.pending_commands):
+                    command_result=self._command_result_view_locked(dict(receipt)), **load_identity,
+                    **({'rewind_landing': copy.deepcopy(landing)} if landing is not None else {}))
+            # A native load can reset the bridge between handoff and its
+            # final result. The reset clears the queue and provisional receipt
+            # while the original admission still owns the transfer.
+            # A native success awaiting game_resumed can also outlive both
+            # generic caches. Its restoration evidence still owns the nonce.
+            load_in_flight = name == 'load' and (
+                (prior and prior.get('execution_pending'))
+                or (self.restoration and self.restoration.get('command_nonce') == nonce
+                    and not (self.restoration.get('ready') and self.restoration.get('applied')))
+                or any(row.get('command_nonce') == nonce for row in self._load_applied_receipts.values()))
+            if load_in_flight or (prior is not None and any(
+                    item.get('nonce') == nonce for item in self.pending_commands)):
                 return True, 'Original command is still pending.', dict(command_nonce=nonce, pending=True,
                                                                         **load_identity)
             return unknown('command_result_unavailable' if prior is not None
@@ -6485,10 +7173,12 @@ class GameState:
         # happens with the state lock RELEASED — _act_submit_lock still makes
         # this a critical section, so no second act can interleave.
         if not self._persist_transaction(snapshot):
-            return False, "Could not durably record action acceptance.", {
+            # A failed sync can leave a complete acceptance record that
+            # recovery will queue. Only the original nonce may be retried.
+            return False, "Could not confirm action acceptance. Retry the same action_nonce.", {
                 "action_nonce": nonce,
-                "transaction_state": "rejected",
-                "pending": False,
+                "transaction_state": "acceptance_unknown",
+                "pending": True,
                 "reason": "persistence_error",
             }
         with self._lock:
@@ -6530,10 +7220,12 @@ class GameState:
                 and current_screen_signature
                 == record.get("initial_screen_signature")
             )
-            if not release_still_valid or not surface_still_valid:
+            exit_error = self._dispatch_exit_error_locked()
+            if exit_error or not release_still_valid or not surface_still_valid:
                 # Never queued for the shim: authoritative non-execution.
-                self._retire_act_locked(record, "failed", reason="stale_surface",
-                    delivery=DELIVERY_NOT_SENT, error=(
+                self._retire_act_locked(record, "failed",
+                    reason="admission_revoked_before_dispatch" if exit_error else "stale_surface",
+                    delivery=DELIVERY_NOT_SENT, error=exit_error or (
                         "The interaction changed while the action was being "
                         "accepted; inspect the current state and act again."
                     ))
@@ -6638,9 +7330,13 @@ class GameState:
         """
         retired = []
         for index, command in enumerate(self.pending_commands):
-            if index == 0 or command.get("name") in ("act", "load"):
+            if command.get("name") in ("act", "load"):
                 continue
             accepted = self._recent_command_nonces.get(command.get("nonce"))
+            # A head receipt may promote an overdue follower just before
+            # this sweep. Keep its original age limit until first dispatch.
+            if index == 0 and not (accepted and accepted.get("queued_behind")):
+                continue
             if (accepted is None or accepted.get("dispatched") or accepted.get("cancelled_result")
                     or now - float(accepted.get("queued_at", now)) < self._QUEUED_COMMAND_MAX_AGE):
                 continue
@@ -6723,6 +7419,12 @@ class GameState:
             if deadline is not None and not time.monotonic() < deadline:
                 return False
         args = command.get("args") or {}
+        # A raw index resolves against the shim's live interaction list.
+        # An explicitly retired, empty menu has no row for it to select.
+        if (not dispatched and args.get("index") is not None and "id" not in args
+                and (self.current_game_state or {}).get("ended_choice_request_id")
+                and not self.pending_request and not self._decision_interactions_locked()):
+            return False
         if binding is None:
             return not require_binding and args.get("operation") != "drag"
         interactions = self._decision_interactions_locked()
@@ -6824,6 +7526,11 @@ class GameState:
                     accepted = self._recent_command_nonces.get(nonce)
                     if accepted is None:
                         command = self.pending_commands.pop(0)
+                    elif (command.get("name") == "back" and accepted.get("back_identity")
+                          != (self.instance_id, self.reset_generation, self._back_epoch)):
+                        # A back for an earlier screen is never served, so it
+                        # is never marked dispatched (checked before the lease).
+                        command = None
                     else:
                         now = self._lease_stamp_locked()
                         reserved = accepted.get("reserved_at")
@@ -6942,12 +7649,12 @@ class GameState:
 
     def _story_is_gameplay_evidence_locked(self, event: dict) -> bool:
         """An observed gameplay say line: not startup, replay, restored,
-        title-side (rule D2 stamp, else the sampled nested title) or an
-        adapter notice."""
+        title-side (rule D2 stamp, else the sampled nested title), an
+        adapter notice or a vnflight notice."""
         if event.get("type") not in ("narration", "dialogue", "say", "nvl"):
             return False
         if (event.get("startup") is True or event.get("replay") is True or event.get("late_delivery")
-                or event.get("restored_snapshot") or event.get("source") == "adapter"):
+                or event.get("restored_snapshot") or event.get("source") in ("adapter", "vnflight")):
             return False
         if "main_menu_context" in event:
             return event.get("main_menu_context") is not True
@@ -6959,7 +7666,7 @@ class GameState:
         return (request.get("startup") is not True and request.get("replay") is not True
                 and request.get("main_menu_context") is not True)
 
-    def _confirm_gameplay_locked(self, observation_type: str = "narration"):
+    def _confirm_gameplay_locked(self, observation_type: str = "narration", source=None):
         """Publish gameplay_confirmed once for the pending start, immediately
         before the observation that confirms it. It does not retire the
         timeline again. Caller holds _lock."""
@@ -6979,6 +7686,7 @@ class GameState:
                 "available_commands": ["save", "load", "quit"],
                 "inferred": "gameplay_confirmed",
             }
+            self._inherit_source(self.current_context, source)
         self.event_counter += 1
         row = {"type": "gameplay_confirmed", "timestamp": time.time(), "_seq": self.event_counter}
         self._stamp_stream_identity_locked(row)
@@ -7231,10 +7939,13 @@ class GameState:
         """Status and, for a closed stream, the last transcript position
         (the barrier readers drain to), read together."""
         with self._lock:
-            status = "ended" if archived else self.status
-            if status != "ended":
-                return status, None
-            return status, max((event.get("_seq") or 0 for event in self.transcript), default=0)
+            return self._closure_barrier_locked(archived)
+
+    def _closure_barrier_locked(self, archived):
+        status = "ended" if archived else self.status
+        if status != "ended":
+            return status, None
+        return status, max((event.get("_seq") or 0 for event in self.transcript), default=0)
 
     def _transcript_rows_locked(self, *, since: int = 0, start: int = 0) -> list[dict]:
         """Retained rows as received, passive snapshots rebuilt.
@@ -7252,16 +7963,29 @@ class GameState:
             start = max(start, first)
         return self._passive_store.expand(self.transcript, start=start)
 
+    def get_transcript_response(self, last_n: int | None = None) -> dict:
+        """The /transcript reply: retained rows, the real retention floor and
+        the timeline they belong to, read together."""
+        with self._lock:
+            return {"transcript": self._transcript_window_locked(last_n),
+                    "transcript_floor": self.transcript_floor,
+                    "transcript_floor_reason": self.transcript_floor_reason,
+                    "instance_id": self.instance_id,
+                    "reset_generation": self.reset_generation}
+
     def get_transcript(self, last_n: int | None = None) -> list[dict]:
         with self._lock:
-            # ``last=0`` is the explicit wire contract for fetching the
-            # complete retained window (used by transcript cursor lookup).
-            # Do not leave that behavior dependent on Python's ``-0 == 0``
-            # slicing coincidence.
-            if last_n is None or last_n == 0:
-                return [self._command_result_view_locked(event) for event in self._transcript_rows_locked()]
-            rows = self._transcript_rows_locked(start=max(0, len(self.transcript) - last_n))
-            return [self._command_result_view_locked(event) for event in rows[-last_n:]]
+            return self._transcript_window_locked(last_n)
+
+    def _transcript_window_locked(self, last_n: int | None) -> list[dict]:
+        # ``last=0`` is the explicit wire contract for fetching the
+        # complete retained window (used by transcript cursor lookup).
+        # Do not leave that behavior dependent on Python's ``-0 == 0``
+        # slicing coincidence.
+        if last_n is None or last_n == 0:
+            return [self._command_result_view_locked(event) for event in self._transcript_rows_locked()]
+        rows = self._transcript_rows_locked(start=max(0, len(self.transcript) - last_n))
+        return [self._command_result_view_locked(event) for event in rows[-last_n:]]
 
 
     def get_visual_history(self, **options) -> dict:
@@ -7287,8 +8011,10 @@ class GameState:
             diagnostic('[bridge] Automatic images unavailable: ' + message, file=sys.stderr)
         self._visual_history_error = message
 
-    def get_screenshot_snapshot(self) -> dict:
+    def get_screenshot_snapshot(self, capture_id=None) -> dict:
         with self._lock:
+            if capture_id and self._requested_frame and self._requested_frame[0] == capture_id:
+                return {"screenshot": self._requested_frame[1], "capture_id": capture_id}
             return {"screenshot": self.latest_screenshot,
                     "capture_id": self.latest_screenshot_capture_id}
 
@@ -7303,11 +8029,20 @@ class GameState:
         self._supersede_inputs_locked(reason)
         correlated_load = bool(restore_event and restore_event.get("reason") == "load"
                                and restore_event.get("restore_id"))
-        self._discard_queued_loads_locked(reason,
-            generation=self.reset_generation + int(correlated_load))
+        generation = self.reset_generation + int(correlated_load)
+        restoring_nonce = restore_event.get("command_nonce") if correlated_load else None
+        self._discard_queued_loads_locked(reason, generation=generation, restoring_nonce=restoring_nonce)
+        # A load can apply and leave before game_resumed(load) arrives.
+        # Only the matching begin can still present its first frame. The
+        # shim's preliminary reset takes a separate path and proves neither.
+        for restore_id, receipt in list(self._load_applied_receipts.items()):
+            if (correlated_load and restore_id == restore_event["restore_id"]
+                    and restoring_nonce == receipt["command_nonce"]):
+                continue
+            self._retain_superseded_restoration_locked(receipt, reason, generation)
+            del self._load_applied_receipts[restore_id]
         if not correlated_load:
             self._invalidate_restoration_locked(reason)
-            self._load_applied_receipts.clear()
         self.pending_request = None
         self.pending_action = None
         snapshots = self._fail_stale_queued_acts_locked()
@@ -7382,8 +8117,8 @@ class GameState:
             # instead be joining an already submitted, uncertain fence.
             with self._lock:
                 known = self._request_kind_locked('/reset', dict(origin='client', request_id=request_id)) == 'replay'
-                pending = (self._generation_fence is not None and self._generation_fence.kind == 'reset'
-                           and self._generation_fence.record.get('reset_request_id') == request_id)
+                pending = (self._generation_fence is not None
+                           and self._generation_fence.matches_reset(request_id, source))
             raise Busy(not_applied=not (known or pending)) from exc
 
     def _commit_reset(self, cause_nonce, *, source=None, request_id=None, issued_against=None, receipt=None):
@@ -7409,7 +8144,7 @@ class GameState:
             if fence is not None:
                 # A retry joins the original reset rather than computing another
                 # generation from state whose disk outcome is uncertain.
-                if fence.kind != 'reset' or request_id != fence.record.get('reset_request_id'):
+                if not fence.matches_reset(request_id, source):
                     raise Busy(not_applied=True)
                 self._durability.barrier()
                 return self._write_generation_fence()
@@ -7488,16 +8223,27 @@ class GameState:
         # in-flight off-lock flush (which would write-after-close and swallow
         # the error).  This blocks until any active flush finishes.
         with self._log_write_lock, self._lock:
+            self.anomaly_flag = None
             canceled_commands = self._cancel_queued_commands_locked("reset", cause_nonce=cause_nonce)
             # A shim reload starts a new serial sequence within this new reset
             # generation. Screenshots never establish timeline authority.
             self._shim_timeline_serial = None
+            self._shim_interaction_owner = None
+            self._abandon_rewind_landing_locked(self._rewind_awaiting)
+            if self._rewind_capture is not None:
+                self._abandon_rewind_landing_locked(self._rewind_capture["nonce"])
+            self._rewind_capture = None
+            self._rewind_awaiting = None
             # reset() deliberately sealed the slot before durably recording
             # the next generation and terminal transaction states.
             for record in self._act_transactions.values():
                 state = record.get("transaction_state")
                 if state == "applied" and record.get("operation") == "drag":
                     self._settle_transaction_locked(record)
+                    transaction_snapshots.append(dict(record))
+                elif (state == "applied" and not record.get("execution_pending")
+                      and self._click_render_unconfirmed(record)):
+                    self._fail_click_observation_locked(record, "slot_reset")
                     transaction_snapshots.append(dict(record))
                 elif state == "applied" and not record.get("execution_pending"):
                     transaction_snapshots.append(self._retire_act_locked(
@@ -7536,7 +8282,6 @@ class GameState:
                 self.event_counter += 1
                 receipt["_seq"] = self.event_counter
                 self.transcript.append(receipt)
-                self._log_event(receipt)
                 self._delivered_command_result_nonces[receipt["nonce"]] = dict(receipt)
             self._delivered_source_events.clear()
             self._source_high_water.clear()
@@ -7551,6 +8296,7 @@ class GameState:
             self.current_context = None
             self.latest_screenshot = None
             self.latest_screenshot_capture_id = None
+            self._requested_frame = None
             self._visual_history = VisualHistory(read_settings=False)
             self._reported_see_visuals = None  # The new history has seen no switch yet.
             self.current_screen = None
@@ -7561,6 +8307,7 @@ class GameState:
             # A brand-new session: the previous run's frozen values are gone
             # for good (the latch clear alone deliberately keeps them).
             self._live_progress = None
+            self._progress_positions = {}
             self._live_progress_current = False
             self._progress_capture_suspended = False
             self.status = "idle"
@@ -7593,6 +8340,11 @@ class GameState:
             self._log_buffer_overflow_noted = False
             self._log_file = None
             self._log_path = None
+            self._log_full_surface = {}
+            # The reset's own receipts open the new run's transcript, so they
+            # open its log too (queued after the discarded buffer).
+            for receipt in canceled_commands:
+                self._log_event(receipt)
         return transaction_snapshots
 
     def update_config(self, config: dict[str, Any]) -> dict[str, Any] | None:
@@ -7692,6 +8444,7 @@ class SlotManager:
         try:
             with open(self._transaction_archive_path, encoding='utf-8') as stream:
                 rows = [json.loads(line) for line in stream if line.strip()]
+            rows = [row for row in rows if not retired_index_marker(row)]
             paths = [row['journal_path'] for row in rows]
             if any(not isinstance(path, str) or not path for path in paths):
                 return
@@ -7730,7 +8483,47 @@ class SlotManager:
             stream.write(json.dumps(dict(record, timestamp=time.time())) + "\n")
             JsonlStore.sync(stream)
 
-    def claim_registration(self, headers, body):
+    # The operating system's answer to "which process holds this connection".
+    # A class attribute, so a fixture can stand in for a simulated game.
+    connection_owned_by = staticmethod(tcp_connection_owned_by)
+
+    def _verify_registering_process(self, pid, connection):
+        """The reported game PID must hold the registering TCP connection.
+
+        A shim reports its own process ID, and the launcher may later stop that
+        process. The launch secret proves which launch registers, not which
+        process; the operating system's connection owner proves the process.
+        An owner that cannot be determined refuses rather than trusting the
+        report.
+        """
+        client, server = connection
+        try:
+            owned = self.connection_owned_by(pid, client, server)
+        except ConnectionNotListed:
+            # The shim gave up on this request and closed it (a slow bridge):
+            # nothing is registered, and its retry is checked afresh.
+            raise ReservationError(409, "registration_connection_closed", detail=(
+                "The registering connection closed before the bridge could check its owner; "
+                "no process was registered. The game's next registration attempt is checked again.")) from None
+        except (OSError, ValueError) as exc:
+            raise ReservationError(403, "registration_process_unverified", detail=(
+                "The bridge could not determine which process owns the registering connection ({}); "
+                "no process was registered. Registration needs the operating system to name that "
+                "owner, which vnflight supports on Windows and Linux.".format(exc))) from None
+        if not owned:
+            raise ReservationError(403, "registration_process_unverified", detail=(
+                "The registering connection does not belong to the reported game process {}; no "
+                "process was registered. The game must register from its own process: a "
+                "compatibility layer or sandbox that reports another process ID (such as Wine, "
+                "Proton or a PID namespace) is not supported.".format(pid)))
+
+    def claim_registration(self, headers, body, *, connection=None):
+        """Register the shim's game process for its reservation.
+
+        ``connection`` is the (client, server) address pair of the HTTP
+        request; the route always supplies it. Only an in-process caller with
+        no network peer omits it.
+        """
         if body.get("shim_protocol_version") != SHIM_PROTOCOL_VERSION:
             raise ReservationError(409, "shim_protocol_mismatch")
         shim_instance = body.get("shim_instance")
@@ -7770,9 +8563,14 @@ class SlotManager:
                 candidate.game_process, candidate.game_process_lifetime = capture_registered_process(pid)
             except (OSError, ValueError):
                 candidate.game_process = None
+        if connection is not None:
+            # After the capture: a PID reused in between cannot hold this
+            # still-open connection, so the captured identity is the owner's.
+            self._verify_registering_process(pid, connection)
         def publish(slot_id):
             gs = candidate
             gs.registration_launch_id = identity
+            gs.process_verified = connection is not None
             gs.bridge_launch_id = self.bridge_launch_id
             gs.credential_hash = self.authority.agent_token_hash(identity)
             gs.registered_at = time.time()
@@ -7787,6 +8585,7 @@ class SlotManager:
         with gs._lock:
             if gs._shim_transport.claim(shim_instance, body.get("replaces")):
                 gs._shim_timeline_serial = None
+                gs._shim_interaction_owner = None
         gs.shim_protocol_version = SHIM_PROTOCOL_VERSION
         return dict(result, status="assigned", game_id=game_id,
                     shim_protocol_version=SHIM_PROTOCOL_VERSION,
@@ -8204,6 +9003,7 @@ class SlotManager:
             if gs._transaction_log_path
         }
         unavailable_entries = {}
+        high_water = 0
         # Re-read the old index before replacement. If an earlier compaction
         # failed, its pruned entries are still here and become cleanup work for
         # this attempt instead of leaking their journals permanently.
@@ -8213,6 +9013,10 @@ class SlotManager:
                 for row_number, line in enumerate(old_stream, 1):
                     try:
                         old_entry = _decode_archive_index_entry(line, path, row_number)
+                        # The index can be prepared before a slot has committed
+                        # its terminal seal. Reserve the number even then.
+                        if old_entry.get("seal_id") or old_entry.get("retired") is True:
+                            high_water = max(high_water, old_entry["slot_id"])
                         old_path = str(old_entry.get("journal_path") or "")
                     except TransactionJournalError as exc:
                         diagnostic(f"[bridge] Archive index compaction refused: {exc}", file=sys.stderr)
@@ -8239,6 +9043,11 @@ class SlotManager:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             fd, temp_path = JsonlStore.stage(path)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                # Empty runs can evict the last sealed slot. Keep its number
+                # in the verified index for retirement and restart allocation.
+                kept = [slot for slot, gs in self.transaction_archives.items() if gs._transaction_seal_id]
+                if high_water > max(kept + list(unavailable_entries), default=0):
+                    stream.write(json.dumps(dict(slot_id=high_water, retired=True)) + "\n")
                 for entry in unavailable_entries.values():
                     stream.write(json.dumps(entry, ensure_ascii=True) + "\n")
                 for slot_id, gs in sorted(self.transaction_archives.items()):
@@ -8700,6 +9509,7 @@ class SlotManager:
                 gs.transcript = ArchivedTranscript(gs._transcript_rows_locked())
                 gs._passive_store = PassiveSnapshotStore()
                 gs.latest_screenshot = None
+                gs._requested_frame = None
                 # Ending pictures still belong with the final narration: keep
                 # unacknowledged frames one reply can carry until a read
                 # acknowledges them.
@@ -8754,18 +9564,13 @@ class SlotManager:
                         self.authority.finish(gs.registration_launch_id, reason="freed")
                 finally:
                     try:
-                        gs._persist_transaction_meta()
+                        # Write the closure and slot-closed receipts while
+                        # this slot's log is still open: once closed, a
+                        # flush would start a stray new log file.
+                        gs._flush_log()
+                        gs._close_log()
                     except (Busy, OSError) as exc:
-                        diagnostic('[slots] Slot already freed; metadata cleanup unavailable: {}'.format(exc))
-                    finally:
-                        try:
-                            # Write the closure and slot-closed receipts while
-                            # this slot's log is still open: once closed, a
-                            # flush would start a stray new log file.
-                            gs._flush_log()
-                            gs._close_log()
-                        except (Busy, OSError) as exc:
-                            diagnostic('[slots] Slot already freed; log close unavailable: {}'.format(exc))
+                        diagnostic('[slots] Slot already freed; log close unavailable: {}'.format(exc))
         return True, None
 
     def _defer_terminal_free(self, slot_id, state):
@@ -8888,8 +9693,16 @@ class SlotManager:
                         # (process_exiting) is confirmed, not contradicted.
                         reported = gs._process_knowledge == "exiting"
                         try:
-                            gs.push_event({"type": "process_gone",
-                                           "reason": "process_exit" if reported else "process_exit_unreported"})
+                            # Queued behind the slot's earlier durable writes,
+                            # as every event the game posts is: the record of
+                            # the exit never lands ahead of the story before it.
+                            # A full queue refuses (Busy) before anything is
+                            # recorded; the next watchdog tick retries the reap.
+                            with gs._durability.batch():
+                                gs.push_event({"type": "process_gone",
+                                               "reason": "process_exit" if reported else "process_exit_unreported"})
+                        except Busy:
+                            raise
                         except Exception:
                             pass  # Reaping must not depend on the record.
                     if self.free(slot_id):
@@ -9540,6 +10353,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if reason in {"retired_shim_instance", "duplicate_shim_position", "stale_screenshot_position"}:
             # Acknowledge retirement without executing *any* effect, including
             # stream-closed auto-free and reset. The old outbox can drain safely.
+            # One exception: an act receipt still settles that act's outcome
+            # (an in-game restart replaced the instance after it ran the act).
+            if reason == "retired_shim_instance" and route == "/event" and gs._is_final_act_receipt(body):
+                gs.confirm_retired_instance_act(body)
             self._respond_json({"status": "ignored", "reason": reason})
             return
         if reason:
@@ -9785,7 +10602,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     status=exc.status, error_reason=exc.code)
             else:
                 self._respond_json({"error": exc.code, "credential_model": 1,
-                "remediation": ("This empty bridge is shutting down. Start or connect to a new bridge."
+                "remediation": (exc.detail if exc.detail else
+                    "This empty bridge is shutting down. Start or connect to a new bridge."
                     if exc.code == "bridge_closing" else
                     "This reservation has ended and its retained metadata has expired."
                     if exc.code == "reservation_retired" else
@@ -9896,8 +10714,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             result = self.server.slots.authority.status(list(self.headers.items()), identity)
             gs = self.server.slots.get(result["slot_id"])
             if gs is not None:
+                # process_verified: the reported PID held the registering
+                # connection. The launcher adopts no unverified registration.
                 result.update(game_pid=gs.game_pid, game_process=gs.game_process,
-                              registered_at=gs.registered_at)
+                              registered_at=gs.registered_at, process_verified=gs.process_verified)
             obligation = self.server.slots.cleanup_obligations.get(identity)
             if obligation is not None:
                 result['cleanup'] = obligation
@@ -9948,18 +10768,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         archived = getattr(self, "_reading_archive", False)
         if route == "/status":
-            status_now, closing_seq = gs.closure_barrier(archived)
-            resp = {
+            diagnostics = self.server._diagnostics.status()
+            with gs._lock:
+                status_now, closing_seq = gs._closure_barrier_locked(archived)
+                resp = {
                     "status": status_now,
                     "version": __version__,
                     "shim_protocol_version": SHIM_PROTOCOL_VERSION,
-                    "diagnostics": self.server._diagnostics.status(),
+                    "diagnostics": diagnostics,
                     "end_reason": gs.end_reason,
                     "event_counter": gs.event_counter,
                     "transcript_seq": closing_seq,
                     "game_pid": gs.game_pid,
                     "has_pending_request": not archived and gs.pending_request is not None,
-                    "has_pending_command": not archived and gs.pending_command is not None,
+                    "has_pending_command": not archived and bool(gs.pending_commands),
                     "context": gs.current_context,
                     "config": {
                         "auto_advance": gs.auto_advance,
@@ -9967,11 +10789,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "infer_endings": gs.infer_endings,
                     },
                 }
-            # Include sticky anomaly flag (not cleared on read).
-            if gs.anomaly_flag:
-                resp["anomaly"] = gs.anomaly_flag
-            self._respond_json(resp
-            )
+                # Include sticky anomaly flag (not cleared on read).
+                if gs.anomaly_flag:
+                    resp["anomaly"] = gs.anomaly_flag
+            self._respond_json(resp)
 
         elif route == "/transport":
             self._respond_json(gs.transport_status())
@@ -10020,9 +10841,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._respond_error(400, 'invalid_payload', "last must be a non-negative integer")
                 return
-            self._respond_json({"transcript": gs.get_transcript(last_n=last_n),
-                                "transcript_floor": getattr(gs, "transcript_floor", 1),
-                                "transcript_floor_reason": getattr(gs, "transcript_floor_reason", None)})
+            self._respond_json(gs.get_transcript_response(last_n=last_n))
 
         elif route == "/action":
             request_id = query.get("request_id")
@@ -10111,7 +10930,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._respond_json(snapshot)
 
         elif route == "/screenshot":
-            snapshot = gs.get_screenshot_snapshot()
+            snapshot = gs.get_screenshot_snapshot(query.get("capture_id"))
             screenshot = snapshot["screenshot"]
             if screenshot is None:
                 self._respond_error(404, 'screenshot_unavailable', "No screenshot available.")
@@ -10246,14 +11065,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         if raw_route == "/slots/assign":
             try:
-                result = self.server.slots.claim_registration(headers, body)
+                result = self.server.slots.claim_registration(headers, body, connection=(
+                    self.client_address, self.connection.getsockname()))
                 self.server.slots.clear_registration_attempt(
                     self.server.slots.authority.registration_digest(list(self.headers.items())), game_id=body.get("game_id"),
                     game_pid=body.get("game_pid"), launch_id=body.get("launch_id"))
                 self._respond_json(result)
             except ReservationError as exc:
                 self.server.slots.record_registration_rejection(self.server.slots.authority.registration_digest(list(self.headers.items())),
-                    reason=exc.code, message=exc.code, game_id=body.get("game_id"),
+                    reason=exc.code, message=exc.detail or exc.code, game_id=body.get("game_id"),
                     game_pid=body.get("game_pid"), launch_id=body.get("launch_id"),
                     expected_protocol=SHIM_PROTOCOL_VERSION, received_protocol=body.get("shim_protocol_version"),
                     retry_mode=body.get("registration_retry_mode"),
@@ -10274,7 +11094,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     ok, error = self.server.slots.free_with_status(slot_id)
                     if not ok:
                         if error == 'reservation_busy':
-                            raise Busy()
+                            raise Busy(not_applied=True)
                         if error == 'generation_transition_failed':
                             raise GenerationTransitionError(error)
                         raise OSError("archive_unavailable")
@@ -10429,6 +11249,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             transport = gs.transport_status()
             if transport_health(transport)["blocks_commands"] and gs.request_kind(route, body) != 'replay':
                 self._respond_json({"success": False,
+                    "delivery": DELIVERY_NOT_SENT, "execution_applied": False, "accepted": False,
                     "error": transport_health(transport)["message"],
                     "reason": "shim_transport_" + transport["state"], "transport": transport}, status=409,
                     error_reason="shim_transport_" + transport["state"])
@@ -10892,7 +11713,11 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
                         pending = state._durability.close(timeout=max(0.0, shutdown_deadline - time.monotonic()))
                         if pending:
                             diagnostic('[bridge] Shutdown with {} unacknowledged write batches.'.format(pending))
-                        state._close_log()
+                        try:
+                            if not pending:
+                                state._flush_log()
+                        finally:
+                            state._close_log()
                     except Busy:
                         diagnostic('[bridge] Log writer still busy at shutdown; continuing cleanup.')
                     except Exception as exc:

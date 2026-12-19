@@ -5,7 +5,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from test_timed_choices import decision_timer, ENGINES, SDK_ROOT
+from engine_inventory import sdk_fact
+from test_timed_choices import decision_timer, ENGINES
 from test_button_alternate import scenario
 from vnflight import handlers
 from vnflight.lifecycle import has_actionable_screen_buttons, classify_lifecycle
@@ -13,16 +14,15 @@ from vnflight import format as vnflight_format
 
 
 def transition_types(engine, renpy):
-    path = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/display/transition.py'
-    module = ast.parse(path.read_text(encoding='utf-8-sig'))
-    classes = [node for node in module.body if isinstance(node, ast.ClassDef)
-               and node.name in ('Transition', 'Dissolve')]
+    # The SDK's own Transition and Dissolve classes (pinned excerpt).
+    key = 'display/transition.py:Transition,Dissolve'
+    classes = ast.parse(sdk_fact(engine, key)).body
     class Displayable:
         def __init__(self, **kwargs): pass
     renpy.display.core.Displayable = Displayable
     renpy.display.displayable = NS(Displayable=Displayable)
     namespace = dict(renpy=renpy)
-    exec(compile(ast.Module(body=classes, type_ignores=[]), str(path), 'exec'), namespace)
+    exec(compile(ast.Module(body=classes, type_ignores=[]), engine + ' ' + key, 'exec'), namespace)
     renpy.display.transition = NS(Transition=namespace['Transition'])
     return namespace['Dissolve']
 

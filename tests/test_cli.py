@@ -638,6 +638,18 @@ class TestMcpSubcommandBridgeToken:
         assert args.mcp_bridge is None
         assert args.mcp_token is None
 
+    @pytest.mark.parametrize("argv", [["--token", "owned-secret", "bridge"],
+                                      ["bridge", "--token", "owned-secret"]])
+    def test_retired_token_around_bridge_is_a_usage_error(self, monkeypatch, capsys, argv):
+        import vnflight.bridge as bridge_module
+        monkeypatch.setattr(bridge_module, "run_bridge_server",
+                            lambda *a, **k: pytest.fail("the retired token was ignored"))
+        monkeypatch.setattr(sys, "argv", ["vnflight"] + argv)
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        assert exited.value.code == 2
+        assert "Raw-token arguments are retired" in capsys.readouterr().err
+
     def test_main_wires_mcp_bridge_and_session_to_run_server(self, monkeypatch):
         import vnflight.mcp as vmcp
 
@@ -1618,15 +1630,16 @@ def test_cmd_launch_wait_reports_connect_and_first_choice_timing(
 
 @pytest.mark.parametrize("title_context", [None, "nested"])
 def test_cmd_launch_shows_the_title_controls(monkeypatch, capsys, title_context):
-    """On Ren'Py 6.99 the title reports a nested main_menu
-    context with no title commands, so launch printed nothing and the first
-    "act start" was refused. Launch now shows (and binds) the state view."""
+    """Launch shows (and binds) the title's state view, whatever the shim's
+    title commands are: a generic "start" is not a label on every title
+    (Ren'Py 6.99 reports a nested context with none, another title says
+    "Start game"), so act refused the "act start" launch used to suggest."""
     monkeypatch.setattr(cli, "launch_game", lambda *a, **k: (True, "Launched 'tq6' (slot 5)", 5))
     ctx = {"context": "main_menu", "available_commands": ["start", "quit"]}
     if title_context:
         ctx.update(title_context=title_context, available_commands=["quit"])
     session = Namespace(state=lambda: {"context": ctx, "game_state": {"interactions": [
-        {"id": "_focus_list:Start Game", "display_label": "Start Game"}]}})
+        {"id": "_focus_list:Start game", "display_label": "Start game"}]}})
     monkeypatch.setattr(cli, "_make_session", lambda *a: session)
     monkeypatch.setattr(cli, "_auto_apply_default_profile", lambda *a: None)
     monkeypatch.setattr(cli, "_save_session", lambda *a: None)
@@ -1635,20 +1648,40 @@ def test_cmd_launch_shows_the_title_controls(monkeypatch, capsys, title_context)
 
     def state_tool(ctx_, name, params):
         calls.append(name)
-        return {"controls": [{"number": 1, "label": "Start Game"}],
-                "buttons": "--- OTHER ---\n  1: Start Game"}
+        return {"controls": [{"number": 1, "label": "Start game"}],
+                "buttons": "--- OTHER ---\n  1: Start game"}
 
     monkeypatch.setattr(cli, "handle_tool", state_tool)
+    monkeypatch.setattr(cli, "_private_state_read", lambda ctx_, fmt: state_tool(ctx_, "private", {}))
     monkeypatch.setattr(cli, "_cli_context", lambda *a: None)
     args = Namespace(game="tq6", bridge="http://bridge", games_dir=None, fast_forward=False,
                      auto=True, timeout=None, save_slot=None, quiet=False, json=False,
                      wait=False, target_slot=None, token=None, defer_default_profile=True)
     assert cli.cmd_launch(args, FakeClientState()) == 0
     out = capsys.readouterr().out
-    if title_context:
-        assert calls == ["state"] and "Start Game" in out
-    else:
-        assert calls == [] and "--- MAIN MENU ---" in out
+    # A private probe, then the reply shown.
+    assert calls == ["private", "state"] and "Start game" in out
+    assert "MAIN MENU" not in out and 'act "start"' not in out
+
+
+def test_cmd_launch_title_without_readable_controls_suggests_no_label(monkeypatch, capsys):
+    """A title whose controls are not readable yet names no control to act on."""
+    monkeypatch.setattr(cli, "launch_game", lambda *a, **k: (True, "Launched 'tq6' (slot 5)", 5))
+    session = Namespace(state=lambda: {"context": {
+        "context": "main_menu", "available_commands": ["start", "quit"]}, "game_state": {}})
+    monkeypatch.setattr(cli, "_make_session", lambda *a: session)
+    monkeypatch.setattr(cli, "_auto_apply_default_profile", lambda *a: None)
+    monkeypatch.setattr(cli, "_save_session", lambda *a: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "handle_tool", lambda *a: pytest.fail("no controls to show"))
+    monkeypatch.setattr(cli, "_private_state_read", lambda *a: {"controls": [], "buttons": ""})
+    monkeypatch.setattr(cli, "_cli_context", lambda *a: None)
+    args = Namespace(game="tq6", bridge="http://bridge", games_dir=None, fast_forward=False,
+                     auto=True, timeout=None, save_slot=None, quiet=False, json=False,
+                     wait=False, target_slot=None, token=None, defer_default_profile=True)
+    assert cli.cmd_launch(args, FakeClientState()) == 0
+    out = capsys.readouterr().out
+    assert "`state`" in out and "start" not in out.lower().replace("launched", ""), out
 
 
 def test_cmd_launch_registration_rejection_failure_surfaces_reason(
@@ -1787,10 +1820,7 @@ _REWIND_REFUSAL = {
     "success": False,
     "ok": False,
     "reason": "rollback_disabled_by_game",
-    "error": (
-        "Rollback is disabled by this game (config.rollback_enabled is "
-        "False) -- rewind is never available in this playthrough."
-    ),
+    "error": "Rewind is disabled by the game. Use load() on a save to go back, or continue.",
     "nonce": "abc",
     "command_nonce": "abc",
 }
@@ -1955,7 +1985,7 @@ def test_cmd_rewind_reports_shim_refusal_and_exits_nonzero(monkeypatch, capsys):
     assert rc == 1
     assert calls == [("rewind", {})]
     out = capsys.readouterr().out
-    assert "✗ Rewind failed: Rollback is disabled by this game" in out
+    assert "✗ Rewind failed: Rewind is disabled by the game" in out
     assert "queued" not in out
     assert "✓" not in out
 
@@ -1970,7 +2000,7 @@ def test_cmd_rewind_refusal_json_carries_reason(monkeypatch, capsys):
     assert "success" not in data and data["action_outcome"] == "failed"
     assert data["command"] == "rewind"
     assert data["reason"] == "rollback_disabled_by_game"
-    assert "Rollback is disabled" in data["error"]
+    assert "Rewind is disabled by the game" in data["error"]
 
 
 def test_cmd_rewind_unconfirmed_result_exits_nonzero(monkeypatch, capsys):
@@ -2843,3 +2873,111 @@ def test_mcp_credential_startup_refusal_is_clean(monkeypatch, capsys):
     error = capsys.readouterr().err
     assert 'MCP startup refused' in error and 'VNFLIGHT_SESSION_ENVELOPE' in error
     assert 'Traceback' not in error
+
+
+
+def test_streaming_wait_keeps_its_hand_back_note_out_of_the_story(monkeypatch, capsys):
+    """A round that hands back mid-stream ("No choice yet; call wait") is
+    this command's own next round: the note no longer splits the story."""
+    from vnflight.act_settle import act_story_handback_hint
+    from vnflight.format import build_wait_data, format_wait_text
+
+    def round_(texts, **extra):
+        data = build_wait_data([dict(type="narration", text=text, _seq=seq)
+                                for seq, text in enumerate(texts, 1)])
+        result = format_wait_text(data, fmt="text")
+        result.update(_data=data, **extra)
+        return result
+    rounds = [round_(["Line 22.", "Line 23."], warning=act_story_handback_hint(), _ended_by="story_window"),
+              round_(["Line 24.", "Line 25."], _ended_by="held_line")]
+    monkeypatch.setattr(cli, "handle_tool", lambda ctx, name, params: rounds.pop(0))
+    monkeypatch.setattr(cli, "_bridge_is_up", lambda session: True)
+    monkeypatch.setattr(cli, "_slot_access_denied", lambda session: False)
+    monkeypatch.setattr(cli, "_save_session", lambda *args: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    session = BridgeClient("http://127.0.0.1:1")
+    assert cli._perform_wait(session, _wait_args(), FakeClientState(), 30.0) == 0
+    out = capsys.readouterr().out
+    assert out.index("Line 23.") < out.index("Line 24."), out
+    assert "No choice yet" not in out, out
+
+
+def test_streaming_wait_keeps_an_unsettled_actions_note_out_of_the_story(monkeypatch, capsys):
+    """While an earlier act still delivers its story, a round's note reads
+    "The action ran; more story may still follow. Call wait --action-nonce ...
+    No choice yet; ...". It too only asks for this command's next round."""
+    from vnflight import handlers
+    from vnflight.act_settle import _mark_act_story_continues
+    from vnflight.format import build_wait_data, format_wait_text
+
+    def round_(texts, unsettled=False, **extra):
+        data = build_wait_data([dict(type="narration", text=text, _seq=seq)
+                                for seq, text in enumerate(texts, 1)])
+        result = format_wait_text(data, fmt="text")
+        result.update(_data=data, **extra)
+        if unsettled:
+            result["transaction"] = {"action_nonce": "a1d89d68", "transaction_state": "applied"}
+            handlers._ensure_transaction_recovery_guidance(result)
+            _mark_act_story_continues(result)
+            assert "more story may still follow" in result["warning"]
+        return result
+    rounds = [round_(["Line 32."], unsettled=True),
+              round_(["Line 33."], _ended_by="held_line")]
+    monkeypatch.setattr(cli, "handle_tool", lambda ctx, name, params: rounds.pop(0))
+    monkeypatch.setattr(cli, "_bridge_is_up", lambda session: True)
+    monkeypatch.setattr(cli, "_slot_access_denied", lambda session: False)
+    monkeypatch.setattr(cli, "_save_session", lambda *args: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    session = BridgeClient("http://127.0.0.1:1")
+    assert cli._perform_wait(session, _wait_args(), FakeClientState(), 30.0) == 0
+    out = capsys.readouterr().out
+    assert out.index("Line 32.") < out.index("Line 33."), out
+    assert "more story may still follow" not in out and "No choice yet" not in out, out
+
+
+def test_streaming_wait_keeps_other_notes_of_a_round(monkeypatch, capsys):
+    """Only the wait-again sentences are left out; any other note stays."""
+    from vnflight.act_settle import _mark_act_story_continues
+    from vnflight.format import build_wait_data, format_wait_text
+
+    def round_(texts, **extra):
+        data = build_wait_data([dict(type="narration", text=text, _seq=seq)
+                                for seq, text in enumerate(texts, 1)])
+        result = format_wait_text(data, fmt="text")
+        result.update(_data=data, **extra)
+        return result
+    first = round_(["Line 1."], warning="The external URL was not opened.")
+    _mark_act_story_continues(first)
+    rounds = [first, round_(["Line 2."], _ended_by="held_line")]
+    monkeypatch.setattr(cli, "handle_tool", lambda ctx, name, params: rounds.pop(0))
+    monkeypatch.setattr(cli, "_bridge_is_up", lambda session: True)
+    monkeypatch.setattr(cli, "_slot_access_denied", lambda session: False)
+    monkeypatch.setattr(cli, "_save_session", lambda *args: None)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    session = BridgeClient("http://127.0.0.1:1")
+    assert cli._perform_wait(session, _wait_args(), FakeClientState(), 30.0) == 0
+    out = capsys.readouterr().out
+    assert "The external URL was not opened." in out and "No choice yet" not in out, out
+
+
+@pytest.mark.parametrize("command", ["replay", "advance"])
+def test_cli_replay_and_advance_say_where_to_read_as_mcp_does(monkeypatch, capsys, command):
+    """An applied replay or advance moved the story: like the MCP reply, the
+    CLI line says to read it with wait (unless --wait reads it right away)."""
+    from vnflight import handlers
+    from vnflight.format import set_text_interface
+    monkeypatch.setattr(cli, "_make_session", lambda args, state: BridgeClient("http://127.0.0.1:1"))
+    monkeypatch.setattr(cli, "_cli_context", lambda session, args: None)
+    monkeypatch.setattr(cli, "_save_session", lambda *args: None)
+    monkeypatch.setattr(cli, "_composite_action", lambda ctx, args, name, params: {
+        "ok": True, "success": True, "command": name})
+    monkeypatch.setattr(cli, "_cli_command_retry_guidance", lambda args, session, result, name, params: result)
+    set_text_interface("cli")
+    try:
+        args = Namespace(json=False, quiet=False, diag=False, verbose=False, wait=False, timeout=None)
+        assert getattr(cli, "cmd_" + command)(args, FakeClientState()) == 0
+        mcp_note = handlers.story_landed_note()
+    finally:
+        set_text_interface("mcp")
+    out = capsys.readouterr().out
+    assert "applied." in out and mcp_note in out, out

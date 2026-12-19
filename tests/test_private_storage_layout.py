@@ -23,6 +23,16 @@ def test_fresh_layout_is_bounded_and_retains_the_logical_slot(tmp_path, monkeypa
     prepared = dict(game={'id': 'owned'}, canonical='owned', root=install,
                     install_root=install, command='"' + str(executable) + '"')
     monkeypatch.setattr(launch_isolation, 'verify_plan_shim', lambda *args: None)
+    # On Windows the engine's persistent file in the slot folder must fit in
+    # 259 characters: a long temporary base with the longest slot name may
+    # not, and launch planning then refuses before creating anything.
+    save_root = launch_isolation.private_storage_container(base, 'owned', slot) / 'primary' / 'vnflight' / slot
+    if launch_isolation._WINDOWS_PATHS and len(str(save_root / 'persistent.0000000000.tmp')) >= 260:
+        with pytest.raises(CredentialError, match='too long for Windows'):
+            session_runtime.prepare_launch_options(prepared, 'http://127.0.0.1:9', save_slot=slot,
+                                                   isolation_root=base)
+        assert not base.exists()
+        return
     environment, _, _ = session_runtime.prepare_launch_options(prepared,
         'http://127.0.0.1:9', save_slot=slot, isolation_root=base)
     plan = prepared['launch_plan']
@@ -145,3 +155,31 @@ def test_private_mcp_without_bound_runtime_refuses_before_stop(monkeypatch):
     result = handlers.handle_launch(ctx, {'game_id': 'owned', 'save_slot': 'agent', '_stop_existing': True})
     assert result['reason'] == 'launch_preflight_failed'
     assert 'provisioned session' in result['error']
+
+
+@pytest.mark.parametrize('launch', ['owned/bin/gone.exe', '{root}/owned/bin/gone.exe', 'missing-path-executable'])
+def test_private_replacement_refuses_a_missing_executable_before_stopping(tmp_path, monkeypatch, launch):
+    # Every path form of a declared environment handoff is checked before
+    # the running game is asked to stop for its replacement.
+    import json
+    import shutil
+    from types import SimpleNamespace
+    from vnflight import handlers, lib, mcp
+
+    game = tmp_path / 'owned' / 'game'
+    game.mkdir(parents=True)
+    shutil.copyfile(lib.shim_source_path(), game / 'vnflight.rpy')
+    monkeypatch.setenv('PATH', str(tmp_path / 'empty-path'))
+    (tmp_path / 'vnflight.json').write_text(json.dumps({'games': {'owned': {
+        'game_dir': 'owned', 'launch': launch.format(root=tmp_path.as_posix()), 'handoff': 'environment',
+    }}}), encoding='utf-8')
+    assert lib.shim_report('owned', str(tmp_path))[0] is None
+    client = SimpleNamespace(bridge_url='http://127.0.0.1:9', slot_prefix='/1', is_up=lambda **kwargs: True,
+                             session_runtime=SimpleNamespace(data_dir=tmp_path / 'data'))
+    ctx = handlers.HandlerContext(client, games_dir=str(tmp_path))
+    monkeypatch.setattr(handlers, 'handle_stop', lambda *args: pytest.fail('A missing replacement stopped the game'))
+    params = mcp.apply_private_launch_policy('launch', {'game_id': 'owned'}, shared_bridge=False)
+    result = handlers.handle_launch(ctx, params)
+    assert result.get('reason') == 'launch_preflight_failed'
+    assert 'not found' in result['error']
+    assert client.slot_prefix == '/1'

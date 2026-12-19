@@ -4,13 +4,13 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_command_click_outcome import command_world
-from test_shim_static import exec_shim_nodes, function_node, parse_shim_python
+from test_shim_static import shim_nodes, exec_shim_nodes
 
 
 def world(version='7.5.2'):
     p = command_world(version)
     ns = p.ns
-    exec_shim_nodes([function_node(parse_shim_python(), '_vnf_defer_command')], ns)
+    exec_shim_nodes(shim_nodes('_vnf_defer_command'), ns)
     p.completion = ns['_vnf_defer_command']('inventory_scan', {'nonce': 'scan'}, scoped=True)
     p.queue = lambda: p.completion.queue_click(p.owner.child.action, 'Sword', 'owned',
         ns['_vnf_button_locator'](p.owner.child, 'owned', root=p.owner))
@@ -121,7 +121,7 @@ def test_native_error_reaches_engine_and_owner_knows_effects_may_have_run():
 
 def test_unscoped_command_cannot_start_scoped_native_work():
     p = command_world(); ns = p.ns
-    exec_shim_nodes([function_node(parse_shim_python(), '_vnf_defer_command')], ns)
+    exec_shim_nodes(shim_nodes('_vnf_defer_command'), ns)
     completion = ns['_vnf_defer_command']('legacy', {'nonce': 'old'})
     with pytest.raises(ValueError):
         completion.queue_click(p.owner.child.action, 'Sword', 'owned', object())

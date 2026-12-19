@@ -454,3 +454,16 @@ def test_live_operations_overlap_but_retirement_waits_for_them():
         worker.join(5)
         reaper.join(5)
     assert retired.is_set() and not worker.is_alive() and not reaper.is_alive()
+
+
+def test_only_the_identity_segment_of_a_route_may_be_percent_encoded(authority):
+    core, launcher, _, _, _ = authority
+    claimed(core, launcher)
+    # The bridge routes on the raw path: an encoded route word is unknown
+    # here too, never authorized (and gated) for a route that then 404s.
+    for method, target in (("POST", "/1/%63%6f%6d%6d%61%6e%64"), ("GET", "/1/%73tate"),
+                           ("GET", "/%31/%73tate"), ("POST", "/1/transport/%72etry")):
+        assert failure(400, core.authorize, method, target, SLOT) == "unknown_route"
+    assert core.authorize("GET", "/%31/state", SLOT).slot_id == 1
+    assert core.authorize("GET", "/%45CHOES/state", SLOT).slot_id == 1
+    assert core.authorize("GET", "/reservations/" + quote("game", safe="").replace("g", "%67"), SLOT)

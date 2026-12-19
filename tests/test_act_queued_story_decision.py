@@ -18,6 +18,7 @@ from vnflight.client import BridgeClient
 from vnflight.format import format_wait_text
 from vnflight.handlers import HandlerContext, handle_tool
 from vnflight.lib import ClientState
+from vnflight.presented_table import publish_binding, without_screen
 
 TIMED = dict(id="timed-gate", mode="real_time", start="observed", held=True,
              observed=False, remaining=3, timer_count=1, countdown=False)
@@ -111,10 +112,60 @@ def test_mcp_act_keeps_a_timed_choice_held_while_rows_stay_queued(parked):
     assert calls == []
     assert result["timed_choice"]["observation_submitted"] is False
     assert "has not started" in result["pacing_guidance"]
+    assert result["_timer_pacing"] == result["pacing_guidance"]
+    assert "pacing_guidance" not in without_screen(result)  # The note goes with its timer.
     if parked[0] is EARLIER_DECISION:
         # The reply is left as composed: nothing is merged past the fence.
         assert not result.get("story")
         assert len(client._prefetched_events) == 2
+
+
+# An ordinary screen timer: held while the screen is up, no delivery start.
+SCREEN_TIMER = dict(id="screen-timer", held=True, remaining=7.0, timer_count=1, countdown=False,
+                    outcomes=[{"kind": "return"}])
+
+
+def _settle_timer(fmt, timed, parked=(SCREEN_TEXT, LINE)):
+    def act(ctx, args):
+        ctx.client._prefetched_events = [dict(row) for row in parked]
+        successor = format_wait_text({"timed_choice": timed}, fmt=fmt)
+        successor.update(ok=True, pending={"type": "choice", "choices": [{"index": 1, "label": "Open gate"}]})
+        return successor
+    return act
+
+
+@pytest.mark.parametrize("frontend", ["cli", "mcp-text", "mcp-json"])
+def test_a_withheld_decision_drops_an_ordinary_screen_timer_with_its_screen(tmp_path, frontend):
+    calls = []
+    client = _client(calls)
+    fmt = "text" if frontend == "mcp-text" else "json"
+    assert "seconds remaining" in format_wait_text({"timed_choice": SCREEN_TIMER}, fmt=fmt)["pacing_guidance"]
+    with patch.dict(handlers._HANDLERS, act=_settle_timer(fmt, SCREEN_TIMER)):
+        if frontend == "cli":
+            out = io.StringIO()
+            with patch.object(cli, "_select_cli_session", return_value=client), contextlib.redirect_stdout(out):
+                assert cli.cmd_act(SimpleNamespace(json=True, target="Enter", wait=True, timeout=1),
+                                   ClientState(str(tmp_path))) == 0
+            result = json.loads(out.getvalue())
+        else:
+            result = handle_tool(HandlerContext(client, output_format=fmt), "act",
+                                 {"target": "Enter", "format": fmt})
+    shown = json.dumps(result)
+    assert "pending" not in result and "Earlier story is queued" in result["warning"]
+    for absent in ("timed_choice", "timer_guidance", "_timer_pacing", "pacing_guidance"):
+        assert absent not in result
+    assert "seconds remaining" not in shown and "Timer actions" not in shown
+    assert calls == []
+
+
+def test_a_delivery_note_keeps_other_guidance_when_the_screen_goes():
+    rendered = format_wait_text({"timed_choice": TIMED}, fmt="json")
+    rendered["pacing_guidance"] = "Use replay to follow the recorded continuation."
+    ctx = SimpleNamespace(client=SimpleNamespace(observe_timed_choice=lambda timed: True),
+                          _presentation_lane_epoch=0)
+    publish_binding(ctx, None, rendered, defer_timed_ack=True)
+    assert rendered["pacing_guidance"].startswith("Use replay") and "has not started" in rendered["pacing_guidance"]
+    assert without_screen(rendered)["pacing_guidance"] == "Use replay to follow the recorded continuation."
 
 
 def test_an_earlier_parked_decision_keeps_the_reply_unchanged():
@@ -340,3 +391,63 @@ def test_act_and_state_judge_a_queued_row_by_what_wait_renders(row, withheld):
     assert ("pending" not in act) is withheld
     assert (not state.get("pending")) is withheld
     assert (calls == []) is withheld  # Neither acknowledges a timer it withholds.
+
+
+# A timer whose timeout jumps elsewhere: its outcome belongs to the menu.
+FERRY = {"kind": "jump", "target": "missed_ferry", "description": "The last ferry leaves."}
+
+
+def _timed_act_output(tmp_path, client, frontend, timed, parked):
+    """The act reply exactly as one frontend prints it, and its result."""
+    from vnflight.mcp import _mcp_result_text
+    surface, fmt = frontend.split("-", 1)
+    with patch.dict(handlers._HANDLERS, act=_settle_timer("json" if fmt != "text" else "text", timed, parked)):
+        if surface == "cli":
+            out = io.StringIO()
+            args = SimpleNamespace(json=fmt != "text", debug_json=fmt == "debug", quiet=False,
+                                   target="Enter", wait=True, timeout=1)
+            with contextlib.redirect_stdout(out), patch.object(cli, "_select_cli_session", return_value=client):
+                assert cli.cmd_act(args, ClientState(str(tmp_path))) == 0
+            text = out.getvalue()
+            return (json.loads(text) if fmt != "text" else None), text
+        result = handle_tool(HandlerContext(client, output_format=fmt), "act", {"target": "Enter", "format": fmt})
+        return result, _mcp_result_text("act", {"format": fmt}, result, fmt)
+
+
+@pytest.mark.parametrize("frontend", ["cli-json", "cli-text", "cli-debug", "mcp-text", "mcp-json", "mcp-debug"])
+@pytest.mark.parametrize("withheld", [True, False], ids=["unread", "delivered"])
+def test_a_timed_outcome_stays_with_its_menu(tmp_path, frontend, withheld):
+    calls = []
+    client = _client(calls)
+    parked = (SCREEN_TEXT, LINE) if withheld else (LINE, BOOKKEEPING)
+    result, text = _timed_act_output(tmp_path, client, frontend, dict(TIMED, outcomes=[FERRY]), parked)
+    if withheld:
+        # Only the countdown notice: what the timeout does comes with the menu.
+        assert calls == [] and "Open gate" not in text
+        assert "has not started" in text and "Earlier story is queued" in text
+        for spoiler in (FERRY["description"], FERRY["target"], "Timer actions", "outcomes"):
+            assert spoiler not in text and spoiler not in json.dumps(result), (spoiler, text)
+    else:
+        assert calls == ["timed_observed"]  # The menu is delivered, and its outcome with it.
+        assert FERRY["description"] in text
+
+
+def test_the_wait_after_the_queued_story_delivers_the_timer_outcome_with_its_menu():
+    from vnflight.mcp import _mcp_result_text
+    calls = []
+    client = _client(calls)
+    timed = dict(TIMED, outcomes=[FERRY])
+    live = dict(instance_id="live", reset_generation=0, command_replay_epoch=0, status="connected",
+                game_state={"timed_choice": timed}, transcript=[], event_counter=40,
+                pending_request={"type": "choice_request", "id": "gate", "_seq": 40,
+                                 "choices": [{"index": 1, "label": "Open gate", "sensitive": True}]})
+    client._get = lambda path, **kwargs: (200, live)
+    client.cursor = 5
+    ctx = HandlerContext(client, output_format="text")
+    with patch.dict(handlers._HANDLERS, act=_settle_timer("text", timed)):
+        act = _mcp_result_text("act", {"format": "text"}, handle_tool(ctx, "act", {"target": "Enter"}), "text")
+    assert "has not started" in act and FERRY["description"] not in act and calls == []
+    shown = _mcp_result_text("wait", {"format": "text"}, handle_tool(ctx, "wait", {"timeout": 1}), "text")
+    assert "Before the choice." in shown and "Open gate" in shown
+    assert "Timer actions: " + FERRY["description"] in shown
+    assert calls == ["timed_observed"]

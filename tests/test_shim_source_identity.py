@@ -137,6 +137,7 @@ def test_real_shim_outbox_stamps_both_lanes_with_one_incarnation():
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'VNFBridgeClient')
     ns = exec_shim_nodes([node], dict(os=__import__('os'), threading=threading, time=time, uuid=uuid))
     client = ns['VNFBridgeClient'](SimpleNamespace(enabled=True))
+    client.slot_id = 1
     sent = []
     reset_sent = threading.Event()
     def post(path, body, timeout=2):
@@ -294,3 +295,24 @@ def test_sequence_retention_is_bounded_and_expiry_is_not_success(provisioned_bri
     code, result, _ = send(bridge, slot, instance, 1, route='reset')
     assert code == 409 and result['error'] == 'expired_shim_position'
     assert len(bridge.manager.get(slot)._shim_transport.committed['story']) <= 4
+
+
+def test_an_expired_late_row_is_refused_not_acknowledged(provisioned_bridge, monkeypatch):
+    # Past the retention window the bridge cannot tell a lost reply from a
+    # row it never received: here position 1 never arrived. "ignored" would
+    # tell the shim it is settled and the row would vanish; the refusal is
+    # classed reject, so the shim records an explicit transcript gap.
+    from vnflight.shim_schema import BRIDGE_ERROR_CLASSES
+    from vnflight.shim_transport import ShimTransportWindow
+    monkeypatch.setattr(ShimTransportWindow, 'RETENTION', 4)
+    bridge = provisioned_bridge
+    slot = _assign_slot(bridge)
+    instance = bridge.clients[slot].fixture_shim_instance
+    for seq in range(2, 8):
+        assert send(bridge, slot, instance, seq)[0] == 200
+    for kind, extra in (('narration', {}), ('command_result', dict(command='rewind', nonce='late-1', success=True))):
+        code, result, _ = send(bridge, slot, instance, 1, kind=kind, late_delivery='connection', **extra)
+        assert code == 409 and result['error'] == 'expired_shim_position', (kind, result)
+    assert BRIDGE_ERROR_CLASSES['expired_shim_position'] == 'reject'
+    texts = [row.get('text') for row in bridge.manager.get(slot).get_state()['transcript']]
+    assert 'row-1' not in texts

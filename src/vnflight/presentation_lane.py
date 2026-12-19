@@ -19,7 +19,7 @@ import threading
 from functools import wraps
 from typing import Any, Callable
 
-from .action_outcome import action_verdict
+from .action_outcome import DELIVERY_NOT_SENT, action_verdict
 from .call_scope import _OBSERVATION_GUARD
 from .overlay_presentation import (
     _ACTIVE_PRESENTATION_INVOCATION,
@@ -140,6 +140,8 @@ _PRESENTATION_RESULT_TOOLS = {
     "input_text",
     "screenshot",
     "state",
+    "sections",
+    "info",
     "transcript",
     "back",
     "back_all",
@@ -179,9 +181,8 @@ _PRESENTATION_LANE_PREEMPT_WAIT_S = 8.0
 _PRESENTATION_LANE_PREEMPT_RESERVE_S = 20.0
 
 
-# Only results composed from live wait output may claim deferred overlay rows.
-# State/transcript/debug/lifecycle responses are serialized above, but their
-# flat result shapes cannot place a bridge-sequenced row safely.
+# A current state snapshot can also deliver rows the reader has reached.
+# Transcript and lifecycle responses cannot place a bridge-sequenced row.
 _OVERLAY_PRESENTATION_RESULT_TOOLS = {
     "wait",
     "act",
@@ -198,6 +199,12 @@ def _flush_public_presentation_rows(
     params: dict,
 ) -> None:
     """Claim safe ledger rows at the serialized public result boundary."""
+    data = result.get("_data") or {}
+    if (result.get("delivery") == DELIVERY_NOT_SENT or result.get("_act_not_submitted")
+            or any(row.get("_state_unavailable") or row.get("unread_story")
+                   for row in (result, data))):
+        # A refusal or a withheld screen cannot deliver deferred story.
+        return
     # The presentation-call lock excludes every production caller of the
     # overlay merge here. This RLock acquisition is consequently uncontended;
     # unlike the earlier handler merge, the operation performs no bridge I/O.
@@ -393,7 +400,8 @@ def _acquire_presentation_lane_or_preempt(
 
 def _discard_abandoned_timeline(ctx: Any) -> None:
     """Drop ledger state written for a timeline a preemption abandoned."""
-    ctx.client.presented_decision = None
+    from .presented_table import clear_table
+    clear_table(ctx.client)
     _reset_timeline_context(ctx, clear_client_prefetch=True)
     ctx.overlay.timeline_source_sequences = {}
 
@@ -417,6 +425,23 @@ def _run_preempted_lifecycle_call(
     if isinstance(result, dict):
         return {**result, "presentation_lane_preempted": True}
     return result
+
+
+def _binding_snapshot(ctx):
+    return (getattr(ctx.client, "bridge_url", None),
+            getattr(ctx.client, "slot_prefix", None), ctx.overlay)
+
+
+def _finish_binding_transition(ctx, before, *, forced=False):
+    """Clear only the outgoing reader, never a restored incoming timeline."""
+    url, slot, outgoing = before
+    # ReaderContinuation installs a new overlay together with its cursor,
+    # held rows and scoped delivery evidence. They form one checkpoint.
+    if ctx.overlay is not outgoing:
+        return
+    if forced or (url, slot) != _binding_snapshot(ctx)[:2]:
+        _reset_timeline_context(ctx, clear_client_prefetch=True)
+        ctx.overlay.timeline_source_sequences = {}
 
 
 def run_presentation_transition(
@@ -468,27 +493,15 @@ def _run_presentation_transition_in_lane(
         + float(ctx._presentation_call_watchdog_seconds or 305.0)
     )
     try:
-        binding_before = (
-            getattr(ctx.client, "bridge_url", None),
-            getattr(ctx.client, "slot_prefix", None),
-        )
+        binding_before = _binding_snapshot(ctx)
         result = None
         try:
             result = callback()
             return result
         finally:
-            binding_after = (
-                getattr(ctx.client, "bridge_url", None),
-                getattr(ctx.client, "slot_prefix", None),
-            )
-            applied_forced_reset = bool(
-                reset_context
-                and isinstance(result, dict)
-                and result.get("ok") is True
-            )
-            if applied_forced_reset or binding_after != binding_before:
-                _reset_timeline_context(ctx, clear_client_prefetch=True)
-                ctx.overlay.timeline_source_sequences = {}
+            _finish_binding_transition(ctx, binding_before, forced=bool(
+                reset_context and isinstance(result, dict) and result.get("ok") is True
+                and not result.get("_binding_preserved")))
     finally:
         ctx._presentation_call_name = None
         ctx._presentation_call_thread = None
@@ -556,19 +569,18 @@ def _run_public_tool_in_lane(ctx, name, params, handler):
             ctx, name, params, ctx._presentation_call_started_at)
         token = _ACTIVE_PRESENTATION_INVOCATION.set(id(ctx))
         try:
-            binding_before = (
-                getattr(ctx.client, "bridge_url", None),
-                getattr(ctx.client, "slot_prefix", None),
-            )
+            binding_before = _binding_snapshot(ctx)
             if ctx.hooks.ensure_attached is not None:
-                ctx.hooks.ensure_attached()
-            binding_after = (
-                getattr(ctx.client, "bridge_url", None),
-                getattr(ctx.client, "slot_prefix", None),
-            )
-            if binding_after != binding_before:
-                _reset_timeline_context(ctx, clear_client_prefetch=True)
-                ctx.overlay.timeline_source_sequences = {}
+                try:
+                    ctx.hooks.ensure_attached()
+                except Exception as exc:
+                    # stop names its own target: a selection that cannot be
+                    # played must never keep it from cleaning up. A bare stop
+                    # still says why nothing is bound.
+                    if name != "stop":
+                        raise
+                    params = dict(params, _attach_error=str(exc))
+            _finish_binding_transition(ctx, binding_before)
             if (getattr(ctx, 'reader_attach_pending', None) is not None
                     and name not in _PRESENTATION_LIFECYCLE_TOOLS):
                 from .reader_continuation import attach_reader

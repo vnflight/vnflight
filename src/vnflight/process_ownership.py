@@ -219,6 +219,136 @@ def _windows_command_lines(pids):
     return result
 
 
+def _loopback_endpoint(address):
+    """(ip_address, port) with an IPv4-mapped IPv6 address reduced to IPv4."""
+    import ipaddress
+    host, port = address[0], address[1]
+    ip = ipaddress.ip_address(str(host).split('%', 1)[0])
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip, int(port)
+
+
+class ConnectionNotListed(OSError):
+    """The connection is not in the system's TCP table: its peer has closed it."""
+
+
+def _windows_tcp_owner(client, server):
+    """Owning PID of the client end, from the system TCP tables.
+
+    https://learn.microsoft.com/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable
+    """
+    import ipaddress
+    import socket
+    from ctypes import wintypes as w
+    iphlpapi = ctypes.WinDLL('iphlpapi')
+    iphlpapi.GetExtendedTcpTable.argtypes = (ctypes.c_void_p, ctypes.POINTER(w.DWORD), w.BOOL,
+                                             w.ULONG, ctypes.c_int, w.ULONG)
+    iphlpapi.GetExtendedTcpTable.restype = w.DWORD
+    class Row4(ctypes.Structure):
+        _fields_ = [('state', w.DWORD), ('local_addr', ctypes.c_ubyte * 4), ('local_port', w.DWORD),
+                    ('remote_addr', ctypes.c_ubyte * 4), ('remote_port', w.DWORD), ('pid', w.DWORD)]
+    class Row6(ctypes.Structure):
+        _fields_ = [('local_addr', ctypes.c_ubyte * 16), ('local_scope', w.DWORD), ('local_port', w.DWORD),
+                    ('remote_addr', ctypes.c_ubyte * 16), ('remote_scope', w.DWORD),
+                    ('remote_port', w.DWORD), ('state', w.DWORD), ('pid', w.DWORD)]
+    owners = set()
+    # Only the client's own address family: an IPv4-mapped peer was reduced
+    # to IPv4, and IPv4 connections are listed in the IPv4 table.
+    families = ((socket.AF_INET, Row4),) if client[0].version == 4 else ((23, Row6),)  # 23: AF_INET6
+    for family, row_type in families:
+        size = w.DWORD(0)
+        buffer = None
+        for _ in range(4):  # The table can grow between the size query and the read.
+            result = iphlpapi.GetExtendedTcpTable(buffer, ctypes.byref(size), False, family, 5, 0)
+            if result == 0:
+                break
+            if result != 122:  # ERROR_INSUFFICIENT_BUFFER
+                raise OSError('TCP connection table unavailable (error {})'.format(result))
+            buffer = ctypes.create_string_buffer(size.value + 4096)
+            size = w.DWORD(len(buffer))
+        else:
+            raise OSError('TCP connection table kept changing')
+        if buffer is None:
+            continue
+        count = w.DWORD.from_buffer(buffer).value
+        rows = ctypes.cast(ctypes.addressof(buffer) + ctypes.sizeof(w.DWORD), ctypes.POINTER(row_type))
+        for index in range(count):
+            row = rows[index]
+            local = _loopback_endpoint((ipaddress.ip_address(bytes(row.local_addr)),
+                                        socket.ntohs(row.local_port & 0xffff)))
+            remote = _loopback_endpoint((ipaddress.ip_address(bytes(row.remote_addr)),
+                                         socket.ntohs(row.remote_port & 0xffff)))
+            if local == client and remote == server:
+                owners.add(row.pid)
+    # A closed connection lingering in TIME_WAIT is listed with process id 0.
+    owners.discard(0)
+    if not owners:
+        raise ConnectionNotListed('Registering connection not found in the TCP table')
+    if len(owners) != 1:
+        raise OSError('Registering connection is listed more than once')
+    return owners.pop()
+
+
+def _linux_tcp_inode(client, server):
+    """Socket inode of the client end, from this network namespace's tables."""
+    import ipaddress
+    import struct
+    inodes = set()
+    for name in ('tcp', 'tcp6'):
+        try:
+            lines = Path('/proc/net/' + name).read_text().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            fields = line.split()
+            endpoints = []
+            for text in fields[1:3]:
+                address, port = text.split(':')
+                # The kernel prints each 32-bit word of the address as a
+                # host-order integer: pack it back to the address bytes.
+                raw = b''.join(struct.pack('=I', int(address[i:i + 8], 16))
+                               for i in range(0, len(address), 8))
+                endpoints.append(_loopback_endpoint((ipaddress.ip_address(raw), int(port, 16))))
+            if endpoints[0] == client and endpoints[1] == server:
+                inodes.add(int(fields[9]))
+    inodes.discard(0)  # A closed socket lingering in the table has no inode.
+    if not inodes:
+        raise ConnectionNotListed('Registering connection not found in the TCP table')
+    if len(inodes) != 1:
+        raise OSError('Registering connection is listed more than once')
+    return inodes.pop()
+
+
+def tcp_connection_owned_by(pid, client, server):
+    """True when ``pid`` holds the client end of this loopback connection.
+
+    ``client`` is the peer address the server accepted and ``server`` the
+    server's own socket address. The answer comes from the operating system,
+    never from what the peer says. OSError means the owner cannot be
+    determined (an unsupported platform, a denied lookup): callers must refuse.
+    """
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('Invalid process id')
+    client, server = _loopback_endpoint(client), _loopback_endpoint(server)
+    if os.name == 'nt':
+        return _windows_tcp_owner(client, server) == pid
+    if Path('/proc/net/tcp').exists():
+        target = 'socket:[{}]'.format(_linux_tcp_inode(client, server))
+        try:
+            descriptors = os.listdir('/proc/{}/fd'.format(pid))
+        except (FileNotFoundError, ProcessLookupError):
+            raise OSError('The reported process has exited or its descriptors are hidden') from None
+        for descriptor in descriptors:
+            try:
+                if os.readlink('/proc/{}/fd/{}'.format(pid, descriptor)) == target:
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        return False
+    raise OSError('Connection ownership lookup is supported on Windows and Linux only')
+
+
 def process_started_at(record):
     """Wall-clock seconds for diagnostics/registration bounds, never identity."""
     if not _valid_owned_record(record):
@@ -290,6 +420,80 @@ def _owned_windows_identity(kernel, handle, pid):
             raise ProcessLookupError(pid) from None
         raise
     return {"pid": pid, "created_at": ticks / 10000000.0, "executable": os.path.normcase(buffer.value)}
+
+
+def _launcher_thread_states(pid):
+    # A worker thread can fork even after the leader stops. A task name
+    # can itself contain a closing parenthesis.
+    return {(task / "stat").read_bytes().rsplit(b") ", 1)[-1][:1].decode("ascii")
+            for task in Path("/proc/{}/task".format(pid)).iterdir()}
+
+
+@contextmanager
+def _pause_linux_launcher(record):
+    """Stop a verified session leader from forking during the final census."""
+    fd = None
+    paused = False
+    pid = record["pid"]
+    try:
+        try:
+            if ("linux_start_ticks" in record and hasattr(os, "pidfd_open")
+                    and hasattr(signal, "pidfd_send_signal") and pid != os.getpid()
+                    and os.getsid(pid) == pid):
+                fd = os.pidfd_open(pid)
+                states = _launcher_thread_states(pid)
+                if states and not states.intersection(("T", "t")) and owned_process_state(record) == "alive":
+                    signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                    paused = True
+                    deadline = time.monotonic() + 0.5
+                    while _launcher_thread_states(pid) != {"T"} and time.monotonic() < deadline:
+                        time.sleep(.01)
+        except OSError:
+            pass  # Older kernel, inaccessible tasks or already gone. Use the ordinary census.
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if paused:
+                    # An interrupted stop must not leave the launcher frozen.
+                    signal.pidfd_send_signal(fd, signal.SIGCONT)
+            except OSError:
+                pass  # Normally gone by now.
+            finally:
+                os.close(fd)
+
+
+@contextmanager
+def held_owned_process(record):
+    """Keep a live owned process's PID its own, also after it exits.
+
+    Yields True only while that holds: on Windows an open handle to the
+    verified process keeps the system from reusing its PID, so a census
+    taken after the process ended still reads its children by parentage
+    (capture_launched_children with handle_held=True). POSIX has no such
+    hold. On Linux pause it for the pre-exit census instead.
+    """
+    if not _valid_owned_record(record):
+        yield False
+        return
+    if os.name != "nt":
+        with _pause_linux_launcher(record):
+            yield False
+        return
+    holder = _owned_windows_handle(record["pid"])
+    try:
+        kernel, handle = holder.__enter__()
+    except OSError:  # Including ProcessLookupError: nothing left to hold.
+        yield False
+        return
+    try:
+        try:
+            held = _owned_identity_state(record, _owned_windows_identity(kernel, handle, record["pid"])) == "alive"
+        except OSError:
+            held = False
+        yield held
+    finally:
+        holder.__exit__(None, None, None)
 
 
 def read_process_lifetime(pid):
@@ -488,6 +692,101 @@ def adopt_spawned_process(spawned, reported_pid):
     return None
 
 
+_MAX_LAUNCHED_CHILDREN = 32
+
+
+def _linux_parent_rows():
+    """(pid, parent pid, session id, start ticks) of every readable /proc row."""
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / 'stat').read_text(errors='replace').rsplit(')', 1)[1].split()
+            yield dict(pid=int(entry.name), parent_pid=int(fields[1]), session=int(fields[3]),
+                       ticks=int(fields[19]))
+        except (OSError, ValueError, IndexError):
+            continue
+
+
+def _launch_census_rows():
+    """(taken, rows) for capture_launched_children, or None on another platform.
+
+    Windows rows carry their identity, read after the snapshot: ``taken`` is
+    the snapshot moment, and a process created after it may have taken a
+    listed child's PID. Linux rows carry the session and the start ticks the
+    identity read must match.
+    """
+    if os.name == 'nt':
+        taken = time.time() + 11644473600
+        return taken, [dict(row, identity={key: row.get(key) for key in ('pid', 'created_at', 'executable')})
+                       for row in _windows_process_rows()]
+    if Path('/proc').is_dir():
+        return None, list(_linux_parent_rows())
+    return None
+
+
+def capture_launched_children(launcher, *, handle_held=True):
+    """Exact identities of the processes a launcher started, proven by parentage.
+
+    Call only while the caller still holds the launcher's spawn handle
+    (Windows) or has not reaped it (POSIX): the launcher's PID then names no
+    other process, so a process whose parent is that PID and that started
+    after the launcher is its child, also once the launcher has exited (a
+    Ren'Py 6.99 renpy.exe starts the engine and exits). On Linux an exited
+    launcher's children are reparented, but they stay in its session: a
+    session's id is its leader's PID, and only the process holding that PID
+    can start one (POSIX launches start in a new session), so a process in
+    that session that started after the launcher is the launch's own.
+    A child's own children count while that child is alive after the census
+    was read.
+    Without the handle (handle_held=False: a stop in another process), the
+    launcher's PID is its own only while it runs: it must still be alive
+    after the census was read, which proves the PID named it for the whole
+    time the census covers.
+    A row whose identity cannot be read is left out. Nothing is matched by
+    name or path, and the identities grant a signal only through
+    terminate_owned_process's identity check.
+    """
+    if not _valid_owned_record(launcher):
+        return []
+    try:
+        census = _launch_census_rows()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    if census is None:
+        return []
+    taken, rows = census
+    if not handle_held and owned_process_state(launcher) != 'alive':
+        return []
+    found, frontier, seen = [], [(launcher, True)], {launcher['pid']}
+    while frontier and len(found) < _MAX_LAUNCHED_CHILDREN:
+        parent, held = frontier.pop()
+        # An unheld parent's PID is its own only while it is alive.
+        if not held and owned_process_state(parent) != 'alive':
+            continue
+        for row in rows:
+            member = row.get('parent_pid') == parent['pid'] or (held and row.get('session') == parent['pid'])
+            if not member or row['pid'] in seen:
+                continue
+            identity = row.get('identity')
+            if identity is None:
+                try:
+                    identity = read_owned_process(row['pid'])
+                except (OSError, ValueError):
+                    continue
+                if identity.get('linux_start_ticks') != row.get('ticks'):
+                    continue  # Not the process the census listed under this parent.
+            if (not _valid_owned_record(identity) or identity['created_at'] < parent['created_at']
+                    or (taken is not None and identity['created_at'] > taken)):
+                continue
+            seen.add(row['pid'])
+            found.append(identity)
+            frontier.append((identity, False))
+            if len(found) >= _MAX_LAUNCHED_CHILDREN:
+                break
+    return found
+
+
 def owned_process_state(record):
     if not _valid_owned_record(record):
         return "unknown"
@@ -644,7 +943,14 @@ def terminate_owned_process(record):
     sent = False
     try:
         if hasattr(os, "pidfd_open"):
-            pidfd = os.pidfd_open(pid)
+            try:
+                pidfd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                raise
+            except OSError:
+                # Some kernels answer EINVAL for a PID already reaped. Without
+                # a pidfd, the identity is checked again before each signal.
+                pidfd = None
         state = owned_process_state(record)
         if state == "dead":
             return True

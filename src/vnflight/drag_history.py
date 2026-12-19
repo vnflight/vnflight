@@ -100,6 +100,10 @@ class DragHistory:
                 if not create and not path.exists():
                     yield None
                     return
+                if not create:
+                    connection = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=2)
+                    yield connection
+                    return
                 path.parent.mkdir(parents=True, exist_ok=True)
                 connection = sqlite3.connect(str(path), timeout=2)
             connection.execute('PRAGMA cache_size=-64')

@@ -36,7 +36,7 @@ def _settled(result):
     return handlers.render_tool_result_text(result)
 
 
-def test_the_capture_shows_the_r24_contradiction():
+def test_the_capture_reports_one_option_as_both_taken_and_pending():
     text = handlers.render_tool_result_text(_captured('taken_row'))
     assert 'only option, taken automatically: Reply 1.' in text
     assert 'will be taken automatically: Reply 1.' in text

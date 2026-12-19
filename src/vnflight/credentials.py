@@ -303,7 +303,7 @@ def build_child_env(parent: Mapping[str, str], *, kind: str, data_dir=None,
                     session_file=None, shim_token=None, game_launch_id=None, game_id=None,
                     bridge_url=None, save_slot=None, enabled=None, debug=None,
                     debug_logs=None, move_host_pointer=None, strict_action_bindings=None,
-                    external_links=None):
+                    external_links=None, save_owner=None):
     """Sanitize a copy, then add only the intended agent or game credential inputs."""
     remove = {
         "VNFLIGHT_TOKEN", "VNFLIGHT_ADMIN_TOKEN", "VNFLIGHT_LAUNCHER_TOKEN",
@@ -314,13 +314,14 @@ def build_child_env(parent: Mapping[str, str], *, kind: str, data_dir=None,
         "VNFLIGHT_BRIDGE_URL", "VNFLIGHT_SAVE_SLOT", "VNFLIGHT_ENABLED",
         "VNFLIGHT_DEBUG", "VNFLIGHT_DEBUG_LOGS", "VNFLIGHT_MOVE_HOST_POINTER",
         "VNFLIGHT_STRICT_ACTION_BINDINGS", "VNFLIGHT_EXTERNAL_LINKS",
-        "VNFLIGHT_SHIM_TOKEN", "VNFLIGHT_GAME_ID",
+        "VNFLIGHT_SHIM_TOKEN", "VNFLIGHT_GAME_ID", "VNFLIGHT_SAVE_OWNER",
     }
     result = (game_base_environment(parent) if kind == "game"
               else {k: v for k, v in parent.items() if k.upper() not in remove})
     if kind == "agent":
         game_options = (shim_token, game_launch_id, game_id, bridge_url, save_slot, enabled,
-                        debug, debug_logs, move_host_pointer, strict_action_bindings, external_links)
+                        debug, debug_logs, move_host_pointer, strict_action_bindings, external_links,
+                        save_owner)
         if data_dir is None or session_file is None or any(v is not None for v in game_options):
             raise CredentialError("Agent child needs data root and session path only")
         result.update(VNFLIGHT_PRINCIPAL="agent",
@@ -353,6 +354,10 @@ def build_child_env(parent: Mapping[str, str], *, kind: str, data_dir=None,
         result["VNFLIGHT_EXTERNAL_LINKS"] = external_links
         if save_slot is not None:
             result["VNFLIGHT_SAVE_SLOT"] = validate_save_slot(save_slot)
+        if save_owner is not None:
+            # The launcher's slot that owns this launch's saves in a shared
+            # save folder, the same across its relaunches.
+            result["VNFLIGHT_SAVE_OWNER"] = validate_save_slot(save_owner)
         if debug_logs is not None:
             result["VNFLIGHT_DEBUG_LOGS"] = _credential_text(debug_logs, "debug logs")
     else:
@@ -389,7 +394,13 @@ def validate_session(value) -> dict:
             raise ValueError()
         for identity, record in reservations.items():
             _credential_text(identity, "game launch identity")
-            if set(record) - {"game_id", "slot_id", "slot_token", "shim_token_hash", "status", "process", "launch_file", "launch_resources", "installation", "cleanup_pending", "exit_observation", "cleanup_abandoned", "stop_requested"}:
+            if set(record) - {"game_id", "slot_id", "slot_token", "shim_token_hash", "status", "process", "launch_file", "launch_resources", "installation", "cleanup_pending", "exit_observation", "cleanup_abandoned", "stop_requested", "launched_children", "older_engine"}:
+                raise ValueError()
+            if 'launched_children' in record and (
+                    not isinstance(record['launched_children'], list) or len(record['launched_children']) > 32
+                    or not all(_valid_owned_record(child, persisted=True) for child in record['launched_children'])):
+                raise ValueError()
+            if 'older_engine' in record and type(record['older_engine']) is not bool:
                 raise ValueError()
             if 'stop_requested' in record and type(record['stop_requested']) is not bool:
                 raise ValueError()

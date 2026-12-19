@@ -47,8 +47,9 @@ def fixture(focus=False):
 
 def publish(f, widgets, focus=False):
     if focus:
-        # The tree is opaque; actual supplementation sees owned focus widgets.
-        screen = Container()
+        # A built screen always has a child, even when it exposes its
+        # controls only through focus. A missing child means still unbuilt.
+        screen = Container(Container())
         f.ns['renpy'].display.focus.focus_list = [
             NS(widget=w, arg=None, screen=NS(screen_name=('menu',))) for w in widgets]
         tag = 'menu'
@@ -137,3 +138,21 @@ def test_hostile_metadata_never_removes_healthy_siblings(pattern, formatting):
     assert [row['label'] for row in public['controls']] == expected
     assert [row['number'] for row in public['controls']] == list(range(1, len(pattern) + 1))
     assert len(logs) == int(any(attr is not None for attr in pattern))
+
+
+@pytest.mark.parametrize("infer", [False, True])
+def test_unbuilt_sibling_keeps_focus_metadata_private(infer):
+    f, logs = fixture(focus=True)
+    f.ns["vnf_player"].infer_control_labels = infer
+    menu = Container(Container())
+    form = Container()
+    menu.modal = form.modal = False
+    attempts = []
+    form.update = lambda: attempts.append(True)  # Still no child after the build.
+    f.p.screens.update(menu=menu, form=form)
+    f.ns["renpy"].display.focus.focus_list = [
+        NS(widget=Button("Submit", hostile("value")), arg=None, screen=NS(screen_name=("menu",)))]
+    f.ns["_vnf_scrape_visible_screens"](force=True)
+    assert attempts
+    assert [r["label"] for r in f.p.bridge.current_game_state["screen_buttons"]] == ["Submit"]
+    assert not logs  # Even a failing metadata getter should never run here.

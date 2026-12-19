@@ -23,7 +23,7 @@ def source_note(url, manifest_sha256):
     if not _text(url):
         raise ValueError('Invalid adapter source provenance')
     parsed = urlsplit(url)
-    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None or parsed.password is not None
             or not _text(url) or not _digest(manifest_sha256)):
         raise ValueError('Invalid adapter source provenance')
     public_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', ''))

@@ -49,7 +49,8 @@ class DurabilityTicket:
     def wait(self, timeout=1.0):
         if timeout is None or not math.isfinite(timeout) or timeout < 0:
             raise ValueError('A finite nonnegative durability timeout is required')
-        if not self.done.wait(timeout):
+        barrier = getattr(self, "predecessor", None) or self
+        if not barrier.done.wait(timeout):
             raise Busy()  # Accepted in memory; retry the SAME identity.
 
 
@@ -216,6 +217,7 @@ class DurabilityWriter:
             delay = .05
 
     def close(self, timeout=1.0):
+        deadline = time.monotonic() + timeout
         try:
             self.barrier(timeout)
         except Busy:
@@ -224,6 +226,9 @@ class DurabilityWriter:
             self._stopping = True
             self._condition.notify_all()
             pending = len(self._queue)
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         return pending
 
 

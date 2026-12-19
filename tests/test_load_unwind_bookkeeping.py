@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from test_shim_static import function_node, load_shim_functions, parse_shim_python
+from test_shim_static import _SAVE_STORE_HELPERS, function_node, load_shim_functions, parse_shim_python
 from python_runtime_helpers import python_script_command, sdk_python
 
 
@@ -60,7 +60,7 @@ def test_sdk6_keeps_original_exception_after_nested_receipt_failures(tmp_path):
     body = "\n".join(ast.unparse(function_node(parse_shim_python(), name)) for name in (
         "_vnf_cmd_load", "_vnf_receipt", "_vnf_is_load_success_exception",
         "_vnf_begin_load_attempt", "_vnf_fail_load_attempt", "_vnf_finish_load_attempt",
-        "_vnf_command_phase", "_vnf_page_one_slot", "_vnf_bare_number_slot"))
+        "_vnf_command_phase", "_vnf_page_one_slot", "_vnf_bare_number_slot") + _SAVE_STORE_HELPERS)
     harness = r'''
 class Box(object):
     def __init__(self, **kw): self.__dict__.update(kw)
@@ -80,6 +80,8 @@ _vnf_runtime = Box(_vnf_load_attempt=None, _vnf_restore=None)
 _vnf_text = unicode
 _vnf_os = __import__('os')
 _vnf_engine_entry = lambda *args: None
+_vnf_save_tag = lambda: None  # An isolated store: no ownership checks.
+_vnf_private_saves = lambda: False
 _vnf_log = fail
 _vnf_clear_active_request = fail
 _vnf_remember_command_result = lambda nonce, row: cache.update({nonce: dict(row)})

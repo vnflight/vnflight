@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vnflight import handlers
+from vnflight import handlers, presented_table
 
 
 def stale_numbered():
@@ -43,7 +43,7 @@ def run(monkeypatch, attempts, params=None, ctx=None, interrupt=False, rebind=Tr
         return sequence.pop(0)
     monkeypatch.setattr(handlers, "_handle_act_composed", composed)
     # The private re-check is exercised separately; here it reports "unchanged".
-    monkeypatch.setattr(handlers, "_act_retry_rebind",
+    monkeypatch.setattr(presented_table, "retry_rebind",
                         lambda ctx_, deadline, shown, number: FROZEN if rebind else None)
     monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
     monkeypatch.setattr(handlers, "_act_interrupt_requested", lambda ctx_: interrupt)
@@ -89,7 +89,7 @@ def test_unproven_or_other_refusals_reach_the_agent(monkeypatch, refusal):
     assert len(calls) == 1 and "attempts" not in result
 
 
-@pytest.mark.parametrize("story", [{"text": "[Foggy] Hm."}, {"wait": {"story": [{"text": "x"}]}},
+@pytest.mark.parametrize("story", [{"text": "[Robin] Hm."}, {"wait": {"story": [{"text": "x"}]}},
                                    {"unread_story": True}])
 def test_a_refusal_that_carries_story_is_not_retried(monkeypatch, story):
     result, calls, _ = run(monkeypatch, [dict(stale_numbered(), **story), applied("b")])
@@ -208,11 +208,11 @@ def _binding(bridge, labels, owner="1:1"):
 def test_identity_equivalence_uses_real_bridge_bindings():
     from vnflight.bridge import GameState
     bridge = GameState()
-    shown = _binding(bridge, ["[Take the blade.]", "[Enter the basement.]"])
-    assert handlers._decisions_equivalent(shown, _binding(bridge, ["[Take the blade.]", "[Enter the basement.]"]))
-    assert not handlers._decisions_equivalent(shown, _binding(bridge, ["[Take the blade.]", "[Enter the basement.]"], owner="2:1"))
-    assert not handlers._decisions_equivalent(shown, dict(shown, target_occurrences={"k": 2}))
-    assert not handlers._decisions_equivalent(shown, dict(shown, timeline_serial=9))
+    shown = _binding(bridge, ["[Take the chalk.]", "[Enter the workshop.]"])
+    assert presented_table.decisions_equivalent(shown, _binding(bridge, ["[Take the chalk.]", "[Enter the workshop.]"]))
+    assert not presented_table.decisions_equivalent(shown, _binding(bridge, ["[Take the chalk.]", "[Enter the workshop.]"], owner="2:1"))
+    assert not presented_table.decisions_equivalent(shown, dict(shown, target_occurrences={"k": 2}))
+    assert not presented_table.decisions_equivalent(shown, dict(shown, timeline_serial=9))
 
 
 def _table(labels, ids=None):
@@ -227,13 +227,13 @@ def _table(labels, ids=None):
 def test_full_table_comparison_has_no_length_cap_and_pins_the_selected_row():
     labels = ["b%d" % i for i in range(1, 63)]
     shown = _table(labels)
-    assert handlers._tables_equivalent(shown, _table(labels, ids=["x%d" % i for i in range(1, 63)]), 61)
+    assert presented_table.tables_equivalent(shown, _table(labels, ids=["x%d" % i for i in range(1, 63)]), 61)
     swapped = labels[:-2] + [labels[-1], labels[-2]]
-    assert not handlers._tables_equivalent(shown, _table(swapped), 61)
+    assert not presented_table.tables_equivalent(shown, _table(swapped), 61)
     rebound = _table(labels)
     rebound["interactions"][60] = dict(rebound["interactions"][60], binding_revision=2)
-    assert not handlers._tables_equivalent(shown, rebound, 61)
-    assert not handlers._tables_equivalent(shown, _table(labels), 99)  # no such row
+    assert not presented_table.tables_equivalent(shown, rebound, 61)
+    assert not presented_table.tables_equivalent(shown, _table(labels), 99)  # no such row
 
 
 @pytest.mark.parametrize("target", ["Yes", "1"])
@@ -296,13 +296,13 @@ def test_public_and_direct_routes_retry_only_onto_the_shown_menu(monkeypatch, pu
                     "execution_applied": False, "action_nonce": "A", "pending": False, "error": "frame unavailable"}
         return {"ok": True, "success": True, "resolved_as": "choice"}
     client.act = act
-    real = handlers._act_retry_rebind
+    real = presented_table.retry_rebind
     def rebind(ctx, deadline, shown, number):
         frozen = real(ctx, deadline, shown, number)
         if frozen is not None and race:
             client._state = _menu_state("req-2", ["Yes", "Sell the horse"])
         return frozen
-    monkeypatch.setattr(handlers, "_act_retry_rebind", rebind)
+    monkeypatch.setattr(presented_table, "retry_rebind", rebind)
     ctx = handlers.HandlerContext(client=client)
     params = {"target": target, "wait": False}
     result = handlers.handle_tool(ctx, "act", params) if public else handlers.handle_act(ctx, params)
@@ -338,7 +338,7 @@ def test_reordered_native_buttons_beyond_any_diagnostic_cap_are_not_retried(monk
             for i in range(1, count + 1)]
     before = screen(rows)
     after = screen(rows[:-2] + [rows[-1], rows[-2]])
-    assert handlers._decisions_equivalent(before["decision"], after["decision"])
+    assert presented_table.decisions_equivalent(before["decision"], after["decision"])
     client = MockClient()
     client._state = before
     client.presented_decision["interactions"] = before["game_state"]["interactions"]
@@ -469,3 +469,38 @@ def test_absorbing_a_consumed_wait_keeps_ending_and_lifecycle_rows():
     h._merge_newer_render(result, {'endings': [{'name': 'fixture'}],
                                              'lifecycle': [{'kind': 'game_ended'}]}, keep_story=True, adopt_state=False)
     assert result['endings'] == [{'name': 'fixture'}] and result['lifecycle'] == [{'kind': 'game_ended'}]
+
+
+@pytest.mark.parametrize("by", ["auto", "label"])
+def test_retry_cannot_turn_a_button_id_into_a_different_rows_label(monkeypatch, by):
+    from test_handlers import MockClient, _state_with_decision
+    from vnflight.action_surface import decision_surface_rows, project_presented_actionable_items
+
+    rows = [dict(id=screen + ":" + label, display_label=label, source="button", type="button",
+                 screen=screen, index=i, enabled=True, binding_revision=1, binding_support="native",
+                 action_strs=["Return(%d)" % i])
+            for i, (screen, label) in enumerate([("map", "Garden"), ("quest", "map:Garden")], 1)]
+    client = MockClient()
+    state = _state_with_decision({"game_state": {"interactions": rows, "screen_buttons": [
+        dict(row, label=row["display_label"]) for row in rows]}})
+    state["decision"]["surface_rows"] = decision_surface_rows(
+        state["game_state"], {}, project_presented_actionable_items)
+    client._state = state
+    ctx = handlers.HandlerContext(client=client)
+    handlers.handle_tool(ctx, "state", {})
+    submissions = []
+
+    def act(target, _nonce=None):
+        submissions.append(target)
+        if len(submissions) == 1:
+            return dict(ok=False, success=False, transaction_state="failed", reason="stale_surface",
+                        execution_applied=False, action_nonce="one", pending=False, error="frame unavailable")
+        return dict(ok=True, success=True, resolved_as="button")
+
+    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    client.act = act
+    handlers.handle_tool(ctx, "act", dict(target="map:Garden", by=by, wait=False))
+    expected = "map:Garden" if by == "auto" else "quest:map:Garden"
+    assert submissions and set(submissions) == {expected}
+    if by == "label":
+        assert len(submissions) == 2

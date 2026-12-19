@@ -64,4 +64,4 @@ def test_leaving_the_fixed_region_restores_ordinary_advance_guidance(monkeypatch
     assert ns['_vnf_playback_status']()['pause_reason'] == 'fixed_rollback'
     fixed[0] = False
     result = format_wait_text({'playback_status': ns['_vnf_playback_status']()})
-    assert 'Use advance()' in result['pacing_guidance'] and 'replay()' not in result['pacing_guidance']
+    assert 'use advance()' in result['pacing_guidance'] and 'replay()' not in result['pacing_guidance']

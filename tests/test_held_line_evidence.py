@@ -172,7 +172,7 @@ def _shim(owner=None, interact_type='say', pause=None, root=None, skipping=None,
     # The loader brings the real If()-aware classifier along; its leaves (one
     # action's outcome, the recorded If() alternatives) have their own tests,
     # and test_timer_classifier_agreement joins them with SDK actions.
-    ns.update(_vnf_timer_part_outcome=lambda action: dict(
+    ns.update(_vnf_timer_part_outcome=lambda action, bind=False, writers=None: dict(
                   kind='nonreturning' if action is None else OUTCOMES[action]),
               _vnf_timer_alternatives=lambda timer: timer.alternatives,
               _vnf_internal_timer=lambda timer: getattr(timer, 'ours', False))

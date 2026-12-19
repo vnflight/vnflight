@@ -77,6 +77,7 @@ def delivery():
         '_vnf_elapsed_time': lambda: clock.elapsed,
     })
     client = ns['VNFBridgeClient'](NS(enabled=True))
+    client.slot_id = 1
     return clock, client
 
 

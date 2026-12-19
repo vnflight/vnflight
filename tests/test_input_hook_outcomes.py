@@ -163,7 +163,7 @@ def _input_then(monkeypatch, receipt, pending, command_results=()):
     if command_results:
         wait_result['command_results'] = list(command_results)
     monkeypatch.setattr(handlers, 'handle_wait', lambda ctx, params: dict(wait_result))
-    result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Leto'})
+    result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Ari'})
     public = handlers.strip_internal_result_fields(result)
     return result, public, handlers.render_tool_result_text(public)
 
@@ -192,7 +192,7 @@ def test_next_menu_rewords_but_keeps_a_hook_failure_or_open_receipt(monkeypatch,
 
 @pytest.mark.parametrize('receipt', [PENDING, FAILED])
 def test_next_menu_rewords_a_text_format_wait(monkeypatch, receipt):
-    # Roadwarden (White Marshes): MCP waits come back in text format, where
+    # MCP waits come back in text format, where
     # "pending" is the rendered menu and the structured one is in "_data".
     from vnflight.format import format_wait_text
     client = MockClient(); client._state = {'custom_commands': ['after_input_text']}
@@ -206,14 +206,14 @@ def test_next_menu_rewords_a_text_format_wait(monkeypatch, receipt):
         out['_data'] = data
         return out
     monkeypatch.setattr(handlers, 'handle_wait', text_wait)
-    result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Leto'})
+    result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Ari'})
     text = handlers.render_tool_result_text(handlers.strip_internal_result_fields(result))
     assert result['auto_confirm_after_progress'] is True
     assert 'Input was entered' not in text and 'Your input was taken and the story moved on' in text
 
 
 
-TOPIC = dict(label='How can I reach White Marshes?', screen='nvl', actions=['Jump'], _category='topics')
+TOPIC = dict(label='Which train stops at Cedar Junction?', screen='nvl', actions=['Jump'], _category='topics')
 CONFIRM = dict(label='Confirm', screen='input', actions=['Function'])
 
 
@@ -223,7 +223,7 @@ CONFIRM = dict(label='Confirm', screen='input', actions=['Function'])
     ([CONFIRM], False),
 ])
 def test_topic_buttons_count_as_the_story_moving_on(monkeypatch, buttons, progressed):
-    # Roadwarden (White Marshes): the next decision was a TOPICS screen of
+    # The next decision was a TOPICS screen of
     # buttons, not a menu, and "unconfirmed" sat beside the hook's late success.
     from vnflight.format import format_wait_text
     client = MockClient(); client._state = {'custom_commands': ['after_input_text']}
@@ -239,7 +239,7 @@ def test_topic_buttons_count_as_the_story_moving_on(monkeypatch, buttons, progre
         out['command_results'] = [dict(late)]
         return out
     monkeypatch.setattr(handlers, 'handle_wait', text_wait)
-    result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'White Marshes'})
+    result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Cedar Junction'})
     text = handlers.render_tool_result_text(handlers.strip_internal_result_fields(result))
     if progressed:
         assert result['auto_confirm_superseded'] == 'unconfirmed'

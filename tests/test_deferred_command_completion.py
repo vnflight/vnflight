@@ -39,6 +39,7 @@ def test_deferred_final_survives_ack_retry_in_real_outbox():
         _vnf_command_result_cache={}, _vnf_command_result_order=[]))
     ns = load_shim_functions('_vnf_defer_command', '_vnf_remember_command_result', namespace=ns)
     client = ns['VNFBridgeClient'](SimpleNamespace(enabled=True, debug=False))
+    client.slot_id = 1
     ns['_vnf_client'] = client
     state = GameState()
     allow = threading.Event()

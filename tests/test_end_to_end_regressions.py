@@ -427,7 +427,8 @@ def test_inventory_shows_quantities_and_hides_items_not_held():
     data = _state([{"name": "Potion", "quantity": 5}, {"name": "Key", "quantity": 0},
                    {"name": "Map", "quantity": 1}])
     assert data["inventory"] == ["Potion x5", "Map"]
-    assert "items: Potion x5, Map" in format_state_text(data, verbose=False)["brief"]
+    # The inventory is info's; state's status line is the adapter's summary only.
+    assert "Potion" not in str(format_state_text(data, verbose=False))
 
 
 @pytest.mark.parametrize("inventory,expected", [

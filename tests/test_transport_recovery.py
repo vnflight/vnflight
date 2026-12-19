@@ -1,5 +1,4 @@
 """Recovery retries receipt delivery, never the operation which produced it."""
-import ast
 import os
 import threading
 import time
@@ -10,7 +9,7 @@ import pytest
 
 from vnflight.bridge import GameState
 from test_bridge_http import provisioned_bridge, strict_bridge, SLOT_TOKEN, _assign_slot
-from test_shim_static import parse_shim_python, exec_shim_nodes
+from test_shim_static import shim_nodes, exec_shim_nodes
 
 
 def eventually(predicate):
@@ -148,14 +147,14 @@ def test_respawned_bridge_refuses_old_shim_without_new_provisioning(
 
 @pytest.fixture
 def shim_client():
-    node = next(n for n in parse_shim_python().body
-                if isinstance(n, ast.ClassDef) and n.name == "VNFBridgeClient")
+    node, = shim_nodes(classes=("VNFBridgeClient",))
     # Ren'Py rebinds store dict; JSON replies are native Python dicts.
     ns = {"os": os, "threading": threading, "time": time, "uuid": uuid,
           "dict": type("RevertableDict", (dict,), {}),
           "_vnf_log": lambda message: None}
     exec_shim_nodes([node], ns)
     client = ns["VNFBridgeClient"](SimpleNamespace(enabled=True))
+    client.slot_id = 1
     client._delivery_retry_delay = .001
     client._delivery_status_interval = .01
     yield client

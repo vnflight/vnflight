@@ -516,3 +516,46 @@ def test_every_registry_acquisition_and_claim_write_uses_the_registry_budget():
               if n == '_write_claim' or n == 'write_private_document' and f != '_write_claim']
     assert len(writes) >= 10
     assert all(held for _, _, held in writes), [w for w in writes if not w[2]]
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows replace refuses open readers')
+def test_claim_reads_outside_the_registry_take_its_lock(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from vnflight.credentials import _session_held_locks
+    monkeypatch.setattr(execution, '_install_claim_directory', lambda: tmp_path / 'claims')
+    (tmp_path / 'claims').mkdir()
+    claim = tmp_path / 'claims' / 'owned.json'
+    claim.write_text(json.dumps(dict(version=1, owner=dict(session='owned', launch_id='x'))), encoding='utf-8')
+    registry = os.path.normcase(str(execution._claim_lock().resolve()))
+    locked = []
+    original = execution._read_install_claim
+    monkeypatch.setattr(execution, '_read_install_claim', lambda path: locked.append(
+        registry in getattr(_session_held_locks, 'paths', ())) or original(path))
+    execution.local_session_running(SimpleNamespace(path=tmp_path / 'session.json'), 'owned')
+    assert locked == [True]
+    # A holder of the registry lock reads directly (the lock is not re-entrant).
+    with execution._registry_lock():
+        execution._read_install_claim_outside_lock(claim)
+    assert locked == [True, True]
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_claims_confirms_storage_removal(tmp_path, monkeypatch, capsys, as_json):
+    import json
+    from vnflight import cli, launch_execution
+    removed = []
+    monkeypatch.setenv("VNFLIGHT_PRINCIPAL", "operator")
+    monkeypatch.delenv("VNFLIGHT_SESSION_ENVELOPE", raising=False)
+    monkeypatch.setattr(launch_execution, "remove_private_storage", removed.append)
+    monkeypatch.setattr(launch_execution, "list_claims", lambda: [])
+    folder = str(tmp_path / "private slot")
+    params = ["--json"] if as_json else []
+    args = cli.build_parser().parse_args(params + ["claims", "--remove-storage", folder])
+    assert cli.cmd_claims(args) == 0
+    assert removed == [folder]
+    output = capsys.readouterr().out
+    if as_json:
+        assert json.loads(output) == {"removed_storage": folder, "claims": []}
+    else:
+        assert "Removed private storage" in output and folder in output

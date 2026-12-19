@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from .reset_outcomes import summarize_reset
 from .call_scope import cancellation_requested, observation_superseded
-from .action_outcome import (DELIVERY_NOT_SENT, DELIVERY_UNKNOWN, bridge_outage_refusal,
+from .action_outcome import (DELIVERY_NOT_SENT, DELIVERY_UNKNOWN, applied_superseded_load, bridge_outage_refusal,
                              load_superseded_result, refusal, reservation_ended_refusal,
                              transport_timeout_before_submission)
 from .game_ids import game_selector_key
@@ -16,7 +16,7 @@ from .game_ids import game_selector_key
 from .decision import (BINDING_FIELDS, decision_change, decision_interactions, DecisionRef,
                        decision_still_valid, interaction_fingerprint)
 from .process_ownership import pid_state
-from .shown_decision import forget_shown_decision
+from .presented_table import clear_binding, clear_table, decisions_equivalent, forget_shown_decision, read_table
 
 import json
 import hashlib
@@ -34,15 +34,16 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from .credentials import Credential, CredentialRole, CredentialError, credential_bridge_url
-from .action_surface import project_bridge_actionable_items, surface_overlay_state
+from .action_surface import auto_reading_line, playback_shortcut, project_bridge_actionable_items, selectable_row, surface_overlay_state
 from .delivery_ownership import (
     ActionDeliveryOwnership,
     _event_seq,
     _VISIBLE_STORY_EVENT_TYPES,
     _DECISION_EVENT_TYPES,
     _PREFETCH_BOOKKEEPING_EVENT_TYPES,
+    row_shown_in_story_order,
 )
-from .lifecycle import has_actionable_screen_buttons, classify_lifecycle
+from .lifecycle import has_actionable_screen_buttons, classify_lifecycle, item_is_disabled
 from .format import ENDING_ROW_TYPE, LIFECYCLE_ROW_TYPES, keep_reader_wording
 from .settle import screen_signature
 from .shim_schema import (
@@ -51,6 +52,7 @@ from .shim_schema import (
     ACTIONABLE_ITEM_FIELDS,
     ACTIONABLE_REQUEST_TARGET_FIELDS,
     SHIM_PROTOCOL_VERSION,
+    SHIM_READ_COMMANDS,
 )
 
 
@@ -104,6 +106,24 @@ def _receipt_final_unconfirmed(event):
     return event.get("command_retired") is True and event.get("pending") is False
 
 
+def _transcript_starts_after(state, start_seq):
+    """True when a full /state read no longer holds every row after *start_seq*."""
+    if state.get("transcript_truncated"):
+        return True
+    try:
+        floor = int(state.get("transcript_floor", 1) or 1)
+    except (TypeError, ValueError):
+        return True
+    return floor > (start_seq if type(start_seq) is int else 0) + 1
+
+
+def _final_load_failure(event):
+    """A load receipt that ends the load: it failed, and is not an engine handoff."""
+    return (isinstance(event, dict) and event.get("type", "command_result") == "command_result"
+            and event.get("command") == "load" and event.get("success") is False
+            and not event.get("execution_pending"))
+
+
 def command_receipt_watches(records):
     """Only identities, never arguments or input text, survive for late receipts."""
     if (not isinstance(records, dict) or len(records) > 128
@@ -126,12 +146,37 @@ HELD_LINE_QUIET_SECONDS = 1.0
 # A /state read that needs status, counters and pending only: the bridge
 # serves no transcript rows, which can be megabytes.
 STATUS_ONLY = {"transcript": "none"}
+# Rows that end a declared surface's wait for its text (text_follows_hold).
+_TEXT_FOLLOWS_STORY_TYPES = frozenset({"dialogue", "narration", "screen_text", "notification"})
 _LIVE_SLOT_STATUSES = {"running", "idle", "waiting_for_input"}
 _DYNAMIC_SLOT_PREFIX = "latest:"
 RESERVATION_PENDING_MESSAGE = (
     "Reservation still pending: the game has not registered yet. Wait briefly for startup; "
     "if this persists, ask the launcher to check or restart the game."
 )
+
+
+ENGINE_FLOOR_MESSAGE = (
+    "Its installed engine predates Ren'Py 6.99. The shim requires Ren'Py 6.99 or later "
+    "with Python 2.7 or later. A longer wait cannot fix this."
+)
+
+
+def _below_engine_floor(client):
+    """Only the launch that established the engine floor may report it."""
+    runtime = getattr(client, "session_runtime", None)
+    binding = getattr(getattr(client, "credential", None), "binding", None)
+    identity = getattr(binding, "game_launch_id", None)
+    reservations = getattr(runtime, "document", {}).get("reservations", {})
+    return bool(identity and reservations.get(identity, {}).get("older_engine") is True)
+
+
+def unclaimed_reservation_error(client):
+    if _below_engine_floor(client):
+        return {"error": "The game has not registered. " + ENGINE_FLOOR_MESSAGE,
+                "reason": "unsupported_engine", "retry_safe": False, "http_status": 409}
+    return {"error": RESERVATION_PENDING_MESSAGE, "reason": "reservation_pending",
+            "retry_safe": True, "http_status": 409}
 
 
 class UnreadableState(dict):
@@ -221,8 +266,11 @@ def _command_observation_unavailable(result: dict, nonce: str) -> dict:
     result.update(ok=False, success=False, confirmed=False, command_nonce=nonce,
                   submission_attempted=False, outcome_unconfirmed=True,
                   mutation_may_have_applied=True, retry_safe=False, pending=False,
-                  error='The earlier command outcome could not be read. '
-                        'Inspect state; do not assume it failed or submit a fresh retry.')
+                  error=(('No retained command matches this nonce. '
+                          if result.get("reason") in ("command_retry_identity_unavailable",
+                                                      "save_retry_identity_unavailable")
+                          else 'The earlier command outcome could not be read. ')
+                         + 'Inspect state; do not assume it failed or submit a fresh retry.'))
     return result
 
 
@@ -239,16 +287,10 @@ def _ended_command_result(command, nonce=None):
 
 
 
-# Fields whose VALUE changes with scrape provenance, not with resolution.
-# A live payload check (bridge/logs 141841): the same menu re-registers with
-# interaction ids flipping form entirely — '1','2','3' from the menu
-# pipeline versus '_focus_list:<label>' from the focus-list scrape — while
-# action_strs (the actual Return values) stay identical. Keeping `id` in
-# the projection made equal menus compare unequal, so the equivalence gate
-# never opened for exactly the re-registrations it was built to admit
-# (haiku ×2, ariafirst ×2, terminal ×1 residual rejections). Resolution
-# identity rests on action_strs, which the gate separately REQUIRES on
-# every enabled row — dropping the volatile id loses nothing.
+# The same menu can re-register with numeric row ids from the menu
+# pipeline or '_focus_list:<label>' ids from the focus scrape. Comparing
+# those ids would reject an unchanged menu. The equivalence check requires
+# action_strs on every enabled row to verify the underlying Return values.
 _PROVENANCE_VOLATILE_ITEM_FIELDS = frozenset({"id"})
 
 
@@ -319,6 +361,21 @@ def actionable_snapshots_equivalent(
     return bool(actionable) and all(item.get("action_strs") for item in actionable)
 
 
+def _sole_option_auto_advancing(state: dict | None) -> bool:
+    """One /state reply says the shim is waiting out its reading delay
+    before taking a sole option.
+
+    That menu publishes no request, so a wait sees only the game's own
+    controls (Roadwarden's navigation bar) and would hand them back as the
+    decision while the shim still takes the option by itself.
+    """
+    if not isinstance(state, dict) or state.get("pending_request"):
+        return False
+    game = state.get("game_state")
+    return (isinstance(game, dict) and game.get("_auto_advancing") is True
+            and not game.get("_auto_advancing_request_id"))
+
+
 def _is_single_continue_pending(pending: dict | None) -> bool:
     if not pending:
         return False
@@ -356,14 +413,40 @@ def _is_dynamic_slot_selector(selector: Any) -> bool:
     return str(selector).strip().lower().startswith(_DYNAMIC_SLOT_PREFIX)
 
 
+def _restored_load_args(record: dict) -> dict:
+    # The receipt's slot is a physical filename, not proof of the selector.
+    if record.get("load_latest") is True and record.get("other") is True:
+        return {"other": True}
+    if "requested_slot" not in record:
+        return {}
+    return dict(slot=record["requested_slot"],
+                **{key: record[key] for key in ("name_derived", "other") if key in record})
+
+
 def _load_retry_payload_matches(requested: dict, retained: Any) -> bool:
-    """Prove the requested slot against retained load identity, never truthiness."""
-    from .save_names import load_identity
+    """Prove the requested selector against retained load identity."""
+    from .save_names import load_retry_args
     # Only the engine's save inventory can prove a page-one alias. Both "5"
     # and "1-5" may exist, so recovery must not guess they name the same save.
     # A caller without that exact slot can always observe by nonce alone.
-    slot = load_identity(requested)
-    return slot is not None and slot == load_identity(retained)
+    identity = load_retry_args(requested)
+    return bool(identity and identity == load_retry_args(retained))
+
+
+def _load_retry_mismatch(nonce: str) -> dict:
+    """A load retry whose arguments do not name the retained load's slot."""
+    return refusal("load_retry_payload_mismatch",
+                   "The requested load arguments do not match retained evidence. Resume with command_nonce only.",
+                   command_nonce=nonce, retry_safe=False, resume_with={"command_nonce": nonce})
+
+
+def _load_redelivery(continuation: dict) -> dict | None:
+    """The pinned command that an unresolved load observation may send."""
+    original = continuation.get("submission")
+    if isinstance(original, dict) and (continuation.get("submission_unknown")
+                                       or continuation.get("start_seq") is None):
+        return original
+    return None
 
 
 def _normalize_game_id_for_match(game_id: Any) -> str:
@@ -417,6 +500,60 @@ def _nvl_continue_button(screen: dict | None) -> dict | None:
     return button
 
 
+def _screen_read_caught_up(snapshot: dict, cursor: int) -> bool:
+    return snapshot.get("transcript") == [] and (snapshot.get("transcript_floor") or 0) <= cursor
+
+
+def _only_playback_shortcuts(screen, frame):
+    """Focus can republish a menu shortcut beside every automatic line."""
+    status = frame.get("playback_status") or {}
+    # Between automatic lines the click flag drops during the redraw.
+    redraw = (isinstance(status, dict) and status.get("line_awaits_click") is False
+              and status.get("native_afm_enabled") and not status.get("pause_reason"))
+    return ((auto_reading_line(status) or redraw)
+            and not any(data.get(key) for data in (screen, frame)
+                        for key in ("overlay_active", "modal_screens", "awaited_screens", "timed_choice",
+                                    "main_menu", "title_showing"))
+            and all(item_is_disabled(b) or playback_shortcut(b) for b in screen.get("buttons") or ()))
+
+
+def _read_through_screen_decision(snapshot: dict, latest_line: int, cursor: int) -> bool:
+    """A fresh topic frame either follows its line or declares the opposite order."""
+    from .act_settle import text_follows_marker
+    from .format import interaction_is_control, prompt_screens
+    frame = snapshot.get("game_state") or {}
+    screen = snapshot.get("screen") or {}
+    # Only a marked frame explicitly expects text without another redraw.
+    # The caller checked the hold and the interaction changed since entry.
+    if (not latest_line or not _event_seq(frame)
+            or (_event_seq(frame) <= latest_line and not text_follows_marker(frame))
+            or not _screen_read_caught_up(snapshot, cursor)
+            or frame.get("choices_covered") or frame.get("overlay_active")
+            or frame.get("modal_screens") or frame.get("timed_choice")
+            or frame.get("timeline_serial") != screen.get("timeline_serial")
+            or frame.get("_shim_instance") != screen.get("_shim_instance")):
+        return False
+    # Match the selectable row, including its owner, in both publications.
+    def button_keys(buttons):
+        return {(b["screen"], b["id"], b["label"]) for b in buttons or ()
+                if isinstance(b, dict) and isinstance(b.get("id"), str) and b["id"]
+                and isinstance(b.get("screen"), str) and isinstance(b.get("label"), str)
+                and not b.get("promoted") and selectable_row(b)}
+
+    shown = button_keys(screen.get("buttons"))
+    if "screen_buttons" in frame:
+        shown.intersection_update(button_keys(frame.get("screen_buttons")))
+    # A Return(value) HUD control can stay up through auto-forwarded
+    # dialogue. Only a screen awaiting that Return owns the interaction.
+    prompts = prompt_screens(frame)
+    return any(interaction_is_control(row) and row.get("source") == "button"
+               and (row.get("type") == "topic"
+                    or (row.get("type") == "choice" and row.get("screen") in prompts))
+               and all(isinstance(row.get(key), str) for key in ("screen", "id", "display_label"))
+               and (row["screen"], row["id"], row["display_label"]) in shown
+               for row in frame.get("interactions") or ())
+
+
 def _nvl_continue_signature(screen: dict | None) -> tuple | None:
     button = _nvl_continue_button(screen)
     if not button:
@@ -430,8 +567,8 @@ def _nvl_continue_signature(screen: dict | None) -> tuple | None:
 
 
 
-# A never-settling nonce must not hijack plain wait() forever.  After this
-# long it is dropped from AUTO selection (wait(action_nonce=...) still works).
+# Drop a stuck nonce from automatic selection after this much time without
+# new story from the applied action. Explicit receipt lookups still work.
 _AUTO_ACTION_NONCE_MAX_AGE_SECONDS = 600.0
 UNCONFIRMED_ACTION_RETIREMENTS = frozenset({"outcome_unconfirmed", "age_cap", "unknown_streak"})
 PERSISTED_ACTION_RETIREMENTS = UNCONFIRMED_ACTION_RETIREMENTS | {"timeline_reset"}
@@ -504,6 +641,29 @@ def _timeline_history_row(event):
 _STREAM_CLOSING_EVENTS = frozenset({"process_exiting", "process_gone", "reservation_ended"})
 
 
+def client_notice(kind: str, text: str, seq: int, **fields) -> dict:
+    """A notice row the client makes itself (a transcript gap, skipped lines).
+
+    It is narration at stream position *seq*, which callers set to just
+    before the rows it heads, so ordering by position keeps it there. It
+    names its own occurrence, so it never shares one with a bridge row.
+    """
+    return dict(fields, type="narration", _seq=seq, event_gap=True, text=text,
+                _occurrence_id="client:{}:{}".format(kind, seq))
+
+
+def story_read_failure_text(failure: dict | None, decision_withheld: bool, *,
+                            after_story: bool = False) -> str:
+    """Why a wait stopped at a failed story read, without the retry advice."""
+    failure = failure or {}
+    status, reason = failure.get("http_status"), failure.get("reason")
+    detail = "HTTP {}".format(status) + (
+        ", " + reason if isinstance(reason, str) and reason and reason != "state_read_failed" else "")
+    return "{} could not be read ({}){}".format(
+        "The story above was read; then the next part" if after_story else "The next part of the story",
+        detail, ", so the decision after it is not shown yet" if decision_withheld else "")
+
+
 @dataclass
 class WaitResult:
     """Result of blocking until a decision point."""
@@ -526,6 +686,11 @@ class WaitResult:
     # Why wait() returned, set where it returns: decision, deadline,
     # interrupted or ended. None when no return recorded one.
     stop_reason: str | None = None
+    # With stop_reason "story_read_failed": the failed read and whether a
+    # decision was held back behind it.
+    read_failure: dict | None = None
+    # Debug detail for decision branches without a pending request.
+    stop_detail: str | None = None
 
     def __post_init__(self):
         # Every return path projects closure facts already read the same way.
@@ -592,7 +757,7 @@ def drain_stale_pending_request(
             remaining = min(budget, max(0.0, deadline - time.monotonic()))
             events = client.poll(timeout=min(poll_interval, remaining))
             for index, event in enumerate(events or []):
-                if event.get("type") != "choice_request":
+                if event.get("type") not in ("choice_request", "input_request"):
                     buffered_events.append(event)
                     continue
                 event_id = event.get("id")
@@ -804,16 +969,21 @@ class BridgeClient(ActionDeliveryOwnership):
         self._pending_input = None
         self._delivered_input_results = []
         self.cursor: int = 0
+        # The decision the reader was last shown (request id, choices,
+        # actionable snapshot): what the CLI session file saves. Only a
+        # published reply moves it (presented_table's writers); no read does.
         self.last_request_id: str | None = None
         self.last_choices: list | None = None
-        # Action-resolution projection from the latest observed full state,
-        # including internal reads. Unlike request ids, this survives an equivalent menu
-        # re-registration without making equal labels proof of equal actions.
         self.last_actionable_snapshot: dict | None = None
+        # Read caches of the latest non-private full state: its actionable
+        # projection (unlike request ids, it survives an equivalent menu
+        # re-registration without making equal labels proof of equal
+        # actions), presentation and decision fields. They describe what a
+        # read observed, never what the reader was shown.
+        self.observed_actionable_snapshot: dict | None = None
         self.last_presentation: dict = {}
         self.last_decision_state: dict = {}
-        # Internal reads may refresh the fields above. Only presentation code
-        # writes this separate record of controls actually returned to a caller.
+        # The numbered table the last reply presented (presented_table).
         self.presented_decision: dict | None = None
         # The last decision a response showed; survives presentation
         # clears so the label fence can still tell what the agent saw.
@@ -845,6 +1015,7 @@ class BridgeClient(ActionDeliveryOwnership):
         # beside each auto-selectable nonce so a full /state lifecycle marker
         # can preserve only the transaction that caused that boundary.
         self._action_ids_by_nonce: dict[str, int] = {}
+        self._action_numbers_by_nonce: dict[str, int] = {}
         self._action_boundary_floor_by_nonce: dict[str, int] = {}
         # Escape hatches for a nonce that never settles (see
         # _next_auto_action_nonce): when it was first submitted, and how many
@@ -932,6 +1103,9 @@ class BridgeClient(ActionDeliveryOwnership):
     def bind_credential(self, credential):
         if credential is not None and credential.binding.bridge_url != self.bridge_url:
             raise CredentialError("Credential does not match bridge URL")
+        if (self.slot_prefix and self.credential is not None
+                and self.credential.binding != getattr(credential, "binding", None)):
+            self.reset_binding()
         self.credential = credential
         self.reservation_ended = False
         self._forget_stream_closure()
@@ -1082,10 +1256,14 @@ class BridgeClient(ActionDeliveryOwnership):
         self._delivered_input_results = []
         self.cursor = 0
         self._abandoned_story_floor = None
+        # Notes owed to the old binding's reader say nothing about the next game.
+        self._reading_position_lost = False
+        self._load_parked_unread = None
         self.instance_id = None
         self._instance_reset_generation = None
-        self.last_request_id = self.last_choices = None
-        self.last_actionable_snapshot = self._last_poll_pending = None
+        clear_binding(self)
+        self._last_poll_pending = None
+        self.observed_actionable_snapshot = None
         self.last_presentation = {}
         self.last_decision_state = {}
         self._acted_request_id = None
@@ -1103,6 +1281,7 @@ class BridgeClient(ActionDeliveryOwnership):
         self._pending_reset_id = None
         self._pending_reset_scope = None
         self._action_ids_by_nonce.clear()
+        self._action_numbers_by_nonce.clear()
         self._action_boundary_floor_by_nonce.clear()
         self._invalidate_delivered_screen_hint()
         for callback in self._binding_reset_callbacks:
@@ -1139,6 +1318,24 @@ class BridgeClient(ActionDeliveryOwnership):
             gap = (max(gap[0], abandoned), gap[1]) if gap[1] >= abandoned else None
         return gap, trimmed
 
+    def _transcript_gap_notices(self, data) -> list[dict]:
+        """The notes for unread rows a /state read no longer retains, heading
+        its rows. Every read that moves the cursor across them reports them:
+        the ordinary poll and a load's own observation alike."""
+        floor = int(data.get("transcript_floor", 1) or 1)
+        gap, trimmed = self.unread_transcript_gap(data)
+        notices = []
+        if trimmed:
+            notices.append(client_notice(
+                "trimmed", "[vnflight: earlier rows from before the load (events {} through {}) "
+                "were trimmed before they were read.]".format(*trimmed),
+                floor - 1, gap_from=trimmed[0], gap_to=trimmed[1]))
+        if gap:
+            notices.append(client_notice(
+                "gap", "[vnflight: transcript gap; events {} through {} are no longer available.]".format(*gap),
+                floor - 1, gap_from=gap[0], gap_to=gap[1]))
+        return notices
+
     def _forget_reset_gap(self):
         """A reset's read position belongs to one binding and one poll."""
         self._reset_gap_cursor = self._reset_gap_held_min = self._reset_read_held_min = None
@@ -1165,6 +1362,63 @@ class BridgeClient(ActionDeliveryOwnership):
             [e for e in held if e.get('type') in _VISIBLE_STORY_EVENT_TYPES or _timeline_history_row(e)],
             getattr(self, '_reset_gap_held_min', None))
 
+    def _same_delivered_screen(self, screen: dict | None) -> bool:
+        shown = getattr(self, "_last_delivered_actionable_screen", None)
+        return bool(shown and _event_seq(shown) > 0 and _event_seq(screen) == _event_seq(shown)
+                    and screen_signature(screen) == self._last_delivered_actionable_screen_signature)
+
+    def restore_prompt_hint(self, saved_seq, data):
+        """Recover the one-poll hint for a called page across CLI processes.
+
+        The sequence is scoped to the already verified instance and generation.
+        Rebuild from the live read, never from persisted buttons or page text.
+        """
+        screen = data.get("screen")
+        if (type(saved_seq) is not int or saved_seq <= 0 or saved_seq != _event_seq(screen)
+                or data.get("pending_request") or not (data.get("game_state") or {}).get("awaited_screens")
+                or not self._live_presented_controls(data, called_only=True)):
+            return
+        self._last_delivered_actionable_screen = dict(screen)
+        self._last_delivered_actionable_screen_signature = screen_signature(screen)
+
+    def _shown_screen_still_awaits_action(self, data: dict) -> bool:
+        """Only shorten a public poll for the decision actually presented.
+
+        A screen scrape can outlive its interaction and stay up through story.
+        Check the current binding as well as the publication, without a new read.
+        """
+        screen = data.get("screen")
+        return (self._same_delivered_screen(screen) and self.cursor <= _event_seq(screen)
+                and self._live_presented_controls(data))
+
+    def _live_presented_controls(self, data, *, called_only=False):
+        from .format import interaction_is_control, interaction_is_numbered_control, prompt_screens
+        screen = data.get("screen")
+        frame = data.get("game_state") or {}
+        if frame.get("timed_choice") or _sole_option_auto_advancing(data):
+            return False
+        covered = frame.get("choices_covered")
+        if covered:
+            # Coverage hides the underlying story menu. An awaited modal
+            # can still be the decision itself. Require both publications
+            # to agree on a single modal and use only its own buttons.
+            prompts = frame.get("modal_screens")
+            if (not isinstance(prompts, list) or len(prompts) != 1
+                    or prompts != screen.get("modal_screens")
+                    or not prompts[0] or prompts[0] not in (frame.get("awaited_screens") or ())):
+                return False
+        else:
+            prompts = frame.get("awaited_screens") if called_only else prompt_screens(frame)
+        if not any(interaction_is_control(row) and row.get("source") == "button"
+                   and (row.get("screen") in prompts
+                        or (not called_only and not covered and interaction_is_numbered_control(row)))
+                   for row in frame.get("interactions") or ()):
+            return False
+        shown = read_table(self)
+        return (decisions_equivalent(shown.decision, data.get("decision"))
+                and actionable_snapshots_equivalent(shown.snapshot, actionable_state_snapshot(data))
+                and self.text_follows_hold(frame) <= 0)
+
     def _decision_already_shown(self, pending: dict | None, data: dict) -> bool:
         """The untimed, unanswered request this reader was last presented,
         read by the caller's own wait, with no action sent since it was shown."""
@@ -1178,8 +1432,11 @@ class BridgeClient(ActionDeliveryOwnership):
             return False
         if (data.get("game_state") or {}).get("timed_choice") or pending.get("timed_choice"):
             return False
-        shown = getattr(self, "presented_decision", None)
-        return isinstance(shown, dict) and shown.get("request_id") == pending.get("id")
+        if self.text_follows_hold(data.get("game_state")) > 0:
+            # A declared surface whose text is still on its way: the reader
+            # was shown its controls, not yet its text (act_settle).
+            return False
+        return read_table(self).request_id == pending.get("id")
 
     def _note_abandoned_unread(self, rows) -> None:
         """Record unread story rows a load drops, for one notice.
@@ -1225,10 +1482,28 @@ class BridgeClient(ActionDeliveryOwnership):
         self._load_parked_unread = None
         if not seqs:
             return None
-        return {"type": "narration", "_seq": min(seqs), "event_gap": True,
-                "_load_skip_notice": True, "gap_from": min(seqs), "gap_to": max(seqs),
-                "text": "[vnflight: {} unread line(s) from before the load "
-                        "were skipped.]".format(len(seqs))}
+        return client_notice(
+            "load_skip", "[vnflight: {} unread line(s) from before the load "
+            "were skipped.]".format(len(seqs)), min(seqs),
+            _load_skip_notice=True, gap_from=min(seqs), gap_to=max(seqs))
+
+    # Set when a reader attached at the current decision because its saved
+    # reading position could not be restored: unread lines may be skipped.
+    _reading_position_lost = False
+
+    def _pop_reading_position_notice(self, rows=()) -> dict | None:
+        """The one "reading position not restored" row, heading *rows* (the
+        read it opens), or None."""
+        if not self._reading_position_lost:
+            return None
+        self._reading_position_lost = False
+        from .format import tool_ref
+        first = min((_event_seq(row) for row in rows if _event_seq(row) > 0),
+                    default=(self.cursor or 0) + 1)
+        return client_notice(
+            "reading_position", "[vnflight: the saved reading position could not be restored; "
+            "earlier unread lines may have been skipped ({} shows them).]".format(tool_ref("transcript")),
+            first - 1)
 
     def _retain_after_load_boundary(self, boundary: int) -> None:
         """Keep held rows a load does not abandon; count the unread ones it does."""
@@ -1272,8 +1547,8 @@ class BridgeClient(ActionDeliveryOwnership):
             self._remember_reset_gap(same_stream, self.cursor, self._prefetched_events)
             # Every other rebind forgets both (reset_binding); this one carries them.
             carried = ({name: getattr(self, name, None) for name in self._RESET_GAP_FIELDS},
-                       self.see_visuals, self._see_visuals_observed)
-            self.presented_decision = None
+                       self.see_visuals, self._see_visuals_observed, self._reading_position_lost)
+            clear_table(self)
             restoration = data.get("timeline_boundary") or data.get("restoration") or {}
             boundary = restoration.get("boundary_seq")
             same_stream_load = (
@@ -1286,7 +1561,7 @@ class BridgeClient(ActionDeliveryOwnership):
                        dict(self._action_boundary_floor_by_nonce))
             continuations = {name: dict(getattr(self, name)) for name in (
                 '_accepted_act_commands', '_action_nonce_started', '_action_nonce_age_deadlines',
-                '_act_decision_deadlines',
+                '_act_decision_deadlines', '_action_numbers_by_nonce',
                 '_action_nonce_unknown_streak')}
             # Generation changes are not proof that a pending load failed.
             # Its nonce-correlated observer must resolve readiness/supersession.
@@ -1324,12 +1599,25 @@ class BridgeClient(ActionDeliveryOwnership):
                 self._note_abandoned_unread(
                     [e for e in self._prefetched_events if 0 < int(e.get("_seq", 0) or 0) < boundary])
                 parked = getattr(self, "_load_parked_unread", None)
+            # A restart can carry story at its original positions even
+            # beyond the ordinary cursor (already read by a scoped wait).
+            carried_keys = []
+            if same_stream and not same_stream_load and data.get("transcript_floor_reason") == "reset":
+                floor = int(data.get("transcript_floor") or 1)
+                carried_keys = [key for key in self._delivered_action_events if key[1] >= floor]
             self.reset_binding()
             if same_stream:
+                self._record_delivered_action_events(carried_keys)
                 # _get already applied a setting this response reported.
                 for name, value in carried[0].items():
                     setattr(self, name, value)
-                self.see_visuals, self._see_visuals_observed = carried[1:]
+                # A reading-position note is still owed to this stream's reader.
+                self.see_visuals, self._see_visuals_observed, self._reading_position_lost = carried[1:]
+            elif type(data.get("see_visuals")) is bool:
+                # The observation belongs to the new instance, unlike the
+                # settings discarded by reset_binding.
+                self.see_visuals = data["see_visuals"]
+                self._see_visuals_observed = True
             self._pending_load = pending_load
             self._uncertain_command_submissions = command_submissions
             self._command_receipt_watches = receipt_watches
@@ -1584,8 +1872,9 @@ class BridgeClient(ActionDeliveryOwnership):
         if result.get("success") is False or result.get("ok") is False:
             return False
         boundary = result.get("_load_boundary")
-        self.last_request_id = self.last_choices = None
-        self.last_actionable_snapshot = self._last_poll_pending = None
+        clear_binding(self)
+        self._last_poll_pending = None
+        self.observed_actionable_snapshot = None
         self.last_presentation = {}
         self.last_decision_state = {}
         self._acted_request_id = None
@@ -1648,7 +1937,8 @@ class BridgeClient(ActionDeliveryOwnership):
 
         request_timeout = remaining_timeout()
         if request_timeout is None:
-            return 0, {"error": "Request deadline exceeded.", "reason": "request_timeout"}
+            return 0, {"error": "Request deadline exceeded.", "reason": "request_timeout",
+                       "request_not_sent": True}
         code, payload = self._request_once(
             method, url, data, request_timeout,
             **({"deadline": deadline} if deadline is not None else {}),
@@ -1694,7 +1984,23 @@ class BridgeClient(ActionDeliveryOwnership):
             req._vnflight_connect_probe = connect_probe
             req._vnflight_deadline = request_deadline
             with bridge_urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
+                try:
+                    raw = resp.read().decode("utf-8")
+                except Exception as exc:
+                    # The reply headers arrived, so something is listening; a
+                    # body that was cut off, reset, or not UTF-8 proves nothing
+                    # more.
+                    if observation_superseded():
+                        return _superseded_reply()
+                    self._mark_up()
+                    self.last_http_status = None
+                    if isinstance(exc, TimeoutError):
+                        self.last_http_error = f"Connection failed: {exc}"
+                        return 0, {"error": self.last_http_error, "reason": "request_timeout",
+                                   "reply_started": True}
+                    self.last_http_error = "The bridge reply could not be read"
+                    return 0, {"error": self.last_http_error, "reason": "unreadable_reply",
+                               "reply_started": True}
                 if observation_superseded():
                     return _superseded_reply()
                 self._mark_up()
@@ -1703,7 +2009,13 @@ class BridgeClient(ActionDeliveryOwnership):
                 try:
                     return resp.status, _decode_bridge_json(raw)
                 except json.JSONDecodeError:
-                    return resp.status, {"_raw": raw}
+                    # The bridge answers in JSON; a reply that does not parse
+                    # (cut off early) proves nothing, so it is a transport
+                    # failure, not an empty success.
+                    self.last_http_status = None
+                    self.last_http_error = "The bridge reply could not be read"
+                    return 0, {"error": self.last_http_error, "reason": "unreadable_reply",
+                               "reply_started": True}
         except urllib.error.HTTPError as exc:
             # Read the error body first: a takeover can happen while it is read,
             # and only then is it known whether this reply may touch client state.
@@ -1732,6 +2044,8 @@ class BridgeClient(ActionDeliveryOwnership):
             failure = {"error": self.last_http_error}
             if isinstance(exc.reason, TimeoutError):
                 failure["reason"] = "request_timeout"
+                if not getattr(req, "_vnflight_connected", False):
+                    failure["request_not_sent"] = True
             elif not getattr(req, "_vnflight_connected", False) and isinstance(exc.reason, OSError):
                 failure["reason"] = "bridge_unreachable"
             return 0, failure
@@ -1747,6 +2061,8 @@ class BridgeClient(ActionDeliveryOwnership):
             failure = {"error": str(exc)}
             if isinstance(exc, TimeoutError):
                 failure["reason"] = "request_timeout"
+                if not getattr(req, "_vnflight_connected", False):
+                    failure["request_not_sent"] = True
             elif not getattr(req, "_vnflight_connected", False) and isinstance(exc, OSError):
                 failure["reason"] = "bridge_unreachable"
             return 0, failure
@@ -1907,6 +2223,7 @@ class BridgeClient(ActionDeliveryOwnership):
         """Advance cursor to the latest event, skipping old history."""
         code, data = self._get("/state", params=STATUS_ONLY, timeout=3.0)
         if code == 200 and data:
+            self._observe_instance(data)
             self._observe_action_delivery_generation(
                 data.get("reset_generation"))
             counter = data.get("event_counter", 0)
@@ -1938,6 +2255,25 @@ class BridgeClient(ActionDeliveryOwnership):
             return None
         return self._last_poll_pending
 
+    def _decision_read_through(self, pending: dict | None) -> bool:
+        """The stream has been read up to this decision: no row before it is
+        unread or held, so it does not come ahead of its lead-up. A request
+        is a stream row at its own position (_seq); /pending and other reads
+        that do not move the cursor can show one the stream has not reached.
+        """
+        seq = _event_seq(pending)
+        if seq <= 0:
+            return True  # No stream position to compare (older bridges).
+        if any(0 < _event_seq(event) < seq for event in self._prefetched_events or ()):
+            return False
+        return (self.cursor or 0) >= seq - 1
+
+    def _read_through_cached_pending(self) -> dict | None:
+        """A wait's cached decision, only once the stream has read up to it
+        (a state read elsewhere can cache a newer one)."""
+        pending = self._fresh_unacted_cached_pending()
+        return pending if self._decision_read_through(pending) else None
+
     def _fresh_unacted_cached_pending(self) -> dict | None:
         """Return a fresh pending only when it is not the request just acted.
 
@@ -1965,15 +2301,11 @@ class BridgeClient(ActionDeliveryOwnership):
         return enrich_pending_auto_advancing(pending, state)
 
     def _remember_pending(self, pending: dict | None) -> None:
-        """Keep request metadata aligned with endpoints returning pending."""
+        """Keep the pending a read returned for the next pending check. An
+        observation: the decision the reader was shown moves only with a
+        published reply (presented_table)."""
         self._last_poll_pending = pending
         self._last_poll_pending_at = time.monotonic()
-        if not pending:
-            return
-        rid = pending.get("id")
-        if rid:
-            self.last_request_id = rid
-        self.last_choices = pending.get("choices")
 
     def poll(
         self,
@@ -1993,8 +2325,10 @@ class BridgeClient(ActionDeliveryOwnership):
         self._last_poll_line_held = False
         self._last_poll_title_waiting = False
         self._last_poll_shown_decision = None
+        self._last_poll_fast_screen = False
         self._last_poll_screen = None
         self._last_poll_screen_read = False
+        self._last_poll_game_state = None
 
         def partition_action_events(events: list[dict]) -> tuple[list[dict], list[dict]]:
             if ordinary_action_id is None:
@@ -2053,6 +2387,15 @@ class BridgeClient(ActionDeliveryOwnership):
                     if key[0] > 0 and key[1] > 0:
                         delivered_keys.append(key)
                 self._record_delivered_action_events(delivered_keys)
+                # A load observer can have read past the boundary even
+                # when the requested load failed. Report its skipped rows
+                # before delivering the held story, as in the fresh poll.
+                floor = getattr(self, "_abandoned_story_floor", None)
+                if floor and self.cursor >= floor - 1:
+                    self._abandoned_story_floor = None
+                    notice = self._pop_load_skip_notice()
+                    if notice is not None:
+                        events.insert(0, notice)
                 return self._tag_late_command_receipts(events)
             if retained:
                 # The retained row is an ordering fence, not merely a filter.
@@ -2092,8 +2435,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 self._stream_closed_seen = data.get("status") == "ended"
                 self._stream_process = data.get("process") if self._stream_closed_seen else None
                 events = data.get("transcript", [])
-                floor = int(data.get("transcript_floor", 1) or 1)
-                gap, trimmed = self.unread_transcript_gap(data)
+                gap_notices = self._transcript_gap_notices(data)
                 read = reset_read_position(getattr(self, '_reset_gap_cursor', None),
                                            getattr(self, '_reset_read_held_min', None))
                 if read is not None:
@@ -2103,20 +2445,12 @@ class BridgeClient(ActionDeliveryOwnership):
                     if shown:
                         events = [e for e in events if int(e.get("_seq", 0) or 0) > read]
                         self.cursor = max(self.cursor, max(int(e.get("_seq", 0) or 0) for e in shown))
-                if gap:
-                    events = [{"type": "narration", "_seq": floor - 1,
-                               "event_gap": True,
-                               "gap_from": gap[0], "gap_to": gap[1],
-                               "text": "[vnflight: transcript gap; events {} through {} are no longer available.]".format(*gap)}] + events
-                if trimmed:
-                    events = [{"type": "narration", "_seq": floor - 1,
-                               "event_gap": True,
-                               "gap_from": trimmed[0], "gap_to": trimmed[1],
-                               "text": "[vnflight: earlier rows from before the load (events {} through {}) were trimmed before they were read.]".format(*trimmed)}] + events
+                events = gap_notices + events
                 self._forget_reset_gap()
                 self._observe_action_delivery_generation(
                     data.get("reset_generation"))
                 self._remember_actionable_state(data)
+                self._last_poll_game_state = data.get("game_state")
                 from .lifecycle import held_for_advance, line_held_for_click, title_waiting
                 self._last_poll_held_for_advance = held_for_advance(data)
                 self._last_poll_line_held = line_held_for_click(data)
@@ -2151,10 +2485,12 @@ class BridgeClient(ActionDeliveryOwnership):
                 )
 
             if (not events and code == 200 and data
-                    and getattr(self, "_load_parked_unread", None)):
-                # Nothing new to read: the counted lines' notice still goes
-                # out now, before the reader acts at the loaded decision.
-                events = [self._pop_load_skip_notice()]
+                    and (getattr(self, "_load_parked_unread", None) or self._reading_position_lost)):
+                # Nothing new to read: a skip notice still goes out now,
+                # before the reader acts at the current decision.
+                events = [notice for notice in (self._pop_reading_position_notice(),
+                                                self._pop_load_skip_notice())
+                          if notice is not None]
             if events:
                 max_seq = max(e.get("_seq", 0) for e in events)
                 if max_seq > self.cursor:
@@ -2179,6 +2515,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 if notice is not None:
                     # Wherever the load dropped them (generation change, the
                     # load reply's retain, this read): one notice.
+                    events = [notice] + events
+                notice = self._pop_reading_position_notice(events)
+                if notice is not None:
                     events = [notice] + events
                 # Establish the chronology fence on the raw sequence. A row
                 # already present in the cross-lane delivery ledger still
@@ -2249,6 +2588,14 @@ class BridgeClient(ActionDeliveryOwnership):
                 return []
             if self._last_poll_held_for_advance:
                 return []
+            if (not events and code == 200 and data and getattr(self, "_caller_wait", False)
+                    and not self._active_action_nonces and not self._prefetched_events
+                    and not data.get("pending_request")
+                    and self._shown_screen_still_awaits_action(data)):
+                # This very read confirmed the delivered frame. Let wait check
+                # pending and the live screen now instead of idling in poll.
+                self._last_poll_fast_screen = True
+                return []
             if ((self._last_poll_line_held or self._last_poll_title_waiting
                     or self._last_poll_shown_decision) and timeout > 0
                     and time.monotonic() - (deadline - timeout) >= HELD_LINE_QUIET_SECONDS):
@@ -2312,8 +2659,6 @@ class BridgeClient(ActionDeliveryOwnership):
                 self._last_poll_pending = None  # consume so we don't re-check
                 # stale — fall through to /pending endpoint
             else:
-                if rid:
-                    self.last_request_id = rid
                 self._last_poll_pending = None  # consume
                 return cached
 
@@ -2340,7 +2685,6 @@ class BridgeClient(ActionDeliveryOwnership):
                             time.sleep(sleep_s)
                         continue
                     if rid:
-                        self.last_request_id = rid
                         self._acted_request_id = None
                     return pending
             sleep_s = delay
@@ -2503,6 +2847,7 @@ class BridgeClient(ActionDeliveryOwnership):
         if nonce in self._active_action_nonces:
             self._active_action_nonces.remove(nonce)
         getattr(self, "_action_ids_by_nonce", {}).pop(nonce, None)
+        getattr(self, "_action_numbers_by_nonce", {}).pop(nonce, None)
         getattr(self, "_action_boundary_floor_by_nonce", {}).pop(nonce, None)
         self._action_nonce_started.pop(nonce, None)
         self._action_nonce_age_deadlines.pop(nonce, None)
@@ -2623,6 +2968,7 @@ class BridgeClient(ActionDeliveryOwnership):
         # events extend the window, mirroring wait()'s own min_wait.
         min_wait_until = time.monotonic() + min_wait if min_wait > 0 else 0.0
         all_events: list[dict] = []
+        unpositioned: dict[int, dict] = {}
         latest: dict | None = None
         lookup_error: dict | None = None
         resubmitted = False
@@ -2783,7 +3129,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     except (AttributeError, TypeError, ValueError):
                         pass
                     events.append(event)
-                for event in raw_events:
+                for offset, event in enumerate(raw_events):
                     if stale_transaction:
                         continue
                     try:
@@ -2791,6 +3137,23 @@ class BridgeClient(ActionDeliveryOwnership):
                             int(event.get("action_id", 0) or 0),
                             int(event.get("_seq", 0) or 0),
                         )
+                        # Retired receipts bypass the live stream. Map outbox
+                        # positions 0, 1, ... to -1, -2, ... so zero is never
+                        # mistaken for a missing position across CLI restarts.
+                        if not key[1] and event.get("type") == "command_result":
+                            source_seq = event.get("_source_seq")
+                            if key[0] <= 0 or type(source_seq) is not int or source_seq < 0:
+                                # No lasting claim. While this drain defers its
+                                # ack, repeated polls can return the same row.
+                                cursor = latest.get("delivery_cursor")
+                                if type(cursor) is int:
+                                    index = cursor + offset
+                                    if unpositioned.get(index) == event:
+                                        continue
+                                    unpositioned[index] = event
+                                events.append(event)
+                                continue
+                            key = (key[0], -1 - source_seq)
                         if key in prefetched_keys:
                             continue
                         if self._action_event_was_delivered(
@@ -2807,6 +3170,16 @@ class BridgeClient(ActionDeliveryOwnership):
                     events.append(event)
                 events.sort(key=_event_seq)
                 all_events.extend(events)
+                # Several capped reads can span ten minutes. Renew only on
+                # newly delivered, attributed dialogue, never on a poll,
+                # a repeated receipt, a HUD tick or an uncertain submission.
+                if (action_nonce in self._active_action_nonces and not stale_transaction
+                        and latest.get("transaction_state") == "applied" and revealed_action_id > 0
+                        and any(e.get("type") in ("dialogue", "narration") and e.get("text")
+                                and not e.get("late_delivery") and e.get("action_id") == revealed_action_id
+                                and _event_seq(e) > 0 for e in events)):
+                    self._action_nonce_started[action_nonce] = time.time()
+                    self._action_nonce_age_deadline(action_nonce)
                 if events and min_wait_until:
                     min_wait_until = max(
                         min_wait_until, time.monotonic() + _SCOPED_DRAIN_EXTEND_SECONDS,
@@ -2825,6 +3198,10 @@ class BridgeClient(ActionDeliveryOwnership):
                         pass
                 if transport_health(getattr(self, "_transport_status", {}))["aborts_inflight_waits"]:
                     break
+                caption_received = getattr(on_events, "caption_received", None)
+                caption_ready = callable(caption_received) and caption_received(settled_pending) is True
+                if caption_ready:
+                    min_wait_until = 0.0
                 # recovery_required is a warning, not an outcome: the act can
                 # still complete, so keep waiting on it until the deadline.
                 state = latest.get("transaction_state")
@@ -2883,7 +3260,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     )
                 if (
                     return_on_admission
-                    and latest.get("admission_open")
+                    and (latest.get("admission_open") or caption_ready)
                     and ack_ok
                     and time.monotonic() >= min_wait_until
                 ):
@@ -3026,8 +3403,15 @@ class BridgeClient(ActionDeliveryOwnership):
                 except Exception:
                     pass
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
-        return finish(events=all_events, transaction=latest,
-                      interrupted=cancellation_requested())
+        result = finish(events=all_events, transaction=latest,
+                        interrupted=cancellation_requested())
+        # An applied click can still own the next lines. Record the end of
+        # this read without retiring the transaction or implying a menu.
+        if (not result.stop_reason and not result.interrupted and not result.stream_closed
+                and (latest or {}).get("transaction_state") == "applied"
+                and time.monotonic() >= deadline):
+            result.stop_reason = "deadline"
+        return result
 
     def _observe_new_anomaly(self, anomaly: Any) -> bool:
         """True the first time this latched anomaly is seen.
@@ -3057,6 +3441,10 @@ class BridgeClient(ActionDeliveryOwnership):
         self._last_observed_anomaly_key = key
         return True
 
+    def screen_decision_boundary(self):
+        frame = (getattr(self, "last_decision_state", None) or {}).get("game_state") or {}
+        return self.cursor, frame.get("interaction_serial")
+
     def wait(
         self,
         timeout: float = 60,
@@ -3067,6 +3455,8 @@ class BridgeClient(ActionDeliveryOwnership):
         ordinary_only: bool = False,
         ordinary_action_id: int | None = None,
         include_unowned_prefetch: bool = False,
+        deliver_through: int | None = None,
+        input_boundary: tuple[int, int | None] | None = None,
     ) -> WaitResult:
         """Block until a decision point: pending choice/input, screen
         buttons with no pending request (e.g. main menu), or game end.
@@ -3103,8 +3493,15 @@ class BridgeClient(ActionDeliveryOwnership):
         *include_unowned_prefetch* gives an internally selected pre-action
         receipt the same chronological prefix as an automatic wait. Explicit
         recovery waits leave it False to retain their receipt-only scope.
+
+        *deliver_through* (a stream position the bridge already holds, such
+        as a rewind landing's frame) keeps the wait reading until it has
+        delivered every row before it (see delivered_through); only then do
+        its usual stops apply. Its deadline, an outage or a cancellation
+        still end it.
         """
         wait_started_at = time.monotonic()
+        poll_serial_at_start = getattr(self, "_state_poll_serial", 0)
         single_poll = timeout == 0
         selected_nonce = action_nonce
         selected_from_active = False
@@ -3164,6 +3561,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 or transaction.get("operation") in {"adjust", "drag"}
             )
             if meaningful or not skippable or remaining <= 0:
+                if deliver_through is not None:
+                    self._read_on_through(scoped, deliver_through, poll_serial_at_start,
+                                          timeout - (time.monotonic() - wait_started_at), on_events)
                 return scoped
             selected_nonce = self._next_auto_action_nonce()
             selected_from_active = selected_nonce is not None
@@ -3179,19 +3579,47 @@ class BridgeClient(ActionDeliveryOwnership):
         def request_timeout(cap: float) -> float:
             return cap if single_poll else min(cap, max(0.0, deadline - time.monotonic()))
 
+        def read_shown_rows() -> bool:
+            # Rows this wait consumed that the reader sees in story order (a
+            # notification, a stat change and an ending too): a retry will
+            # not show them again. Its own bridge_down/reconnected notices and
+            # bookkeeping rows were not read from the story.
+            return any(isinstance(event, dict)
+                       and event.get("type") not in ("bridge_down", "bridge_reconnected")
+                       and row_shown_in_story_order(event)
+                       for event in all_events)
+
         def unavailable():
-            if selected_nonce is None and any(
-                    isinstance(event, dict) and event.get("type") in _VISIBLE_STORY_EVENT_TYPES
-                    for event in all_events):
-                # A plain wait already read story: it delivers it and says the
-                # bridge stopped answering, not "nothing was done". Its own
-                # bridge_down/reconnected notices and bookkeeping rows are not
-                # story; such a wait keeps the one outage refusal.
+            if selected_nonce is None and read_shown_rows():
+                # A plain wait already read rows: it delivers them and says the
+                # bridge stopped answering, not "nothing was done". A wait that
+                # read nothing keeps the one outage refusal.
                 return WaitResult(events=all_events, stop_reason="bridge_unavailable")
             return WaitResult(events=all_events, transaction={
                 "transaction_state": "read_unavailable", "recovery_required": False,
                 "reason": "bridge_unavailable", "retry_safe": True,
                 "error": "Nothing was done: the bridge did not answer."})
+
+        # The latest story read's failure (poll_error), None once a read
+        # succeeds. A round whose read failed returns no decision: the
+        # bridge's current one can follow story this reader has not read yet
+        # (rows held in prefetch, or past the cursor).
+        read_failure: dict | None = None
+
+        def story_unread():
+            # A decision the bridge last reported, not returned by this wait.
+            withheld = self._fresh_unacted_cached_pending() is not None
+            failure = dict(read_failure, decision_withheld=withheld)
+            if read_shown_rows():
+                # The rows read are delivered; the reply says the next read failed.
+                return WaitResult(events=all_events, stop_reason="story_read_failed",
+                                  read_failure=failure)
+            return WaitResult(events=all_events, transaction={
+                "transaction_state": "read_unavailable", "recovery_required": False,
+                "reason": "state_read_failed", "retry_safe": True,
+                "http_status": read_failure.get("http_status"),
+                "error_reason": read_failure.get("reason"),
+                "error": story_read_failure_text(read_failure, withheld) + "; wait again."})
 
         idle_rounds = 0
         screen_snapshot: dict | None = None
@@ -3203,6 +3631,7 @@ class BridgeClient(ActionDeliveryOwnership):
         single_continue_screen_seen_at: dict[tuple, float] = {}
         _min_wait_until = time.monotonic() + min_wait if min_wait > 0 else 0
         _initial_screen_sig = None
+        initial_cursor, initial_serial = input_boundary or self.screen_decision_boundary()
         if min_wait > 0 and time.monotonic() < deadline:
             try:
                 code, screen_data = self._get(
@@ -3212,6 +3641,9 @@ class BridgeClient(ActionDeliveryOwnership):
             except Exception:
                 _initial_screen_sig = None
         _unchanged_story_screen_defer_until = 0.0
+        # Idle long-poll length; shorter while a sole option auto-advances, so
+        # a screen that ends it without story is read again within a second.
+        _poll_chunk = 5.0
         # Passive overlay snapshots are event-driven, but still dynamic. A
         # decision is ready only after the overlay has been quiet for this
         # window; every changed snapshot pushes the boundary out again.
@@ -3261,8 +3693,7 @@ class BridgeClient(ActionDeliveryOwnership):
 
         def reservation_pending() -> dict:
             return {"transaction_state": "read_unavailable", "recovery_required": False,
-                    "reason": "reservation_pending", "error": RESERVATION_PENDING_MESSAGE,
-                    "http_status": 409, "retry_safe": True}
+                    **unclaimed_reservation_error(self)}
 
         _dbg(f"start cursor={self.cursor} last_req={self.last_request_id} acted={self._acted_request_id} slot={self.slot_prefix}")
         _loop = 0
@@ -3284,7 +3715,7 @@ class BridgeClient(ActionDeliveryOwnership):
             if _interrupted[0] or cancellation_requested():
                 _dbg(f"loop {_loop}: on_events requested early-exit")
                 return WaitResult(events=all_events,
-                                  pending=self._fresh_unacted_cached_pending(),
+                                  pending=self._read_through_cached_pending(),
                                   screen=screen_snapshot,
                                   interrupted=True)
             # Probe once on a new call; a failed observation is not an idle
@@ -3324,6 +3755,13 @@ class BridgeClient(ActionDeliveryOwnership):
             remaining = deadline - time.monotonic()
             if remaining <= 0 and not single_poll:
                 break
+            # Reading through a position the bridge already holds: one read
+            # fetches the rest, without long-polling for later story.
+            reading_through = (deliver_through is not None and not single_poll
+                               and not self.delivered_through(deliver_through, poll_serial_at_start))
+            budget = getattr(on_events, "poll_budget", None)
+            if budget is not None and not reading_through:
+                remaining = budget(remaining)
             if ordinary_only:
                 events = self.poll(
                     timeout=0 if single_poll else min(remaining, 5.0),
@@ -3331,9 +3769,13 @@ class BridgeClient(ActionDeliveryOwnership):
                         ordinary_action_id
                         if ordinary_action_id is not None else 0
                     ),
+                    one_shot=reading_through,
                 )
             else:
-                events = self.poll(timeout=0 if single_poll else min(remaining, 5.0))
+                events = self.poll(timeout=0 if single_poll else min(remaining, _poll_chunk),
+                                   one_shot=reading_through)
+            if events:
+                _poll_chunk = 5.0
             if observation_superseded():
                 # Nothing read after a takeover belongs to this wait.
                 return WaitResult(events=all_events, interrupted=True)
@@ -3364,7 +3806,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 # caller asked for: keep polling until it registers, and report
                 # "pending" only once this wait's own deadline passes.
                 remaining = deadline - time.monotonic()
-                if not single_poll and remaining > 0.5:
+                if not single_poll and remaining > 0.5 and not _below_engine_floor(self):
                     reservation_waiting = True
                     time.sleep(min(0.5, remaining - 0.25))
                     continue
@@ -3379,6 +3821,13 @@ class BridgeClient(ActionDeliveryOwnership):
                     "http_status": self.last_http_status, "retry_safe": False})
             if transport_health(getattr(self, "_transport_status", {}))["aborts_inflight_waits"]:
                 return WaitResult(events=all_events)
+            read_failure = getattr(self, "poll_error", None)
+            if read_failure is not None:
+                # This round's story read failed: whatever the bridge shows as
+                # the decision may follow story not read yet. Read again; the
+                # deadline returns story_unread(), never that decision.
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                continue
 
             if (
                 ordinary_only
@@ -3391,6 +3840,12 @@ class BridgeClient(ActionDeliveryOwnership):
                     events=all_events,
                     foreign_action_boundary=True,
                 )
+            if reading_through and not self.delivered_through(deliver_through, poll_serial_at_start):
+                # Rows before that position are still unread (a notice read
+                # early stands alone in prefetch): read on before any stop.
+                if not events:
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                continue
             if (getattr(self, "_last_poll_held_for_advance", False)
                     and not self._prefetched_events):
                 # A restored, rewound or fixed-rollback line held for
@@ -3417,7 +3872,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 # The title waits for one of its controls: nothing comes until
                 # act() (each wait() there used to run ~19 s, CLI ~26 s).
                 return WaitResult(events=all_events, screen=screen_snapshot,
-                                  stop_reason="decision")
+                                  stop_reason="decision", stop_detail="title")
             shown_decision = getattr(self, "_last_poll_shown_decision", None)
             if (shown_decision and not ordinary_only and not self._prefetched_events
                     and time.monotonic() >= _min_wait_until
@@ -3473,6 +3928,16 @@ class BridgeClient(ActionDeliveryOwnership):
             else:
                 idle_rounds += 1
                 _dbg(f"loop {_loop}: 0 events, idle={idle_rounds} cursor={self.cursor}")
+
+            _text_hold = self.text_follows_hold(
+                getattr(self, "_last_poll_game_state", None), all_events)
+            if _text_hold > 0 and time.monotonic() < deadline:
+                # An adapter declared that this surface's text comes a moment
+                # after its controls: read on until it arrives, within the
+                # hold, rather than return the controls without it.
+                _dbg(f"loop {_loop}: surface text follows, holding {_text_hold:.2f}s")
+                _poll_chunk = max(0.1, min(_poll_chunk, _text_hold))
+                continue
 
             if time.monotonic() < _passive_overlay_quiet_until:
                 _dbg("passive overlay still inside settle window")
@@ -3558,6 +4023,22 @@ class BridgeClient(ActionDeliveryOwnership):
             _dbg(f"loop {_loop}: poll_pending retries={retries} has_req_ev={has_request_event} acted={self._acted_request_id}")
             pending = self._poll_pending(
                 retries=retries, delay=0.2, deadline=deadline)
+            if (input_boundary is not None and pending is None
+                    and type(self.last_http_status) is int and self.last_http_status >= 400):
+                # The input may be confirmed and its first lines delivered
+                # even if the successor read consumed the remaining budget.
+                read_failure = {"http_status": self.last_http_status, "reason": "pending_read_failed"}
+                continue
+            if pending is not None and not self._decision_read_through(pending):
+                # A decision past what the stream has read (a newer request
+                # from /pending): its lead-up comes first, so read on.
+                _dbg(f"loop {_loop}: pending {pending.get('id')} is ahead of the read stream")
+                _poll_chunk = 1.0
+                continue
+            caption_received = getattr(on_events, "caption_received", None)
+            caption_decision = callable(caption_received) and caption_received(pending) is True
+            if caption_decision and pending is None and not _interrupted[0]:
+                return WaitResult(events=all_events, screen=screen_snapshot)
             if pending is not None:
                 _dbg(f"loop {_loop}: got pending id={pending.get('id')} type={pending.get('type')}")
                 if _is_acted_pending(pending) and time.monotonic() < _min_wait_until:
@@ -3573,17 +4054,22 @@ class BridgeClient(ActionDeliveryOwnership):
                 _displayable_types = {"narration", "dialogue", "notification", "auto_skipped"}
                 _has_story = any(e.get("type") in _displayable_types
                                  and not e.get("late_delivery") for e in all_events)
-                if _min_wait_until > 0 and time.monotonic() < _min_wait_until and not _has_story:
+                # A confirmed input has its own pre-submit cursor. A new
+                # request past it, with its lead-up read above, needs no
+                # idle poll. A repeated prompt still gets the usual grace.
+                after_input = (input_boundary is not None and _event_seq(pending) > initial_cursor
+                               and not _is_acted_pending(pending))
+                if time.monotonic() < _min_wait_until and not (_has_story or after_input or caption_decision):
                     _dbg(f"loop {_loop}: pending found but min_wait active, continuing")
                     # Stash pending for later — don't lose it.
-                    self._last_poll_pending = pending
+                    self._remember_pending(pending)
                 elif pending.get("_auto_advancing") and time.monotonic() < deadline:
                     _dbg(f"loop {_loop}: pending is auto-advancing, continuing")
                     # The shim will resolve this single choice once its
                     # human-readable delay elapses. Keep waiting rather than
                     # presenting it as a decision point. Story already emitted
                     # in this wait call is preserved in all_events.
-                    self._last_poll_pending = pending
+                    self._remember_pending(pending)
                     time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
                     continue
                 elif (
@@ -3603,7 +4089,7 @@ class BridgeClient(ActionDeliveryOwnership):
                         and deadline - now > _SINGLE_CONTINUE_DEADLINE_MARGIN
                     ):
                         _dbg(f"loop {_loop}: deferring bare continue pending")
-                        self._last_poll_pending = pending
+                        self._remember_pending(pending)
                         time.sleep(min(0.2, max(0.0, deadline - now)))
                         continue
                     return WaitResult(events=all_events, pending=pending,
@@ -3644,6 +4130,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 _dbg(f"loop {_loop}: idle>=3, extra pending check")
                 pending = self._poll_pending(
                     retries=3, delay=0.2, deadline=deadline)
+                if pending is not None and not self._decision_read_through(pending):
+                    _poll_chunk = 1.0
+                    continue  # Ahead of the read stream, as above: read on.
                 if pending is not None:
                     if _is_acted_pending(pending) and time.monotonic() < _min_wait_until:
                         self._acted_request_id = acted_request_id_at_start
@@ -3654,16 +4143,55 @@ class BridgeClient(ActionDeliveryOwnership):
                     _dbg(f"loop {_loop}: idle pending found id={pending.get('id')}")
                     return WaitResult(events=all_events, pending=pending,
                                       screen=screen_snapshot, stop_reason="decision")
+                # The screen and the game state from one bridge snapshot: the
+                # auto-advancing flag must describe the controls it excuses.
+                check_topic_frame = min_wait > 0 and _latest_story_seq > 0
+                fast_screen = getattr(self, "_last_poll_fast_screen", False)
+                state_query = {"since": str(self.cursor)} if check_topic_frame or fast_screen else STATUS_ONLY
                 code, screen_data = self._get(
-                    "/screen", timeout=request_timeout(2.0))
+                    "/state", params=state_query, timeout=request_timeout(2.0))
+                late_request = screen_data.get("pending_request") if code == 200 and isinstance(
+                    screen_data, dict) else None
+                if (isinstance(late_request, dict) and late_request.get("id")
+                        and not _is_acted_pending(late_request)
+                        and late_request.get("id") != self._acted_request_id):
+                    # A menu published after the pending check above: its
+                    # controls are the decision, not this snapshot's screen.
+                    _dbg(f"loop {_loop}: request {late_request.get('id')} arrived with the snapshot")
+                    if time.monotonic() < deadline:
+                        # The pending path reads it next round, with its flags.
+                        _poll_chunk = 1.0
+                        continue
+                    # No round left. The menu is the decision only when no
+                    # story before it is still unread: a choice shown ahead of
+                    # the line that explains it reads out of order. Otherwise
+                    # the deadline stands and the next wait reads both.
+                    request_seq = late_request.get("_seq")
+                    last_before = (request_seq - 1 if type(request_seq) is int
+                                   else screen_data.get("event_counter"))
+                    if not (type(last_before) is int and last_before > (self.cursor or 0)):
+                        self._remember_pending(self._enrich_pending_from_state(late_request, screen_data))
+                        screen_snapshot = screen_data.get("screen") or screen_snapshot
+                    break
                 if code == 200 and screen_data:
+                    # The pending checks take time. Re-enter ordinary delivery
+                    # if a question arrived or the surface is waiting for one.
+                    # This lookahead must never consume the question.
+                    # Even an ordinary idle check can be the first read
+                    # that sees a newly marked surface.
+                    if (self.text_follows_hold(screen_data.get("game_state"), all_events) > 0
+                            or ((fast_screen or check_topic_frame)
+                                and not _screen_read_caught_up(screen_data, self.cursor))
+                            or (fast_screen and not self._shown_screen_still_awaits_action(screen_data))):
+                        _poll_chunk = 1.0
+                        continue
                     screen = screen_data.get("screen")
                     if screen:
                         screen_snapshot = screen
                         _btn_count = len(screen.get("buttons", []))
-                        _has_actionable_buttons = has_actionable_screen_buttons(
-                            screen,
-                        )
+                        _has_actionable_buttons = (
+                            has_actionable_screen_buttons(screen)
+                            and not _only_playback_shortcuts(screen, screen_data.get("game_state") or {}))
                         _dbg(
                             f"loop {_loop}: screen has {_btn_count} buttons, "
                             f"screen_seq={_event_seq(screen)} "
@@ -3671,12 +4199,20 @@ class BridgeClient(ActionDeliveryOwnership):
                             f"latest_story_cursor={_latest_story_cursor} "
                             f"all_events={len(all_events)}"
                         )
+                        if (_has_actionable_buttons and time.monotonic() < deadline
+                                and _sole_option_auto_advancing(screen_data)):
+                            # A sole option the shim will take after its
+                            # reading delay publishes no request; only the
+                            # game state says so. The game's own controls stay
+                            # drawn meanwhile; they are not the decision.
+                            _dbg(f"loop {_loop}: sole option is auto-advancing, continuing")
+                            _poll_chunk = 1.0
+                            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+                            continue
                         if _has_actionable_buttons and not all_events:
                             same_delivered_occurrence = bool(
                                 delivered_screen_sig
-                                and screen_signature(screen)
-                                == delivered_screen_sig
-                                and _event_seq(screen) == delivered_screen_seq
+                                and self._same_delivered_screen(screen)
                             )
                             if (
                                 delivered_screen_sig
@@ -3710,8 +4246,8 @@ class BridgeClient(ActionDeliveryOwnership):
                                     time.sleep(min(0.2, max(0.0, deadline - now)))
                                     continue
                             _dbg(f"loop {_loop}: EXIT screen-buttons (no story events)")
-                            return WaitResult(events=all_events,
-                                              screen=screen_snapshot, stop_reason="decision")
+                            return WaitResult(events=all_events, screen=screen_snapshot,
+                                              stop_reason="decision", stop_detail="screen_buttons")
                         # Buttons visible after story events but no
                         # pending choice_request — the buttons ARE the
                         # decision point (e.g. NVL topic buttons).
@@ -3728,6 +4264,13 @@ class BridgeClient(ActionDeliveryOwnership):
                                 deferred_nvl_continue_sigs.add(screen_sig)
                                 _dbg(f"loop {_loop}: defer nvl continue screen-buttons")
                                 continue
+                            if (check_topic_frame and not self._prefetched_events and screen_sig is None
+                                    and _event_seq(screen) > initial_cursor
+                                    and (screen_data.get("game_state") or {}).get("interaction_serial")
+                                    != initial_serial
+                                    and _read_through_screen_decision(screen_data, _latest_story_seq, self.cursor)):
+                                return WaitResult(events=all_events, screen=screen,
+                                                  stop_reason="decision", stop_detail="screen_buttons")
                             if (
                                 (
                                     _latest_story_seq > 0
@@ -3750,8 +4293,8 @@ class BridgeClient(ActionDeliveryOwnership):
                                 time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
                                 continue
                             _dbg(f"loop {_loop}: EXIT screen-buttons (story + no pending)")
-                            return WaitResult(events=all_events,
-                                              screen=screen_snapshot, stop_reason="decision")
+                            return WaitResult(events=all_events, screen=screen_snapshot,
+                                              stop_reason="decision", stop_detail="screen_buttons")
                         # Overlay early exit: if an overlay is active and
                         # the screen content has stabilized (idle), return
                         # without waiting for a pending choice (overlays
@@ -3761,8 +4304,8 @@ class BridgeClient(ActionDeliveryOwnership):
                             and _has_actionable_buttons
                         ):
                             _dbg(f"loop {_loop}: EXIT overlay-active ({_btn_count} buttons)")
-                            return WaitResult(events=all_events,
-                                              screen=screen_snapshot, stop_reason="decision")
+                            return WaitResult(events=all_events, screen=screen_snapshot,
+                                              stop_reason="decision", stop_detail="overlay")
 
             if not events:
                 time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
@@ -3783,7 +4326,11 @@ class BridgeClient(ActionDeliveryOwnership):
             return WaitResult(events=all_events, screen=screen_snapshot, interrupted=True)
         if not self._bridge_up:
             return unavailable()
-        pending = self._fresh_unacted_cached_pending()
+        if read_failure is not None and read_failure.get("http_status"):
+            # The bridge answered the last read with an error. (A read the
+            # deadline cut short is no answer: the reply composes as usual.)
+            return story_unread()
+        pending = self._read_through_cached_pending()
         _dbg(f"final pending: {pending.get('id') if pending else None}")
         closed = bool(getattr(self, "_stream_closed_seen", False))
         # The loop ran out its timeout; a decision already on screen is
@@ -3834,7 +4381,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 valid_value = False
             if not valid_value:
                 return refusal("invalid_adjustment_value")
-        nonce = action_nonce or uuid.uuid4().hex
+        if action_nonce is not None and (not isinstance(action_nonce, str) or not action_nonce.strip()):
+            return refusal("invalid_arguments", "action_nonce must be a non-empty string when supplied.")
+        nonce = uuid.uuid4().hex if action_nonce is None else action_nonce
         self._last_command_nonce = nonce
         accept_timeout = max(0.0, float(accept_timeout))
         if isinstance(deadline, (int, float)):
@@ -4074,7 +4623,8 @@ class BridgeClient(ActionDeliveryOwnership):
             (code == 0 or code >= 500) and not attempt_not_sent
             and not self._reservation_busy(code, response))
         retried = False
-        if code not in {200, 400, 409} and not attempt_not_sent:
+        previously_refused = response if code == 429 else None
+        if (code in (0, 429) or code >= 500) and not attempt_not_sent:
             # The response may have been lost after acceptance. Reusing the
             # exact nonce and generation makes this retry idempotent.
             retried = True
@@ -4107,6 +4657,7 @@ class BridgeClient(ActionDeliveryOwnership):
             ):
                 remaining = accept_deadline - time.monotonic()
                 if remaining > 0:
+                    previously_refused = response
                     code, response = self._post_continuation(
                         "/command", command,
                         timeout=max(0.001, remaining),
@@ -4138,10 +4689,19 @@ class BridgeClient(ActionDeliveryOwnership):
             self._act_decision_deadlines.pop(nonce, None)
             if operation == 'drag':
                 self._retain_refused_drag(nonce, command)
-            return refusal('call_cancelled_before_submission',
+            # Only a definitive non-submission of the whole call cancels the
+            # checkpoint. A lost first response can precede an unsent retry.
+            writer = getattr(self, '_continuation_writer', None)
+            if writer is not None:
+                writer()
+            expired = response.get("reason") == "request_timeout"
+            return refusal('request_timeout' if expired else 'call_cancelled_before_submission',
+                           ((previously_refused.get('error') or 'The first submission was refused.')
+                            + ' The retry was not sent.') if previously_refused else
+                           'The request timed out before submission; no action was sent.' if expired else
                            'The call was cancelled before submission; no action was sent.',
                            action_nonce=nonce, transaction_state='rejected', pending=False, accepted=False,
-                           submission_attempted=False, not_applied=True,
+                           submission_attempted=bool(previously_refused), not_applied=True,
                            acceptance_unknown=False, mutation_may_have_applied=False)
         if self._reservation_busy(code, response) and not acceptance_uncertain:
             self._act_decision_deadlines.pop(nonce, None)
@@ -4314,21 +4874,32 @@ class BridgeClient(ActionDeliveryOwnership):
     def input_text(
         self, text: str, *, deadline: float | None = None,
         request_id: str | None = None, wait: bool = True, timeout: float = 15.0,
+        expected_request_id: str | None = None,
     ) -> dict:
         """Submit one pinned input and confirm its retained native outcome.
 
         Input delivery is replayable by request identity. A POST acknowledgement
         only proves admission; neither an empty wait nor a consumed GET proves
-        that the native input interaction returned.
+        that the native input interaction returned. ``expected_request_id``
+        names the prompt the caller presented: a new input for the live
+        prompt is refused when another prompt has replaced it. An empty
+        expected ID means the caller checked but could not verify a prompt.
         """
         if deadline is not None:
             timeout = min(timeout, max(0.0, deadline - time.monotonic()))
         stop_at = time.monotonic() + max(0.0, timeout)
         continuation = getattr(self, "_pending_input", None)
         wanted = str(text)
-        selected_id = request_id or (
-            continuation["body"]["request_id"] if isinstance(continuation, dict) else None)
-        if (isinstance(continuation, dict) and request_id is None
+        previous = continuation["body"] if isinstance(continuation, dict) else {}
+        selected_id = request_id or previous.get("request_id") or expected_request_id
+        # A private preflight can see a successor before the caller does.
+        # A presented prompt is eligible even with an identical answer.
+        # Otherwise a checkpoint (which omits text) could still be a retry.
+        if (request_id is None and expected_request_id
+                and (self.last_request_id == expected_request_id
+                     or ("text" in previous and wanted != previous["text"]))):
+            selected_id = expected_request_id
+        if (isinstance(continuation, dict) and request_id is None and expected_request_id is None
                 and self.last_request_id and self.last_request_id != selected_id):
             # An observed successor prompt can retire the previous attempt.
             # A stale choice id or a closed prompt cannot select old receipts.
@@ -4349,21 +4920,33 @@ class BridgeClient(ActionDeliveryOwnership):
         def observed_masked(outcome, replayed=False):
             status = outcome.get('status')
             confirmed = status == 'resolved' and outcome.get('success') is True
-            enter_ran = status == 'cancelled' and outcome.get('outcome_unconfirmed') is True
+            uncertain = status == 'cancelled' and outcome.get('outcome_unconfirmed') is True
+            link = outcome.get('external_link_returned') is True
+            summary = 'The previous masked input is ' + ('confirmed' if confirmed else status)
+            if confirmed and outcome.get("ended_while_typing") is True:
+                summary = "The game ended the previous masked input during typing. Acceptance is unknown"
+            elif confirmed and outcome.get("text_altered") is True:
+                summary += ". The game accepted a different value"
+            if link:
+                # A filter or changed callback can hit a link before Enter.
+                summary = 'An external link was blocked during the previous masked input'
+            elif uncertain:
+                summary = 'Enter was pressed on the previous masked input'
+            if uncertain:
+                summary += '. Its result is unconfirmed, so do not resend it unless the game asks again'
             message = ('{}. Text supplied to this call was not submitted or compared. {}').format(
-                'Enter was pressed on the previous masked input; its result is unconfirmed, so do '
-                'not resend it unless the game asks again' if enter_ran
-                else 'The previous masked input is ' + ('confirmed' if confirmed else status),
+                summary,
                 'Observe this request again to check its outcome.' if status == 'pending'
                 else 'Read state before submitting another input.')
             return dict(ok=False, success=False, confirmed=False, accepted=False,
                 execution_applied=False, request_id=outcome['request_id'],
                 masked=True, input_pending=status == 'pending', retry_safe=False,
                 previous_input_status=status, previous_input_confirmed=confirmed,
-                previous_input_outcome_unconfirmed=enter_ran,
+                previous_input_outcome_unconfirmed=uncertain,
                 _input_outcome_replayed=replayed,
                 reason='input_continuation_observed',
-                message=message, warning=message)
+                message=message, warning=message,
+                **(dict(external_link_returned=True, opened=False, urls=['[masked]']) if link else {}))
 
         if (isinstance(continuation, dict) and selected_id
                 and selected_id != continuation["body"]["request_id"]):
@@ -4433,6 +5016,17 @@ class BridgeClient(ActionDeliveryOwnership):
                                 "No text prompt is active. Read state before typing. "
                                 "To observe an earlier input, pass its original request_id."),
                                confirmed=False, accepted=False, retry_safe=False)
+            if request_id is None and expected_request_id is not None and submitted_id != expected_request_id:
+                # The bridge binds the text to the request_id sent; this read
+                # must not swap in a prompt the caller never presented.
+                from .format import tool_ref
+                reason, message = (
+                    ("input_prompt_changed", "the text prompt changed before the text was sent")
+                    if expected_request_id else ("input_identity_unavailable", "the text prompt could not be confirmed")
+                )
+                return refusal(reason, "Did not type: {}. Call {} to read the prompt.".format(message, tool_ref("wait")),
+                               confirmed=False, accepted=False, retry_safe=True,
+                               mutation_may_have_applied=False)
             if not submitted_id or not raw.get("instance_id") or raw.get("reset_generation") is None:
                 return refusal("input_identity_unavailable",
                                "Read the current input request before submitting text.", confirmed=False)
@@ -4563,6 +5157,10 @@ class BridgeClient(ActionDeliveryOwnership):
                     # Only a send from this process ties the supplied value to
                     # a masked attempt. Persisted metadata deliberately cannot
                     # serve as a password verifier after a restart.
+                    if not created_here and not payload_known:
+                        # The saved ID can observe the old POST. Never let a
+                        # delayed copy of it confirm a new, unverified value.
+                        body["attempt_id"] = uuid.uuid4().hex
                     continuation['body'] = dict(body)
                     payload_known = True
                     previously_submitted = bool(continuation.get("submitted"))
@@ -4658,6 +5256,7 @@ class BridgeClient(ActionDeliveryOwnership):
         # the contention out instead of false-failing the submission.
         if timeout <= 0:
             return _CommandSubmission(False, "Command deadline expired")
+        verified_save = True
         if name == "save":
             # A mismatched shim could accept save args but ignore overwrite.
             # Use the authenticated SLOT status, available on old bridges too;
@@ -4665,13 +5264,17 @@ class BridgeClient(ActionDeliveryOwnership):
             # shim to match the bridge, so this also checks the live shim.
             deadline = time.monotonic() + timeout
             try:
-                status = self.status(timeout=min(2.0, timeout))
+                status_code, status = self._get("/status", timeout=min(2.0, timeout))
             except Exception:
-                status = {}
+                status_code, status = 0, {}
             protocol = status.get("shim_protocol_version") if isinstance(status, dict) else None
-            if type(protocol) is not int or protocol != SHIM_PROTOCOL_VERSION:
+            verified_save = (status_code == 200 and type(protocol) is int and protocol == SHIM_PROTOCOL_VERSION)
+            # A failed status read still permits a receipt lookup, never
+            # a new write or a resubmission of an uncertain save.
+            if not verified_save and (not observe_only or status_code == 200):
                 error = ("Save not submitted: cannot verify overwrite protection on this bridge/game. "
-                         "Restart the bridge and game with the current vnflight version.")
+                         "Restart the bridge and game with the current vnflight version." if status_code == 200
+                         else "Save not submitted: bridge status unavailable. Retry when the bridge responds.")
                 return _CommandSubmission(False, error, response={
                     "reason": "save_protocol_unverified", "expected_protocol": SHIM_PROTOCOL_VERSION,
                     "received_protocol": protocol, "accepted": False,
@@ -4694,7 +5297,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 cmd = json.loads(json.dumps(original))
             deadline = time.monotonic() + timeout
             code, resp = self._post('/command-result', cmd, timeout=timeout)
-            if (original is not None and code == 409
+            if (verified_save and original is not None and code == 409
                     and (resp or {}).get('reason') == 'command_not_received'
                     and resp.get('accepted') is False and resp.get('retry_safe') is True
                     and resp.get('mutation_may_have_applied') is False):
@@ -4716,8 +5319,11 @@ class BridgeClient(ActionDeliveryOwnership):
                 True, resp.get("message", f"Command '{name}' sent."), response=resp)
         if (code == 0 and isinstance(resp, dict) and resp.get('request_not_sent') is True
                 and not observe_only and not previously_uncertain):
-            return _CommandSubmission(False, 'The call was cancelled before submission; no command was sent.',
-                response=dict(resp, reason='call_cancelled_before_submission', accepted=False,
+            expired = resp.get("reason") == "request_timeout"
+            return _CommandSubmission(False,
+                'The request timed out before submission; no command was sent.' if expired else
+                'The call was cancelled before submission; no command was sent.',
+                response=dict(resp, reason='request_timeout' if expired else 'call_cancelled_before_submission', accepted=False,
                     submission_attempted=False, execution_applied=False, not_applied=True,
                     acceptance_unknown=False, mutation_may_have_applied=False))
         return _CommandSubmission(
@@ -4759,6 +5365,30 @@ class BridgeClient(ActionDeliveryOwnership):
         finally:
             ACTION_SUBMISSION.reset(evidence)
 
+    def _rows_from_cursor(self, state: dict, deadline: float) -> tuple[int, Any]:
+        """A full /state read whose rows still reach this reader's cursor.
+
+        The full response keeps only its newest rows within a byte cap. When
+        that cap left out rows after the cursor, the bridge still retains them:
+        read them from the cursor instead of moving it past them. The full
+        read's other evidence is newer in the second read. A failed second
+        read moves nothing (0, None); the caller reads again.
+        """
+        floor = state.get("transcript_floor")
+        if (not state.get("transcript_truncated") or not self.cursor
+                or state.get("instance_id") != self.instance_id
+                or type(floor) is not int or floor <= self.cursor + 1):
+            return 200, state
+        code, rows = self._get("/state", params={"since": str(self.cursor)},
+                               timeout=max(0.0, min(2.0, deadline - time.monotonic())))
+        if (code != 200 or not isinstance(rows, dict)
+                or rows.get("instance_id") != state.get("instance_id")
+                or rows.get("reset_generation") != state.get("reset_generation")):
+            return 0, None
+        # Rows at or before the cursor are absent from this read, as from the
+        # capped one: a receipt there is still looked up by its nonce.
+        return 200, dict(rows, transcript_truncated=state["transcript_truncated"])
+
     def _wait_load_ready(self, nonce: str, timeout: float) -> dict:
         """Observe one load through its correlated, atomically restored frame.
 
@@ -4779,8 +5409,11 @@ class BridgeClient(ActionDeliveryOwnership):
         while time.monotonic() < deadline and not cancellation_requested():
             # A resumed observer may have polled past the native failure.
             # Recover its nonce-matched receipt once from retained history.
+            full_read = first_read
             code, state = self._get("/state", params={} if first_read else {"since": str(self.cursor)},
                                     timeout=min(2.0, deadline - time.monotonic()))
+            if full_read and code == 200 and isinstance(state, dict):
+                code, state = self._rows_from_cursor(state, deadline)
             read_failed = code != 200 or not isinstance(state, dict)
             if code == 200 and isinstance(state, dict):
                 first_read = False
@@ -4809,15 +5442,26 @@ class BridgeClient(ActionDeliveryOwnership):
                 # nonce-correlated observation of the operation causing them.
                 self._pending_load = continuation
                 self._observe_action_delivery_generation(state.get("reset_generation"))
-                if any(record.get("command_nonce") == nonce
-                       for record in state.get("restoration_invalidations", [])
-                       if isinstance(record, dict)):
+                invalidated = [record for record in state.get("restoration_invalidations", [])
+                               if isinstance(record, dict) and record.get("command_nonce") == nonce]
+                # The bridge kept this load's own restoration, applied (the
+                # shim's success receipt), and the game left it before its
+                # first frame: a timed pause the engine skips after a load
+                # ending the script, say. The load did apply; the rows that
+                # follow tell what the game did next.
+                left = applied_superseded_load(nonce, invalidated)
+                if invalidated and left is None:
                     self._pending_load = None
                     return load_superseded_result(nonce, state.get("restoration_invalidations", []))
                 rows = list(state.get("transcript") or [])
                 new_rows = [e for e in rows if int(e.get("_seq", 0) or 0) > self.cursor
                             or (e.get("type") == "command_result"
                                 and e.get("nonce") in self._command_receipt_watches)]
+                # This read moves the cursor as poll() does, so it reports
+                # rows it moves across that are no longer retained, as poll()
+                # does: the notes wait with the held rows for the next wait.
+                self._hold_events(self._transcript_gap_notices(state))
+                self._forget_reset_gap()
                 if rows:
                     self.cursor = max(self.cursor, max(int(e.get("_seq", 0) or 0) for e in rows))
                 # Other commands can settle while this load owns the poll.
@@ -4825,37 +5469,86 @@ class BridgeClient(ActionDeliveryOwnership):
                 # remains owned by the matching settlement loop below.
                 held_rows = self._tag_late_command_receipts(e for e in new_rows
                     if not (e.get("type") == "command_result" and e.get("nonce") == nonce))
+                # A restored frame that names its line is held too: the
+                # load notice quotes it (format._merge_load_landing).
                 self._hold_events(e for e in held_rows if (e.get("late_command_result") or e.get("type") not in {
-                                      "command_result", "load_ready", "choice_request", "input_request"})
+                                      "command_result", "load_ready", "choice_request", "input_request"}
+                                      or (e.get("type") == "load_ready" and e.get("landed_after")))
                                   and not e.get("restored_snapshot")
                                   and not self._action_event_was_delivered((
                                       int(e.get("action_id", 0) or 0), int(e.get("_seq", 0) or 0))))
-                for event in rows:
-                    if (event.get("type") == "command_result" and event.get("command") == "load"
-                            and event.get("nonce") == nonce):
-                        if event.get("execution_pending"):
-                            continue  # The engine transfer is not proof of application.
-                        if event.get("success") is False:
-                            self._pending_load = None
-                            return event
-                        continuation["receipt"] = dict(event)
-                        if event.get("restore_id"):
-                            continuation["restore_id"] = event["restore_id"]
-                        continuation["applied"] = True
+                # Even a failed command can be followed by a native load;
+                # a later load can also supersede the nonce being recovered.
+                # Apply the stream's latest boundary before any early return.
+                floor = getattr(self, "_abandoned_story_floor", None)
+                if floor:
+                    self._retain_after_load_boundary(floor)
+                receipts = [event for event in rows
+                            if event.get("type") == "command_result" and event.get("command") == "load"
+                            and event.get("nonce") == nonce]
+                # A success received before game_resumed proves admission
+                # even if the original POST reply was lost. A reset can
+                # discard that proof before the matching begin arrives.
+                start_generation = continuation.get("receipt_generation", continuation.get("start_generation"))
+                admitted = (type(continuation.get("start_seq")) is int
+                            or bool(continuation.get("receipt") or continuation.get("observed_pending")))
+                reset_since_admission = (admitted and start_generation is not None
+                                         and start_generation != state.get("reset_generation"))
+                generation_changed = previous_generation != self._instance_reset_generation
+                if (not receipts and left is None
+                        and (state.get("restoration") or {}).get("command_nonce") != nonce
+                        and ((reset_since_admission and (full_read or generation_changed))
+                             or (full_read and _transcript_starts_after(state, continuation.get("start_seq"))))):
+                    # Trim can drop a receipt, as can a reset that keeps the
+                    # story and its old floor. Ask the bridge before replay.
+                    retained = self._retained_load_result(nonce, deadline, admitted=admitted)
+                    if retained is not None:
+                        receipts.append(retained)
+                for event in receipts:
+                    if event.get("execution_pending"):
+                        continue  # The engine transfer is not proof of application.
+                    if event.get("success") is False:
+                        self._pending_load = None
+                        return event
+                    continuation["receipt"] = dict(event)
+                    continuation["receipt_generation"] = state.get("reset_generation")
+                    if event.get("restore_id"):
+                        continuation["restore_id"] = event["restore_id"]
+                    continuation["applied"] = True
+                if left is not None:
+                    self._pending_load = None
+                    result = dict(continuation.get("receipt") or {})
+                    if left.get("slot"):
+                        result.setdefault("slot", left["slot"])
+                    # A retained ready frame means the game showed the load,
+                    # then left it; without one it left before its first frame.
+                    shown = left.get("ready") is True or type(left.get("ready_seq")) is int
+                    result.update(type="command_result", command="load", nonce=nonce, command_nonce=nonce,
+                                  success=True, ok=True, confirmed=True, applied=True,
+                                  presentation_ready=False, restore_id=left["restore_id"],
+                                  _load_boundary=left["boundary_seq"],
+                                  **{("left_after_ready" if shown else "left_before_ready"):
+                                     left.get("superseded_by") or "superseded"})
+                    return result
                 restoration = state.get("restoration") or {}
                 restore_id = restoration.get("restore_id")
                 matched = bool(restore_id and restoration.get("command_nonce") == nonce)
                 start_seq = continuation.get('start_seq')
                 known_start = type(start_seq) is int
-                superseding_boundary = known_start and any(
-                    (e.get("type") == "game_started"
-                     or (e.get("type") == "game_resumed" and e.get("reason") != "load"))
-                    and int(e.get("_seq", 0) or 0) > start_seq
-                    for e in rows)
-                if not matched and (continuation.get("observed_restoration") or superseding_boundary):
+                def superseded_after(start):
+                    return type(start) is int and any(
+                        (e.get("type") == "game_started"
+                         or (e.get("type") == "left_to_title" and e.get("replay") is not True)
+                         or (e.get("type") == "game_resumed" and e.get("reason") != "load"))
+                        and int(e.get("_seq", 0) or 0) > start for e in rows)
+
+                def end_superseded():
                     self._pending_load = None
                     return load_superseded_result(nonce, error="The load's timeline was replaced "
                                                   "before readiness; it may have applied. Inspect state.")
+
+                if not matched and (continuation.get("observed_restoration") or superseded_after(start_seq)):
+                    return end_superseded()
                 if (matched and continuation.get("restore_id")
                         and continuation["restore_id"] != restore_id):
                     self._pending_load = None
@@ -4867,7 +5560,13 @@ class BridgeClient(ActionDeliveryOwnership):
                 if matched:
                     continuation["observed_restoration"] = True
                     continuation["restore_id"] = restore_id
-                    continuation["applied"] = bool(restoration.get("applied") or continuation.get("applied"))
+                    # The bridge joins an earlier receipt to its begin. An
+                    # intervening reset can discard the receipt, so cached
+                    # client proof cannot override an unapplied restoration.
+                    continuation["applied"] = bool(restoration.get("applied"))
+                    if not continuation["applied"]:
+                        continuation.pop("receipt", None)
+                        continuation.pop("receipt_generation", None)
                     boundary = restoration.get("boundary_seq")
                     if isinstance(boundary, int) and boundary > 0:
                         continuation["boundary_seq"] = boundary
@@ -4912,11 +5611,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 # only after checking for application/supersession evidence.
                 # The bridge validates the original epoch atomically, so a
                 # replacement between this GET and POST cannot execute it.
-                original = continuation.get("submission")
+                original = _load_redelivery(continuation)
                 if (not matched and not continuation.get("applied")
-                        and (continuation.get("submission_unknown")
-                             or continuation.get("start_seq") is None)
-                        and isinstance(original, dict) and not redelivered):
+                        and original is not None and not redelivered):
                     remaining = deadline - time.monotonic()
                     if remaining > 0:
                         redelivered = True
@@ -4926,6 +5623,10 @@ class BridgeClient(ActionDeliveryOwnership):
                             continuation["submission_unknown"] = False
                             if type((retry_response or {}).get('start_seq')) is int:
                                 continuation['start_seq'] = retry_response['start_seq']
+                                # The cursor already crossed these rows while
+                                # recovering the lost admission acknowledgment.
+                                if superseded_after(continuation['start_seq']):
+                                    return end_superseded()
                         elif retry_code and retry_code < 500:
                             reason = (retry_response or {}).get("reason")
                             if reason == "load_already_applied":
@@ -4939,6 +5640,10 @@ class BridgeClient(ActionDeliveryOwnership):
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.1, remaining))
+        return self._load_pending_result(nonce, continuation, read_failed)
+
+    @staticmethod
+    def _load_pending_result(nonce, continuation, read_failed=False):
         applied = bool(continuation.get("applied"))
         return {"ok": False, "success": False, "confirmed": False,
                 **({'_tool_error': True} if read_failed else {}),
@@ -5123,6 +5828,12 @@ class BridgeClient(ActionDeliveryOwnership):
             code, state = self._get(
                 "/state", timeout=min(2.0, remaining))
             if code == 200 and isinstance(state, dict):
+                prior_instance = self.instance_id
+                self._observe_instance(state)
+                # Start itself resets the generation within this stream.
+                if (prior_instance is not None and self.instance_id != prior_instance
+                        and state.get("transcript_floor_reason") != "archive_recovery"):
+                    break
                 self._observe_action_delivery_generation(
                     state.get("reset_generation"))
                 # This authoritative read also observes the decision that may
@@ -5286,9 +5997,13 @@ class BridgeClient(ActionDeliveryOwnership):
         finally:
             if token is not None:
                 ACTION_SUBMISSION.reset(token)
+        # Late receipts are watched only for commands that may change the
+        # game: a read's late result is no correction, and its reply already
+        # said how to read again.
         if (binding != (self.bridge_url, self.slot_prefix, self.credential)
                 or not isinstance(result, dict)
-                or cmd_name in {"act", "input", "input_text", "progress", "inspect"}):
+                or cmd_name in SHIM_READ_COMMANDS
+                or cmd_name in {"act", "input", "input_text", "release_rewind_hold"}):
             return result
         if cmd_name == "set" and "value" not in args and "changes" not in args:
             return result
@@ -5312,8 +6027,23 @@ class BridgeClient(ActionDeliveryOwnership):
         result = []
         for event in events:
             nonce = event.get("nonce")
+            pending_load = getattr(self, "_pending_load", None)
+            if (isinstance(pending_load, dict) and isinstance(nonce, str)
+                    and pending_load.get("nonce") == nonce and _final_load_failure(event)):
+                # A final failure ends the load wherever it is read, as in the
+                # load's own observer: no later load waits on it.
+                self._pending_load = None
+            if event.get("type") == "load_ready":
+                # A restore has its own ordered notice. Never announce a
+                # detached success beside a later load's trust prompt.
+                # Keep watching for failure until the matching ready frame.
+                restored = event.get("command_nonce")
+                if isinstance(restored, str) and self._command_receipt_watches.get(restored) == "load":
+                    self._command_receipt_watches.pop(restored)
             watch = self._command_receipt_watches.get(nonce) if isinstance(nonce, str) else None
-            if (event.get("type") == "command_result" and isinstance(watch, str)
+            if (event.get("type") == "command_result"
+                    and isinstance(watch, str)
+                    and not (event.get("command") == "load" and event.get("success") is True)
                     and watch.partition(_RECEIPT_SHOWN)[0] == event.get("command")):
                 if action_verdict(event).kind not in {"pending", "unconfirmed"}:
                     event = dict(event, late_command_result=True)
@@ -5355,6 +6085,13 @@ class BridgeClient(ActionDeliveryOwnership):
                            accepted=False, submission_attempted=False)
         observing = _nonce is not None and cmd_name != "act"
         pending_load = getattr(self, "_pending_load", None)
+        if cmd_name in {"load", "save"} and observing and args == {"other": False}:
+            # A default false flag is harmless for nonce-only reads, but it
+            # cannot authorize resending an uncertain shared-save request.
+            original = ((cmd_name == "load" and _load_redelivery(pending_load or {}))
+                        or self._uncertain_command_submissions.get(_nonce) or {})
+            if (original.get("args") or {}).get("other") is not True:
+                args = {}
         if cmd_name == "load" and isinstance(pending_load, dict) and _nonce is None:
             remaining = max(0.0, elapsed_deadline - time.monotonic()) if _deadline is not None else 2.0
             pending_code, pending_state = 0, None
@@ -5446,6 +6183,20 @@ class BridgeClient(ActionDeliveryOwnership):
                         and record.get('command') == cmd_name and record.get('nonce') == nonce
                         and not record.get('execution_pending')):
                     return record  # Reading a retained receipt cannot execute anything.
+        retained_loads = [record for record in state.get("restoration_invalidations", [])
+                          if isinstance(record, dict) and record.get("command_nonce") == _nonce
+                          ] if cmd_name == "load" and _nonce is not None else []
+        if retained_loads and args and not any(
+                _load_retry_payload_matches(args, _restored_load_args(record)) for record in retained_loads):
+            # A superseded load's outcome belongs to the slot it named; a
+            # retry naming another slot must not read it as its own.
+            return _load_retry_mismatch(_nonce)
+        if (cmd_name == "load" and _nonce is not None
+                and applied_superseded_load(_nonce, state.get("restoration_invalidations", []))):
+            # It applied, then the game left it: the observer reports it as
+            # its first read would, with the rows that followed.
+            remaining = max(0.0, elapsed_deadline - time.monotonic()) if _deadline is not None else 45.0
+            return self._wait_load_ready(_nonce, min(45.0, remaining))
         if cmd_name == "load" and _nonce is not None and any(
                 record.get("command_nonce") == _nonce
                 for record in state.get("restoration_invalidations", [])
@@ -5454,11 +6205,26 @@ class BridgeClient(ActionDeliveryOwnership):
                 error="This load was superseded; it may have applied. Inspect state before requesting a new load.")
         if (cmd_name == "load" and _nonce is not None
                 and (state.get("restoration") or {}).get("command_nonce") == _nonce):
-            retained_args = {"slot": state["restoration"].get("slot")}
+            retained_args = _restored_load_args(state["restoration"])
             if args and not _load_retry_payload_matches(args, retained_args):
-                return refusal("load_retry_payload_mismatch",
-                               "The requested load arguments do not match retained evidence. Resume with command_nonce only.",
-                               command_nonce=_nonce, retry_safe=False, resume_with={"command_nonce": _nonce})
+                return _load_retry_mismatch(_nonce)
+            restored = state["restoration"]
+            if (restored.get("ready") and restored.get("restore_id")
+                    and restored.get("instance_id") == self.instance_id
+                    and restored.get("reset_generation") == state.get("reset_generation")
+                    and type(restored.get("boundary_seq")) is int and restored["boundary_seq"] > 0
+                    and type(restored.get("ready_seq")) is int
+                    and self.cursor >= restored["ready_seq"]):
+                # Lookup only. Even when the receipt is still in flight, a
+                # later call must not drain subsequent story as a landing.
+                if not restored.get("applied"):
+                    return dict(self._load_pending_result(_nonce, restored), _load_observed=True)
+                # This reader already crossed the landing. The current frame
+                # and unread rows belong to subsequent play.
+                return dict(type="command_result", command="load", nonce=_nonce, command_nonce=_nonce,
+                            success=True, ok=True, confirmed=True, applied=True, confirmation="load_ready",
+                            restore_id=restored.get("restore_id"), slot=restored.get("slot"),
+                            _load_observed=True)
             self._pending_load = {"nonce": _nonce, "instance_id": self.instance_id,
                                   "args": retained_args}
             remaining = max(0.0, elapsed_deadline - time.monotonic()) if _deadline is not None else 45.0
@@ -5491,6 +6257,7 @@ class BridgeClient(ActionDeliveryOwnership):
             self._pending_load = {"nonce": nonce, "instance_id": state["instance_id"],
                                   "submission": original, "submission_unknown": True,
                                   "args": dict(args),
+                                  "start_generation": state["reset_generation"],
                                   # Preflight may precede a lifecycle boundary
                                   # that still occurs before admission. Only
                                   # the acceptance reply proves this position.
@@ -5523,6 +6290,10 @@ class BridgeClient(ActionDeliveryOwnership):
             # but never constructs or retains a replacement submission.
             self._pending_load = dict(nonce=nonce,
                 instance_id=response.get('instance_id') or state.get('instance_id'),
+                # A pending native transfer can outlive the generic admission
+                # cache. Its observer has proof of admission but no resend pins.
+                observed_pending=response.get('pending') is True,
+                start_generation=response.get('start_generation', command_start_generation),
                 args=response.get('command_args'), start_seq=response.get('start_seq'))
         if cmd_name == "load" and self._pending_load is not None:
             self._pending_load["submission_unknown"] = post_acceptance_unknown
@@ -5654,9 +6425,75 @@ class BridgeClient(ActionDeliveryOwnership):
 
     # -- state queries -------------------------------------------------------
 
+    def _reading_privately(self) -> bool:
+        """Inside ``presented_table.private_read``: reads observe the game
+        but leave the read caches (observed snapshot, presentation) too."""
+        return bool(getattr(self, "_private_state_read", False))
+
+    def text_follows_hold(self, game_state: Any, story_rows: Any = (), *,
+                          now: float | None = None) -> float:
+        """Seconds a reply may still wait for this surface's text (act_settle).
+
+        *story_rows* are rows read with or after *game_state*: a story row
+        stamped after it is the text arriving, which releases the hold.
+        """
+        from .act_settle import text_follows_marker, text_follows_release, text_follows_remaining
+        marker = text_follows_marker(game_state)
+        if marker is None:
+            return 0.0
+        seen = self.__dict__.setdefault("_text_follows_seen", {})
+        if marker["seq"] is not None and any(
+                isinstance(row, dict) and row.get("type") in _TEXT_FOLLOWS_STORY_TYPES
+                and type(row.get("_seq")) is int and row["_seq"] > marker["seq"]
+                for row in story_rows or ()):
+            text_follows_release(marker, seen)
+        return text_follows_remaining(marker, seen, time.monotonic() if now is None else now)
+
+    def text_follows_checkpoint(self) -> list:
+        """The held surfaces, for a process-spanning session (the CLI).
+
+        Rows of [shim instance, interaction serial, first seen as wall time,
+        or None once released]: the hold's monotonic clock does not outlive
+        the process, so the next one converts it back (restore_text_follows).
+        """
+        now_mono, now_wall = time.monotonic(), time.time()
+        rows = []
+        for key, first in (self.__dict__.get("_text_follows_seen") or {}).items():
+            if len(key) != 2:
+                continue
+            released = first == float("-inf")
+            rows.append([key[0], key[1], None if released else now_wall - (now_mono - first)])
+        return rows
+
+    def restore_text_follows(self, rows: Any) -> None:
+        """Restore held surfaces saved by text_follows_checkpoint."""
+        from .act_settle import _TEXT_FOLLOWS_REMEMBERED, text_follows_note
+        import math
+        if not isinstance(rows, list):
+            return
+        now_mono, now_wall = time.monotonic(), time.time()
+        seen = self.__dict__.setdefault("_text_follows_seen", {})
+        for row in rows[-_TEXT_FOLLOWS_REMEMBERED:]:
+            if (not isinstance(row, list) or len(row) != 3 or not isinstance(row[0], str)
+                    or not (row[1] is None or type(row[1]) is int)):
+                continue
+            first = row[2]
+            if first is None:
+                text_follows_note(seen, (row[0], row[1]), float("-inf"))
+            elif (type(first) in (int, float) and math.isfinite(first)
+                  and float(first) <= now_wall):
+                # A start time in the future (the wall clock went back) or
+                # not a finite number is no evidence of when it was seen.
+                text_follows_note(seen, (row[0], row[1]), now_mono - (now_wall - float(first)))
+
     def _remember_actionable_state(self, raw):
+        """Cache what a full state read observed. A read never moves the
+        decision the reader was shown (``last_request_id``, ``last_choices``,
+        ``last_actionable_snapshot``): only a published reply does."""
+        if self._reading_privately():
+            return
         from .presentation import presentation_from_state
-        self.last_actionable_snapshot = actionable_state_snapshot(raw)
+        self.observed_actionable_snapshot = actionable_state_snapshot(raw)
         self.last_presentation = presentation_from_state(raw)
         import copy
         self.last_decision_state = copy.deepcopy({
@@ -5685,6 +6522,7 @@ class BridgeClient(ActionDeliveryOwnership):
             if pending is not data.get("pending_request"):
                 data = dict(data)
                 data["pending_request"] = pending
+            # Read caches only; a private read leaves them too.
             self._remember_actionable_state(data)
             self._remember_pending(pending)
             if "gameplay_seen" in data:
@@ -5737,7 +6575,7 @@ class BridgeClient(ActionDeliveryOwnership):
             return data
         return {'error': 'Visual history unavailable', 'http_status': code}
 
-    def screenshot(self, *, timeout: float = 10.0) -> str | None:
+    def screenshot(self, *, timeout: float = 10.0, marks: bool = True) -> str | None:
         """Request a fresh frame; never substitute an unrelated cached image."""
         # Why the last capture returned None, for CLI and MCP alike.
         self.last_screenshot_failure = None
@@ -5747,8 +6585,9 @@ class BridgeClient(ActionDeliveryOwnership):
                                                 error="the call's time budget expired")
             return None
         capture_id = uuid.uuid4().hex
-        result = self.command("screenshot", capture_id=capture_id,
-                              hide_gui=False, _deadline=deadline)
+        labels = read_table(self).screenshot_marks() if marks else None
+        result = self.command("screenshot", capture_id=capture_id, hide_gui=False,
+                              _deadline=deadline, **({"marks": labels} if labels else {}))
         if not result.get("success"):
             error = result.get("error")
             if result.get("acceptance_unknown") or result.get("outcome_unconfirmed"):
@@ -5764,7 +6603,7 @@ class BridgeClient(ActionDeliveryOwnership):
             remaining = max(0.0, deadline - time.monotonic())
             if not remaining:
                 break
-            code, data = self._get("/screenshot", timeout=min(2.0, remaining))
+            code, data = self._get("/screenshot", params={"capture_id": capture_id}, timeout=min(2.0, remaining))
             if code == 200 and data and data.get("capture_id") == capture_id:
                 return data.get("screenshot")
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
@@ -5787,6 +6626,74 @@ class BridgeClient(ActionDeliveryOwnership):
                 return dict(screen or {}, snapshot_texts=list(snapshot))
             return screen
         return None
+
+    def _read_on_through(self, scoped: WaitResult, position: int, poll_serial: int,
+                         remaining: float, on_events) -> None:
+        """After an earlier act's receipt, read on through *position*.
+
+        A wait that must deliver through a stream position (a rewind's
+        landing) may first drain an act still in flight; its receipt ends at
+        that act's rows, before the landing. The ordinary rows after it are
+        read in order (that act's own trailing rows included, another
+        action's rows a fence) and added to the same result.
+        """
+        if (remaining <= 0 or scoped.interrupted or scoped.stream_closed or scoped.foreign_action_boundary
+                or self.delivered_through(position, poll_serial)):
+            return
+        action_id = (scoped.transaction or {}).get("action_id")
+        tail = self.wait(timeout=remaining, on_events=on_events, ordinary_only=True,
+                         ordinary_action_id=action_id if type(action_id) is int else None,
+                         deliver_through=position)
+        scoped.events.extend(tail.events)
+        scoped.pending, scoped.screen = tail.pending, tail.screen
+        scoped.stream_closed, scoped.interrupted = tail.stream_closed, tail.interrupted
+        scoped.foreign_action_boundary = tail.foreign_action_boundary
+        scoped.stop_reason = tail.stop_reason
+        scoped.stop_detail = getattr(tail, "stop_detail", None)
+
+    def delivered_through(self, position: int, poll_serial: int) -> bool:
+        """Every row before stream position *position* has been delivered.
+
+        None of them is still held in prefetch, and either the cursor passed
+        the position or a fresh state read after *poll_serial* (a
+        ``_state_poll_serial`` value) fetched every row after the cursor. The
+        caller knows the bridge held all those rows before that serial was
+        taken (a kept rewind landing names its frame only once it arrived).
+        """
+        if any(0 < _event_seq(event) < position for event in self._prefetched_events or ()):
+            return False
+        return (self.cursor or 0) >= position or getattr(self, "_state_poll_serial", 0) != poll_serial
+
+    def _retained_load_result(self, nonce: str, deadline: float, *, admitted: bool) -> dict | None:
+        """A retained receipt or definitive loss of evidence. A failed read settles nothing."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        code, data = self._post("/command-result", {"name": "load", "nonce": nonce},
+                                timeout=min(2.0, remaining))
+        receipt = data.get("command_result") if code == 200 and isinstance(data, dict) else None
+        if (isinstance(receipt, dict) and receipt.get("command") == "load"
+                and receipt.get("nonce") == nonce):
+            return dict(receipt, type="command_result")
+        # With no admission proof a missing identity can also mean the
+        # original POST never arrived. Preserve its pinned recovery path.
+        if (code == 409 and isinstance(data, dict) and data.get("command_nonce") == nonce
+                and data.get("pending") is False and data.get("outcome_unconfirmed") is True
+                and (data.get("reason") == "command_result_unavailable"
+                     or (admitted and data.get("reason") == "command_retry_identity_unavailable"))):
+            self._uncertain_command_submissions.pop(nonce, None)
+            return _command_observation_unavailable(data, nonce)
+        return None
+
+    def rewind_landing(self, nonce: str, *, timeout: float = 2.0) -> dict | None:
+        """The landing the bridge kept for this rewind command, or None.
+
+        A receipt read: it moves no reader and runs nothing.
+        """
+        code, data = self._post("/command-result", {"name": "rewind", "nonce": nonce},
+                                timeout=max(0.0, timeout))
+        landing = data.get("rewind_landing") if code == 200 and isinstance(data, dict) else None
+        return landing if isinstance(landing, dict) else None
 
     def game_state(self, *, timeout: float = 2.0) -> dict | None:
         """Current game state (post-transform interactions, stats, inventory)."""

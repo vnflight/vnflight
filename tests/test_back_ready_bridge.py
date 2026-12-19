@@ -249,3 +249,16 @@ def test_two_clients_recover_extracted_native_back_results_and_retry(monkeypatch
     assert retry['success'] is True and retry['presentation_ready'] is False
     assert len(events) == 2  # nonce recovery never repeated the native actions
     assert clients[0].command('save', _fresh_nonce='normal')['success'] is True
+
+
+
+def test_a_back_for_an_earlier_screen_is_not_marked_dispatched():
+    from vnflight.bridge import GameState
+    game = GameState()
+    assert game.submit_command(dict(name="back", nonce="owned-back", args={}))[0]
+    accepted = game._recent_command_nonces["owned-back"]
+    assert accepted.get("back_identity") is not None
+    # An epoch change that (unlike today's) left the queued back in place.
+    game._back_epoch += 1
+    assert game.consume_command() is None
+    assert not accepted.get("dispatched") and accepted.get("reserved_at") is None

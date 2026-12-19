@@ -24,6 +24,7 @@ def save_engine(*, enabled=True, existing=None, windows=False):
     def save(**args):
         result = ns['_vnf_cmd_save']('save', args)
         return result if result is not None else events[-1]
+    save.ns = ns  # For fixtures that stub more of the save path.
     return save, calls
 
 
@@ -46,14 +47,14 @@ def test_declined_load_does_not_reset_or_start_restoration():
 
 @pytest.mark.parametrize('original', ['Checkpoint', 'x'*90, None])
 def test_named_save_cannot_overwrite_a_different_original_name(original):
-    save, calls = save_engine(existing={'named-checkpoint': {'_save_name': original}})
+    save, calls = save_engine(existing={'1-named_checkpoint': {'_save_name': original}})
     result = save(slot='named-checkpoint', name='checkpoint!', name_derived=True)
     assert result['success'] is False
     assert calls == []
 
 
 def test_same_named_save_requires_explicit_overwrite():
-    save, calls = save_engine(existing={'named-checkpoint': {'_save_name': 'Checkpoint'}})
+    save, calls = save_engine(existing={'1-named_checkpoint': {'_save_name': 'Checkpoint'}})
     assert save(slot='named-checkpoint', name='Checkpoint', name_derived=True)['reason'] == 'save_exists'
     assert not calls
     assert save(slot='named-checkpoint', name='Checkpoint', name_derived=True, overwrite=True)['success'] is True

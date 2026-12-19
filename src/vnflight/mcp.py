@@ -43,9 +43,9 @@ from .process_ownership import terminate_owned_process
 from . import __version__
 from .client import BridgeClient, normalize_bridge_url
 from .format import ANOMALY_VISIBILITY_MODES, set_text_interface
-from .result_json import (RESULT_FORMATS, friendly_json_result, handler_format, recorded_ended_by,
+from .result_json import (RESULT_FORMATS, debug_wait_result, friendly_json_result, handler_format, recorded_ended_by,
                           recorded_game_status, recorded_status_line)
-from .tool_text import OUTPUT_FORMAT_CONTRACT, render_tool_text
+from .tool_text import OUTPUT_FORMAT_CONTRACT, answering_tool, render_tool_text
 from .render_text import display_number
 from .client import _is_dynamic_slot_selector
 from .handlers import (
@@ -66,6 +66,7 @@ from .handlers import (
 from .act_settle import CALL_BUDGET_SECONDS
 _MCP_TOOL_RESPONSE_BUDGET_S = CALL_BUDGET_SECONDS
 _MCP_TOOL_MUTATION_BUDGET_S = CALL_BUDGET_SECONDS - 5.0
+_MORE_MOTION_SAMPLES = 'More motion samples remain for a later reply.'
 
 
 _TRANSPORT_BOUNDED_TOOLS = {
@@ -80,17 +81,24 @@ _TRANSPORT_BOUNDED_TOOLS = {
 # budget; a user who followed "mcp --game X" (which only connects) saw 100 s
 # of nothing.  They are refused up front with the way out instead.
 _TOOLS_NEEDING_A_GAME = {
-    "wait", "act", "adjust", "drag", "input_text", "state", "transcript", "screenshot",
+    "wait", "act", "adjust", "drag", "input_text", "state", "sections", "info", "transcript", "screenshot",
     "back", "back_all", "advance", "rewind", "replay", "save", "saves", "load",
     "auto_skip", "set_profile", "inspect", "progress", "command", "recover_transport",
 }
 
 
-def _cancelled_recovery_observation(name, arguments, *, uncertain_commands=()):
+def _cancelled_recovery_observation(name, arguments, *, uncertain_commands=(),
+                                    uncertain_actions=(), pending_load=None):
     """These calls cannot submit a fresh gameplay mutation."""
+    from .client import _load_redelivery
     from .handlers import _coerce_bool
-    return (name in {"state", "wait", "transcript", "saves", "progress",
+    return (name in {"state", "sections", "info", "transcript", "saves", "progress",
                      "inspect", "set_format", "screenshot", "games", "save_scan"}
+            # A public, unscoped wait releases a rewind hold.
+            or (name == "wait" and isinstance(arguments.get("action_nonce"), str)
+                and bool(arguments["action_nonce"].strip())
+                # A missing receipt can trigger redelivery of a lost POST.
+                and arguments["action_nonce"] not in uncertain_actions)
             # auto_skip without enabled only reads the setting.
             or (name == "auto_skip" and arguments.get("enabled") is None)
             # Without retry it only reads the receipt-delivery status; the
@@ -101,7 +109,11 @@ def _cancelled_recovery_observation(name, arguments, *, uncertain_commands=()):
                 and arguments.get("name") != "act"
                 # A retained lost POST can be resubmitted after the bridge
                 # proves it never arrived. That needs a fresh state read too.
-                and arguments["command_nonce"] not in uncertain_commands))
+                and arguments["command_nonce"] not in uncertain_commands
+                # A pending load outlives the bounded generic command cache.
+                and not (arguments.get("name") == "load" and pending_load
+                         and arguments["command_nonce"] == pending_load.get("nonce")
+                         and _load_redelivery(pending_load) is not None)))
 
 
 def _cancelled_public_result(result):
@@ -145,10 +157,14 @@ def unbound_game_error(
         tool=tool, game=game_hint)
 
 
-def switch_bridge_credential(client, new_url, session_file):
+def switch_bridge_credential(client, new_url, session_file, *, release=None):
     runtime = open_session(bridge_url=new_url, session_file=session_file, principal="agent")
     credential = (runtime.client().credential if runtime.document["active_reservation"] is not None
                   else runtime.credentials.launcher)
+    if credential.binding.bridge_url != runtime.binding.bridge_url:
+        raise CredentialError("Credential does not match bridge URL")
+    if release is not None and not release(runtime.binding):
+        raise ValueError("Could not retire the previous private bridge. No switch was made.")
     client.reset_binding()
     client.bridge_url = runtime.binding.bridge_url
     client.bind_credential(credential)
@@ -219,6 +235,7 @@ def _mcp_result_text(
     from .action_outcome import finalize_action_result
     result = finalize_action_result(result)
     fmt = arguments.get("format") or default_format
+    name = answering_tool(name, result)
     # Every tool reads as text in text/quiet format (one wording set with the
     # CLI); navigation tools return the screen they lead to, like act does.
     # As JSON that is the whole raw bridge state (a Roadwarden map back was
@@ -239,6 +256,8 @@ def _mcp_result_text(
         public = friendly_json_result(name, public, ended_by=recorded_ended_by(result),
                                       status_line=recorded_status_line(result),
                                       game_status=recorded_game_status(result))
+    elif fmt == "debug" and name == "wait":
+        public = debug_wait_result(public, result)
     # Filesystem names can contain unpaired UTF-16 surrogates. Keep JSON
     # reversible without passing invalid Unicode into MCP's UTF-8 serializer.
     text = json.dumps(public, ensure_ascii=False, indent=2)
@@ -257,8 +276,7 @@ _FORMAT_ARGUMENT_DESCRIPTION = (
 
 # act and adjust share one lifecycle default; drag waits only for its receipt.
 _ACTION_TIMEOUT_DESCRIPTION = (
-    "Action lifecycle seconds (default: the call budget less 10 s, 290 s unless the operator "
-    "changed it)")
+    "Action lifecycle seconds (up to 240 seconds, within the call budget)")
 
 CAPABILITY_DEFAULT = "play"
 CAPABILITIES = {"play", "lifecycle", "diagnostic", "admin"}
@@ -271,6 +289,8 @@ _TOOLS = [
         "description": (
             "Watch the story unfold until a decision point (choice or text input). "
             "Returns dialogue, narration, and any pending choice. "
+            "Returns on a decision, an ending, a held line, 20 s without new story or 240 s total. "
+            "On a held line use advance(). "
             "JSON responses include a controls table with the numbers actually returned. "
             "input_controls lists keys, bars and drags; use numbered controls' operations: act for keys/buttons, adjust for supported sliders, drag(source,target) for supported drag pairs. "
             "A panel may cover the story menu. Close it using its displayed controls, "
@@ -282,7 +302,7 @@ _TOOLS = [
                 "timeout": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Max seconds to wait (default: the call budget, 5 minutes unless the operator changed it). Returns at once on a decision or an ending, about a second after a line that waits for a click (auto-advance off; then call advance()), after a minute with no new output, or when flowing story reaches the budget (then: call wait() again). Pass a smaller timeout (e.g. 30) to read a long scene in shorter pieces as it plays.",
+                    "description": "Maximum wait in seconds. Use a smaller timeout to read a long scene in shorter pieces.",
                 },
                 "format": {
                     "type": "string",
@@ -318,7 +338,8 @@ _TOOLS = [
             "A digit that is also another control's label is ambiguous; pass by=\"number\" or "
             "by=\"label\" to say which you mean. "
             "By default, the tool waits for "
-            "the next story events. If an accepted action is still settling, "
+            "the next decision, up to 240 s total. Each new story line restarts a 20 s idle timer. "
+            "If an accepted action is still settling, "
             "continue it with wait(action_nonce=...) using the returned nonce. "
             "A panel may cover the story menu. Close it using its displayed controls, "
             "then read state() before choosing from that menu."
@@ -466,7 +487,7 @@ _TOOLS = [
                 "timeout": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Seconds to await native confirmation and each follow-up read, within the remaining MCP call budget.",
+                    "description": "Seconds for native confirmation and the following story together, up to 240 s. Story returns after 20 s of silence.",
                 },
             },
             "required": ["text"],
@@ -475,15 +496,15 @@ _TOOLS = [
     {
         "name": "screenshot",
         "capability": "play",
-        "description": "Take a screenshot of the current game screen.",
-        "parameters": {"type": "object", "properties": {}},
+        "description": "Capture the screen with visible controls marked. Set marks=false for a clean image.",
+        "parameters": {"type": "object", "properties": {"marks": {"type": "boolean", "default": True}}},
     },
     {
         "name": "state",
         "capability": "play",
         "description": (
-            "Check the current game state. Returns a brief stats summary "
-            "by default. Use brief=false for full inventory and config. "
+            "The current screen and its choices: screen text, the choice menu, buttons and "
+            "controls, and the game's one-line status. Stats and inventory are read with info(). "
             "JSON includes controls with number, label, source and an id when available. "
             "input_controls lists keys, bars and drags; use numbered controls' operations: act for keys/buttons, adjust for supported sliders, drag(source,target) for supported drag pairs. "
             "A panel may cover the story menu. Close it using its displayed controls, "
@@ -492,10 +513,30 @@ _TOOLS = [
         "parameters": {
             "type": "object",
             "properties": {
-                "brief": {
-                    "type": "boolean",
-                    "description": "Brief one-liner stats (default true)",
-                    "default": True,
+                "format": {
+                    "type": "string",
+                    "enum": list(RESULT_FORMATS),
+                    "description": _FORMAT_ARGUMENT_DESCRIPTION,
+                },
+            },
+        },
+    },
+    {
+        "name": "info",
+        "capability": "play",
+        "description": (
+            "Read-only game information the game shows outside the current screen: status, "
+            "stats, inventory and any blocks the game's adapter adds. info() lists every block "
+            "(large ones folded to a summary line); info(node=\"STATS\") or "
+            "info(node=\"STATS/Skills\") returns one block in full, named as its header reads. "
+            "Clicks nothing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "node": {
+                    "type": "string",
+                    "description": "The block to show in full, as its header reads (e.g. STATS, STATS/Skills)",
                 },
                 "format": {
                     "type": "string",
@@ -503,6 +544,42 @@ _TOOLS = [
                     "description": _FORMAT_ARGUMENT_DESCRIPTION,
                 },
             },
+        },
+    },
+    {
+        "name": "sections",
+        "capability": "play",
+        "description": (
+            "Replies (act, wait, state, load, ...) may fold a long section into a '--- NAME (closed) ---' "
+            "header with an item count. sections(show=\"NAME\") lists its rows and their numbers "
+            "without clicking anything; open and close set which sections later replies fold "
+            "(open also lists the rows)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "show": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "Section name(s) whose rows to list now",
+                },
+                "open": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "Section name(s) replies show in full from now on",
+                },
+                "close": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "Section name(s) replies fold from now on",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": list(RESULT_FORMATS),
+                    "description": _FORMAT_ARGUMENT_DESCRIPTION,
+                },
+            },
+            "additionalProperties": False,
         },
     },
     {
@@ -600,20 +677,30 @@ _TOOLS = [
         "capability": "play",
         "description": (
             "Move one normal dialogue/checkpoint backward using Ren'Py rollback "
-            "(usually one line; repeat it to reach an earlier menu and undo a story "
-            "choice). It steps back from the game's real position; a result with unread_story "
-            "means story you had not read came first, so call wait(). This also rolls "
+            "(usually one line), or with to=\"choice\" back to the last choice you made "
+            "(count=n: n choices back), to undo it. It steps back from the game's real position and "
+            "the reply shows where it landed. This also rolls "
             "back through a custom `call screen` console back() cannot safely "
             "close for you; use back() instead only for plain registered "
             "overlays/menus, which it dismisses without touching story history. "
-            "Honours the game's rollback restrictions. The restored interaction "
-            "stays held until you advance, replay, answer it, or explicitly enable "
-            "auto-advance again; wait() and state() do not resume it. The configured "
+            "Honours the game's rollback restrictions. The landing is held "
+            "(auto-advance, auto-forward and single-choice auto-skip pause) so you can "
+            "rewind again; wait() or an act() that moves the story on resumes them. The configured "
             "auto-advance setting itself is unchanged."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "to": {
+                    "type": "string",
+                    "enum": ["choice"],
+                    "description": "\"choice\": rewind to the last choice you made.",
+                },
+                "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "With to=\"choice\": how many choices back (default 1).",
+                },
                 "command_nonce": {
                     "type": "string",
                     "description": (
@@ -684,6 +771,12 @@ _TOOLS = [
                     "description": "Explicitly replace an existing save in the selected slot; false by default.",
                     "default": False,
                 },
+                "other": {
+                    "type": "boolean",
+                    "description": ("Allow replacing a save that is not yours (the player's or another "
+                                    "vnflight slot's), with overwrite or by a quick save; false by default."),
+                    "default": False,
+                },
                 "command_nonce": {
                     "type": "string",
                     "description": (
@@ -709,6 +802,12 @@ _TOOLS = [
                 "name": {
                     "type": "string",
                     "description": "The name used with save(name=...). Cannot be combined with slot.",
+                },
+                "other": {
+                    "type": "boolean",
+                    "description": ("Load a save that is not yours (the player's or another vnflight "
+                                    "slot's, as saves() lists them); false by default."),
+                    "default": False,
                 },
                 "format": {
                     "type": "string",
@@ -759,7 +858,9 @@ _TOOLS = [
                 },
                 "save_slot": {
                     "type": "string",
-                    "description": "Optional isolated save and persistent-data namespace for this launch.",
+                    "description": ("Optional name for this playthrough's saves: an isolated save and persistent-data "
+                                    "namespace, or for a Steam/GOG launch without an isolated_launch, "
+                                    "the owner of its saves in the game's shared save folder."),
                 },
                 "debug": {
                     "type": "boolean",
@@ -784,7 +885,13 @@ _TOOLS = [
                     "type": "string",
                     "description": "Game ID or slot to stop (omit to stop the bound slot)",
                 },
+                "format": {
+                    "type": "string",
+                    "enum": list(RESULT_FORMATS),
+                    "description": _FORMAT_ARGUMENT_DESCRIPTION,
+                },
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -860,8 +967,8 @@ _TOOLS = [
             "anomalies: 'errors' (default; report engine failures such as a "
             "Ren'Py exception screen), 'all' (also scrape diagnostics like "
             "duplicate buttons), or 'off'. story_window: seconds act() and "
-            "wait() hold flowing story before handing it back (20 to the "
-            "call budget); smaller shows long scenes in more, shorter "
+            "wait() hold flowing story before handing it back (20 to 240). "
+            "Smaller values split long scenes into shorter "
             "pieces. Pass any argument alone; with no arguments, read the "
             "current settings. " + OUTPUT_FORMAT_CONTRACT
         ),
@@ -1268,14 +1375,21 @@ def run_server(
                 cleanup_private_runtime(runtime, owned_process_record)
         raise
 
-    def _cleanup():
+    def _cleanup(*, stop_games=True):
         if _owned_process_ref[0] is None:
             return True
-        stopped = stop_owned_games(_ctx_ref[0])
-        results = [stopped] if isinstance(stopped, dict) else stopped
-        if any(not result.get("ok") for result in results):
-            print("Owned game cleanup is incomplete; session and bridge retained.", file=sys.stderr, flush=True)
-            return False
+        if not stop_games:
+            try:
+                if _local_reservations(_ctx_ref[0].client):
+                    return False
+            except (OSError, ValueError):
+                return False
+        else:
+            stopped = stop_owned_games(_ctx_ref[0])
+            results = [stopped] if isinstance(stopped, dict) else stopped
+            if any(not result.get("ok") for result in results):
+                print("Owned game cleanup is incomplete; session and bridge retained.", file=sys.stderr, flush=True)
+                return False
         inventory = _owned_client_ref[0].list_slots()
         if inventory is None:
             from .session_runtime import probe_bridge
@@ -1347,7 +1461,11 @@ def run_server(
             return
         selected_runtime = client.session_runtime
         selected_runtime.refresh()
-        if selected_runtime.document["active_reservation"] is not None:
+        document = selected_runtime.document
+        active = document["reservations"].get(document["active_reservation"]) or {}
+        # A launch whose reservation is unconfirmed has no slot to play yet;
+        # stop() or launch() resolves it, so it binds nothing here.
+        if active.get("slot_id") is not None:
             client.bind_credential(selected_runtime.client().credential)
             _attach_to_running_slot()
 
@@ -1442,20 +1560,49 @@ def run_server(
     # unreachable: the latest state read since the last cancellation found no
     # bridge answering. That may be one dropped reply, so it does not clear
     # the barrier; it only lets launch through, as stop and bridge_connect are.
-    _cancelled_observation = dict(epoch=0, required=False, unreachable=False)
+    # recovered_epoch: a stop or reconnect replaced the binding while a
+    # cancelled worker was still finishing; its end then owes no state read.
+    _cancelled_observation = dict(epoch=0, required=False, unreachable=False, recovered_epoch=None)
 
-    def cancelled_admission(name, arguments):
+    def _bound_game_ended():
+        """One bounded read: has the bound game's reservation ended?"""
+        if getattr(client, "_stream_closed_seen", False):
+            return True
+        from .presented_table import private_read
+        try:
+            # Observes nothing for the agent: launch may still be refused.
+            with private_read(client):
+                data = client.state(timeout=1.0)
+        except Exception:
+            return False
+        return bool(getattr(client, "reservation_ended", False) or client.last_http_status == 410
+                    or (isinstance(data, dict) and data.get("status") == "ended"))
+
+    def cancelled_admission(name, arguments, *, probe=False):
+        """probe: running in the call's worker, where a bridge read may block."""
         if name in {"stop", "bridge_connect"}:
             return None
         with _cancelled_replies_lock:
             pending = bool(_cancelled_workers or _cancelled_replies)
             needs_state = _cancelled_observation["required"]
-            lifecycle_open = name == "launch" and _cancelled_observation["unreachable"]
+            # With no game bound, or the bound game's reservation over, there
+            # is no surface left to observe: launch may proceed, as after an
+            # unreachable bridge.
+            lifecycle_open = name == "launch" and (
+                _cancelled_observation["unreachable"] or not client.slot_prefix
+                or getattr(client, "reservation_ended", False))
+        if name == "launch" and needs_state and not pending and not lifecycle_open:
+            # The game may have quit since the last read. The worker's own
+            # admission check reads it once; the event loop never blocks.
+            if not probe:
+                return None
+            lifecycle_open = _bound_game_ended()
         if pending or (needs_state and not lifecycle_open and not _cancelled_recovery_observation(
-                name, arguments, uncertain_commands=client._uncertain_command_submissions)):
+                name, arguments, uncertain_commands=client._uncertain_command_submissions,
+                uncertain_actions=client._uncertain_act_commands, pending_load=client._pending_load)):
             from .action_outcome import refusal
             message = ("A cancelled call interrupted observation. Read its recovered result, "
-                       "then call state() before sending a new action.")
+                       "then " + _cancelled_refresh_step() + " before sending a new action.")
             # Literal reasons, so the reason table's static checks see both.
             if pending:
                 return refusal("cancelled_call_settling", requested_tool=name, requested_tool_was_run=False,
@@ -1464,17 +1611,45 @@ def run_server(
                            not_applied=True, retry_safe=True, message=message)
         return None
 
+    def _cancelled_refresh_step():
+        """What clears the barrier with the tools this server offers."""
+        if "state" in active_tool_names:
+            return "call state()"
+        # Without state, stopping the bound game clears it (launch is open
+        # once no game is bound). Never advise leaving the configured bridge.
+        if "stop" in active_tool_names:
+            return "stop() the game"
+        return "restart this MCP server (it offers neither state() nor stop())"
+
     def _local_reservations(peer):
-        peer.session_runtime.refresh()
-        return [row for row in peer.session_runtime.document["reservations"].values()
-                if row.get("status") not in ("ended", "cancelled", "expired")]
+        document = peer.session_runtime.refresh()
+        return [row for row in document["reservations"].values()
+                if not record_is_settled(row) or record_install_claim(row)]
 
     def _handle_bridge_connect(args):
         if args.get("token") is not None:
             from .action_outcome import refusal
             return refusal("invalid_argument", "Raw tokens are retired; provide session_file", _tool_error=True)
         try:
-            if args.get("start"):
+            session = args.get("session_file")
+            if session and not args.get("start") and _owned_process_ref[0] is not None:
+                # A validated reconnect to this exact private session is a
+                # no-op. Keep its slot, reader and reservation intact.
+                owned = _ctx_ref[0].client.session_runtime
+                if os.path.abspath(session) == os.fspath(owned.path):
+                    from .credentials import credential_bridge_url
+                    from .session_runtime import probe_bridge
+                    # The ambient envelope is still the session at server
+                    # startup. Validate the runtime we already own instead.
+                    owned.refresh()
+                    if args.get("url") and credential_bridge_url(args["url"]) != owned.binding.bridge_url:
+                        raise ValueError("Bridge target conflicts with the selected session")
+                    status = probe_bridge(owned.binding.bridge_url)
+                    if not status or status["bridge_launch_id"] != owned.binding.bridge_launch_id:
+                        raise ValueError("The private bridge is unavailable or has changed.")
+                    return {"ok": True, "bridge_url": owned.binding.bridge_url, "bridge_up": True,
+                            "_binding_preserved": True}
+            if args.get("start") or (session and _owned_process_ref[0] is not None):
                 # Reconnecting is not authorization to stop a game. Inspect
                 # before _cleanup, whose normal server-exit role includes stop.
                 peers = []
@@ -1482,7 +1657,10 @@ def run_server(
                     peers.append(_owned_client_ref[0])
                 if not any(peer.bridge_url == client.bridge_url for peer in peers):
                     peers.append(client)
-                reservations = []
+                # Expired reservations can still have a slow-starting game
+                # or a pending installation claim outside the live inventory.
+                reservations = (_local_reservations(_ctx_ref[0].client)
+                                if _owned_process_ref[0] is not None else [])
                 for peer in peers:
                     if peer.credential is not None and peer.credential.role == CredentialRole.SLOT:
                         live = peer.state()
@@ -1507,22 +1685,41 @@ def run_server(
                             # Never borrow inventory from a replacement bridge.
                             rows = _local_reservations(peer)
                     if rows is None:
-                        return dict(ok=False, reason="bridge_inventory_unavailable",
-                                    error=str(getattr(peer, "state_error", None) or
-                                              "Cannot verify that the current bridge is empty. It was retained."))
+                        from .action_outcome import refusal
+                        return refusal("bridge_inventory_unavailable",
+                                       str(getattr(peer, "state_error", None) or
+                                           "Cannot verify that the current bridge is empty. It was retained."))
+                    if peer is _owned_client_ref[0] and reservations:
+                        # Local and live inventories can name the same slot.
+                        # Prefer the live status, keeping any local-only claims.
+                        live_slots = {row.get("slot_id") for row in rows}
+                        reservations = [row for row in reservations
+                                        if row.get("slot_id") not in live_slots]
                     reservations.extend(rows)
                 if reservations:
-                    return dict(ok=False, reason="bridge_has_reservations",
-                                error="This bridge still has a reserved game. Use stop() explicitly before starting another bridge.",
-                                reservations=[{key: row.get(key) for key in
-                                               ("slot_id", "game_id", "status")}
-                                              for row in reservations])
-                if not _cleanup():
+                    from .action_outcome import refusal
+                    return refusal("bridge_has_reservations",
+                                   ("This bridge still has a reserved game. Use stop() explicitly before "
+                                    + ("starting another bridge." if args.get("start") else "switching bridges.")),
+                                   reservations=[{key: row.get(key) for key in
+                                                  ("slot_id", "game_id", "status")}
+                                                 for row in reservations])
+            if args.get("start"):
+                # Start the replacement before retiring the current bridge: a
+                # failed start then leaves this server on a bridge it can use.
+                try:
+                    new_runtime, owner, process, process_record = create_private_runtime(_find_free_port())
+                except Exception as exc:
+                    return {"ok": False, "error": "Starting a new private bridge failed: {}. Nothing was "
+                            "stopped: this server still uses its current bridge.".format(exc)}
+                if not _cleanup(stop_games=False):
+                    from .session_runtime import cleanup_private_runtime
+                    if terminate_owned_process(process_record):
+                        cleanup_private_runtime(new_runtime, process_record)
                     from .action_outcome import refusal
                     return refusal("previous_game_retained",
                                    "Clean up the previous owned game before starting another bridge",
                                    _tool_error=True)
-                new_runtime, owner, process, process_record = create_private_runtime(_find_free_port())
                 _owned_bridge_ref[0] = process
                 _owned_process_ref[0] = process_record
                 _owned_client_ref[0] = owner
@@ -1539,8 +1736,18 @@ def run_server(
                     from .action_outcome import refusal
                     return refusal("session_file_required",
                                    "Provide a provisioned session_file for the target bridge.", _tool_error=True)
-                switch_bridge_credential(client, args.get("url"), args["session_file"])
-                _state.update(shared_bridge=True, slot=None, game=None)
+                def release_other(binding):
+                    if _owned_process_ref[0] is not None:
+                        owned = _ctx_ref[0].client.session_runtime.binding
+                        if binding.bridge_launch_id == owned.bridge_launch_id:
+                            return True
+                    return _cleanup(stop_games=False)
+
+                switch_bridge_credential(client, args.get("url"), args["session_file"], release=release_other)
+                if _owned_process_ref[0] is None:
+                    _owned_bridge_ref[0] = _owned_client_ref[0] = _ctx_ref[0] = None
+                    _state.update(owned_bridge=None, shared_bridge=True)
+                _state.update(slot=None, game=None)
                 _rebind_after_bridge_connect()
             return {"ok": True, "bridge_url": client.bridge_url, "bridge_up": client.is_up()}
         except Exception as exc:
@@ -1551,17 +1758,51 @@ def run_server(
         return refusal("invalid_argument", "Invalid format; use {}.".format(
             ", ".join(RESULT_FORMATS[:-1]) + " or " + RESULT_FORMATS[-1]), _tool_error=True)
 
+    def session_format():
+        """The session's reply format now, debug included."""
+        # Handlers compose json and debug alike (ctx.output_format is
+        # "json"); the session chose the full envelope.
+        if ctx.output_format == "json" and _state.get("debug_json"):
+            return "debug"
+        return ctx.output_format
+
     def call_format(name, arguments, output_format):
-        """The one format a reply to this call renders in."""
+        """The one format a reply to this call renders in.
+
+        output_format is the session format the call took (session_format()).
+        """
         # set_format's format argument is the new setting, not a per-call
         # override; its reply follows the session format.
         if name != "set_format" and arguments.get("format"):
             return arguments["format"]
-        if output_format == "json" and _state.get("debug_json"):
-            # Handlers compose json and debug alike (ctx.output_format is
-            # "json"); the session chose the full envelope.
-            return "debug"
         return output_format
+
+    def historical_visual_reply(name, arguments, result, visuals, reply, output_format):
+        """Render a recovered text reply again, without its old controls.
+
+        Its text was prepared as a current surface. The text renderer drops
+        the controls of a historical result; the pictures stay the ones the
+        prepared reply selected. None when a picture cannot be placed again.
+        """
+        images = {}
+        for part in reply.content:
+            if part.type == 'image':
+                sequence = (part.meta or {}).get('vnflight/visual-sequence')
+                if sequence is None:
+                    return None
+                images[sequence] = part.data
+        frames = [dict(frame, image=images[frame.get('seq')]) if frame.get('seq') in images else frame
+                  for frame in visuals.get('visual_frames', [])]
+        if sum(1 for frame in frames if frame.get('image')) != len(images):
+            return None
+        # No byte budget again: the prepared reply already chose these
+        # pictures and the reader's cursor moved past them.
+        page = dict({k: v for k, v in visuals.items() if k != '_prepared_reply'},
+                    visual_frames=frames, reply_bytes=None)
+        rebuilt = tool_result(name, arguments, dict(result, _visual_observations=page), output_format)
+        rebuilt.content.extend(part for part in reply.content
+                               if part.type == 'text' and part.text == _MORE_MOTION_SAMPLES)
+        return rebuilt
 
     def tool_result(name, arguments, result, output_format):
         from .action_outcome import mcp_tool_failed
@@ -1569,6 +1810,11 @@ def run_server(
         visuals = result.get('_visual_observations') if isinstance(result, dict) else None
         if visuals is not None and visuals.get('_prepared_reply') is not None:
             reply = CallToolResult(**visuals['_prepared_reply'])
+            if (result.get('surface_current') is False
+                    and call_format(name, arguments, output_format) in ('text', 'quiet')):
+                rebuilt = historical_visual_reply(name, arguments, result, visuals, reply, output_format)
+                if rebuilt is not None:
+                    return rebuilt
             if result.get('surface_current') is False:
                 # Cancellation recovery reclassifies the already assembled
                 # observation as historical without dropping its selected images.
@@ -1593,7 +1839,7 @@ def run_server(
                 name, {key: value for key, value in arguments.items() if key != "format"},
                 result, call_format(name, arguments, output_format)))]
         if visuals is not None:
-            from .visual_history import interleaved_visual_items, visual_content_items
+            from .visual_history import FrameCaption, interleaved_visual_items, visual_content_items
             mode = call_format(name, arguments, output_format)
             if len(content) == 1 and content[0].type == 'text':
                 items = interleaved_visual_items(content[0].text, result, visuals,
@@ -1615,6 +1861,9 @@ def run_server(
                     if frame.get('motion'):
                         image.meta['vnflight/motion'] = frame['motion']
                     content.append(image)
+                elif isinstance(value, FrameCaption):
+                    content.append(TextContent(type='text', text=str(value),
+                        _meta={'vnflight/motion-caption': value.sequence}))
                 else:
                     content.append(TextContent(type='text', text=value))
             for frame in visuals.get('visual_frames', []):
@@ -1639,14 +1888,14 @@ def run_server(
         if arguments.get('_reply_format'):
             arguments = dict(arguments, format=arguments['_reply_format'])
         reply = tool_result(name, arguments, finalize_action_result(dict(result, _visual_observations=page)),
-                            ctx.output_format)
+                            session_format())
         retained = {(part.meta or {}).get('vnflight/visual-sequence')
                     for part in reply.content if part.type == 'image'}
         retained.update(f['seq'] for f in page.get('visual_frames', []) if f.get('image_unavailable'))
         motion = any(f.get('motion') for f in page.get('visual_frames', []))
         defer_reply_frames(page, retained)
         if page.get('deferred_frames') and motion:
-            reply.content.append(TextContent(type='text', text='More motion samples remain for a later reply.'))
+            reply.content.append(TextContent(type='text', text=_MORE_MOTION_SAMPLES))
         return reply.model_dump(mode='json', by_alias=True, exclude_none=True)
 
     ctx.visual_reply_prepare = prepare_visual_reply
@@ -1681,6 +1930,10 @@ def run_server(
             finally:
                 with _cancelled_replies_lock:
                     _cancelled_workers.discard(identity)
+                    if (not _cancelled_workers and _cancelled_observation["recovered_epoch"]
+                            == _cancelled_observation["epoch"]):
+                        # The binding was replaced while this worker finished.
+                        _cancelled_observation["required"] = False
 
         result = await run_cancellable(callback, retain,
             # Already-running lifecycle work must finish its owned cleanup.
@@ -1695,11 +1948,13 @@ def run_server(
                                 and not client.slot_prefix))
                        and not result.get("_state_unavailable")
                        and not (result.get("_data") or {}).get("_state_unavailable"))
-        # A bridge_connect that changed nothing (no start/url/session_file) is
-        # not lifecycle recovery and must not skip the fresh state read.
+        # A bridge_connect that changed nothing (including our own session) is
+        # not lifecycle recovery and must not skip the fresh state read. A
+        # launch binds a new game: the old game's barrier does not carry over.
         recovered_binding = (
             isinstance(result, dict) and result.get("ok") is True
-            and (name == "stop" or (name == "bridge_connect" and any(
+            and (name in ("stop", "launch") or (name == "bridge_connect"
+                 and not result.pop("_binding_preserved", False) and any(
                 (arguments or {}).get(key) for key in ("start", "url", "session_file")))))
         # A terminal state reply is the current state too: no surface is left
         # to act on, and only lifecycle tools (launch among them) can move on.
@@ -1715,9 +1970,16 @@ def run_server(
                         result.get("reason") == "bridge_unavailable")
         if fresh_state or terminal_state or recovered_binding:
             with _cancelled_replies_lock:
+                # A stop or reconnect replaced the binding that a recovered
+                # reply describes: that reply is still delivered (next call),
+                # but no further state read is owed after it.
                 if (observation_epoch == _cancelled_observation["epoch"]
-                        and not _cancelled_workers and not _cancelled_replies):
+                        and not _cancelled_workers
+                        and (recovered_binding or not _cancelled_replies)):
                     _cancelled_observation["required"] = False
+                elif recovered_binding and observation_epoch == _cancelled_observation["epoch"]:
+                    # Workers still finishing: the last one to end clears it.
+                    _cancelled_observation["recovered_epoch"] = observation_epoch
         return result
 
     # input_text arguments observers may see as sent, each only with a value
@@ -1814,11 +2076,16 @@ def run_server(
         server.request_handlers[CallToolRequest] = observed_call_handler
 
     async def _answer_call(name, arguments, record):
-        def respond(result, render_arguments=None):
+        # The format this call composes and renders in. A set_format that
+        # completes while the call runs applies from the next call: never
+        # render a reply composed for one format in another.
+        call_session_format = session_format()
+
+        def respond(result, render_arguments=None, output_format=None):
             # The structured result this reply renders; observers get it.
             record.update(arguments=arguments, result=result)
             return tool_result(name, arguments if render_arguments is None else render_arguments,
-                               result, ctx.output_format)
+                               result, output_format or call_session_format)
 
         def respond_rendered(reply):
             # A reply composed here, not rendered from one result.
@@ -1866,15 +2133,21 @@ def run_server(
                 images = [ImageContent(**part) for part in prior_content if part.get("type") == "image"]
                 recovered["result"]["content"] = [
                     part for part in prior_content if part.get("type") != "image"]
+                with _cancelled_replies_lock:
+                    refresh_owed = _cancelled_observation["required"]
+                # Name the step this server offers, and only when one is owed
+                # (a stop or reconnect can have released the state barrier).
                 message = ("A cancelled call finished. Read its recovered result below. "
-                           "The new request was not run; inspect state before choosing another action.")
+                           "The new request was not run" + (
+                               "; {} before choosing another action.".format(_cancelled_refresh_step())
+                               if refresh_owed else "."))
                 # Observers already heard the cancelled call. Its late result
                 # belongs to that call, so this call reports only that it did
                 # not run, never the recovered result under its own name.
                 observed = refusal("cancelled_call_recovered", requested_tool=name,
                                    requested_tool_was_run=False, recovered_tool=recovered["tool"],
                                    message=message)
-                if call_format(name, arguments, ctx.output_format) in ("text", "quiet"):
+                if call_format(name, arguments, call_session_format) in ("text", "quiet"):
                     # The recovered reply keeps the format it was rendered in;
                     # text carries its error flag and source, which JSON nests.
                     source = recovered.get("source") or {}
@@ -1901,11 +2174,21 @@ def run_server(
                 # A reply rendered as JSON nests as its object, not a string.
                 texts = [part.get("text", "") for part in recovered["result"]["content"]]
                 body = "\n".join(texts)
-                if recovered_format in ("json", "debug") and len(texts) == 1:
-                    try:
-                        body = json.loads(texts[0])
-                    except ValueError:
-                        pass
+                if recovered_format in ("json", "debug"):
+                    # A reply prepared with pictures carries its JSON object
+                    # among caption lines; those stay with it as notes.
+                    objects, notes = [], []
+                    for text in texts:
+                        try:
+                            parsed = json.loads(text)
+                        except ValueError:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            objects.append(parsed)
+                        else:
+                            notes.append(text)
+                    if len(objects) == 1:
+                        body = dict(objects[0], **({"recovered_notes": notes} if notes else {}))
                 recovered = dict(tool=recovered["tool"], source=recovered.get("source"),
                                  isError=recovered["result"].get("isError") is True, result=body)
                 reply = respond(refusal(
@@ -1918,8 +2201,9 @@ def run_server(
                 return respond(refusal(
                     "cancelled_call_settling", requested_tool=name, requested_tool_was_run=False,
                     message="A cancelled call is finishing. Cancellation does not undo submitted work. "
-                            "Call state() shortly to recover its result before another action. "
-                            "The new request was not run."))
+                            "Call {} shortly to recover its result before another action. "
+                            "The new request was not run.".format(
+                                "state()" if "state" in active_tool_names else "this tool again")))
 
             refused = cancelled_admission(name, arguments)
             if refused is not None:
@@ -1932,14 +2216,14 @@ def run_server(
                     ctx,
                     lambda: _handle_bridge_connect(arguments),
                     reset_context=bool(
-                        arguments.get("url") or arguments.get("start")),
+                        arguments.get("url") or arguments.get("session_file") or arguments.get("start")),
                     transition_name="bridge_connect",
                     # Rebinding is a recovery move: a bridge that stopped
                     # answering is exactly what wedges the wait holding the
                     # lane, so bridge_connect preempts rather than refusing.
                     preemptible=True,
                     params=arguments,
-                ), ctx.output_format
+                ), call_session_format
             )
             return respond(result)
 
@@ -1969,15 +2253,15 @@ def run_server(
                     ctx.story_window = clamp_story_window(window)
                 from .act_settle import story_handback_seconds
                 effective = story_handback_seconds(float("inf"), _story_window(ctx))
-                shown = "debug" if ctx.output_format == "json" and _state.get("debug_json") else ctx.output_format
-                return dict(ok=True, format=shown, anomalies=ctx.anomaly_visibility,
-                            story_window_seconds=effective)
+                return dict(ok=True, format=session_format(), anomalies=ctx.anomaly_visibility,
+                            story_window_seconds=effective,
+                            act_story_window_seconds=effective)
             result = await tool_work(name, arguments, lambda: run_presentation_transition(
-                ctx, change_format, transition_name="set_format"), ctx.output_format)
+                ctx, change_format, transition_name="set_format"), call_session_format)
             # The reply reads in the format now in force. set_format's own
             # format argument is that setting, not a per-call override: a
             # refused change replies in the session format still in force.
-            return respond(result, {})
+            return respond(result, {}, session_format())
 
         if name in _TRANSPORT_BOUNDED_TOOLS:
             arguments = dict(arguments)
@@ -2019,14 +2303,15 @@ def run_server(
                     refused = run_presentation_transition(ctx, attach, transition_name="lazy_attach")
                     if refused is not None:
                         return refused
-                # A per-call debug format composes the json envelope. The
+                # The handler composes in this call's format, as its reply
+                # renders. A debug format composes the json envelope; the
                 # images prepared inside the call still render as debug.
-                handler_arguments = (dict(arguments, format=handler_format(arguments["format"]),
-                                          _reply_format=arguments["format"])
-                                     if arguments.get("format") == "debug" else arguments)
+                fmt = arguments.get("format") or call_session_format
+                handler_arguments = (dict(arguments, format=handler_format(fmt), _reply_format=fmt)
+                                     if fmt == "debug" else dict(arguments, format=fmt))
                 return handle_tool(ctx, name, handler_arguments,
-                                   admission_check=lambda: cancelled_admission(name, arguments))
-            result = await tool_work(name, arguments, dispatch, ctx.output_format)
+                                   admission_check=lambda: cancelled_admission(name, arguments, probe=True))
+            result = await tool_work(name, arguments, dispatch, call_session_format)
         except Exception as e:
             result = {"error": str(e), "_tool_error": True}
 

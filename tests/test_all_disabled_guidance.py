@@ -52,8 +52,13 @@ def test_plain_wait_on_a_disabled_only_menu_names_the_other_controls(running_bri
     ctx = handlers.HandlerContext(client)
     first = handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0}))
     assert "Time for us to go." in first and "Travel" in first
-    again = handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0}))
+    reply = handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0})
+    again = handlers.render_tool_result_text(reply)
     assert hint(act) in again, again
+    assert "Nothing more is coming" not in again
+    # A CLI delivery can include a late story prefix on that screen.
+    combined = handlers.render_tool_result_text(dict(reply, text="A hoofbeat."))
+    assert combined.index("A hoofbeat.") < combined.index(hint(act)), combined
     assert "to continue" not in again
 
 

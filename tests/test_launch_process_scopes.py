@@ -52,8 +52,7 @@ def test_in_place_sdk_keeps_runtime_and_filters_every_census_scope(tmp_path, suf
     launcher.touch()
     plan = plan_launch('"{}" "{}"'.format(launcher, project), install_root=project,
                        handoff='environment')
-    assert str(sdk.resolve()) in plan['adoption_roots']
-    assert str(project.resolve()) in plan['adoption_roots']
+    assert 'adoption_roots' not in plan
     assert all(scope['project'] == str(project.resolve()) for scope in plan['census_scopes'])
 
 
@@ -77,7 +76,7 @@ def test_declared_interpreter_does_not_make_its_global_runtime_an_unscoped_censu
 
 
 @pytest.mark.parametrize('same', [True, False])
-def test_linux_exec_uses_the_captured_incarnation_not_executable_equality(tmp_path, monkeypatch, same):
+def test_linux_exec_or_child_is_adopted_when_verified_not_by_executable(tmp_path, monkeypatch, same):
     captured = dict(pid=24680, created_at=100.0, executable='/bin/bash', linux_start_ticks=100,
                     linux_boot_id='owned-boot', linux_uid=1000)
     registered = dict(captured, executable='/owned-sdk/lib/linux/renpy',
@@ -85,12 +84,11 @@ def test_linux_exec_uses_the_captured_incarnation_not_executable_equality(tmp_pa
     session = LaunchSession(tmp_path/'session.json', 'one')
     session.document['reservations']['one']['process'] = captured
     monkeypatch.setattr(execution, 'owned_process_state', lambda record: 'alive')
-    status = dict(game_pid=registered['pid'], game_process=registered, registered_at=1000)
-    if same:
-        assert execution.registered_plan_process(session, 'one', status) == (registered, 'alive')
-    else:
-        with pytest.raises(CredentialError, match='outside the launch runtime'):
-            execution.registered_plan_process(session, 'one', status)
+    status = dict(game_pid=registered['pid'], game_process=registered, registered_at=1000,
+                  process_verified=True)
+    assert execution.registered_plan_process(session, 'one', status) == (registered, 'alive')
+    with pytest.raises(CredentialError, match='did not verify'):
+        execution.registered_plan_process(session, 'one', dict(status, process_verified=False))
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows SDK child census')
@@ -152,7 +150,7 @@ def test_scopes_are_persisted_in_claim_and_recovery_sidecar(tmp_path, monkeypatc
     sidecar = json.loads(execution._scope_path(path).read_text(encoding='utf-8'))
     for record in (claim, sidecar):
         assert record['census_scopes'] == plan['census_scopes']
-        assert record['adoption_roots'] == plan['adoption_roots']
+        assert 'adoption_roots' not in record
     assert claim['census_scopes'][1]['project'] == str(script)
 
 
@@ -237,7 +235,8 @@ def test_sdk_exec_registers_the_incarnation_captured_before_handoff(tmp_path):
         assert captured['executable'] != registered['executable']
         assert captured['linux_start_ticks'] == registered['linux_start_ticks']
         assert execution.registered_plan_process(session, 'one', dict(
-            game_pid=child.pid, game_process=registered, registered_at=time.time())) == (registered, 'alive')
+            game_pid=child.pid, game_process=registered, registered_at=time.time(),
+            process_verified=True)) == (registered, 'alive')
         child.stdin.write('\n')
         child.stdin.flush()
         child.wait(timeout=10)

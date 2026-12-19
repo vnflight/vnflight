@@ -6,6 +6,7 @@ from hypothesis import given, settings, strategies as st
 
 from test_action_binding_revision import surface, current
 from vnflight import handlers
+from vnflight.presented_table import PresentedTable
 from vnflight.client import BridgeClient, actionable_state_snapshot
 from vnflight.decision import interaction_fingerprint
 from vnflight.shim_schema import shim_payload_error
@@ -176,12 +177,12 @@ def test_actual_cli_refusal_without_story_preserves_guidance(monkeypatch, capsys
 
 def test_numeric_support_does_not_cross_duplicate_or_different_identity():
     call = handlers._ActCall(params={}, target='1', act_deadline=0, is_numeric=True, idx=1,
-        read_controls=[dict(number=1, source='button', id='one', index=2, label='Use')],
-        read_interactions=[dict(source='button', id='other',
-            index=2, display_label='Use', binding_support='identity_only')])
+        table=PresentedTable(controls=[dict(number=1, source='button', id='one', index=2, label='Use')],
+            interactions=[dict(source='button', id='other',
+            index=2, display_label='Use', binding_support='identity_only')], stands=True))
     result = dict(ok=False, reason='stale_numbered_surface')
     assert 'binding_support' not in handlers._annotate_binding_support_refusal(result, call)
-    rows = call.read_interactions
+    rows = call.table.interactions
     rows[0]['id'] = 'one'; rows.append(dict(rows[0]))
     assert 'binding_support' not in handlers._annotate_binding_support_refusal(result, call)
 
@@ -191,15 +192,15 @@ def test_numeric_guidance_requires_original_selected_canonical_evidence(fault):
     row = dict(source='button', id='one', index=2, display_label='Use',
                binding_support='identity_only')
     call = handlers._ActCall(params={}, target='1', act_deadline=0, is_numeric=True, idx=1,
-        read_controls=[dict(number=1, source='button', id='one', index=2, label='Use')],
+        table=PresentedTable(controls=[dict(number=1, source='button', id='one', index=2, label='Use')],
+            interactions=[dict(row)], stands=True),
         # A copied presentation row cannot substitute for captured canonical evidence.
-        read_actionable_snapshot={'screen': {'interactions': [dict(row)]}},
-        read_interactions=[dict(row)])
-    if fault == 'absent': call.read_interactions = None
-    elif fault == 'index': call.read_interactions[0]['index'] = 3
-    elif fault == 'label': call.read_interactions[0]['display_label'] = 'Other'
-    elif fault == 'source': call.read_interactions[0]['source'] = 'choice'
-    elif fault == 'supported': call.read_interactions[0]['binding_support'] = 'snapshot'
+        read_actionable_snapshot={'screen': {'interactions': [dict(row)]}})
+    if fault == 'absent': call.table.interactions = None
+    elif fault == 'index': call.table.interactions[0]['index'] = 3
+    elif fault == 'label': call.table.interactions[0]['display_label'] = 'Other'
+    elif fault == 'source': call.table.interactions[0]['source'] = 'choice'
+    elif fault == 'supported': call.table.interactions[0]['binding_support'] = 'snapshot'
     else: call.target = '2'
     result = dict(ok=False, reason='stale_numbered_surface', error='Original refusal')
     before = copy.deepcopy(result)
@@ -212,8 +213,8 @@ def test_numeric_guidance_survives_resolver_rewrite_without_mutating_evidence(ta
                  binding_support='identity_only')]
     call = handlers._ActCall(params={}, target=target, act_deadline=0,
         is_numeric=False, idx=None, target_str='one', target_is_interaction_id=True,
-        read_controls=[dict(number=1, source='button', id='one', index=2, label='Use')],
-        read_interactions=rows)
+        table=PresentedTable(controls=[dict(number=1, source='button', id='one', index=2, label='Use')],
+            interactions=rows, stands=True))
     before = copy.deepcopy(rows)
     result = handlers._annotate_binding_support_refusal(
         dict(ok=False, reason='stale_numbered_surface'), call)

@@ -223,3 +223,21 @@ def test_native_caption_snapshot_excludes_retired_entries_and_seeds_after_admiss
     assert result["screen_content"]["texts"] == result["game_state"]["snapshot_texts"] == ["Menu body", "Saved chapter"]
     assert state["ready"] and not texts()
     assert ns["_vnf_layer_caption_state"]() == {("master", "caption"): "Saved chapter"}
+
+
+def test_a_layer_rebuilt_before_the_rollback_notice_is_not_new_story():
+    ns, show, texts, events = setup()
+    runtime = ns["_vnf_runtime"]
+    show("Day one")
+    ns["_vnf_call_visual"]("hide", ns["native_hide"], ("text",), {})
+    # The log has rolled back, but no say or menu has started the new timeline.
+    runtime.rollback_serial = 1
+    runtime.rollback_observed_serial = 0
+    show("Day one")
+    assert texts() == ["Day one"]
+    assert runtime.rollback_observed_serial == 0
+    runtime.rollback_observed_serial = 1
+    ns["_vnf_reset_timeline_state"]("rollback")
+    ns["_vnf_call_visual"]("hide", ns["native_hide"], ("text",), {})
+    show("Day one")
+    assert texts() == ["Day one", "Day one"]

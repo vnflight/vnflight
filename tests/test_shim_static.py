@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import gc
 import json
 import pickle
 import re
@@ -324,10 +325,10 @@ def test_playback_changes_invalidate_unchanged_screen_snapshot(key_name, snapsho
               renpy=types.SimpleNamespace(game=types.SimpleNamespace(preferences=prefs)),
               _vnf_runtime=types.SimpleNamespace(_vnf_auto_advance_active=True,
                   preference_claims={"afm_enable": {"auto_advance": (20, True)}}),
-              all_data={"texts": [], "choices": []}, categorized_texts={}, _scrape_interactions=[],
-              btn_sigs=(), _inventory_sig=(), _stats_sig=(), _visual_sig=None, _at_mm=False,
+              all_data={"texts": [], "choices": []}, categorized_texts={}, _scrape_interactions=[], _action_surface={},
+              btn_sigs=(), _inventory_sig=(), _stats_sig=(), _visual_sig=None, _timer_id=None, _at_mm=False,
               _snapshot_available=snapshot_available,
-              _overlay_active=False, modal_screens=[],
+              _overlay_active=False, modal_screens=[], scraped_screens=[], _title_flag=False,
               _vnf_autoskip=types.SimpleNamespace(resolve_value=None, ready=False,
                                                   resolve_owner=None, resolve_timeline=None)))
     def key():
@@ -343,6 +344,9 @@ def test_playback_changes_invalidate_unchanged_screen_snapshot(key_name, snapsho
     original = key()
     original_content = ns["content_key"]
     assert key() == original
+    ns["_timer_id"] = "replacement"
+    assert key() != original and ns["content_key"] == original_content
+    ns["_timer_id"] = None
     prefs.afm_enable = False
     assert key() != original
     assert ns["content_key"] == original_content
@@ -1007,8 +1011,42 @@ def _parse_rpy_source(source: str, filename: str) -> ast.Module:
     return ast.parse(merged, filename=filename)
 
 
+@lru_cache(maxsize=2)
+def _decoded_source(raw: bytes) -> str:
+    # Read bytes on every request. Neither size nor mtime identifies an edit.
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _shim_source():
+    return _decoded_source(SHIM.read_bytes())
+
+
+@lru_cache(maxsize=1)
+def _whole_tree(source, filename):
+    # Only for callers walking the entire tree. Keep mutations out of the
+    # shared index, including edits to child nodes and location attributes.
+    module, _ = _fixture_source_index(source, filename)
+    return pickle.dumps(module, protocol=pickle.HIGHEST_PROTOCOL)
+
+
 def parse_shim_python() -> ast.Module:
-    return parse_rpy_python(SHIM)
+    template = _whole_tree(_shim_source(), str(SHIM))
+    # A full clone builds hundreds of thousands of acyclic objects. Avoid
+    # repeatedly tracing the partially built tree during this single copy.
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        return pickle.loads(template)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def _builtin_table():
+    module = parse_shim_python()
+    node = next(n for n in module.body if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_VNF_BUILTIN_COMMANDS" for t in n.targets))
+    return dict(ast.literal_eval(node.value.args[0]))
 
 
 def function_node(module: ast.Module, name: str) -> ast.FunctionDef:
@@ -1449,7 +1487,8 @@ def test_actionable_schema_matches_shim_emitters():
     interaction_fields |= assigned_dict_fields(
         function_node(module, "_vnf_bind_interaction_revisions"), "row",
     )
-    assert interaction_fields - {"_raw_ref"} == SHIM_INTERACTION_FIELDS
+    # Both are popped into shim-side tables before the row is published.
+    assert interaction_fields - {"_raw_ref", "_decision_point"} == SHIM_INTERACTION_FIELDS
 
     game_state_button_fields = assigned_dict_fields(
         function_node(module, "_vnf_prepare_action_surface"), "_eb",
@@ -1532,7 +1571,12 @@ def shim_nodes(*names, classes=()):
     Compilers, mutation probes and callers may freely modify the returned nodes.
     Function selection matches function_node; class selection is top-level only.
     """
-    module, functions = _fixture_source_index(SHIM.read_text(encoding="utf-8"), str(SHIM))
+    return pickle.loads(_selected_templates(_shim_source(), str(SHIM), names, tuple(classes)))
+
+
+@lru_cache(maxsize=64)
+def _selected_templates(source, filename, names, classes):
+    module, functions = _fixture_source_index(source, filename)
     if "_vnf_execute_native_action_once" in names:
         # The executor's native delivery helpers (advance and clicks).
         names = names + tuple(name for name in _EXECUTOR_DELIVERY_HELPERS if name not in names)
@@ -1544,14 +1588,15 @@ def shim_nodes(*names, classes=()):
         if len(matches) != 1:
             raise AssertionError(f"Expected one top-level class: {name}")
         nodes.append(matches[0])
-    return copy.deepcopy(nodes)
+    return pickle.dumps(nodes, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 @lru_cache(maxsize=128)
-def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
+def _fixture_code(source: str, filename: str, selection: bytes | tuple[str, ...]):
     """Cache code, never executed globals. Content keys also detect same-size edits."""
     module, functions = _fixture_source_index(source, filename)
-    nodes = pickle.loads(serialized_nodes)
+    nodes = (pickle.loads(selection) if isinstance(selection, bytes) else
+             [_indexed_function(functions, name) for name in selection])
     support_assignments = {"_vnf_flow_rules", "_VNF_BUILTIN_COMMANDS", "_VNF_BUILTIN_COMMAND_NAMES", "_VNF_NATIVE_DICT_TYPE", "_VNF_NATIVE_LIST_TYPE", "_VNF_NATIVE_OBJECT_TYPE",
                            "_VNF_SCREEN_CATEGORIES", "_VNF_NAV_ACTIONS", "_VNF_QUICK_FILE_ACTIONS", "_VNF_FILE_SLOT_SCREENS",
                            "_VNF_INTERRUPTED_EXITS", "_VNF_CLI_COMMAND_NAMES", "_VNF_CLI_VERBS"}
@@ -1584,6 +1629,10 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_observation_ready", "_vnf_wire_row", "_vnf_title_showing", "_vnf_interaction_owner", "_vnf_back_target_screen", "_vnf_displayable_children", "_vnf_menu_republication",
         "_vnf_capture_input_types", "_vnf_input_type", "_vnf_input_scalar",
         "_vnf_discover_input_widget", "_vnf_publish_input_controls",
+        # Layout names and adapter locators of walked controls.
+        "_vnf_apply_layout_names", "_vnf_layout_names", "_vnf_layout_text_kind", "_vnf_layout_order",
+        "_vnf_binding_instance_dict", "_vnf_apply_input_control_transforms", "_vnf_control_locator",
+        "_vnf_screen_widget_ids", "_vnf_style_name",
         "_vnf_key_consumer", "_vnf_key_event", "_vnf_key_route_type", "_vnf_key_route_event_current",
         "_vnf_key_matcher", "_vnf_key_scan_matcher", "_vnf_key_scan_match",
         "_vnf_key_route_facts", "_vnf_key_route_facts_checked", "_vnf_key_route_result",
@@ -1595,11 +1644,12 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_input_callback", "_vnf_input_widget_current", "_vnf_report_input_delivery", "_vnf_input_blocked_by_modal", "_vnf_input_covering_modal",
         "_vnf_input_mask_current", "_vnf_reoffer_native_input",
         "_vnf_capture_input_privacy",
-        "_vnf_native_input_current", "_vnf_retire_before_native_input", "_vnf_native_prompt_text", "_vnf_input_after_draw",
+        "_vnf_native_input_current", "_vnf_retire_before_native_input", "_vnf_native_prompt_text", "_vnf_input_after_draw", "_vnf_input_callbacks_current",
         "_vnf_drag_retire", "_vnf_drag_render_ready", "_vnf_drag_interact",
         "_vnf_drag_after_draw",
         "_vnf_drag_after_draw_checked", "_vnf_drag_decode_checked", "_vnf_fail_drag_hook",
         "_vnf_button_is_selected", "_vnf_selection_drawn", "_vnf_style_selection_differs", "_vnf_selection_values_differ", "_vnf_prefix_image_name", "_vnf_prefix_resolution", "_vnf_drawn_selected_prefix", "_vnf_atl_handler_maps", "_vnf_engine_role_state", "_vnf_selection_atl_maps", "_vnf_atl_draws_selection", "_vnf_action_metadata_detail", "_vnf_already_selected_menu",
+        "_vnf_visual_input_masked", "_vnf_masked_form", "_vnf_action_descriptions", "_vnf_describe_screen_buttons",
         "_vnf_observation_max_duration", "_vnf_button_observation_delay",
         "_vnf_button_idle_image", "_vnf_copy_transform_data", "_vnf_valid_transform_rows",
         "_vnf_button_action_shape", "_vnf_button_locator",
@@ -1616,27 +1666,31 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_dialogue_links_waiting", "_vnf_wrap_hyperlink_afm",
         "_vnf_timer_clock", "_vnf_timed_scope", "_vnf_timed_held", "_vnf_internal_timer",
         "_vnf_exempt_timer", "_vnf_timer_can_end_decision", "_vnf_timer_outcome", "_vnf_timer_part_outcome",
-        "_vnf_timer_event_blocked", "_vnf_timer_observe", "_vnf_timed_tree", "_vnf_timed_metadata", "_vnf_timer_finished",
+        "_vnf_timer_event_blocked", "_vnf_timer_observe", "_vnf_timer_writer_parts", "_vnf_timer_tick_progress",
+        "_vnf_countdown_sibling", "_vnf_check_timer_identity", "_vnf_timed_tree", "_vnf_timed_metadata", "_vnf_timer_finished",
         "_vnf_if_alternatives", "_vnf_timer_branches", "_vnf_timer_branches_can_end", "_vnf_timer_may_end",
-        "_vnf_timer_branches_outcome", "_vnf_timer_alternatives", "_vnf_timer_cosmetic",
+        "_vnf_timer_terminal_outcome", "_vnf_timer_target_changed", "_vnf_timer_branches_outcome", "_vnf_timer_alternatives", "_vnf_timer_cosmetic",
         "_vnf_wrap_timer_event", "_vnf_wrap_timer_render", "_vnf_timed_current",
-        "_vnf_release_timer", "_vnf_timed_rows", "_vnf_cmd_timed_observed",
+        "_vnf_release_timer", "_vnf_timed_rows", "_vnf_timed_controls", "_vnf_cmd_timed_observed",
         "_vnf_current_pause", "_vnf_pause_is_timed", "_vnf_observe_pausebehavior", "_vnf_presented_say",
         "_vnf_menu_pointer_verdict", "_vnf_menu_pointer_targets",
         "_vnf_story_extension_delta", "_vnf_story_decoration",
         "_vnf_prepare_menu_choice", "_vnf_plan_choice", "_vnf_choice_action_parts", "_vnf_decide_auto_resolve",
         "_vnf_autoskip_other_controls", "_vnf_button_is_decision_control", "_vnf_categorize_action",
         "_vnf_run_menu_choice", "_vnf_reveal_menu_choice", "_vnf_mark_focus_snapshot_stale",
-        "_vnf_choice_setup_apply", "_vnf_finish_choice_attempt", "_vnf_match_menu_rows",
+        "_vnf_choice_setup_apply", "_vnf_finish_choice_attempt", "_vnf_match_menu_rows", "_vnf_menu_label_forms",
         "_vnf_promote_choice", "_vnf_control_flow_end", "_vnf_choice_action_facts", "_vnf_choice_action_kinds", "_vnf_record_menu_completion", "_vnf_record_menu_click",
         "_vnf_wrap_menu_call_screen", "_vnf_screen_binding", "_vnf_called_screen_owner",
         "_vnf_screen_input_eligible", "_vnf_input_observation_current",
         "_vnf_resolve_promoted_choice", "_vnf_resolve_widget_choice", "_vnf_resolve_captured_choice", "_vnf_resolve_legacy_choice",
         "_vnf_action_is_sensitive", "_vnf_button_is_sensitive",
-        "_vnf_slider_number",
+        "_vnf_slider_number", "_vnf_wire_number",
         "_vnf_validate_save_namespace", "_vnf_save_name_collision",
         "_vnf_save_path_fits", "_vnf_compact_save_slot",
-        "_vnf_verified_save", "_vnf_replace_save_file",
+        "_vnf_verified_save", "_vnf_replace_save_file", "_vnf_save_version", "_vnf_pin_save_version", "_vnf_held_save_metadata", "_vnf_claim_save_file", "_vnf_shared_cycle", "_vnf_create_save_file", "_vnf_save_destination", "_vnf_save_digest",
+        "_vnf_slot_metadata", "_vnf_same_save_name", "_vnf_save_owner_kind", "_vnf_save_metadata_owner", "_vnf_save_copies", "_vnf_location_copy",
+        "_vnf_quick_save_plan", "_vnf_copies_owner",
+        "_vnf_hidden_other_copies", "_vnf_hidden_refused_copy", "_vnf_named_save_slots", "_vnf_other_save_error", "_vnf_game_save_locations",
         "_vnf_action_binding_fields", "_vnf_binding_type_name", "_vnf_capture_binding_value",
         "_vnf_capture_binding_header",
         "_vnf_binding_container_kind", "_vnf_binding_instance_dict", "_vnf_binding_reduce",
@@ -1656,11 +1710,11 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_update_menu_visibility",
         "_vnf_menu_rendered_buttons",
         "_vnf_signature_value",
-        "_vnf_state_lifetimes", "_vnf_reset_timeline_state", "_vnf_resume_parent_menu",
+        "_vnf_state_lifetimes", "_vnf_reset_timeline_state", "_vnf_rollback_landing", "_vnf_resume_parent_menu",
         "_vnf_note_shim_advance", "_vnf_take_shim_advance",
         "_vnf_rendered_text_tokens", "_vnf_text_tokens_markup", "_vnf_apply_custom_text_tags",
         "_vnf_setting_schema", "_vnf_validate_setting", "_vnf_poll_interval",
-        "_vnf_guard_hook", "_vnf_observer_hook", "_vnf_install_hook", "_vnf_wrap_engine_call", "_vnf_pause_dismiss_reason",
+        "_vnf_guard_hook", "_vnf_observer_hook", "_vnf_install_hook", "_vnf_wrap_engine_call", "_vnf_pause_dismiss_reason", "_vnf_pause_arguments", "_vnf_restore_preamble",
         "_vnf_menu_active", "_vnf_pause_autoskip", "_vnf_operator_debug_enabled", "_vnf_publish_narration",
         "_vnf_engine_entry", "_vnf_checked_observation_preparation", "_vnf_retire_faulted_input", "_vnf_prepare_observation", "_vnf_prepare_pre_resolve_steps", "_vnf_rewind_without_force", "_vnf_clock", "_vnf_nvl_auto_scroll_tick_checked",
         "_vnf_bind_elapsed_wait", "_vnf_condition", "_vnf_event", "_vnf_thread",
@@ -1684,19 +1738,20 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_queue_native_click", "_vnf_queue_command_click", "_vnf_navigation_nonce",
         "_vnf_native_pending", "_vnf_cancel_button_observation", "_vnf_restrict_launch_file",
         "_vnf_show_button_outline", "_vnf_button_outline_geometry",
-        "_vnf_run_button_action",
+        "_vnf_run_button_action", "_vnf_agent_callback", "_vnf_input_link_evidence",
         "_vnf_external_action_urls", "_vnf_open_url_wrapper", "_vnf_run_agent_action", "_vnf_note_prompt_action",
         "_vnf_wrap_open_url_action",
         "_vnf_browser_is_opener", "_vnf_guard_external_url", "_vnf_observed_external_result",
         "_vnf_wrap_browser_opener", "_vnf_install_external_url_guards",
         "_vnf_target_focus_entry", "_vnf_prepare_focus_actions", "_vnf_run_focus_actions",
         "_vnf_target_activation_current", "_vnf_click_scope", "_vnf_click_scope_current",
-        "_vnf_release_target_hover", "_vnf_click_render_ready", "_vnf_abandon_click_render", "_vnf_action_moves_story", "_vnf_click_story_moved_on",
+        "_vnf_click_masked", "_vnf_release_target_hover", "_vnf_click_render_ready", "_vnf_abandon_click_render", "_vnf_action_moves_story", "_vnf_story_motion_state", "_vnf_click_started_story_motion", "_vnf_click_story_moved_on",
         "_vnf_retire_target_hover_claim", "_vnf_leave_target_hover_claim",
         "_vnf_begin_native_menu_entry", "_vnf_finish_native_menu_entry", "_vnf_complete_click",
         "_vnf_cancel_unexecuted_native_actions", "_vnf_finish_native_command",
         "_vnf_command_key_alias", "_vnf_screen_command_refusal", "_vnf_key_dispatch_known",
-        "_vnf_rewind_refusal_reason", "_vnf_claim_rewind_hold", "_vnf_release_rewind_hold",
+        "_vnf_rewind_refusal_reason", "_vnf_story_shown_before", "_vnf_story_entry_key",
+        "_vnf_claim_rewind_hold", "_vnf_release_rewind_hold",
         "_vnf_claim_interact_rewind_hold",
         "_vnf_abandon_rewind_hold", "_vnf_claim_mouse_events", "_vnf_release_mouse_claim",
         "_vnf_buffer_polled_command", "_vnf_reject_stale_polled_command",
@@ -1713,6 +1768,7 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_pref_claim", "_vnf_pref_release", "_vnf_pref_restore_all",
         "_vnf_command_refusal",
         "_vnf_pref_player_changed", "_vnf_pref_apply", "_vnf_pref_restore_value", "_vnf_finish_quit",
+        "_vnf_pref_stamps", "_vnf_pref_tick", "_vnf_pref_settle",
         "_vnf_pref_sync_auto_advance", "_vnf_stash_pref", "_vnf_unstash_pref",
         "_vnf_pref_sync_fast_forward",
         "_vnf_reconcile_stashed_prefs",
@@ -1750,6 +1806,8 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_menu_listing_map", "_vnf_note_menu_interaction", "_vnf_autoskip_transform_claims", "_vnf_menu_offers_a_choice", "_vnf_menu_row_is_option",
         # This frame's menu action rows: every row site calls them.
         "_vnf_walk_action_screens", "_vnf_menu_screen_buttons", "_vnf_menu_action_rows",
+        # The walk's early screen build.
+        "_vnf_build_screen_early",
         # Guidance naming host tools in both interfaces.
         "_vnf_guidance",
         # One refusal constructor and one receipt path.
@@ -1760,6 +1818,12 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
         "_vnf_act_admission", "_vnf_cmd_act_button",
         # Save naming and the save store's file locations.
         "_vnf_bare_number_slot", "_vnf_page_one_slot", "_vnf_bare_quick_load_target", "_vnf_active_save_locations", "_vnf_file_save_locations",
+        # Shared predicates: menu return identity, a stuck skip, the key event prelude.
+        "_vnf_same_return_value", "_vnf_is_plain_value", "_vnf_skip_stuck_on", "_vnf_key_event_prelude",
+        "_vnf_native_afm_plays",
+        # The published interaction surface (rows and the tables keyed by them).
+        "_vnf_set_interaction_surface", "_vnf_retain_interaction_surface",
+        "_vnf_interaction_surface_snapshot", "_vnf_restore_interaction_surface",
     ) if name in functions)
     selected.extend(_indexed_function(functions, name) for name in support_functions)
     selected.extend(node for node in module.body
@@ -1777,19 +1841,51 @@ def _fixture_code(source: str, filename: str, serialized_nodes: bytes):
     return compile(tree, filename, "exec")
 
 
+# Every save command first keeps an isolated launch's store private, and
+# compares ownership with the shared-store tag.
+_SAVE_STORE_HELPERS = ("_vnf_debug_paths", "_vnf_copy_checkpoint", "_vnf_save_digest",
+                       "_vnf_save_destination", "_vnf_claim_save_file", "_vnf_create_save_file",
+                       "_vnf_replace_save_file", "_vnf_file_save_locations", "_vnf_active_save_locations",
+                       "_vnf_slot_metadata", "_vnf_same_save_name", "_vnf_save_metadata_owner",
+                       "_vnf_isolate_save_locations", "_vnf_private_location", "_vnf_private_save_directory",
+                       "_vnf_guard_private_save_backend",
+                       "_vnf_private_save_backend", "_vnf_install_private_save_guard", "_vnf_shared_save_tag")
+
+
 def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None) -> dict:
     """Execute cached compilation in fresh fixture state on every call."""
-    source = SHIM.read_text(encoding="utf-8")
+    source = _shim_source()
+    _, functions = _fixture_source_index(source, str(SHIM))
     mode_helper = "_vnf_effective_dialogue_advance_mode"
     # Playback status needs this dependency, but callers may deliberately stub
     # it to isolate their pacing mode. An explicitly requested AST still wins.
     if mode_helper not in (namespace or {}) and not any(
             isinstance(node, ast.FunctionDef) and node.name == mode_helper for node in nodes):
-        _, functions = _fixture_source_index(source, str(SHIM))
         nodes = [_indexed_function(functions, mode_helper), *nodes]
-    code = _fixture_code(source, str(SHIM),
-                         pickle.dumps(nodes, protocol=pickle.HIGHEST_PROTOCOL))
+    names = set(node.name for node in nodes if isinstance(node, ast.FunctionDef))
+    if names & {"_vnf_cmd_save", "_vnf_cmd_saves", "_vnf_cmd_load"}:
+        # The one dependency list of the save commands' store helpers, for
+        # load_shim_functions and for tests that build their own node list:
+        # an isolated launch keeps its saves in its private location first.
+        helpers = [name for name in _SAVE_STORE_HELPERS if name not in names and name not in (namespace or {})]
+        nodes = [*nodes, *(_indexed_function(functions, name) for name in helpers)]
+        names.update(helpers)
+    # Only the actual private templates can use a name key. Public nodes
+    # may have been rewritten even when every function name is identical.
+    if all(isinstance(n, ast.FunctionDef) and functions.get(n.name) is n for n in nodes):
+        selection = tuple(n.name for n in nodes)
+    else:
+        selection = pickle.dumps(nodes, protocol=pickle.HIGHEST_PROTOCOL)
+    code = _fixture_code(source, str(SHIM), selection)
     loaded = namespace if namespace is not None else {}
+    if names & {"_vnf_cmd_save", "_vnf_cmd_saves", "_vnf_cmd_load"}:
+        # Without a save tag the save store behaves as an isolated launch's:
+        # no ownership checks. Shared-store tests set _vnf_save_tag, and the
+        # store is not private unless a test says so.
+        if "_vnf_save_tag" not in names:
+            loaded.setdefault("_vnf_save_tag", lambda: None)
+        if "_vnf_private_saves" not in names:
+            loaded.setdefault("_vnf_private_saves", lambda: False)
     class RuntimeProxy:
         # Preserve the fixture API while executing the production module-owned
         # fields. Tests can still replace a field and inspect its new value.
@@ -1807,6 +1903,7 @@ def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None) -> dict
     loaded.setdefault("button_outline_displayable", None)
     loaded.setdefault("native_command_pending", None)
     loaded.setdefault("_vnf_request_snapshots", {})
+    loaded.setdefault("_vnf_input_control_transforms", [])
     loaded.setdefault("_vnf_command_result_cache", {})
     loaded.setdefault("_vnf_command_result_order", [])
     loaded.setdefault("_vnf_remember_command_result", lambda nonce, event:
@@ -1988,14 +2085,17 @@ def install_fixture_menu_owner(ns):
 
 # Small shown-input request helpers. A loaded function that calls one of
 # them gets it (and the helpers it calls) loaded too.
-SHOWN_INPUT_HELPERS = ('_vnf_retire_synthetic_input', '_vnf_input_binding_owned',
+SHOWN_INPUT_HELPERS = ('_vnf_type_input_text', '_vnf_input_type', '_vnf_retire_synthetic_input', '_vnf_input_binding_owned',
+                       '_vnf_input_callbacks_current', '_vnf_key_class_attr',
+                       '_vnf_same_return_value', '_vnf_is_plain_value',
                        '_vnf_input_binding_lost', '_vnf_note_input_write',
-                       '_vnf_partial_input_reason')
+                       '_vnf_partial_input_reason', '_vnf_agent_callback', '_vnf_input_link_evidence',
+                       '_vnf_external_action_urls', '_vnf_browser_is_opener')
 
 
 def shown_input_helpers(names, namespace=None):
     """The shown-input helpers the named shim functions call but lack."""
-    _, functions = _fixture_source_index(SHIM.read_text(encoding="utf-8"), str(SHIM))
+    _, functions = _fixture_source_index(_shim_source(), str(SHIM))
     wanted, pending = [], list(names)
     while pending:
         node = functions.get(pending.pop())
@@ -2020,7 +2120,7 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
     for alias in SHIM_BUILTIN_ALIASES:
         if not hasattr(builtins, "_vnf_bi_" + alias):
             setattr(builtins, "_vnf_bi_" + alias, getattr(builtins, alias))
-    _, functions = _fixture_source_index(SHIM.read_text(encoding="utf-8"), str(SHIM))
+    _, functions = _fixture_source_index(_shim_source(), str(SHIM))
     names = list(names)
     if '_vnf_screenshot_after_draw' in names:
         names.extend(n for n in ('_vnf_visual_still_transition', '_vnf_visual_selected_after_draw', '_vnf_visual_scene_ready',
@@ -2051,6 +2151,8 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
         names.append('_vnf_reload_save_pending')
     if '_vnf_push_game_state' in names:
         names.append('_vnf_tag_autoskip_interaction')
+        if '_vnf_text_follows_seconds' not in (namespace or {}):
+            names.append('_vnf_text_follows_seconds')
     if ('_vnf_verified_save' in names and '_vnf_create_save_file' not in names
             and '_vnf_create_save_file' not in (namespace or {})):
         names.append('_vnf_create_save_file')
@@ -2065,7 +2167,12 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
                       '_vnf_prompt_drawn_action', '_vnf_prompt_context', '_vnf_note_prompt_action',
                       '_vnf_prompt_screen_tags', '_vnf_screen_awaits_return',
                       '_vnf_current_interaction', '_vnf_note_interaction_start',
-                      '_vnf_note_interact_core')
+                      '_vnf_note_interact_core', '_vnf_count_entry_interaction',
+                      '_vnf_rollback_came_back', '_vnf_rollback_removed_keys', '_vnf_note_restore_interaction',
+                      '_vnf_readable_line', '_vnf_rollback_landing', '_vnf_story_entry_key',
+                      '_vnf_note_story_mark', '_vnf_rollback_log_snapshot', '_vnf_story_shown_before',
+                      '_vnf_note_choice_rollback_point', '_vnf_record_choice_rollback_point',
+                      '_vnf_row_records_choice', '_vnf_is_choice_row')
     pending = list(names)
     while pending:
         node = functions.get(pending.pop())
@@ -2126,8 +2233,33 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
     if any(name in names for name in ("_vnf_cmd_save", "_vnf_cmd_saves")):
         names.extend(name for name in ("_vnf_escape_save_name", "_vnf_unescape_save_name", "_vnf_quick_save_slot",
                                        "_vnf_quick_save_rotation", "_vnf_quick_save_reserved",
-                                       "_vnf_quick_save_write", "_vnf_save_backend_refusal")
+                                       "_vnf_quick_save_write", "_vnf_quick_save_backend_refusal",
+                                       "_vnf_save_backend_refusal")
                      if name not in names and name not in (namespace or {}))
+    if any(name in names for name in ("_vnf_cmd_save", "_vnf_cmd_saves")):
+        # A save checks whose copy it replaces in every save location; the
+        # listing marks a slot whose older copies are not all this slot's.
+        names.extend(name for name in ("_vnf_save_copies", "_vnf_location_copy", "_vnf_quick_save_plan", "_vnf_quick_save_ambiguity", "_vnf_save_folder_ambiguity",
+                                       "_vnf_file_name_text", "_vnf_file_name_folds", "_vnf_copies_owner", "_vnf_hidden_other_copies",
+                                       "_vnf_hidden_refused_copy", "_vnf_active_save_locations")
+                     if name not in names and name not in (namespace or {}))
+    if (any(name in names for name in ("_vnf_cmd_save", "_vnf_cmd_load"))
+            and "_vnf_save_root" not in names and "_vnf_save_root" not in (namespace or {})):
+        # Debug checkpoints are archived and staged under the run's save root.
+        names.append("_vnf_save_root")
+    if ("_vnf_other_save_error" in names and "_vnf_hidden_refused_copy" not in names
+            and "_vnf_hidden_refused_copy" not in (namespace or {})):
+        names.append("_vnf_hidden_refused_copy")
+    if (any(name in names for name in ("_vnf_save_owner_kind", "_vnf_quick_save_write"))
+            and "_vnf_slot_metadata" not in names and "_vnf_slot_metadata" not in (namespace or {})):
+        names.append("_vnf_slot_metadata")
+    if (any(name in names for name in ("_vnf_save_owner_kind", "_vnf_save_copies"))
+            and "_vnf_save_metadata_owner" not in names and "_vnf_save_metadata_owner" not in (namespace or {})):
+        names.append("_vnf_save_metadata_owner")
+    if (any(name in names for name in ("_vnf_private_location", "_vnf_install_private_save_guard"))
+            and "_vnf_private_save_directory" not in names and "_vnf_private_save_directory" not in (namespace or {})):
+        # The private folder is known by its path, also to the constructor guard.
+        names.append("_vnf_private_save_directory")
     if "_vnf_screen_command_refusal" in names:
         # One helper decides where the SDK's own key dispatch order is known.
         names.extend(name for name in ("_vnf_key_dispatch_known", "_vnf_key_class_attr",
@@ -2135,7 +2267,8 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
                      if name not in names and name not in (namespace or {}))
     if "_vnf_quick_save_write" in names:
         # The rotation checks each active save location's files.
-        names.extend(name for name in ("_vnf_quick_save_rotate", "_vnf_quick_save_files",
+        names.extend(name for name in ("_vnf_quick_save_backend_refusal", "_vnf_engine_cycle_saves", "_vnf_quick_save_rotate",
+                                       "_vnf_quick_save_files",
                                        "_vnf_file_save_locations", "_vnf_active_save_locations")
                      if name not in names and name not in (namespace or {}))
     if any(name in names for name in ("_vnf_cmd_load", "_vnf_cmd_saves")):
@@ -2171,7 +2304,11 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
             names.append(helper)
     names.extend(shown_input_helpers(names, namespace))
     nodes = [_indexed_function(functions, name) for name in names]
-    return exec_shim_nodes(nodes, dict(namespace or {}))
+    namespace = dict(namespace or {})
+    if '_vnf_text_follows_seconds' in names:
+        # No adapter declared a surface whose text follows it.
+        namespace.setdefault('_vnf_text_follows_rules', [])
+    return exec_shim_nodes(nodes, namespace)
 
 
 def test_text_fallback_decodes_python2_non_ascii_bytes():
@@ -2456,6 +2593,7 @@ def test_bridge_outbox_sends_prior_events_before_sync_boundary():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     sent = []
     def record_post(path, data, timeout=2.0):
         sent.append((path, data["value"], data["_source_seq"]))
@@ -2492,6 +2630,7 @@ def test_bridge_outbox_preserves_a_concurrent_burst_before_request_boundary():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     sent = []
     sent_lock = threading.Lock()
 
@@ -2538,6 +2677,7 @@ def test_screenshot_lane_cannot_block_story_request_barrier():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     screenshot_started = threading.Event()
     release_screenshot = threading.Event()
     sent = []
@@ -2580,6 +2720,7 @@ def test_screenshot_lane_coalesces_waiting_frames_to_latest():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     first_started = threading.Event()
     release_first = threading.Event()
     sent = []
@@ -2625,6 +2766,7 @@ def test_repeated_bridge_failures_attempt_async_backlog_and_retain_barrier():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     recovered, attempted = threading.Event(), threading.Event()
     accepted = []
     def post(path, data, timeout=2.0):
@@ -2686,6 +2828,7 @@ def test_bridge_failure_fast_drain_does_not_shorten_barrier_timeout():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     observed_timeouts = []
 
     def record_failure(path, _data, timeout=2.0):
@@ -2734,6 +2877,7 @@ def test_bridge_barrier_expires_in_queue_without_late_submission():
     }
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
     first_started = threading.Event()
     release_first = threading.Event()
     sent = []
@@ -2827,6 +2971,7 @@ def test_resolution_expired_behind_request_is_retried_in_order():
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     sent = []
     request_entered = threading.Event()
     release_request = threading.Event()
@@ -2939,6 +3084,7 @@ def test_critical_event_retries_in_place_before_later_story_output(
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     state = GameState()
     attempts = []
     narration_published = threading.Event()
@@ -3020,6 +3166,7 @@ def test_successful_critical_event_does_not_restart_without_pending_command():
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     following_observation = threading.Event()
     def publish(_path, event, timeout=2.0):
         if event.get('type') == 'game_state':
@@ -3070,6 +3217,7 @@ def test_terminal_critical_event_rejection_suspends_without_unblocking(status):
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     suspended = threading.Event()
     def reject(path, *_args, **_kwargs):
         if path == "/transport":
@@ -3118,6 +3266,7 @@ def test_critical_event_acceptance_unknown_is_retained_deterministically():
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     state = GameState()
     first_started = threading.Event()
     release_first = threading.Event()
@@ -3187,6 +3336,7 @@ def test_critical_retry_uses_fresh_timeout_after_caller_budget_expires():
     exec_shim_nodes([client_node], namespace)
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     critical_timeouts = []
     narration_started = threading.Event()
     release_narration = threading.Event()
@@ -3478,7 +3628,7 @@ def test_rewind_refusal_names_game_disabled_reason():
     event = client.events[0]
     assert event["success"] is False
     assert event["reason"] == "rollback_disabled_by_game"
-    assert "disabled by this game" in event["error"]
+    assert event["error"] == "Rewind is disabled by the game. Use load() on a save to go back, or continue."
     assert ns["_vnf_native_action_queue"] is None
 
 
@@ -3624,7 +3774,7 @@ def test_shim_profiles_support_text_dialogue_advance_mode():
     assert "self.post_reveal_hold = 0.0" in source
     assert "def _vnf_effective_dialogue_advance_mode" in source
     assert "def _vnf_apply_text_cps_preference" in source
-    assert '_vnf_pref_claim("text_speed", "text_cps", int(vnf_player.text_cps), 10)' in source
+    assert '_vnf_pref_claim("text_speed", "text_cps", int(vnf_player.text_cps), 10, reassert=explicit)' in source
     assert "renpy.game.preferences.text_cps =" not in source
     assert 'elif key == "fast_forward":' in source
     assert "_reveal_time + vnf_player.post_reveal_hold" in source
@@ -4176,9 +4326,11 @@ def test_story_navigation_commands_are_distinct_from_overlay_back():
     assert len(queued) == 1
     assert any(kw.arg == 'kind' and isinstance(kw.value, ast.Constant)
                and kw.value.value == 'rollback' for kw in queued[0].keywords)
-    constructors = [node for node in ast.walk(queued[0].args[2]) if isinstance(node, ast.Call)]
-    assert constructors and all(isinstance(node.func, ast.Name)
-                                and node.func.id == 'Rollback' for node in constructors)
+    # The queued action: a plain rewind's unforced Rollback, or the rollback to a choice.
+    assert isinstance(queued[0].args[2], ast.Name) and queued[0].args[2].id == 'action'
+    constructors = [node for node in ast.walk(rewind) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name) and node.func.id == 'Rollback']
+    assert len(constructors) == 1 and [(kw.arg, kw.value.value) for kw in constructors[0].keywords] == [('force', False)]
     assert '_vnf_queue_native_command(cmd_name, cmd_args, RollForward(), kind="rollforward")' in source
 
 
@@ -4441,6 +4593,7 @@ def test_cached_command_replay_does_not_duplicate_bridge_receipt(first_receipt):
         daemon=True, start=lambda: None)
     client = client_namespace["VNFBridgeClient"](types.SimpleNamespace(
         enabled=True, debug=False))
+    client.slot_id = 1
     state = GameState()
 
     def publish(_path, event, _timeout=2.0):
@@ -4937,8 +5090,10 @@ def test_context_end_detection_tracks_gameplay_seen():
 
     assert "_vnf_gameplay_seen" in source
     assert "_vnf_gameplay_seen" not in global_names(fn)
-    assert 'context == "in_game" and not getattr(renpy.store, "main_menu", False)' in source
-    assert 'and not _vnf_in_engine_startup()' in source
+    # The first context sample alone cannot prove a return from gameplay.
+    assert ('context == "in_game" and prev_context is not None '
+            'and not getattr(renpy.store, "main_menu", False) '
+            'and not _vnf_in_engine_startup() and not _vnf_in_replay()') in " ".join(source.split())
     # Rule D2: leaving gameplay for the main-menu context ends the run once,
     # whatever is drawn there (custom titles may draw neither screen).
     assert ('context == "main_menu" and prev_context != "main_menu" '
@@ -10717,6 +10872,7 @@ def _load_choice_merge_fns():
         "_vnf_log": logged.append,
         "_vnf_choice_return_value": choice_helpers['_vnf_choice_return_value'],
         "_vnf_choice_action_parts": choice_helpers['_vnf_choice_action_parts'],
+        "_vnf_same_return_value": choice_helpers['_vnf_same_return_value'],
         "_vnf_is_mapping": lambda value: isinstance(value, dict),
         "_vnf_is_sequence": lambda value: isinstance(value, (list, tuple)),
     }
@@ -10731,7 +10887,7 @@ def test_disabled_return_buttons_stay_scraped_and_stale_drop_sees_them():
 
     1. The scraper used to bail (`return`) on an insensitive Return-class
        button, dropping the widget from the scrape entirely; it must fall
-       through (`break`) so the button record keeps it visible with
+       through (`continue`) so the button record keeps it visible with
        is_disabled True, while skipping the actable choice/value_map
        registration.
     2. The stale-drop must treat a disabled augmenter entry as rendered
@@ -10743,14 +10899,14 @@ def test_disabled_return_buttons_stay_scraped_and_stale_drop_sees_them():
     """
     source = SHIM.read_text(encoding="utf-8")
 
-    # Half 1: inside the Return-action branch, the disabled arm breaks
+    # Half 1: inside the Return-action branch, the disabled arm continues
     # (falls through to the button record) instead of returning.
     ret_branch = source.index('if fact["kind"] == "returning":')
     branch = source[ret_branch:ret_branch + 1200]
     disabled_arm = branch.index("if _btn_disabled:")
     is_return_set = branch.index("is_return = True")
     arm = branch[disabled_arm:is_return_set]
-    assert "break" in arm
+    assert "continue" in arm
     # No bare `return` STATEMENT in the arm (the prose mentions the old
     # one) — a return here is the regression that hid the widget.
     assert not re.search(r"^\s*return\s*$", arm, re.M)
@@ -11480,10 +11636,14 @@ def test_load_handler_treats_renpy8_unfreeze_as_a_successful_load():
     assert 'getattr(getattr(renpy, "rollback", None), "UnfreezeException", None)' in src
     assert 'getattr(renpy.game, "RestartTopContext", None)' in src
     assert 'getattr(renpy.game, "RestartContext", None)' in src
-    body = ast.unparse(function_node(parse_shim_python(), "_vnf_cmd_load"))
-    assert "except BaseException as _load_e:" in body
-    assert "_vnf_is_load_success_exception(_load_e)" in body
-    assert "except _VNF_CONTROL_EXCEPTIONS:" not in body
+    # Check the handler that actually receives the native transfer. Debug
+    # checkpoint staging can propagate control flow before the load begins.
+    command = function_node(parse_shim_python(), "_vnf_cmd_load")
+    transfer, = (node for node in ast.walk(command) if isinstance(node, ast.Try)
+                 and any(ast.unparse(stmt) == "_load_fn(slot)" for stmt in node.body))
+    first = transfer.handlers[0]
+    assert ast.unparse(first.type) == "BaseException" and first.name == "_load_e"
+    assert "_vnf_is_load_success_exception(_load_e)" in ast.unparse(first)
     # The name check backs the isinstance tuple when the module path is
     # not resolvable at shim init.
     assert 'type(exc).__name__ in ("UnfreezeException", "RestartTopContext", "RestartContext")' in src
@@ -11522,7 +11682,9 @@ def test_idle_context_observer_catches_throttled_title_return_after_render():
             get_screen=lambda name: object() if name == "main_menu" else None,
             can_rollback=lambda: False),
         loadsave=types.SimpleNamespace(list_slots=lambda: []))
-    runtime = types.SimpleNamespace(_vnf_last_context=None,
+    # Start from an observed title, then enter and leave gameplay without
+    # dialogue. An empty bootstrap sample alone is not gameplay.
+    runtime = types.SimpleNamespace(_vnf_last_context="main_menu",
         _vnf_last_context_time=0.0, _vnf_gameplay_seen=False)
     ns = load_shim_functions("_vnf_detect_context", "_vnf_context_interact_callback",
                              "_vnf_classify_title_return", namespace={
@@ -11539,6 +11701,7 @@ def test_idle_context_observer_catches_throttled_title_return_after_render():
     tick = ns["_vnf_context_interact_callback"]
     tick()
     assert events[-1]["context"] == "in_game"
+    assert runtime._vnf_gameplay_seen
     now[0] += 0.1
     engine.store.main_menu = True
     tick()  # Throttled interaction entry would previously lose the return.

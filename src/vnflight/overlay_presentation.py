@@ -18,7 +18,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 from .delivery_ownership import ActionDeliveryOwnership
-from .render_text import render_game_text, render_speaker
+from .presented_table import clear_binding, clear_table
+from .render_text import render_game_label, render_game_text, terminal_text
 
 from .client import (
     actionable_snapshots_equivalent,
@@ -175,6 +176,7 @@ def _reset_timeline_context(
     ctx: Any,
     *,
     clear_client_prefetch: bool = True,
+    preserve_number_table: bool = False,
     clear_client_action_delivery: bool = True,
     preserve_client_action_nonce: str | None = None,
     preserve_client_action_nonces: set[str] | None = None,
@@ -182,9 +184,10 @@ def _reset_timeline_context(
     """Discard handler/client state owned by an abandoned story timeline."""
     ctx.overlay.reset()
     client = ctx.client
-    client.last_request_id = None
-    client.last_choices = None
-    client.last_actionable_snapshot = None
+    clear_binding(client)
+    if not preserve_number_table:
+        clear_table(client)
+    client.observed_actionable_snapshot = None
     client.last_presentation = None
     client.last_decision_state = None
     client._last_delivered_actionable_screen = None
@@ -369,6 +372,16 @@ def _overlay_delivery_records(out: dict) -> list[dict]:
         and isinstance(record.get("text"), str)
         and record.get("channel") in ("story", "screen_text")
     ]
+
+
+def _render_overlay_deliveries(records: list[dict], fmt: str) -> list[dict]:
+    """Protect text before both the initial render and any later promotion.
+
+    The ledger and structured replies retain the game's original values.
+    """
+    if fmt in ("json", "debug"):
+        return records
+    return [dict(record, text=render_game_text(record["text"])) for record in records]
 
 
 def _merge_overlay_delivery_records(out: dict, records: list[dict]) -> None:
@@ -909,6 +922,7 @@ def _claim_presented_callback_mirror(
     text = record.get("text")
     if not text:
         return False
+    text = terminal_text(text)
     record_seq = record.get("_bridge_seq")
     for index, entry in enumerate(ctx.overlay.presented_callback_lines):
         if entry["line"] != text:
@@ -1311,13 +1325,15 @@ def _book_drained_overlay_events_locked(
     transaction_source_after = transaction.get("_source_seq")
 
     def callback_line(event: dict) -> str | None:
+        # Match the visible line before quoting reserved response markers.
+        # The overlay has no separate speaker and body fields to quote.
         if event.get("type") == "dialogue":
             who = event.get("character") or event.get("who") or "Narrator"
-            text = render_game_text(event.get("text") or event.get("what", ""))
+            text = terminal_text(event.get("text") or event.get("what", ""))
             prefix = "[user] " if event.get("user_initiated") else ""
-            return "{}[{}] {}".format(prefix, render_speaker(who), text)
+            return "{}[{}] {}".format(prefix, render_game_label(who), text)
         if event.get("type") == "narration":
-            text = render_game_text(event.get("text", ""))
+            text = terminal_text(event.get("text", ""))
             return text if text.strip() else None
         return None
 
@@ -1401,7 +1417,7 @@ def _book_drained_overlay_events_locked(
             _hold_passive_overlay_deliveries(ctx, fresh)
             continue
         for record in fresh:
-            candidates = callback_occurrences.get(record["text"], [])
+            candidates = callback_occurrences.get(terminal_text(record["text"]), [])
             callback = None
             while candidates:
                 candidate = candidates[0]
@@ -1755,9 +1771,9 @@ def _merge_passive_overlay_text_locked(
         out.pop("text", None)
 
     existing_screen = out.get("screen_text")
-    deliver = fresh
+    deliver = _render_overlay_deliveries(fresh, fmt)
     rendered_rows = [record["text"] for record in deliver]
-    if fmt == "json":
+    if fmt in ("json", "debug"):
         prior = existing_screen if isinstance(existing_screen, list) else []
         if rendered_rows:
             out["screen_text"] = list(prior) + rendered_rows

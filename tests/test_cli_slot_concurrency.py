@@ -267,3 +267,36 @@ def test_lock_wait_is_bounded_and_global_operation_excludes_new_slots(tmp_path):
         assert .08 <= time.monotonic() - start < 1
     with second.invocation('http://127.0.0.1:1', slot='2', timeout=.1):
         pass
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_launch_wait_uses_the_returned_slot(slots, monkeypatch, explicit):
+    import sys
+    from vnflight import cli
+    slots.release.set()
+    argv = ["vnflight", "--bridge", slots.url,
+            "--session-file", str(slots.directory / "sessions/concurrency.json")]
+    if explicit:
+        argv += ["--slot", "1"]
+    argv += ["launch", "fixture2", "--wait", "--timeout", "3"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setenv("VNFLIGHT_DATA_DIR", str(slots.directory))
+    monkeypatch.setattr(cli, "default_state_dir", lambda: str(slots.directory))
+
+    def started(*args, runtime_factory, **kw):
+        runtime_factory().mutate(lambda d: d.update(active_reservation="generation2"))
+        return True, "Launched fixture2 on slot 2", 2
+
+    monkeypatch.setattr(cli, "launch_game", started)
+    got = []
+    monkeypatch.setattr(cli, "_auto_apply_default_profile",
+                        lambda a, s, cs: got.append(("profile", s.slot_prefix)))
+    real_wait = cli._perform_wait
+
+    def wait(session, *args, **kw):
+        got.append(("wait", session.slot_prefix))
+        return real_wait(session, *args, **kw)
+
+    monkeypatch.setattr(cli, "_perform_wait", wait)
+    cli.main()
+    assert got == [("profile", "/2"), ("wait", "/2")]

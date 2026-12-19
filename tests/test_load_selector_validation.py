@@ -21,13 +21,14 @@ def guarded_context():
     return ctx, hooks
 
 
-@pytest.mark.parametrize("route", ["direct", "generic", "public", "public_generic"])
-@pytest.mark.parametrize("args", [
-    {"names": "checkpoint"},
-    {"slot": "named-checkpoint", "name": "checkpoint"},
-    {"slots": "named-checkpoint"},
-    {"overwrite": True},
-    {"_unknown_selector": "checkpoint"},
+# A named load's underscore keys are the frontend's bookkeeping (MCP drops any
+# a caller sends); only a raw command's own args refuse them.
+@pytest.mark.parametrize("route, args", [
+    (route, args)
+    for route in ("direct", "generic", "public", "public_generic")
+    for args in ({"names": "checkpoint"}, {"slot": "named-checkpoint", "name": "checkpoint"},
+                 {"slots": "named-checkpoint"}, {"overwrite": True}, {"_unknown_selector": "checkpoint"})
+    if not ("_unknown_selector" in args and route in ("direct", "public"))
 ])
 def test_unknown_load_arguments_refuse_without_transport_or_state_loss(route, args):
     ctx, hooks = guarded_context()
@@ -94,5 +95,15 @@ def test_valid_load_keeps_latest_and_explicit_physical_slot(args, expected, gene
 def test_load_schema_closes_unknown_selector_keys():
     tool = next(tool for tool in mcp._TOOLS if tool["name"] == "load")
     assert tool["parameters"]["additionalProperties"] is False
-    assert set(tool["parameters"]["properties"]) == {"slot", "name", "command_nonce", "format"}
+    assert set(tool["parameters"]["properties"]) == {"slot", "name", "other", "command_nonce", "format"}
     assert "physical slot returned by save" in tool["description"]
+
+
+@pytest.mark.parametrize("command", ["save", "load"])
+def test_named_save_and_load_accept_the_frontends_bookkeeping(command):
+    params = {"slot": "checkpoint", "format": "json", "_reply_format": "debug",
+              "_transport_deadline": 1.0, "_result_deadline": 1.0, "_response_deadline": 1.0}
+    assert handlers._validate_slot_command_arguments(params, command) is None
+    # A raw command's own args may carry none of them.
+    refused = handlers._validate_slot_command_arguments(params, command, internal=False)
+    assert refused is not None and "_reply_format" in refused["error"]

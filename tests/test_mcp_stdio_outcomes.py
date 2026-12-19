@@ -195,3 +195,37 @@ def test_stdio_expired_claim_and_unreachable_bridge_are_tool_errors(bridge, tmp_
         # The default play tools have no lifecycle controls.
         assert 'bridge_connect' not in body['error'] and 'operator' in body['error']
         assert body['action_outcome'] == 'refused'
+
+
+@pytest.mark.parametrize('route', ['set_format', 'per_call'])
+def test_stdio_save_and_load_run_under_the_debug_format(bridge, tmp_path, route):
+    """The debug reply format is frontend bookkeeping, never an unknown save/load argument."""
+    peer = provision(bridge, 'owned-mcp-debug-save-load')
+    results = []
+    with mcp_peer(peer, tmp_path / 'mcp', capabilities='all') as call:
+        if route == 'set_format':
+            call('set_format', {'format': 'debug'})
+        for name, arguments in (('save', {'name': 'owned'}), ('load', {'name': 'owned'}),
+                                ('command', {'name': 'load', 'args': {'slot': 'owned'}})):
+            if route == 'per_call':
+                arguments = dict(arguments, format='debug')
+            identity = call.start(name, arguments)
+            delivered = None
+            deadline = time.monotonic() + 8
+            while delivered is None and time.monotonic() < deadline:
+                code, response = shim(peer, 'GET', 'command')
+                assert code == 200
+                delivered = response['command']
+                if delivered is None:
+                    time.sleep(.01)
+            assert delivered is not None, (name, call.errors)
+            # No game runs here: the owned shim refuses the delivered command.
+            assert shim(peer, 'POST', 'event', dict(
+                type='command_result', command=delivered['name'], nonce=delivered['nonce'],
+                success=False, reason='owned_probe_refusal', error='Owned probe did not run it'))[0] == 200
+            response = call.receive(identity)
+            results.append((name, delivered['name'], json.loads(response['result']['content'][0]['text'])))
+    for name, delivered, body in results:
+        assert delivered == ('load' if name == 'command' else name)
+        assert 'Unknown' not in str(body.get('error')), (name, body)
+        assert body.get('reason') not in {'invalid_load_arguments', 'invalid_save_arguments'}, (name, body)

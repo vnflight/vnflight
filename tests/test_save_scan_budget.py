@@ -104,3 +104,42 @@ def test_cancellation_stops_between_zip_entries(tmp_path, monkeypatch):
     with pytest.raises(save_scan._ScanCancelled):
         save_scan.scan_save_file(path, _cancelled=cancelled)
     assert seen == ['first']
+
+
+@pytest.mark.parametrize("limit,value", [
+    ("SAVE_SCAN_ARCHIVE_LIMIT", 8),
+    ("SAVE_SCAN_MEMBER_LIMIT", 2),
+])
+def test_archive_scan_stops_before_exceeding_either_budget(tmp_path, monkeypatch, limit, value):
+    monkeypatch.setattr(save_scan, limit, value)
+    path = tmp_path / "test.save"
+    opened = []
+    original = zipfile.ZipFile.open
+
+    def track(archive, member, *args, **kwargs):
+        opened.append(member.filename)
+        return original(archive, member, *args, **kwargs)
+
+    for count in (2, 3):
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for index in range(count):
+                archive.writestr(str(index), b"abcd")
+        opened.clear()
+        with monkeypatch.context() as m:
+            m.setattr(zipfile.ZipFile, "open", track)
+            row = save_scan.scan_save_file(path)
+        assert opened == ["0", "1"]
+        assert row["complete"] is (count == 2)
+        assert row["risk"] == ("none" if count == 2 else "incomplete")
+
+
+def test_partial_scan_keeps_prior_matches_and_counts_zero_length_members(tmp_path, monkeypatch):
+    monkeypatch.setattr(save_scan, "SAVE_SCAN_MEMBER_LIMIT", 2)
+    path = tmp_path / "test.save"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a", b"vnflight")
+        archive.writestr("b", b"")
+        archive.writestr("c", b"vnflight")
+    row = save_scan.scan_save_file(path)
+    assert not row["complete"] and row["warnings"]
+    assert {match["entry"] for match in row["matches"]} == {"a"}

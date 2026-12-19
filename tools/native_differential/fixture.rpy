@@ -300,6 +300,10 @@ label start:
     $ quick_menu = True
     show screen quick_menu
     python:
+        # The driver owns every selection, including single-button
+        # handoffs. The final screen must remain open for observation.
+        if getattr(getattr(renpy.store, "vnf_player", None), "enabled", False):
+            vnf_player.auto_skip_single_choice = False
         nd_previous_profile = nd_sys.getprofile()
         assert nd_previous_profile is None
         # Drag witnesses are recorded directly by their fixture callbacks.

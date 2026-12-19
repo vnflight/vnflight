@@ -19,7 +19,8 @@ class ChoiceReturn:
 
 @pytest.fixture(scope='module')
 def match_rows():
-    ns = load_shim_functions('_vnf_match_menu_rows', '_vnf_choice_return_value', '_vnf_plain_text')
+    ns = load_shim_functions('_vnf_match_menu_rows', '_vnf_menu_label_forms', '_vnf_choice_return_value',
+                             '_vnf_plain_text')
     ns['renpy'].ui = NS(ChoiceReturn=ChoiceReturn)
     ns['renpy'].text = NS(extras=NS(filter_text_tags=filter_text_tags))
     return ns['_vnf_match_menu_rows']
@@ -29,7 +30,7 @@ def match_rows():
 def delegated_rows(draw):
     rows = draw(st.lists(st.tuples(st.sampled_from((
         'Alpha', 'Beta', '{i}Alpha{/i}', '{image=dice.png}Alpha',
-        '{image=cost.png}Alpha', 'Use [word]', 'Use [[word]')),
+        '{image=cost.png}Alpha', '> Alpha', 'Use [word]', 'Use [[word]')),
         st.integers(0, 3), st.booleans()), min_size=1, max_size=4))
     transforms = draw(st.lists(st.tuples(st.integers(0, len(rows)-1),
         st.sampled_from(('same', 'colour', 'strip', 'prefix')), st.booleans(),
@@ -86,6 +87,59 @@ def test_renumbered_rows_never_alias_after_decoration_is_removed(match_rows, lab
     rendered = [(filter_text_tags(label, allow=set()), i)
                 for i, (label, _) in enumerate(reversed(sources))]
     assert match_rows(sources, rendered[:1] if drop else rendered) == {}
+
+
+@pytest.mark.parametrize('intact_copies', [0, 4], ids=['one-row', 'with-intact-copies'])
+@pytest.mark.parametrize('values', [(0, 0), (0, 1)], ids=['same-value', 'renumbered'])
+def test_an_icon_stripped_copy_cannot_prove_the_plain_row(match_rows, intact_copies, values):
+    """The engine's tag filter drops an icon outright, so an icon row and a
+    plain row with the same text render alike: the label proves neither."""
+    original = [('{image=dice.png}Alpha', values[0]), ('Alpha', values[1])]
+    stripped = filter_text_tags(original[0][0], allow=set())
+    copies = [(original[0][0], values[0])] * intact_copies + [(stripped, values[1])]
+    assert 1 not in match_rows(original, copies)
+
+
+@pytest.mark.parametrize('values', [(0, 0), (0, 1)], ids=['same-value', 'renumbered'])
+def test_a_marker_prefixed_copy_cannot_prove_the_row_it_now_reads_as(match_rows, values):
+    """A renderer's "> " marker can turn one row into another row's label."""
+    original = [('Alpha', values[0]), ('> Alpha', values[1])]
+    assert 1 not in match_rows(original, [('> Alpha', values[1])])
+
+
+@pytest.mark.parametrize('marker', ['', '> '], ids=['bare', 'marked'])
+@pytest.mark.parametrize('values', [(0, 0), (0, 1)], ids=['same-value', 'renumbered'])
+def test_a_stripped_label_with_a_literal_brace_is_compared_as_displayed(match_rows, marker, values):
+    """The engine's tag filter keeps "{{" escaped; the label shown reads "{"."""
+    label = 'Show {{name}'
+    original = [('{image=dice.png}' + label, values[0]), (marker + label, values[1])]
+    candidate = (marker + filter_text_tags(original[0][0], allow=set()), values[1])
+    assert 1 not in match_rows(original, [candidate])
+
+
+def test_a_stripped_icon_only_row_explains_a_bare_marker(match_rows):
+    original = [('{image=dice.png}', 0), ('> ', 0)]
+    stripped = filter_text_tags(original[0][0], allow=set())
+    assert stripped == ''
+    # Built at run time: an equal constant tuple would be the source row itself.
+    assert 1 not in match_rows(original, [('> ' + stripped, 0)])
+
+
+def test_a_label_matches_when_no_other_row_explains_it(match_rows):
+    # An intact icon row: the plain sibling cannot render as "<dice>Alpha".
+    original = [('{image=dice.png}Alpha', 0), ('Alpha', 0)]
+    assert match_rows(original, [('{image=dice.png}Alpha', 0)]) == {0: 0}
+    # Letters ahead of a label make a different label, not a marker.
+    assert match_rows([('go', 0), ('Let go', 0)], [('Let go', 0)]) == {1: 0}
+    assert match_rows([('Alpha', 0), ('> Alpha', 0)], [('Alpha', 0)]) == {0: 0}
+
+
+def test_an_icon_row_still_matches_by_tuple_or_captured_action(match_rows):
+    original = [('{image=dice.png}Alpha', 0), ('Alpha', 0)]
+    assert match_rows(original, [original[1]]) == {1: 0}
+    first, second = ChoiceReturn(0), ChoiceReturn(0)
+    captured = [('{image=dice.png}Alpha', first), ('Alpha', second)]
+    assert match_rows(captured, [(filter_text_tags(captured[0][0], allow=set()), first)]) == {0: 0}
 
 
 def test_unique_rows_can_be_reordered_and_dropped(match_rows):

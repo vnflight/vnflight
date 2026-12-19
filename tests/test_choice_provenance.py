@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_modal_reachability import engine, sdk_node
-from test_shim_static import exec_shim_nodes, function_node, parse_shim_python
+from test_shim_static import shim_nodes, exec_shim_nodes
 from test_visible_action_scrape import Return
 
 
@@ -62,9 +62,8 @@ def test_pending_reveal_load_preserves_loaded_store_or_keeps_failed_load_pending
     """SDK6/7 restore before RestartContext; SDK8 unwinds before unfreeze_core."""
     e = engine()
     ns, r = e.ns, e.ns['renpy']
-    exec_shim_nodes([function_node(parse_shim_python(), name) for name in
-                    ('_vnf_begin_observation', '_vnf_focus_snapshot_is_current',
-                     '_vnf_cmd_load', '_vnf_is_load_success_exception', '_vnf_new_restore')], ns)
+    exec_shim_nodes(shim_nodes('_vnf_begin_observation', '_vnf_focus_snapshot_is_current',
+                     '_vnf_cmd_load', '_vnf_is_load_success_exception', '_vnf_new_restore'), ns)
     ns['_vnf_uuid_module'] = NS(uuid4=lambda: 'owned-load')
     ns['vnf_player'].auto_skip_single_choice = False
     r.store.at, r.game.log = 'plain', object()
@@ -358,7 +357,7 @@ def test_promotion_preserves_sdk_fixed_rollback_rules(version, block_all, select
     original.sensitive = False
     ns['_vnf_runtime'].action_binding_types[(False, id(cls))] = (cls, 'ChoiceReturn')
     r.exports.is_sensitive = lambda action: action.get_sensitive()
-    exec_shim_nodes([function_node(parse_shim_python(), '_vnf_apply_menu_augmenters')], ns)
+    exec_shim_nodes(shim_nodes('_vnf_apply_menu_augmenters'), ns)
     ns['_vnf_raw_menu_items'][0] = []
     def augment(ctx):
         row = ns['_vnf_promote_choice'](dict(ctx['choices'][0], disabled=True), [('at', 'force')], 'Owned unlocked class')
@@ -793,8 +792,7 @@ def test_declared_reveal_waits_for_native_list_and_rechecks_its_identity(after_d
     from test_visible_action_scrape import Button
     e = engine()
     ns, r = e.ns, e.ns['renpy']
-    exec_shim_nodes([function_node(parse_shim_python(), name) for name in
-                    ('_vnf_begin_observation', '_vnf_focus_snapshot_is_current')], ns)
+    exec_shim_nodes(shim_nodes('_vnf_begin_observation', '_vnf_focus_snapshot_is_current'), ns)
     ns['vnf_player'].auto_skip_single_choice = False
     r.store.at, r.store.autosave_counter = 'plain', 0
     original, leave = type(e.p.action)('force'), type(e.p.action)('leave')

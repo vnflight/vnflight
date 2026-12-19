@@ -1,5 +1,6 @@
 """Compilation may be shared; test state and caller-owned ASTs must not be."""
 import ast
+import gc
 import os
 
 import pytest
@@ -40,8 +41,11 @@ def test_modified_caller_node_is_not_replaced_by_cached_name():
 
 
 def test_public_ast_mutation_does_not_contaminate_cached_loader():
+    misses = shim._fixture_source_index.cache_info().misses
     before = shim.load_shim_functions("_vnf_text")["_vnf_text"]("hello")
+    collecting = gc.isenabled()
     module = shim.parse_shim_python()
+    assert gc.isenabled() == collecting
     node = shim.function_node(module, "_vnf_text")
     node.body = ast.parse("return 'contaminated'").body
     assert shim.load_shim_functions("_vnf_text")["_vnf_text"]("hello") == before
@@ -55,6 +59,7 @@ def test_public_ast_mutation_does_not_contaminate_cached_loader():
     again, fresh_cls = shim.shim_nodes('_vnf_text', classes=('_VNFRequestState',))
     assert ast.dump(again) != ast.dump(selected)
     assert fresh_cls.name == '_VNFRequestState'
+    assert shim._fixture_source_index.cache_info().misses - misses <= 1
     assert shim.load_shim_functions('_vnf_text')['_vnf_text']('hello') == before
 
 

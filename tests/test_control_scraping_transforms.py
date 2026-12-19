@@ -149,8 +149,7 @@ def test_inventory_override_errors_are_isolated_but_native_jumps_propagate():
         ns["_vnf_capture_inventory_stats"]()
 
 
-@pytest.mark.parametrize('source,kind', [('button', 'choice'), ('input', 'drag'), ('input', 'bar')])
-def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source, kind):
+def scrape_publication_gate(source, kind):
     # Execute the actual scraper gate, including its unchanged-frame return.
     # Pretend the display tree has been sampled; network publication is recorded.
     fn = function_node(parse_shim_python(), "_vnf_scrape_visible_screens")
@@ -161,7 +160,7 @@ def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source,
                 and ast.unparse(node.test) == "content_hash == _vnf_runtime._vnf_last_visible_scrape_hash")
     body = [assignments[key] for key in (
         "_snapshot_texts", "_snapshot_signature", "_snapshot_changed", "_surface_buttons",
-        "btn_sigs", "_input_sig", "content_key", "content_hash")]
+        "btn_sigs", "_input_sig", "_timer_id", "content_key", "content_hash")]
     # Include the scan-to-scan evidence assignments immediately before the gate.
     body += fn.body[fn.body.index(assignments["content_hash"]) + 1:fn.body.index(gate) + 1]
     body += [ast.Return(value=ast.Name(id="content_hash", ctx=ast.Load()))]
@@ -173,7 +172,7 @@ def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source,
         _VNF_NATIVE_DICT_TYPE=dict, all_data={"texts": [], "choices": [], "buttons": [dict(
         label="Confirm", source="button", actions=["Return"], is_disabled=True)]},
         categorized_texts={"credits": ["Ada"]}, _inventory_sig=(), _stats_sig=(),
-        _playback_sig=(), _playback_now={}, _visual_sig=None, _vnf_json_module=__import__('json'), _at_mm=False, _vnf_autoskip=NS(resolve_value=None,
+        _playback_sig=(), _playback_now={}, _visual_sig=None, _timer_now=None, _vnf_json_module=__import__('json'), _at_mm=False, _vnf_autoskip=NS(resolve_value=None,
             ready=False, resolve_owner=None, resolve_timeline=None),
         _vnf_runtime=NS(_vnf_last_visible_scrape_hash=None, _vnf_consecutive_unchanged_scrapes=0,
                         _vnf_last_snapshot_texts=(), _vnf_current_interactions=[dict(
@@ -181,6 +180,7 @@ def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source,
         _scrape_interactions=[dict(id='confirm', source=source, type=kind, binding_revision=1)],
         _snapshot_available=True, vnf_player=NS(scrape_screens=True),
         force=False, per_screen=[], modal_screens=[], _overlay_active=False,
+        scraped_screens=["owned"], _title_flag=False,
         _scrape_inventory_stats=None,
         _vnf_push_game_state=lambda *a, **kw: published.append(True),
         # No prompt screen here, so no new showing is due.
@@ -197,8 +197,16 @@ def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source,
         "_vnf_surface_screen_buttons")["_vnf_surface_screen_buttons"]
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
                  "<actual-scraper-gate>", "exec"), ns)
+    return ns, published
+
+
+@pytest.mark.parametrize('source,kind', [('button', 'choice'), ('input', 'drag'), ('input', 'bar')])
+def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source, kind):
+    ns, published = scrape_publication_gate(source, kind)
     initial = ns["sample"]()
+    # The full publication (screen_content) of this content went out.
     ns["_vnf_runtime"]._vnf_last_visible_scrape_hash = initial
+    ns["_vnf_runtime"].published_surface_key = initial[0]
     assert ns["sample"]() is None and published == [True]
     assert ns["sample"]() is None and published == [True]
     # Binding-only updates republish the selected-row evidence without changing
@@ -213,6 +221,7 @@ def test_sensitivity_and_categorized_text_changes_reach_publication_gate(source,
     enabled = ns["sample"]()
     assert enabled is not None and enabled != initial
     ns["_vnf_runtime"]._vnf_last_visible_scrape_hash = enabled
+    ns["_vnf_runtime"].published_surface_key = enabled[0]
     ns["categorized_texts"]["credits"].append("Bert")
     assert ns["sample"]() not in (None, initial, enabled)
 

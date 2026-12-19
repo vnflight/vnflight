@@ -7,6 +7,8 @@ import pytest
 from vnflight.client import BridgeClient
 from vnflight import cli, handlers
 from vnflight.lib import ClientState
+from test_client_elapsed_clock import clock  # noqa: F401 (fixture)
+from test_session_runtime import running_bridge  # noqa: F401 (fixture)
 
 
 def frame(*, ready=False, applied=True, nonce="load", restore_id="restore", rows=(), generation=2):
@@ -386,14 +388,224 @@ def test_pinned_redelivery_rejection_retires_unknown_load(monkeypatch, reason):
     assert posts[1]["reset_generation"] == 2
 
 
-def test_unknown_load_redelivery_is_bounded_per_observation(monkeypatch):
+def test_unknown_load_redelivery_is_bounded_per_observation(monkeypatch, clock):  # noqa: F811
     c = client()
     c._pending_load = None
     posts = []
     reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 2, "event_counter": 10}])
     monkeypatch.setattr(c, "_post", lambda *a, **k: (posts.append(a) or 503, {"error": "Offline"}))
-    c.command("load", slot="first", _fresh_nonce="load", _deadline=time.monotonic() + .5)
-    result = c.command("load", _nonce="load", _deadline=time.monotonic() + .05)
+    c.command("load", slot="first", _fresh_nonce="load", _deadline=clock.monotonic() + .5)
+    result = c.command("load", _nonce="load", _deadline=clock.monotonic() + .05)
     assert result["acceptance_unknown"]
     assert len(posts) == 2
     assert c._pending_load["submission_unknown"]
+
+
+def test_late_load_failure_receipt_ends_the_pending_load(monkeypatch):
+    """A failure shown later by wait ends the load: a new load is sent, not refused."""
+    c = client()
+    c._command_receipt_watches["load"] = "load"
+    failure = {"type": "command_result", "command": "load", "nonce": "load", "success": False,
+               "error": "Save 'checkpoint' not found.", "reason": "load_failed", "_seq": 12}
+    reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 2, "event_counter": 12,
+                             "transcript": [failure]}])
+    late = [e for e in c.poll(timeout=0, one_shot=True) if e.get("late_command_result")]
+    assert late and late[0]["success"] is False
+    assert c._pending_load is None
+    sent = []
+    monkeypatch.setattr(c, "_send_command", lambda name, args=None, nonce=None, **k: sent.append(
+        (name, args)) or (_ for _ in ()).throw(RuntimeError("sent")))
+    with pytest.raises(RuntimeError):
+        c.command("load", slot="other", _deadline=time.monotonic() + .5)
+    assert sent == [("load", {"slot": "other"})]
+
+
+def test_engine_handoff_receipt_keeps_the_pending_load(monkeypatch):
+    c = client()
+    handoff = {"type": "command_result", "command": "load", "nonce": "load", "success": False,
+               "execution_pending": True, "_seq": 12}
+    reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 2, "event_counter": 12,
+                             "transcript": [handoff]}])
+    c.poll(timeout=0, one_shot=True)
+    assert c._pending_load is not None
+
+
+def test_resume_reads_kept_receipt_when_full_read_is_capped(monkeypatch):
+    """A capped full read misses the failure; the bridge's receipt store has it."""
+    c = client()
+    reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 2, "event_counter": 90000,
+                             "transcript_truncated": 5000, "transcript_floor": 85000,
+                             "transcript": [{"type": "narration", "text": "later story", "_seq": 90000}]}])
+    posts = []
+    def post(path, body, **kwargs):
+        posts.append((path, body))
+        return 200, {"command_result": {"type": "command_result", "command": "load", "nonce": "load",
+                                        "success": False, "error": "Save 'checkpoint' not found."}}
+    monkeypatch.setattr(c, "_post", post)
+    result = c.command("load", _nonce="load", _deadline=time.monotonic() + .4)
+    assert result["error"] == "Save 'checkpoint' not found."
+    assert posts == [("/command-result", {"name": "load", "nonce": "load"})]
+    assert c._pending_load is None
+
+
+def test_uncapped_full_read_asks_no_receipt_store(monkeypatch):
+    c = client()
+    reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 2, "event_counter": 12,
+                             "transcript": [{"type": "narration", "text": "x", "_seq": 12}]}])
+    monkeypatch.setattr(c, "_post", lambda *a, **k: (_ for _ in ()).throw(AssertionError("posted")))
+    assert c._wait_load_ready("load", .2)["reason"] == "load_confirmation_pending"
+
+
+
+# A load the game leaves before its first frame (a timed pause the engine
+# skips after a load, at the end of the script) applied: the bridge kept its
+# applied restoration, superseded by the return to the title.
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_a_load_the_game_leaves_at_once_is_reported_applied(running_bridge, monkeypatch, receipt):  # noqa: F811
+    from scripted_game import Game
+    g = Game(running_bridge, "load-left-at-once", monkeypatch)
+    try:
+        g.ev("narration", text="Before the load.")
+        handlers.handle_tool(g.ctx, "wait", {"timeout": 1})
+
+        def load(game, command):
+            nonce = command["nonce"]
+            game.ev("game_resumed", reason="load", restore_id="restore", command_nonce=nonce)
+            if receipt:  # The shim's success receipt: the load applied.
+                game.ev("command_result", command="load", nonce=nonce, success=True, slot="1-end",
+                        restore_id="restore", presentation_ready=False)
+            game.ev("left_to_title")
+        g.script["load"] = load
+        result = handlers.handle_tool(g.ctx, "load", {"slot": "1-end"})
+        text = handlers.render_tool_result_text(result)
+        if not receipt:
+            # Nothing proves the load applied: its outcome stays unknown.
+            assert result.get("outcome_unconfirmed") is True, result
+            return
+        assert result.get("success") is True and result.get("applied") is True, result
+        assert result.get("outcome_unconfirmed") is not True and "unconfirmed" not in text.lower(), text
+        assert "[Game loaded" in text and "[Returned to the title.]" in text, text
+        assert text.index("[Game loaded") < text.index("[Returned to the title.]"), text
+        follow = handlers.render_tool_result_text(handlers.handle_tool(g.ctx, "wait", {"timeout": 1}))
+        assert "[Game loaded" not in follow and "[Returned to the title.]" not in follow, follow
+    finally:
+        g.close()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_recovered_superseded_load_says_whether_it_was_shown(monkeypatch, ready):
+    """A load superseded after its ready frame was shown, not left before readiness."""
+    c = client()
+    old = dict(command_nonce="load", restore_id="first", applied=True, ready=ready,
+               ready_seq=16 if ready else None, boundary_seq=12, superseded_by="load", superseded=True)
+    state = dict(instance_id="bridge", reset_generation=3, event_counter=21,
+                 restoration_invalidations=[old],
+                 restoration=dict(command_nonce="next", restore_id="second", boundary_seq=20))
+    reader(monkeypatch, c, [state])
+    result = c.command("load", _nonce="load", _deadline=time.monotonic() + 1)
+    assert result.get("applied") is True, result
+    assert bool(result.get("left_before_ready")) is (not ready), result
+    assert bool(result.get("left_after_ready")) is ready, result
+
+
+# A nonce names one load. A retry naming another slot is refused, whatever
+# the bridge retained for that nonce: current, superseded or never dispatched.
+
+def _bridge_reader(monkeypatch, c, game):
+    def get(path, params=None, **kwargs):
+        assert path == "/state"
+        params = params or {}
+        return 200, game.get_state(since=int(params.get("since", 0)),
+                                   include_transcript=params.get("transcript") != "none")
+    monkeypatch.setattr(c, "_get", get)
+
+
+@pytest.mark.parametrize("applied", [True, False])
+@pytest.mark.parametrize("requested", ["1-first", "second"])
+def test_superseded_load_outcome_answers_only_its_own_slot(monkeypatch, applied, requested):
+    c = client()
+    c._pending_load = None
+    old = dict(command_nonce="load", restore_id="first", applied=applied, ready=True, ready_seq=16,
+               boundary_seq=12, superseded=True, superseded_by="load", slot="1-first", requested_slot="1-first")
+    reader(monkeypatch, c, [dict(instance_id="bridge", reset_generation=3, event_counter=21,
+                                 restoration_invalidations=[old])])
+    monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
+    result = c.command("load", slot=requested, _nonce="load", _deadline=time.monotonic() + .2)
+    if requested != "1-first":
+        assert result["reason"] == "load_retry_payload_mismatch", result
+        assert result["success"] is False and not result.get("applied"), result
+        assert result["resume_with"] == {"command_nonce": "load"}
+    elif applied:
+        assert result["success"] is True and result["slot"] == "1-first", result
+    else:
+        assert result["reason"] == "load_superseded", result
+
+
+@pytest.mark.parametrize("requested", ["1-save", "2-other"])
+def test_discarded_queued_load_answers_only_its_own_slot(monkeypatch, requested):
+    from vnflight.bridge import GameState
+    from test_load_readiness_bridge import load_command
+    game = GameState()
+    assert game.submit_command_with_ack(load_command(game))[0]
+    game.push_event({"type": "game_resumed", "reason": "rollback"})  # Discards the queued load.
+    c = BridgeClient("http://localhost:1")
+    c.instance_id, c._instance_reset_generation = game.instance_id, game.reset_generation
+    _bridge_reader(monkeypatch, c, game)
+    monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
+    result = c.command("load", slot=requested, _nonce="load-1", _deadline=time.monotonic() + .2)
+    assert result["reason"] == ("load_superseded_before_dispatch" if requested == "1-save"
+                                else "load_retry_payload_mismatch"), result
+
+
+# A failed load changes no timeline. Its first, full /state read keeps only
+# the newest rows within a byte cap; the rows it leaves out after the
+# reader's cursor are still retained, so they stay the reader's story.
+
+def _capped_game(rows):
+    from vnflight.bridge import GameState
+    game = GameState()
+    game._MAX_STATE_TRANSCRIPT_BYTES = 4000
+    for i in range(1, rows + 1):
+        game.push_event(dict(type="narration", text="Line {}. ".format(i) + "abc" * 100))
+    game.push_event(dict(type="command_result", command="load", nonce="missing",
+                         success=False, error="No such slot."))
+    return game
+
+
+def _capped_client(game):
+    c = BridgeClient("http://localhost:1")
+    c.instance_id, c._instance_reset_generation = game.instance_id, game.reset_generation
+    c.cursor = 1
+    c._pending_load = dict(nonce="missing", instance_id=game.instance_id, start_seq=1,
+                           args={"slot": "missing"})
+    return c
+
+
+def test_failed_load_keeps_unread_story_a_capped_full_read_left_out(monkeypatch):
+    game = _capped_game(60)
+    assert game.get_state()["transcript_truncated"]  # The full read is capped.
+    c = _capped_client(game)
+    _bridge_reader(monkeypatch, c, game)
+    result = c.command("load", _nonce="missing", _deadline=time.monotonic() + 2)
+    assert result.get("error") == "No such slot.", result
+    held = c._prefetched_events
+    assert not [row for row in held if row.get("event_gap")], held[:2]
+    assert [row["_seq"] for row in held if row.get("type") == "narration"] == list(range(2, 61))
+    assert c.cursor == 61
+
+
+def test_failed_rows_read_after_a_capped_full_read_moves_no_cursor(monkeypatch):
+    game = _capped_game(60)
+    c = _capped_client(game)
+    _bridge_reader(monkeypatch, c, game)
+    full = c._get
+
+    def get(path, params=None, **kwargs):
+        if (params or {}).get("since"):
+            return 0, None  # Every read from the cursor fails.
+        return full(path, params=params, **kwargs)
+    monkeypatch.setattr(c, "_get", get)
+    result = c._wait_load_ready("missing", .3)
+    assert result.get("success") is not True, result
+    assert c.cursor == 1 and not c._prefetched_events

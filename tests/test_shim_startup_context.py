@@ -187,6 +187,10 @@ def test_startup_is_stamped_before_outbox_copies_event(sync):
         _request_caption_texts=set(), _remember_scene_text=lambda text: None,
         _post_async=lambda path, event: sent.append(dict(event)),
         _queue_post=lambda path, event, **kwargs: sent.append(dict(event)))
+    import threading
+    ns["_vnf_threading_module"] = threading
+    client._engine_thread = threading.current_thread()
+    client._outbox_condition = threading.Condition()
     client._dedup_event = lambda event: ns['_dedup_event'](client, event)
     client._prepare_event = lambda event: ns['_prepare_event'](client, event)
     original = dict(type='narration', text='Visible warning')
@@ -273,6 +277,10 @@ def test_new_run_after_a_custom_title_reaches_the_bridge_as_gameplay(sync):
         _request_caption_texts=set(), _remember_scene_text=lambda text: None,
         _post_async=lambda path, event: gs.push_event(dict(event)),
         _queue_post=lambda path, event, **kwargs: gs.push_event(dict(event)))
+    import threading
+    ns["_vnf_threading_module"] = threading
+    client._engine_thread = threading.current_thread()
+    client._outbox_condition = threading.Condition()
     client._dedup_event = lambda event: ns['_dedup_event'](client, event)
     client._prepare_event = lambda event: ns['_prepare_event'](client, event)
     push = ns['push_event_sync' if sync else 'push_event']
@@ -282,3 +290,15 @@ def test_new_run_after_a_custom_title_reaches_the_bridge_as_gameplay(sync):
     engine.store.main_menu = False  # native Start left the menu context
     push(client, dict(type='narration', text='The new run begins.'))
     assert gs.status == 'running' and not gs._title_hold
+
+
+def test_initial_empty_in_game_sample_is_not_a_title_return():
+    ns, events, now, screens, ctx, engine, runtime = context_env()
+    ns['_vnf_detect_context']()
+    assert runtime._vnf_last_context == "in_game"
+    engine.store.main_menu = True
+    screens['main_menu'] = object()
+    now[0] += 1
+    ns['_vnf_detect_context']()
+    assert runtime._vnf_last_context == "main_menu"
+    assert not any(e["type"] == "left_to_title" for e in events)

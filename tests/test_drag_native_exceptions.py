@@ -28,7 +28,8 @@ def test_native_exception_consumption_preserves_propagation_and_exact_finish(run
     runtime_guard = 'import sys\nassert sys.version_info[0] == %d, sys.version\n' % expected_major
     shim = (ROOT / 'vnflight.rpy').read_text(encoding='utf-8-sig')
     match = re.search(r'^    def _vnf_drag_native_event\(.*?(?=^    def )', shim, re.M | re.S)
-    wrapper = textwrap.dedent(match.group(0))
+    helper = re.search(r'^    def _vnf_agent_callback\(.*?(?=^    def )', shim, re.M | re.S)
+    wrapper = textwrap.dedent(helper.group(0)) + textwrap.dedent(match.group(0))
     fixture = engine_drag('752')
     classes = [fixture[name]['source'] for name in ('IgnoreEvent', 'JumpException', 'CallException')]
     harness = r'''
@@ -37,6 +38,8 @@ import sys
 class NS(object):
     def __init__(self, **values): self.__dict__.update(values)
 _vnf_sys_mod = sys
+_VNF_NATIVE_LIST_TYPE = list
+class _VNFExternalLinkReturned(Exception): pass
 _VNF_CONTROL_EXCEPTIONS = (JumpException, CallException)
 results = []
 cases = ('down_ignore', 'up_ignore', 'up_jump', 'up_call',

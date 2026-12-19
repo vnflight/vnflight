@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_passive_click_highlight import fixture
-from test_shim_static import exec_shim_nodes, function_node, parse_shim_python
+from test_shim_static import shim_nodes, exec_shim_nodes, function_node, parse_shim_python
 
 
 class Button:
@@ -255,7 +255,7 @@ def restart_hook(f, original=lambda roots: None):
     f.ns['_VNF_CONTROL_EXCEPTIONS'] = (KeyboardInterrupt, SystemExit)
     names = ('_vnf_keep_native_hover_after_restart', '_vnf_patched_before_interact',
              '_vnf_suppressing_before_interact', '_vnf_renpy6_before_interact')
-    exec_shim_nodes([function_node(parse_shim_python(), name) for name in names], f.ns)
+    exec_shim_nodes(shim_nodes(*names), f.ns)
     return f.ns
 
 

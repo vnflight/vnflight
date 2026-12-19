@@ -117,9 +117,10 @@ ns = dict(renpy=renpy, basestring=str, unicode=str,
           _vnf_is_sequence=lambda v: isinstance(v, (list, tuple)),
           _vnf_is_mapping=lambda v: isinstance(v, dict),
           # No exact SDK action classes: Function(buy, i) is not a return.
-          _vnf_runtime=NS(action_binding_types={}), _vnf_bi_id=id, _vnf_bi_type=type)
+          _VNF_NATIVE_DICT_TYPE=dict, _vnf_runtime=NS(action_binding_types={}), _vnf_bi_id=id, _vnf_bi_type=type, _vnf_bi_any=any)
 for name in ("_vnf_displayable_children", "_vnf_is_displayable", "_vnf_walk_screen",
              "_vnf_button_subtree", "_vnf_button_label", "_vnf_is_action_widget",
+             "_vnf_visual_input_masked", "_vnf_masked_form", "_vnf_action_descriptions", "_vnf_describe_screen_buttons",
              "_vnf_choice_action_parts", "_vnf_control_flow_end", "_vnf_choice_action_facts", "_vnf_button_idle_image"):
     load(ns, name)
 

@@ -302,7 +302,7 @@ def test_screen_variable_input_callbacks_match_enclosing_sdk_event_over_http(
         running_bridge, version, kind, native):
     seen = []
 
-    def exercise(p):
+    def prepare(p):
         owner = root()
         owner.scope['submitted'] = False
         action = screen_variable(p, 'submitted')
@@ -316,6 +316,10 @@ def test_screen_variable_input_callbacks_match_enclosing_sdk_event_over_http(
             widget.value = N(enter=callback)
         else:
             widget.action = callback
+
+    def exercise(p):
+        widget = p.widgets['owned']
+        owner = root()
         if native:
             # A real typing event reaches update_text through ScreenDisplayable.event.
             p.renpy.display.screen.push_current_screen(owner)
@@ -337,7 +341,7 @@ def test_screen_variable_input_callbacks_match_enclosing_sdk_event_over_http(
         assert p.renpy.display.screen.current_screen_stack == []
         return 'later-user-confirmation'
 
-    p = scenario(version=version, exercise=exercise)
+    p = scenario(version=version, prepare=prepare, exercise=exercise)
     outside = N(copied_from=None)
     p.renpy.display.screen._current_screen = outside
     root, tick = install_input_dispatch(p), periodic(p)
@@ -410,7 +414,7 @@ def test_callback_mask_unwind_redacts_new_native_value_without_rewriting_accepte
     error = RuntimeError(private)
     seen, logs = [], []
 
-    def exercise(p):
+    def prepare(p):
         widget = p.widgets['owned']
         def callback(*args):
             seen.append(p.renpy.current_screen())
@@ -426,13 +430,15 @@ def test_callback_mask_unwind_redacts_new_native_value_without_rewriting_accepte
             widget.value = N(enter=callback)
         else:
             widget.action = callback
+
+    def exercise(p):
         try:
             p.ns['_vnf_execute_observation']()
         except EndInteraction as result:
             return result.value
         return private
 
-    p = scenario(exercise=exercise)
+    p = scenario(prepare=prepare, exercise=exercise)
     p.ns['_vnf_log'] = logs.append
     peer, _ = connect_http(p, running_bridge)
     if exit_kind == 'error':
@@ -460,7 +466,7 @@ def test_nested_callback_restores_screen_and_context_on_native_control_flow(vers
     outside, child_owner = N(copied_from=None), N(copied_from=None)
     observed = []
 
-    def exercise(p):
+    def prepare(p):
         owner = p.current.scene_lists.screens['screens', 'input' if version == '6.99.4' else 'custom_input']
         def changed(value):
             observed.append(p.renpy.current_screen())
@@ -484,13 +490,15 @@ def test_nested_callback_restores_screen_and_context_on_native_control_flow(vers
             assert p.sdk_ns['invoke_in_new_context'](child, **options) == 'child-return'
             assert p.renpy.current_screen() is owner
         p.widgets['owned'].changed = changed
+
+    def exercise(p):
         try:
             p.ns['_vnf_execute_observation']()
         except EndInteraction as result:
             return result.value
         return 'later-confirm'
 
-    p = scenario(version=version, exercise=exercise)
+    p = scenario(version=version, prepare=prepare, exercise=exercise)
     p.ns['_VNF_CONTROL_EXCEPTIONS'] += (Control,)
     p.renpy.display.screen._current_screen = outside
     if exit_kind in ('error', 'control'):
@@ -552,3 +560,124 @@ def test_a_game_submit_that_jumps_reports_the_text_as_received(running_bridge, v
     assert code == 200 and receipt['success'] and receipt['status'] == 'resolved', receipt
     assert receipt['value'] == text
     assert effects == ['submit'] and m.writes == [text]
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+@pytest.mark.parametrize("mode", ["filtered", "auto", "fault", "public-auto", "public-fault"])
+def test_progressive_delivery_reports_only_the_actual_outcome(running_bridge, version, mode):
+    m = synthetic_privacy_model(version, running_bridge, None if mode.startswith("public-") else "*")
+    player = m.ns["vnf_player"]
+    player.allow_user_override, player.typing_speed, player.post_typing_delay = True, 10.0, 2.0
+    now = [1000.0]
+    m.ns["_vnf_time"] = N(time=lambda: now[0])
+    m.ns["_vnf_clock"] = lambda: now[0]
+    state = m.ns["_vnf_exception"] = N(masked_callback=False)
+    m.selected.length = 4
+    def changed(text):
+        if len(text) == 4:
+            if mode in ("auto", "public-auto"):
+                raise EndInteraction("done")
+            if mode in ("fault", "public-fault"):
+                raise RuntimeError("private " + text)
+    m.selected.changed = changed
+    m.refresh()
+    if mode == "public-fault":
+        owner = m.ns["_vnf_screen_input_owner"][0]
+        owner.child.children.extend(Container() for _ in range(300))
+    key = m.ns["_vnf_request"].request_id
+    m.accept("QzWx63", key)
+    tick = m.ns["_vnf_observation_tick"]
+    now[0] += .41
+    if mode == "filtered":
+        tick()
+        now[0] += 3
+        tick()
+    else:
+        with pytest.raises(EndInteraction if mode in ("auto", "public-auto") else RuntimeError):
+            tick()
+    code, receipt = m.peer._get("/input-result", params={"request_id": key})
+    if mode == "public-fault":
+        assert code == 200 and not receipt["success"] and not receipt["masked"]
+        assert receipt["reason"] == "The input could not be submitted."
+        assert "private QzWx" not in json.dumps(receipt)
+        return
+    if mode == "public-auto":
+        assert code == 200 and receipt["success"] and receipt["value"] == "QzWx", receipt
+        assert receipt["ended_while_typing"]
+        result = m.peer.input_text("QzWx63", request_id=key, wait=False, timeout=2)
+        from vnflight.handlers import render_tool_result_text
+        text = render_tool_result_text(result)
+        assert "ended" in text and "accepted" not in text and "Submitted." not in text
+        return
+    assert code == 200 and receipt["masked"], receipt
+    assert "QzWx" not in json.dumps(receipt)
+    if mode == "fault":
+        assert state.masked_callback and not receipt["success"]
+        reports = []
+        load_shim(["_vnf_observe_exception"], m.ns)
+        m.ns.update(_vnf_mouse=N(sync=lambda: None), _vnf_log=reports.append,
+                    _vnf_append_anomaly_log=reports.append, _vnf_fire_anomaly=reports.append)
+        m.ns["_vnf_observe_exception"](RuntimeError("private QzWx"))
+        assert "masked form" in str(reports) and "QzWx" not in str(reports)
+        assert not state.masked_callback
+    else:
+        assert receipt["success"] and receipt.get("text_altered"), receipt
+        result = m.peer.input_text("QzWx63", request_id=key, wait=False, timeout=2)
+        assert result["confirmed"] and result.get("text_altered"), result
+        from vnflight.handlers import render_tool_result_text
+        text = render_tool_result_text(result)
+        if mode == "auto":
+            assert receipt["ended_while_typing"] and "ended" in text
+            assert "accepted" not in text and "Submitted." not in text
+        else:
+            assert "different value" in text
+        from vnflight.result_json import friendly_json_result
+        assert friendly_json_result("input_text", result)["text_altered"] is True
+        assert "QzWx" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+def test_large_form_with_graphical_mask_does_not_hide_callback_outcomes(version, running_bridge):
+    m = synthetic_privacy_model(version, running_bridge, None)
+    root = Container()
+    root.children = [Container() for _ in range(4100)]
+    root.children[0].mask = "graphic"
+    delivery = {}
+    check = m.ns["_vnf_capture_input_privacy"]
+    assert not check(delivery, widget=m.selected, owner=root)
+    assert not delivery.get("private_callbacks")
+    m.selected.mask = "*"
+    root.children.append(m.selected)
+    check(delivery, owner=root)
+    assert delivery.get("private_callbacks")
+
+
+def test_typing_does_not_rescan_large_public_form_for_every_edit(running_bridge):
+    m = synthetic_privacy_model("8.5.2", running_bridge, None)
+    m.refresh()
+    owner = m.ns["_vnf_screen_input_owner"][0]
+    filler = [Container() for _ in range(4100)]
+    owner.child.children.extend(filler)
+    visits = []
+    read = m.ns["_vnf_binding_instance_dict"]
+    def counted(item):
+        if item is filler[-1]:
+            visits.append(1)
+        return read(item)
+    m.ns["_vnf_binding_instance_dict"] = counted
+    invoke = m.ns["_vnf_input_callback"]
+    delivery = m.ns["_vnf_request"].input_delivery
+    for char in "abcdef":
+        invoke(delivery, m.selected.changed, char)
+    assert 0 < len(visits) <= 2
+    assert not delivery.get("private_callbacks") and not delivery.get("masked")
+    sibling = m.p.Input(dict(default="", mask="*", editable=False))
+    owner.child.children.append(sibling)
+    def fault():
+        raise ValueError("private sibling")
+    with pytest.raises(ValueError):
+        invoke(delivery, fault)
+    assert delivery.get("private_callbacks") and not delivery.get("masked")
+    m.selected.mask = "*"
+    invoke(delivery, m.selected.changed, "last")
+    assert delivery["masked"]

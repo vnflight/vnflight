@@ -219,3 +219,41 @@ def test_pause_guidance_uses_normal_play_tools_and_configured_profile_names(prof
         assert 'turbo' not in guidance
     else:
         assert 'set_profile' not in tools
+
+
+@pytest.mark.parametrize('awaits', [False, True])
+def test_a_restored_screen_with_controls_names_them_not_advance(awaits, monkeypatch):
+    # LLtQ's weekend screen after rewind(to="choice"): held, no line waits
+    # for a click, and advance() refuses ("No dialogue or pause is ready").
+    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    status = dict(auto_advance_requested=False, mode=None, native_afm_enabled=False,
+                  line_awaits_click=awaits, pause_reason='held_for_advance', rewind_hold=16)
+    buttons = [dict(label='Walk in the Gardens (+1 Lonely, +1 Cheerful)', screen='castle'),
+               dict(label='Mood', screen='options')]
+    guidance = format_wait_text(dict(playback_status=status, buttons=buttons))['pacing_guidance']
+    if awaits:
+        # A line that waits for a click still continues with advance().
+        assert 'advance()' in guidance, guidance
+    else:
+        assert 'advance()' not in guidance and 'act() on one of its controls' in guidance, guidance
+
+
+@pytest.mark.parametrize("screens", [[], ["end_page"]])
+def test_pause_on_a_button_page_points_to_its_controls(monkeypatch, screens):
+    monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+    status = dict(PAUSED, pause_reason="decision_controls")
+    data = {"playback_status": status, "_live_prompt_screens": screens,
+            "buttons": [{"label": "Load", "screen": "end_page", "_category": "navigation"}]}
+    for render in (format_state_text, format_wait_text):
+        guidance = render(data)["pacing_guidance"]
+        assert "act()" in guidance and "advance()" not in guidance
+        quiet = render(data, fmt="quiet")
+        assert "state" in quiet["pacing_guidance"] and "act()" not in quiet["pacing_guidance"]
+
+
+def test_wait_json_omits_only_the_repeated_prompt():
+    data = {"status": "running", "_screen_texts": ["Name?", "Other caption"],
+            "pending": {"type": "input", "prompt": "Name?"}}
+    result = format_wait_text(data, fmt="json")
+    assert result["pending"]["prompt"] == "Name?"
+    assert result["screen_text"] == ["Other caption"]

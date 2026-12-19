@@ -39,10 +39,10 @@ def test_music_pause_observes_native_timer_once(positional, fast_forward, audio_
     ns['_vnf_original_pause'] = pause
     call = ns['_vnf_pause_wrapper']
     assert (call(None, 3.0) if positional else call(music=3.0)) is False
-    # Fast-forward gets its own PauseBehavior; the native bare pause still
-    # reaches interact with no timer, retaining its checkpoint semantics.
-    expected_delay = None if fast_forward else audio_delay
-    expected = [(not fast_forward and audio_delay is not None,
+    # Fast-forward zeroes a music pause's native timer like a scripted one:
+    # it stays a timed (not hard) pause and never becomes a bare checkpoint.
+    expected_delay = 0.0 if fast_forward else audio_delay
+    expected = [(fast_forward or audio_delay is not None,
                  dict(type='pause', **({'pause': expected_delay} if timer_metadata else {})))]
     assert observed == expected
     assert runtime.pause_scopes == []

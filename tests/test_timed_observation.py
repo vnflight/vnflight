@@ -6,7 +6,7 @@ import pytest
 from test_timed_choices import ENGINES, decision_timer
 from test_input_retirement_http import bridge
 from test_command_eviction_http import CounterPeer
-from vnflight import handlers as H
+from vnflight import handlers as H, presented_table
 from vnflight.action_outcome import ACTION_SUBMISSION, ActionSubmission
 
 
@@ -83,7 +83,7 @@ def test_internal_renders_do_not_acknowledge_until_final_public_delivery(monkeyp
     ctx = H.HandlerContext(client=client)
     def state(ctx, params):
         internal = format_state_text(dict(timed_choice=metadata()), fmt='json')
-        H._publish_decision_binding(ctx, None, internal)
+        presented_table.publish_binding(ctx, None, internal)
         assert not calls
         return internal
     monkeypatch.setitem(H._HANDLERS, 'state', state)
@@ -103,7 +103,7 @@ def test_other_responses_never_acknowledge_a_timer(variant):
     if variant == 'observed': timed.update(observed=True, held=False)
     calls = []
     result = dict(timed_choice=timed) if variant != 'no_metadata' else {}
-    H._publish_decision_binding(NS(client=NS(observe_timed_choice=calls.append)), None, result)
+    presented_table.publish_binding(NS(client=NS(observe_timed_choice=calls.append)), None, result)
     assert not calls
 
 
@@ -114,6 +114,9 @@ def timer_peer(bridge):
     q.render(0)
     q.tick(10)
     meta = q.ns['_vnf_timed_metadata']()
+    # The HTTP dispatcher and the SDK timer live in separate test runtimes.
+    # In the game the dispatcher sees the frame that published the timer.
+    peer.namespace['_vnf_runtime'].key_event_frame = q.runtime.key_event_frame
     peer.state.push_event(dict(type='game_state', timed_choice=meta))
     peer.namespace['_vnf_add_command_handler']('timed_observed', q.ns['_vnf_cmd_timed_observed'])
     return peer, q, meta

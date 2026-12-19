@@ -239,3 +239,23 @@ def test_inflight_request_retry_keeps_occurrence_when_a_new_view_is_queued(shim_
         assert [row.get('id') for row in sent[:3]] == ['first', 'first', 'second']
     finally:
         release.set()
+
+
+def test_early_event_survives_without_late_init(shim_client, monkeypatch):
+    event = dict(type="ending", text="End")
+    monkeypatch.delitem(shim_client._dedup_event.__globals__, "_vnf_stamp_startup_event", raising=False)
+    assert shim_client._dedup_event(event) is event
+
+
+def test_overflow_reserve_stays_bounded_across_requests(shim_client):
+    client = shim_client
+    client._story_event_limit = 1
+    client._post = lambda *a, **k: {"ok": True}
+    with client._outbox_condition:
+        client._queue_post("/event", dict(type="narration", text="held"))
+        for i in range(50):
+            client._queue_post("/request", dict(type="choice_request", request_id=str(i)))
+            client._queue_post("/event", dict(type="narration", text=str(i), action_id=str(i)))
+        gap, = [item for item in client._outbox if item["data"].get("type") == "delivery_gap"]
+        assert gap["data"]["count"] == 50 and client._outbox[-1]["path"] == "/request"
+        assert "action_id" not in gap["data"]

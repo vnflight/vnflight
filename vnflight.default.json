@@ -85,8 +85,8 @@
   "_mods_manifest": "path/to/mods/manifest.json",
   "mods_snapshot": {
     "_comment": "The adapter snapshot this vnflight release was tested with. Used only by `fetch-mods` when it is run without a URL and --sha256 (it prints both and asks before downloading); nothing fetches it implicitly. Bump url and sha256 together when the mods repository is updated.",
-    "url": "https://raw.githubusercontent.com/vnflight/mods/9e4179740fdcc268fd658e55d2ada480f2685ab0/manifest.json",
-    "sha256": "95badcad2952d8d59b23188fec2e142ae694c2515c85dfb9e3d5867914d73605"
+    "url": "https://raw.githubusercontent.com/vnflight/mods/b67c8333d78a81cf5f3a81e911690c73b6b3a220/manifest.json",
+    "sha256": "13f9c643fa68c9101bfbe8b2a6fe703992fa7f9c60cc491fdf10c9378b05b95b"
   },
   "games": {
     "_comment": "No games are configured out of the box. Copy an example below, drop the leading underscore, and point the paths at a game you own. See docs/USER.md.",

@@ -12,6 +12,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from .decision import interaction_fingerprint
+from .lifecycle import item_is_disabled
 
 from .shim_schema import (
     ACTIONABLE_ITEM_FIELDS,
@@ -139,13 +140,18 @@ def normalize_choice_content_label(value: object) -> object:
     return " ".join(value.split())
 
 
+def selectable_row(row: dict) -> bool:
+    """A mounted row can still be hidden, decorative or unavailable."""
+    return not (row.get("hidden") or row.get("caption") or row.get("is_caption") or item_is_disabled(row))
+
+
 def enabled_button_content(screen: dict | None) -> list[dict]:
     """Stable rendered button content, excluding binding/identity churn."""
     rows = []
     for row in (screen or {}).get("interactions") or []:
         if not isinstance(row, dict) or row.get("source") != "button":
             continue
-        if any(row.get(key) for key in ("disabled", "is_disabled", "caption", "is_caption")):
+        if not selectable_row(row):
             continue
         label = row.get("display_label") or row.get("label")
         if not isinstance(label, str) or not label.strip():
@@ -170,6 +176,13 @@ def has_new_actionable_button(screen: dict | None, initial_signature: str | None
         return False
     return any(row.get("type") != "nav" and row not in before
                for row in enabled_button_content(screen))
+
+
+def auto_reading_line(status: object) -> bool:
+    """A line that is on screen and advancing without the reader's help."""
+    return bool(isinstance(status, dict) and status.get("line_awaits_click") is True
+                and not status.get("pause_reason")
+                and (status.get("auto_advance_requested") or status.get("native_afm_enabled")))
 
 
 def line_held_by_playback(status: object) -> bool:
@@ -219,7 +232,8 @@ def is_interaction_successor(initial_serial: object, screen: dict | None) -> boo
     screen = screen or {}
     serial = screen.get("interaction_serial")
     awaited = screen.get("awaited_screens") or ()
-    return (bool(awaited) and type(initial_serial) is int and type(serial) is int
+    return (bool(awaited) and not screen.get("_auto_advancing")
+            and type(initial_serial) is int and type(serial) is int
             and serial != initial_serial
             and any(isinstance(row, dict)
                     and (row.get("screen") in awaited or row.get("type") == "choice")
@@ -248,12 +262,14 @@ def has_new_actionable_choice_button(
     for before in (before_screen, before_request):
         for field in ("interactions", "screen_buttons", "choices"):
             for row in before.get(field) or []:
+                if isinstance(row, dict) and not selectable_row(row):
+                    continue
                 values = (row.get(key) for key in CHOICE_CONTENT_LABEL_FIELDS) if isinstance(row, dict) else (row,)
                 labels.update(normalize_choice_content_label(value)
                               for value in values if isinstance(value, str) and value.strip())
     if not labels:
         return False
-    return any(row["type"] == "choice" and row["label"] not in labels
+    return any(row["type"] in ("choice", "topic") and row["label"] not in labels
                for row in enabled_button_content(screen))
 
 
@@ -378,6 +394,22 @@ def presentation_chrome(item: object) -> bool:
         return True
     return (str(item.get("screen") or "") == "quick_menu"
             and not item.get("category") and not item.get("_category"))
+
+
+def playback_shortcut(row: dict) -> bool:
+    """A menu shortcut or stock playback control beside automatic story."""
+    if row.get("modal") or (row.get("_category") or row.get("category")) not in (None, "navigation"):
+        return False
+    actions = row.get("actions") or row.get("action_names") or []
+    if actions == ["ShowMenu"] or row.get("screen") == "quick_menu":
+        return True
+    if row.get("screen") != "_focus_list":
+        return False
+    # Some history buttons first scroll the history viewport. Never
+    # generalize this to an arbitrary action paired with ShowMenu.
+    from .lifecycle import item_is_default_focus_chrome
+    return (actions == ["ScrollToBottom", "ShowMenu"]
+            or (len(actions) == 1 and item_is_default_focus_chrome(row)))
 
 
 def presentation_information(item: object, interaction: dict | None = None) -> bool:

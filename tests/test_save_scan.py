@@ -292,3 +292,24 @@ def test_raw_legacy_save_still_scans_complete(tmp_path):
     sample.write_bytes(b"\x80\x02 plain pickle bytes")
     row = save_scan.scan_save_file(sample)
     assert row["complete"] is True and row["risk"] == "none"
+
+
+
+def test_a_zip_entry_larger_than_its_directory_claims_is_read_only_to_the_limit(tmp_path, monkeypatch):
+    import struct
+    import zipfile
+    from vnflight import save_scan
+    monkeypatch.setattr(save_scan, "SAVE_SCAN_ENTRY_LIMIT", 4096)
+    path = tmp_path / "understated.save"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("log", b"\0" * (1024 * 1024))
+    blob = bytearray(path.read_bytes())
+    # The directory and local header understate the entry as 1000 bytes.
+    struct.pack_into("<I", blob, blob.rfind(b"PK\x01\x02") + 24, 1000)
+    struct.pack_into("<I", blob, blob.find(b"PK\x03\x04") + 22, 1000)
+    path.write_bytes(bytes(blob))
+    reads = []
+    original = zipfile.ZipExtFile.read
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", lambda self, n=-1: reads.append(n) or original(self, n))
+    save_scan.scan_save_file(path)
+    assert reads and all(0 <= n <= 4097 for n in reads)

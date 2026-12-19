@@ -1,10 +1,10 @@
 """Retained native timer clocks are independent of current event publication."""
-import re
 from types import SimpleNamespace as NS
 
 import pytest
 
-from test_timed_choices import ENGINES, SDK_ROOT, decision_timer
+from engine_inventory import sdk_fact
+from test_timed_choices import ENGINES, decision_timer
 
 
 def native_showif(q, engine):
@@ -21,13 +21,8 @@ def native_showif(q, engine):
     timer_type = type(q.p.timer)
     timer_type.render = q.ns['_vnf_wrap_timer_render'](lambda *args: Render())
     timer_type.event = q.ns['_vnf_wrap_timer_event'](timer_type.event)
-    path = SDK_ROOT / ('renpy-' + engine + '-sdk') / 'renpy/sl2/sldisplayables.py'
-    source = path.read_text(encoding='utf-8-sig')
-    source = source[source.index('class ShowIf('):]
-    boundary = re.search(r'\n(?=\S)', source)
-    source = source[:boundary.start()] if boundary else source
     namespace = dict(renpy=q.p.renpy)
-    exec(compile(source, str(path), 'exec'), namespace)
+    exec(compile(sdk_fact(engine, 'sl2/sldisplayables.py:ShowIf'), engine + ' ShowIf', 'exec'), namespace)
     return namespace['ShowIf']
 
 

@@ -115,6 +115,10 @@ def story_pipeline():
     Client = type('SourceExecutedClient', (), {name: ns[name] for name in
         ('_prepare_event', '_dedup_event', '_remember_scene_text', 'push_event')})
     client = Client()
+    import threading
+    ns["_vnf_threading_module"] = threading
+    client._engine_thread = threading.current_thread()
+    client._outbox_condition = threading.Condition()
     client._cfg, client._scene_texts, client._request_caption_texts = player, OrderedDict(), set()
     client._post_async = lambda path, event: events.append(dict(event))
     client.notify_game_ended = lambda **kw: events.append(dict(type='game_ended', **kw))

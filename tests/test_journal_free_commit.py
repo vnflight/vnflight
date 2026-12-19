@@ -52,8 +52,12 @@ def test_committed_free_can_finish_after_interrupted_cleanup(tmp_path, monkeypat
     if with_transaction:
         assert game.get_action_transaction('live')['transaction_state'] == 'failed'
         assert restore(game).get_action_transaction('live')['transaction_state'] == 'failed'
-    # Retrying completion does not append another terminal seal.
-    assert Path(game._transaction_log_path).read_bytes().count(b'act_transaction_seal') == journal.count(b'act_transaction_seal')
+    # Retrying completion neither appends to a seal nor creates a journal
+    # for an empty slot that had none at commit time.
+    if with_transaction:
+        assert path.read_bytes() == journal
+    else:
+        assert not journal and not path.exists()
 
 
 @pytest.mark.parametrize('boundary', ['_cancel_queued_commands_locked', '_supersede_inputs_locked',
@@ -279,7 +283,10 @@ def test_index_compaction_between_retries_reprepares_archive(tmp_path, monkeypat
     # A journal-directory scan can recover a seal even when its index entry
     # was lost. Inspect the actual index, so that fallback cannot hide this bug.
     rows = [json.loads(line) for line in Path(manager._transaction_archive_path).read_text(encoding='utf-8').splitlines()]
-    assert any(row['seal_id'] == prepared[-1] for row in rows)
+    # Compaction keeps a retirement high-water record even if the only
+    # index entry was prepared but had not committed yet.
+    assert any(row.get('retired') and row['slot_id'] == slot for row in rows)
+    assert any(row.get('seal_id') == prepared[-1] for row in rows)
     assert SlotManager(storage_dir=str(tmp_path)).get_transaction_archive(slot) is not None
 
 

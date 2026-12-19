@@ -19,6 +19,7 @@ def test_schema_defaults_reach_real_handler_without_argument_refusal(monkeypatch
     params.update({key: {'source': 'Gem', 'target': 'Continue', 'value': 60, 'path': str(tmp_path), 'game_id': 'fixture'}[key]
                    for key in tool['parameters'].get('required', []) if key not in params})
     client = MockClient()
+    client._screenshot = "aW1hZ2U="
     pending = dict(type='choice_request', id='choice', choices=['Continue', 'Wait'])
     client._pending = pending
     client._state = dict(pending_request=pending,

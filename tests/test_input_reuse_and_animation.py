@@ -11,19 +11,25 @@ from test_session_runtime import running_bridge
 SDK = json.loads((FIXTURES / 'engine_input_wait_ownership.json').read_text(encoding='utf-8'))
 
 
-def screen_value(m):
-    """Use actual SDK ScreenVariableInputValue and its redraw synchronization."""
-    renpy = m.p.renpy
+def screen_value_sdk(p):
+    renpy = p.renpy
     renpy.object, renpy.pure = N(Object=type('Object', (), {})), lambda value: value
     renpy.restart_interaction = lambda: None
     sdk = dict(renpy=renpy, FieldEquality=type('FieldEquality', (), {}))
-    rows = SDK[m.p.version]
+    rows = SDK[p.version]
     execute_sdk(rows['InputValue'], sdk)
     if '__GenericInputValue' in rows:
         execute_sdk(rows['__GenericInputValue'], sdk)
         # Match Ren'Py's RPY private-name rewriting under plain CPython.
         sdk['_ScreenVariableInputValue__GenericInputValue'] = sdk['__GenericInputValue']
     execute_sdk(rows['ScreenVariableInputValue'], sdk)
+    return sdk
+
+
+def screen_value(m):
+    """Use actual SDK ScreenVariableInputValue and its redraw synchronization."""
+    sdk = screen_value_sdk(m.p)
+    renpy = m.p.renpy
     owner = m.p.current.scene_lists.screens['screens', 'form']
     owner.scope['answer'] = ''
     renpy.display.screen.push_current_screen(owner)
@@ -35,8 +41,70 @@ def screen_value(m):
     m.selected.value, m.selected.changed = value, value.set_text
     sdk.update(inputs=[m.selected], input_values=[value], current_input_value=value,
         default_input_value=value, input_value_active=True)
-    execute_sdk(rows['input_post_per_interact'], sdk)
+    execute_sdk(SDK[m.p.version]['input_post_per_interact'], sdk)
     return owner, value, sdk['input_post_per_interact']
+
+
+@pytest.mark.parametrize('version', SDK)
+@pytest.mark.parametrize('change', ['equivalent', 'destination', 'retained', 'enter', 'filter'])
+def test_native_field_binds_before_first_edit(version, change):
+    from copy import copy
+    from test_native_input_submission import scenario
+
+    def draw(p, variable, returnable):
+        root = p.current.scene_lists.screens['screens', 'custom_input']
+        renpy = p.renpy
+        renpy.display.screen.push_current_screen(root)
+        try:
+            value = sdk['ScreenVariableInputValue'](variable, returnable=returnable)
+        finally:
+            renpy.display.screen.pop_current_screen()
+        field = copy(p.widgets['owned'])
+        field.value, field.changed = value, value.set_text
+        root.widgets['input'] = root.child.children[-1] = p.widgets['owned'] = field
+        return root
+
+    def prepare(p):
+        draw(p, 'first', True).scope.update(first='', second='')
+
+    def exercise(p):
+        assert p.deliveries[0]['accepted']
+        root = p.ns['_vnf_request'].poll_scope.input_screen_owner
+        if change == 'retained':
+            root.widgets['input'].value.variable = 'second'
+        elif change == 'filter':
+            field = root.widgets['input']
+            def search(char):
+                field.value.variable = 'second'
+                return char
+            field.allow = N(search=search)
+        else:
+            draw(p, 'second' if change == 'destination' else 'first', change != 'enter')
+            p.ns['_vnf_input_after_draw']()
+        try:
+            p.ns['_vnf_execute_observation']()
+        except EndInteraction as end:
+            return end.value
+        assert root.scope['first'] == root.scope['second'] == ''
+        p.ns['_vnf_input_after_draw']()
+        assert len(p.client.requests) == 2
+        return 'reoffered'
+
+    p = scenario(version, prepare=prepare, exercise=exercise)
+    sdk = screen_value_sdk(p)
+    # This fixture constructs the SDK class after shim init. Register the
+    # exact class just as the real init-time discovery does.
+    cls = sdk['ScreenVariableInputValue']
+    p.runtime.input_discovery_types = {id(cls): (cls, 'ScreenVariableInputValue')}
+    result = p.run()
+    root = p.current.scene_lists.screens['screens', 'custom_input']
+    receipt, = [e for e in p.client.events if e.get('input_nonce') == 'once']
+    if change == 'equivalent':
+        assert receipt['success'] and result == root.scope['first'] == 'abc123'
+        assert root.scope['second'] == ''
+    else:
+        assert result == 'reoffered' and not receipt['success']
+        assert 'before' in receipt['reason'] and 'abc123' not in repr(receipt)
 
 
 @pytest.mark.parametrize('version', SDK)
@@ -1027,3 +1095,95 @@ def test_a_resumed_masked_input_keeps_the_enter_warning(running_bridge, version)
     assert result['previous_input_outcome_unconfirmed'] is True, result
     assert 'Enter was pressed on the previous masked input' in result['message'], result
     assert 'do not resend' in result['message'] and 'example-answer' not in str(result), result
+
+
+@pytest.mark.parametrize('version', SDK)
+@pytest.mark.parametrize('kind', ['plain', 'owned', 'churn', 'retained', 'store'])
+def test_progressive_typing_survives_a_proven_single_field_rebuild(running_bridge, version, kind):
+    m = synthetic_privacy_model(version, running_bridge, None)
+    player = m.ns['vnf_player']
+    player.allow_user_override, player.typing_speed, player.post_typing_delay = True, 10.0, 2.0
+    now = [1000.0]
+    m.ns['_vnf_time'] = N(time=lambda: now[0])
+    m.ns['_vnf_clock'] = lambda: now[0]
+    if kind != "plain":
+        row, draw, first, _, writes, _ = custom_row_form(m, version, 'owned')
+        if kind == 'store':
+            # 7.x binds the exact SDK class to the store variable by name.
+            cls = type(first.value)
+            m.p.runtime.input_discovery_types = {id(cls): (cls, 'VariableInputValue')}
+            first.value.variable = 'player_name'
+            m.p.renpy.store = N(player_name="")
+        draw([first], 'Name')
+    else:
+        first, writes = m.selected, []
+        first.changed = writes.append
+        m.refresh()
+    request_id = m.ns['_vnf_request'].request_id
+    m.accept('xyz', request_id)
+    now[0] = 1000.11
+    m.ns['_vnf_observation_tick']()
+    assert writes == ['x']
+    if kind != "plain":
+        replacement = row(writes)
+        assert replacement.value is not first.value
+        if kind == 'store':
+            replacement.value.variable = 'player_name'
+        if kind == "retained":
+            first.value, first.changed = replacement.value, replacement.changed
+            replacement = first
+        if kind == "churn":
+            for _ in range(65):
+                draw([row(writes)], 'Name')
+        draw([replacement], 'Name')
+    else:
+        owner = m.p.current.scene_lists.screens['screens', 'form']
+        replacement = m.p.Input(dict(default=first.content, editable=True, allow=None, exclude='{}',
+                                     length=None, pixel_width=None, mask=None, multiline=False))
+        replacement.changed, replacement._location = first.changed, first._location
+        owner.child.children[1] = owner.widgets["username"] = replacement
+        m.ns['_vnf_refresh_screen_inputs']([dict(_tag='form', _layer='screens', modal=False,
+            texts=['Owned privacy form'], _input_widgets=[((1,), replacement)])])
+    assert m.ns['_vnf_request'].request_id == request_id
+    assert m.p.runtime.input_field_evidence['widget'] is replacement
+    for tick in (1000.21, 1000.31):
+        now[0] = tick
+        m.ns['_vnf_observation_tick']()
+    assert writes == ['x', 'xy', 'xyz']
+    now[0] = 1003.0
+    m.ns['_vnf_observation_tick']()
+    code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
+    assert code == 200 and receipt["success"] and writes == ['x', 'xy', 'xyz'], str(receipt)
+
+
+@pytest.mark.parametrize('version', SDK)
+@pytest.mark.parametrize('storage', ['owned', 'attribute', 'tuple-with-state', 'unreadable', 'metadata'])
+def test_rebuilt_widget_rebound_to_another_destination_stops_typing(running_bridge, version, storage):
+    m = synthetic_privacy_model(version, running_bridge, None)
+    player = m.ns['vnf_player']
+    player.allow_user_override, player.typing_speed, player.post_typing_delay = True, 10.0, 2.0
+    now = [1000.0]
+    m.ns['_vnf_time'] = N(time=lambda: now[0])
+    m.ns['_vnf_clock'] = lambda: now[0]
+    row, draw, first, _, writes, _ = custom_row_form(m, version, storage)
+    draw([first], 'Name')
+    request_id = m.ns['_vnf_request'].request_id
+    m.accept('xyz', request_id)
+    now[0] = 1000.11
+    m.ns['_vnf_observation_tick']()
+    assert writes == ['x']
+    other_writes = ['x']
+    other = row(other_writes)
+    if storage == 'owned':
+        replacement = row(writes)
+        draw([replacement], 'Name')
+        assert m.ns['_vnf_request'].request_id == request_id
+        replacement.value, replacement.changed = other.value, other.changed
+        draw([replacement], 'Name')
+    else:
+        draw([other], 'Name')
+    now[0] = 1000.31
+    m.ns['_vnf_observation_tick']()
+    assert writes == ['x'] and other_writes == ['x']
+    code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
+    assert code == 200 and receipt["status"] == "cancelled", receipt

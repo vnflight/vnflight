@@ -21,17 +21,26 @@ Every MCP tool returns text when the format is text or quiet, friendly JSON when
 
 `format` takes `text`, `quiet`, `json` or `debug` (per call, and through
 `set_format`; the CLI has `--json` and `--debug-json`). `debug` is the whole
-public envelope. `json` is one projection of it for every tool
+public envelope. For `wait`, debug includes `stop_reason` when the poll records
+why it returned (for example `screen_buttons`, `overlay`, `title` or `deadline`).
+The reply's `ended_by` also accounts for the story window and the decision
+actually presented. `json` is one projection of the envelope for every tool
 (`vnflight.result_json.friendly_json_result`):
 
 | Tool | `json` (friendly) | `debug` adds |
 |---|---|---|
-| act, adjust, drag, input_text | `action_outcome`, `error`, `reason`, `warning`, `retry_guidance`, `label`, operation results (adjust readback, drag phase, returned URLs); the observation under wait/state names (`story`, `pending`, `buttons`, `controls`, `input_controls`, `status`, `stat_changes`, `playback_status`; a pending choice as text shows it: caption rows as its `prompt`, choices and actions numbered with text's `number`); `wait: {issued, ended_by, timed_out}` (`issued: false` for `wait=false` or a refusal; `ended_by` is what the wait loop recorded: `decision`, `story_window`, `idle`, `game_ended`, `interrupted`, `deadline`, `action_pending` or `held_line` (a plain wait() on a line the game holds for a click, auto-advance off), and is left out when nothing recorded it; `timed_out` for `story_window`, `idle`, `deadline`, `action_pending`); `action_nonce`/`request_id` only while the action is pending or unconfirmed | `ok`/`success`, `transaction` and its promoted copies (`action_id`, `slot_id`, `transaction_state`, `delivery`, `click_executed`, `binding_validation`, `binding_counts`, `request_fingerprint`, clocks and sequence numbers), `resolved_as`, `screen`, `note`, `index`, input_text's input record (`instance_id`, `submitted_text`, `value`, `resolved_by`, `auto_confirm_skipped`), the raw frame a navigation receipt carries (`pending_request`, `game_state`, `screen_content`), pending caption rows and raw pending `index`, an applied action's `retry_safe` and other verdict fields, the raw nested `wait`, `discovery_only` input rows, raw control `index`/`display_index` |
-| wait, state | the observation: `story`, `screen_text` (the open panel's or menu page's text rows), `pending`, `buttons`, `controls`, `input_controls`, `status` (only the status line text shows: the game's summary such as day, place and HP, else state's stats and inventory line; left out when text shows none, and a closed game reads as `stream_closed`/`process`), `game_status` (the game's lifecycle value, when state text prints one), `stat_changes` (a wait's stat and inventory changes; a post-load inventory snapshot reads as `inventory`, the inventory now), `playback_status`, guidance; state also `stats`, `inventory`, `config`, `operator_policy`; wait also `wait: {ended_by, timed_out}`, derived as for act's `wait` meta, and `action_outcome` only when it reports an action's transaction (`wait(action_nonce=...)` or an active act it selected); `wait(action_nonce=...)` leaves out the observed action's evidence as act does | `discovery_only` input rows, raw control indices, nonces of resolved actions, `null` fields; a wait's stat changes sit in `status` (friendly `stat_changes`), and the status line is not in it |
+| act, adjust, drag, input_text | `action_outcome`, `error`, `reason`, `warning`, `retry_guidance`, `label`, operation results (adjust readback, drag phase, returned URLs); the observation under wait/state names (`story`, `pending`, `buttons`, `controls`, `binding_guidance`, `input_controls`, `status`, `stat_changes`, `playback_status`; a pending choice as text shows it: caption rows as its `prompt`, choices and actions numbered with text's `number`); `wait: {issued, ended_by, timed_out}` (`issued: false` for `wait=false` or a refusal; `ended_by` is what the wait loop recorded: `decision`, `story_window`, `idle`, `game_ended`, `interrupted`, `deadline`, `action_pending` or `held_line` (a plain wait() on a line the game holds for a click, auto-advance off), and is left out when nothing recorded it; `timed_out` for `story_window`, `idle`, `deadline`, `action_pending`); `action_nonce`/`request_id` only while the action is pending or unconfirmed | `ok`/`success`, `transaction` and its promoted copies (`action_id`, `slot_id`, `transaction_state`, `delivery`, `click_executed`, `binding_validation`, `binding_counts`, `request_fingerprint`, clocks and sequence numbers), `resolved_as`, `screen`, `note`, `index`, input_text's input record (`instance_id`, `submitted_text`, `value`, `resolved_by`, `auto_confirm_skipped`), the raw frame a navigation receipt carries (`pending_request`, `game_state`, `screen_content`), pending caption rows and raw pending `index`, an applied action's `retry_safe` and other verdict fields, the raw nested `wait`, `discovery_only` input rows, raw control `index`/`display_index` |
+| wait, state | the observation: `story`, `screen_text` (the open panel's or menu page's text rows), `pending`, `buttons`, `controls`, `input_controls`, `status` (only the status line text shows: the game's summary such as day, place and HP; left out when text shows none, and a closed game reads as `stream_closed`/`process`), `game_status` (the game's lifecycle value, when state text prints one), `stat_changes` (a wait's stat and inventory changes; a post-load inventory snapshot reads as `inventory`, the inventory now), `playback_status`, `binding_guidance` and other guidance; state also `operator_policy` (stats and inventory are info's); wait also `wait: {ended_by, timed_out}`, derived as for act's `wait` meta, and `action_outcome` only when it reports an action's transaction (`wait(action_nonce=...)` or an active act it selected); `wait(action_nonce=...)` leaves out the observed action's evidence as act does | `discovery_only` input rows, raw control indices, nonces of resolved actions, `null` fields; a wait's stat changes sit in `status` (friendly `stat_changes`), and the status line is not in it |
 | back, back_all, rewind, replay, advance, load | as act, without the `wait` meta unless the tool returned a nested wait | as act |
 | save | `ok`/`success`, `slot`, `overwritten`, `previous_name`; a quick save's `next_quick_slot`, `dropped_slot`, `dropped_name`; on refusal `error`, `reason`, `existing_name`, `recovery_files`, `unresolved_locations` | `type`, `nonce`, `confirmed` |
 | saves | `saves` rows, `next_offset` | `text` (the same rows, worded) |
+| info | `blocks`: each `name` (its path as the headers read, e.g. `STATS/Skills`) with `text` (STATUS), `rows` (stats: `label`, `value`, `note`; inventory: `label`, `quantity`, `type`, `description`) and `children`, or `folded: true` and `summary` for a block the adapter starts closed; `info(node=...)` returns that block as `node`, `rows`, `children`; on refusal (`unknown_info_block`, `ambiguous_info_block`, `info_unavailable`, `unread_story`, `invalid_arguments`) `action_outcome`, `error`, `reason` | `action_outcome` |
+| sections | `note`, `buttons` and `controls` of the rows asked for (`binding_guidance` instead of `controls` when no table grants their numbers); on refusal `action_outcome`, `error`, `reason` | `action_outcome` |
 | stop, launch | `ok`/`success`, `slot_id`, `session_file`, `game_launch_id`, `profile`, `warnings`, `cleanup_unconfirmed`, `retry_safe`, `error`/`reason` | `null` fields |
+
+A screen observation can include `binding_guidance` when a displayed menu
+could not be bound to the current request. Read the screen again before
+using a number from that menu. This applies to act, wait and state replies.
 
 Values a later call needs stay in `json`: save slots, recovery paths, profile
 `applied`/`skipped` lists, game lists, capabilities, session files.
@@ -53,7 +62,56 @@ indices are diagnostic metadata, not alternative numbers accepted by `act`. Comp
 unnumbered controls are available by label. Enabled empty choice labels are rendered
 as `[unlabelled choice]`; disabled rows and captions do not consume a number.
 
-Only a returned decision updates the client's presented binding. A CLI response that
+An `act`, `wait` or `state` response may fold a screen section (an adapter's `--- HEADER ---` group)
+that the reader or the adapter closed: text shows `--- NAME (closed) ---` and an
+item count with the selected rows. JSON drops its rows from `buttons` and
+`controls` and lists it in `closed_sections` (`section`, `items`, `selected`).
+The `sections` tool's description says once how to see and change folded
+sections; replies carry no per-section hint. A section is folded only when it is
+unchanged since this reader last received it, in full, folded or listed by
+`sections`; numbers and selection are not part of that comparison. A changed one is shown under `(closed; changed)` and listed in JSON as
+`{section, changed: true}`. Numbering is the same as with every section open. A
+number in a folded section is refused with `section_closed` until a response
+shows it; an exact label or id still resolves live, and a partial label into a
+folded section is refused the same way. `act`, `wait` and `state` replies fold
+alike, as does every other reply that ends with the screen; pending choice blocks
+never fold. A reply whose sections all folded still replaces the numbered table. `act`
+targets are numbers, labels and ids only; a section's name is not one.
+
+`sections(show=..., open=..., close=...)` (CLI `sections show|open|close
+NAME...`) takes section names, each a header as displayed or its name without
+a trailing parenthetical hint, resolved against the current screen. `show`
+returns those sections' rows with their numbers and clicks nothing; `open` also
+makes later replies show them in full, `close` makes them fold. The rows
+count as delivered and their numbers work on the next numeric act: on the screen
+the last reply showed they join that reply's table; on a screen that moved on
+they replace it, and every other section of that screen counts as folded
+(`section_closed` for its numbers and abbreviations). A row carried from the
+earlier table whose action changed since (target, binding revision or
+occurrence), numbered, compact or a choice, is refused by number and
+abbreviation with `section_changed`; only rows the reply shows take the
+screen's current actions. A numbered table's evidence (interactions and
+delivered targets) is an allow-list of the rows the reply printed, as its
+renderer recorded them (by interaction id, or by label within the printing
+section; folded and format-omitted blocks print none, and promoted or
+suppressed actions the reply did not list are never printed), so numbers, abbreviations and the unread-story fence of
+an exact label never treat an unshown row as seen. When a moved-on screen holds a
+choice menu the reply did not show, no table stands, `controls` is left out and
+`binding_guidance` says to read state first. The private state read behind the
+reply marks nothing else delivered; timeline boundaries it observes still
+apply. The reply is a read: `note` (what `open`/`close` set),
+`buttons` and `controls` for the rows, and no `action_outcome` unless refused.
+Refusals change nothing: `unknown_section` (lists the screen's sections),
+`ambiguous_section` (a short name shared by two sections, which lists the
+full names, or two sections with the same header), `section_always_shown` (`close` on a section the adapter declared
+`collapse="never"`), `unread_story` (call `wait` first), `state_unavailable`,
+`no_sections`, `invalid_arguments` (including an unknown argument). See
+`DESIGN_TREE_SECTIONS.md`.
+
+Only a returned decision updates the client's presented binding: the request id,
+choices and actionable snapshot the CLI session file saves move with the reply's
+numbered table. Reads a tool makes on its own (pre-reads, result waits, recovery
+reads) never move it, whatever menu they observe. A CLI response that
 withholds a menu while earlier story is queued revokes that binding, including in
 JSON mode. The next numeric act must follow a new visible decision. Equal labels are
 disambiguated by their captured choice ordinals; label ambiguity still refuses.
@@ -92,6 +150,24 @@ The independent, authenticated `/transport` diagnostic endpoint publishes the su
 This outbox is bounded and in memory, not a durable game-side journal. Restarting the game loses its undelivered queue; recovery across a game process crash is not guaranteed. Source-sequenced observations already admitted to the ordered outbox retry uncertain delivery too. The critical queue holds at most 64 request/receipt occurrences; story has a separate 256-occurrence budget. Screenshots remain replaceable. A full queue can reject new publications with a log message; recovery guarantees apply to occurrences already retained in the queue. Native player or script progression during a prolonged outage can exhaust that capacity. The diagnostic control plane intentionally bypasses story ordering but cannot submit or execute game actions. Old bridge versions without these endpoints cannot recover a suspended new shim; update the bridge and installed shim together.
 
 CLI `wait` streams complete shared-handler responses, using the same decision settling and delivery ownership as MCP. It preserves its explicit deadline across chunks; without a timeout it continues across quiet chunks. Text is flushed before the CLI checkpoints its cursor. JSON uses the shared `story`, `pending`, and screen fields; `poll` remains the raw event interface. Coverage includes shared-handler, real-bridge, and separate-process continuation tests.
+
+## Reading a passage
+
+A public `act`, `adjust`, `input_text` or `wait` that reads story has one
+clock across the action receipt and subsequent reads. Each new story line
+restarts a 20-second idle timer, even if its wording repeats. Refreshing a
+status display or a control alone leaves the timer unchanged. The call stops
+reading within a 240-second total budget. The last three seconds are reserved
+for composing the reply and binding controls. Earlier caller deadlines and shorter
+configured windows take precedence. A decision, prompt, blocking overlay,
+held line, ending, title or error ends the read without waiting for silence.
+An adapter may declare that a screen still awaits its question. The native
+NVL menu preview similarly waits up to five seconds for its request.
+
+When a passage remains open, continue with the indicated `wait`. A named
+action nonce keeps the read on that action. The streaming CLI can make
+successive reads until its own deadline or a decision. A single `advance`
+still moves one line, and a rewind reads only through its held landing.
 
 ## Execution and continuation identity
 
@@ -132,7 +208,7 @@ Admin overrides do not grant shim publication or polling authority. Admin use on
 
 Provisioning is `POST /launchers` as admin, then `POST /reservations` as launcher with `game_id`, `game_launch_id`, `slot_token`, and `shim_token_hash` (SHA-256 of a separate random shim secret). Persist the reservation identity, agent secret and shim digest before submitting; retries use exactly that payload. The bridge refuses identical or already-bound credentials.
 
-The launch passes the configured id as ASCII JSON in `VNFLIGHT_GAME_ID` (including on Python 2) and the shim secret as `VNFLIGHT_SHIM_TOKEN`, never the agent's slot secret. For store handoffs those fields instead live in the private launch file; the store opener receives no VNFLIGHT environment. The shim registers through `POST /slots/assign` with its shim header, configured game id, process id, launch id and fresh `shim_instance`. Reloads require the same shim credential and process binding. Incarnation ids and source sequence numbers are public correlation metadata, not credentials.
+The launch passes the configured id as ASCII JSON in `VNFLIGHT_GAME_ID` (including on Python 2) and the shim secret as `VNFLIGHT_SHIM_TOKEN`, never the agent's slot secret. For store handoffs those fields instead live in the private launch file; the store opener receives no VNFLIGHT environment. The shim registers through `POST /slots/assign` with its shim header, configured game id, process id, launch id and fresh `shim_instance`. Reloads require the same shim credential and process binding. The bridge registers the reported process ID only when the operating system names that process as the owner of the registering TCP connection (Windows TCP tables; Linux `/proc/net/tcp*` and the process's descriptors). A different owner, or one that cannot be determined, refuses with 403 `registration_process_unverified` and a plain-language `remediation`. The launcher's `GET /reservations/{game_launch_id}` reply carries `game_pid`, `game_process` (the process identity captured at that registration), `registered_at` and `process_verified`; the launcher adopts that process only when `process_verified` is true, never by the executable's folder. Incarnation ids and source sequence numbers are public correlation metadata, not credentials.
 
 The shim secret is not persisted in an agent session or delegated envelope. A launcher's durable session contains its hash only. If the launcher exits before spawning, its saved intent can be inspected and cancelled, but a new launch is required to obtain another secret. `SessionRuntime.shim_environment()` is the launcher integration API. Both credentials can read the reservation's bounded registration-failure diagnostic. Client resets keep their scoped client-reset body and agent credential; a reset carrying shim source evidence requires the shim credential.
 
@@ -210,6 +286,8 @@ A rendered presentation carries its snapshot and decision together. Poll and lig
 
 A cached same-nonce submission goes directly to bridge deduplication with its original payload: an already accepted act returns its recorded outcome even if it has changed the screen. A previously unseen nonce must still pass current decision and expiry checks. An uncertain POST may be resent only with its original payload, against the same decision, for at most ten minutes from creation. Its pre-dispatch expiry travels with CLI continuation and is checked by the bridge too. Bridge URLs are loopback-only, so these processes use the same host clock; remote-host wall-clock comparison is not a supported deployment. Expiry cannot retire a dispatched act awaiting its receipt. A changed or expired decision drops the resend payload and automatic selection, retaining the nonce for outcome lookup. A missing transaction does not prove rejection of an earlier POST; the result remains `acceptance_unknown` / `outcome_unconfirmed`. A refused retry is reported alongside that uncertainty, and an accepted retry uses the bridge's transaction reply. A failed state read permits neither resubmission nor a claim that the action was rejected.
 
+A plain `wait()` can keep reading an applied action across several capped replies. Newly delivered dialogue or narration attributed to that action restarts the ten-minute limit for automatic selection. Repeated polls, late deliveries and status updates do not restart it. Reading story never extends the original submission deadline or authorizes another click.
+
 Act failure receipts must name their originating nonce, including failures arriving after output or settlement. A nonce-less legacy failure cannot safely identify the active action and does not change its transaction. Transient transaction-storage errors are retried within the current observation budget so recovered narration precedes the returned menu. An unfinished scheduling receipt or lost bridge connection is reported as an unconfirmed outcome; submission acknowledgement alone must not claim that a choice resolved or trigger recovery advances.
 
 Each slot incarnation has a random `instance_id`. CLI checkpoints include that identity and reset generation, the last visibly rendered decision's epoch, outstanding action nonces, rendered controls, held story and transcript-rescue receipts. Internal probes may adopt a new epoch, but only a visible decision refresh replaces the caller's numeric binding. A failed initial identity read retains the checkpoint's identity for later validation. Held output is released only after validating its known timeline; failed validation leaves it parked. A new instance or reset invalidates both client delivery state and handler presentation caches. A bridge restart also invalidates an abandoned decision: an in-flight act is retained for outcome lookup, never executed again on an identity the new bridge cannot establish. CLI checkpoints retain lookup-only `outcome_unconfirmed` and stronger `timeline_reset` markers, not the accumulating history of normally settled acts. Reusing an address or slot number cannot reuse an old cursor or delivery ledger. `localhost` and `127.0.0.1`, with or without a trailing slash, share the same CLI key. A trimmed transcript reports its retained floor and an explicit gap.
@@ -218,7 +296,9 @@ The CLI holds an OS lock for the normalized bridge URL and resolved slot through
 
 Transaction journal appends repair an incomplete final line under the journal write lock before adding more records. This prevents a partial write or flush failure from corrupting the next record; complete records remain intact and buffered events are retried. Existing malformed interior records still fail closed rather than being silently discarded.
 
-Name-only saves retain the original display name in metadata. Only a name that is already lowercase ASCII letters and digits joined by single hyphens (at most 72 characters) maps losslessly to `named-<name>`; any other name (uppercase, spaces, punctuation, non-ASCII or longer) receives a deterministic ASCII alias `namedh-<slug>-<hash>`, the hash taken over the full NFC-normalized name, returned in the save receipt and accepted by load. Python 2 engines refuse explicit non-ASCII save slots before writing because native save enumeration cannot round-trip them reliably; use a display name or an ASCII slot instead. Existing files are never renamed or migrated, and older non-ASCII slots may require manual recovery. Overwriting an existing slot still requires explicit authorization.
+Older six-digit ownership tags are still discoverable. They cannot establish shared ownership. Use an explicit slot and `other=true` to load one, and review its contents before authorizing any overwrite.
+
+Name-only saves retain the original display name in metadata. Only a name that is already lowercase ASCII letters and digits joined by single hyphens (at most 72 characters) maps losslessly to `named-<name>`; any other name (uppercase, spaces, punctuation, non-ASCII or longer) receives a deterministic ASCII alias `namedh-<slug>-<hash>`, the hash taken over the full NFC-normalized name, returned in the save receipt and accepted by load. Python 2 engines refuse explicit non-ASCII save slots before writing because native save enumeration cannot round-trip them reliably; use a display name or an ASCII slot instead. Existing files are never renamed or migrated (a load by name still finds the earlier `named-…` and `vnf-<tag>-…` spellings), and older non-ASCII slots may require manual recovery. Overwriting an existing slot still requires explicit authorization. On disk a name-only save keeps the engine's page-slot shape, page 1 and a single hyphen: its slot is `1-<alias>` with the alias's hyphens written as underscores, because games split the newest slot at the hyphen. In a shared save store (no isolation) the shim writes it as `1-vnf<tag>_<alias>`, with the launcher slot's tag (32 hex digits from `VNFLIGHT_SAVE_OWNER` or the launch file's `save_owner`; a launcher that names no slot gets one default tag), and every save the game writes while vnflight runs it stores the tag as `_vnf_owner` in its JSON metadata (through `config.save_json_callbacks`), in an isolated launch too (with the namespace's tag), though ownership checks apply only to a shared store. An isolated launch builds the engine's save store from the private save directory recorded at launch whenever Ren'Py builds it (a game's later `config.savedir` change does not move its saves), with a guarded `add`; that directory is known by its exact absolute path (after resolving `.` and `..`), so a spelling that differs only in case counts as another folder; while the run lasts, the engine's `MultiLocation.active_locations` and `newest` select only that directory for every save, load and listing, and every file change of a `FileLocation` in another folder (`save`, `rename`, `copy`, `unlink`, `save_persistent`, `unlink_persistent`) runs on that directory instead (constructing one touches nothing there: the engine's writability test, which creates the folder and writes and deletes `text.txt`, is skipped), so a native Quick Save rotates and writes only there, whatever store instance or location the game installs; vnflight's debug checkpoints are archived and staged under that directory too, and the store is put back to that directory alone at the end of init, periodically, and before each `save`, `load` and `saves`; it publishes one narration row per location left out with `source: "vnflight"`. A quick save follows the game's rotation and final write (after the game's slot-name callback) per location, comparing destinations by their exact file names: when a name it touches and another of those names, or a name already in that location, are different spellings that differ only in letter case or Unicode form (NFKC/NFKD, lower or upper case; `quick-2` and `QUICK-2`, say), which one filesystem takes for one file and another for two, it refuses with `existing_saves_unverifiable` before anything moves; stock `quick-N` names refuse only beside such a twin; any save refuses the same way, before anything moves, when two of the store's native save folders give file paths that differ only in that way (folders `Store` and `STORE`, say), since the save writer could take one folder's file for the other's. It also refuses with `save_not_own` before anything moves when either would destroy a save that is not `own`. A `save_backend_unverifiable` refusal names the failed check in `backend_check`; `quick_save_disabled_by_game` (the game set the engine's rotation to something other than a function, which disables the standard quick-save rotation; the game may still offer a quick save of its own) and `no_quick_save_rotation` (an engine without the rotation) mean a named save still works. `saves` marks each row's `owner` as `own`, `slot` (another vnflight slot's) or `player` (untagged). A load of a save that is not `own` refuses with `save_not_own` unless the load carries `other: true`; replacing one refuses with `save_exists` (without `overwrite`) or `save_not_own` (without `other`), and a bare save refuses with `save_not_own` when its quick save rotation would drop such a save. Both checks read the slot's copy in every save location the write or rotation replaces, not only the newest copy the engine loads, and refuse before any file changes; when only an older copy the game does not show is not `own`, the refusal says so and carries `hidden_copy: true`, `saves` marks that `own` row with `other_copies` (`player` or `slot`), and a save with `other: true` lists the older copies it replaced in `replaced_copies` (`slot`, `owner`, `name`). The refusals carry `other_save: true` and `save_owner`.
 
 Load reconciliation retains fresh rows after the authoritative load boundary, including rows delivered in the same batch as confirmation. The shim marks the initial restored snapshot, which is excluded from new story delivery. Neither CLI nor MCP fast-forwards over unclassified fresh narration.
 
