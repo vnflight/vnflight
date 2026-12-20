@@ -10,6 +10,35 @@ from test_native_input_submission import scenario
 from test_session_runtime import running_bridge
 
 
+# A short hex string like abc123 can occur in an unrelated random nonce,
+# shim instance or surface digest. Keep checking those fields too.
+ANSWER = 'mask!7'
+
+
+def assert_private(public, *markers):
+    """Report the fixture marker and its location without dumping the payload."""
+    def check(value, path):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                check(key, path + '.<key>')
+                check(child, f'{path}.{key}')
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                check(child, f'{path}[{index}]')
+        elif isinstance(value, str):
+            for marker in markers:
+                if marker in value:
+                    pytest.fail(f'Exposed fixture marker {marker!r} in {path}', pytrace=False)
+
+    check(json.loads(json.dumps(public)), 'public')
+
+
+def test_mask_diagnostic_identifies_the_field_without_dumping_its_contents():
+    with pytest.raises(pytest.fail.Exception) as error:
+        assert_private(dict(logs=[('error', 'unrelated detail ' + ANSWER)]), ANSWER)
+    assert str(error.value) == f"Exposed fixture marker {ANSWER!r} in public.logs[0][1]"
+
+
 def connect_http(p, server):
     """Run the source-executed shim against an actual owned HTTP bridge."""
     client = provision(server, 'native-mask-fixture')
@@ -44,7 +73,7 @@ def connect_http(p, server):
     p.client.push_event = p.client.push_event_sync = event
     original_answer = p.answer
 
-    def answer(text='abc123', nonce=None):
+    def answer(text=ANSWER, nonce=None):
         p.ns['_vnf_input_after_draw']()
         request_id = p.ns['_vnf_request'].request_id
         assert request_id is not None
@@ -81,13 +110,14 @@ def test_fallback_request_crosses_http_without_exposing_masked_input(running_bri
         states.append(client.state())
         return connected_answer(*args, **kwargs)
     p.answer = answer
-    assert p.run() == 'abc123'
+    assert p.run() == ANSWER
     pending = states[0]['pending_request']
     assert pending['prompt'] == 'Name?' and pending['prompt_unverified'] is True
     assert pending['masked'] is True
-    assert client.input_text('abc123', wait=False, timeout=2)['confirmed'] is True
-    public = json.dumps([states, client.state(), responses, p.client.requests, p.client.events])
-    assert 'fixture-private-default' not in public and 'abc123' not in public
+    assert client.input_text(ANSWER, wait=False, timeout=2)['confirmed'] is True
+    assert_private(dict(states=states, state=client.state(), responses=responses,
+                        requests=p.client.requests, events=p.client.events),
+                   'fixture-private-default', ANSWER)
 
 
 @pytest.mark.parametrize('hybrid', (False, True), ids=('external', 'hybrid'))
@@ -96,7 +126,7 @@ def test_fallback_request_crosses_http_without_exposing_masked_input(running_bri
                          ids=('screen-masks', 'call-remains-private'))
 def test_effective_native_mask_precedes_publication_and_callbacks_over_http(
         running_bridge, hybrid, callback, call_masked, screen_mask):
-    error = RuntimeError('rejected fixture text: abc123')
+    error = RuntimeError(f'rejected fixture text: {ANSWER}')
     ended = EndInteraction('fixture-private-result')
 
     def exercise(p):
@@ -123,11 +153,14 @@ def test_effective_native_mask_precedes_publication_and_callbacks_over_http(
             p.run()
         assert raised.value is error
     else:
-        assert p.run() == ('abc123' if callback == 'plain' else 'fixture-private-result')
-    result = client.input_text('abc123', wait=False, timeout=2)
+        assert p.run() == (ANSWER if callback == 'plain' else 'fixture-private-result')
+    result = client.input_text(ANSWER, wait=False, timeout=2)
     snapshot = client.state()
     outcomes = [row for row in p.client.events if row['type'] == 'input_resolved']
     resolved = [row for row in snapshot['transcript'] if row['type'] == 'input_resolved']
+    assert_private(dict(requests=p.client.requests, outcomes=outcomes, result=result,
+                        state=snapshot, responses=responses, logs=logs, hooks=hooks),
+                   ANSWER, 'fixture-private-default', 'fixture-private-result')
     # The real bridge must record the same completion, rather than returning
     # HTTP 200 while silently refusing the inconsistent unmasked success.
     assert len(resolved) == 1, result
@@ -139,10 +172,6 @@ def test_effective_native_mask_precedes_publication_and_callbacks_over_http(
     assert p.client.requests[0]['default'] == ''
     assert hooks == [('Name?', '', 'custom_input')]
     assert len(p.changed) == (0 if callback == 'plain' else 1)
-    public = json.dumps(dict(requests=p.client.requests, outcomes=outcomes,
-        result=result, state=snapshot, responses=responses, logs=logs, hooks=hooks))
-    assert not any(secret in public for secret in
-        ('abc123', 'fixture-private-default', 'fixture-private-result'))
 
 
 @pytest.mark.parametrize('hybrid', (False, True), ids=('external', 'hybrid'))
@@ -159,14 +188,14 @@ def test_new_mask_retires_accepted_contract_before_callbacks_and_reoffers_over_h
         p.ns['_vnf_execute_observation']()
         assert p.changed == [] and p.calls == []
         assert p.widgets['owned'].content == ''
-        first = client.input_text('abc123', wait=False, timeout=2)
+        first = client.input_text(ANSWER, wait=False, timeout=2)
         assert first.get('input_pending') is not True and not first.get('confirmed')
         # This answer was accepted under an unmasked request, so its existing
         # public record retains the agent's submitted text. The refusal must
         # not add a native result or reinterpret the accepted contract.
-        assert first['submitted_text'] == 'abc123' and first['masked'] is False
+        assert first['submitted_text'] == ANSWER and first['masked'] is False
         assert first.get('value') is None
-        assert old_delivery['text'] == 'abc123' and old_delivery['outcome_reported']
+        assert old_delivery['text'] == ANSWER and old_delivery['outcome_reported']
         p.ns['_vnf_input_after_draw']()
         assert len(p.client.requests) == 2
         assert p.client.requests[1]['id'] != old_id
@@ -195,13 +224,11 @@ def test_new_mask_retires_accepted_contract_before_callbacks_and_reoffers_over_h
     final = client.input_text('second-private-answer', wait=False, timeout=2)
     assert final.get('confirmed') is True, final
     outcomes = [row for row in p.client.events if row['type'] == 'input_resolved']
+    assert_private(dict(outcomes=outcomes, final=final, responses=responses, state=client.state()),
+                   ANSWER, 'second-private-answer', 'fixture-private-result', 'stale-answer')
     assert len(outcomes) == 2 and [row['success'] for row in outcomes] == [False, True]
     assert len(p.calls) == 1
     assert all(row['masked'] is True and 'value' not in row for row in outcomes)
-    public = json.dumps(dict(outcomes=outcomes, final=final,
-                             responses=responses, state=client.state()))
-    assert not any(secret in public for secret in
-        ('abc123', 'second-private-answer', 'fixture-private-result', 'stale-answer'))
 
 
 class UninspectableInput:

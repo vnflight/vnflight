@@ -1,7 +1,6 @@
 """Read-only recovery, pinned load delivery and authoritative retry guidance."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
-import threading
 import time
 from types import SimpleNamespace
 
@@ -151,55 +150,39 @@ def test_authoritative_busy_refusal_guides_same_nonce_recovery(bridge, monkeypat
     peer = CounterPeer(bridge)
     client = peer.client
     gate = bridge.slots.authority.operation_lock(client.credential.binding.slot_id)
-    locked, release = threading.Event(), threading.Event()
     original = client._request
-    ordinary_lock_timeout = BridgeHandler.OPERATION_LOCK_TIMEOUT
-    monkeypatch.setattr(BridgeHandler, 'OPERATION_LOCK_TIMEOUT', .01)
-
-    def holder():
-        with gate:
-            locked.set()
-            assert release.wait(4)
-
-    thread = threading.Thread(target=holder)
-    started = False
-
-    def request(method, url, **kwargs):
-        nonlocal started
-        if method == 'POST' and url.endswith('/command') and not started:
-            started = True
-            thread.start()
-            assert locked.wait(1)
-        return original(method, url, **kwargs)
-
-    monkeypatch.setattr(client, '_request', request)
     ctx = HandlerContext(client=client)
-    try:
-        initial = handle_tool(ctx, 'command', dict(name='owned_counter', args={'amount': 1},
-            _transport_deadline=time.monotonic() + .3))
-    finally:
-        release.set()
-        if started:
-            thread.join(2)
-            assert not thread.is_alive()
-        # The 10ms lock budget injects the first admission refusal only. The
-        # recovery phase uses the normal policy, including receipt delivery.
-        monkeypatch.setattr(BridgeHandler, 'OPERATION_LOCK_TIMEOUT', ordinary_lock_timeout)
+
+    def refuse_command(method, url, **kwargs):
+        if method != 'POST' or not url.endswith('/command'):
+            return original(method, url, **kwargs)
+        # Hold the real reservation gate while the HTTP worker tries to enter.
+        # End the client's retry window only after it has received the 503.
+        with gate, monkeypatch.context() as worker:
+            worker.setattr(BridgeHandler, 'OPERATION_LOCK_TIMEOUT', 0)
+            code, reply = original(method, url, **kwargs)
+        assert code == 503 and reply['error'] == 'reservation_busy'
+        busy.setattr('vnflight.client.time', SimpleNamespace(monotonic=lambda: kwargs['deadline']))
+        return code, reply
+
+    with monkeypatch.context() as busy:
+        busy.setattr(client, '_request', refuse_command)
+        initial = handle_tool(ctx, 'command', dict(name='owned_counter', args={'amount': 1}))
     assert initial['reason'] == 'reservation_busy' and initial['retry_safe']
     assert initial['resume_with'] == {'command_nonce': initial['command_nonce'], 'same_call': True}
     assert initial['accepted'] is False and not initial['mutation_may_have_applied']
     assert not peer.state.pending_commands and not peer.effects
 
     # Following the advertised instruction admits the original payload once.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(handle_tool, ctx, 'command', dict(name='owned_counter', args={'amount': 1},
-                             command_nonce=initial['command_nonce'],
-                             _transport_deadline=time.monotonic() + 2))
-        end = time.monotonic() + 2
-        while not future.done() and time.monotonic() < end:
-            peer.dispatch()
-            time.sleep(.01)
-        completed = future.result(timeout=1)
+    def dispatch_on_admission(method, url, **kwargs):
+        code, reply = original(method, url, **kwargs)
+        if method == 'POST' and url.endswith('/command') and code == 200:
+            assert peer.dispatch()
+        return code, reply
+
+    monkeypatch.setattr(client, '_request', dispatch_on_admission)
+    completed = handle_tool(ctx, 'command', dict(name='owned_counter', args={'amount': 1},
+                            command_nonce=initial['command_nonce']))
     assert completed['success'] and peer.effects == [1]
     assert completed['nonce'] == initial['command_nonce']
     unresolved = handle_tool(ctx, 'command', dict(name='owned_counter', command_nonce='unknown'))
