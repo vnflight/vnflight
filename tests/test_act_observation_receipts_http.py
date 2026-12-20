@@ -3,10 +3,11 @@ import copy
 import http.client
 import threading
 import time
+from types import SimpleNamespace
 import pytest
 from credential_helpers import provision
 from test_input_retirement_http import bridge
-from vnflight import handlers
+from vnflight import bridge as bridge_module, client as client_module, handlers
 from vnflight.action_outcome import action_outcome, action_recovery
 from vnflight import format as vnflight_format
 
@@ -99,27 +100,51 @@ def test_repeat_stale_numeric_refusal_cannot_publish_unread_surface(bridge):
     assert all((result.get('error') for result in results)), results
     assert game.consume_command() is None
 
-def test_known_acceptance_does_not_prescribe_wait_after_result_expiry(bridge, monkeypatch):
+
+@pytest.fixture
+def receipt_clock(simulated_story_time, monkeypatch):
+    # Only reader polling and transaction settlement share virtual elapsed
+    # time. HTTP, background workers and thread shutdown keep real sleeps.
+    clock = simulated_story_time
+    monkeypatch.setattr(client_module, 'time', clock)
+    monkeypatch.setattr(bridge_module, 'time', SimpleNamespace(
+        monotonic=clock.monotonic, time=time.time, sleep=time.sleep))
+    return clock
+
+
+def wait_past_expiry(ctx, nonce, expected_state, monkeypatch):
+    client = ctx.client
+    get = client._get
+    observed_states, expired_reads = [], []
+
+    def expire_after_known(path, *args, **kwargs):
+        if path == '/transaction' and observed_states:
+            # An acknowledgement can also get 410. Only a subsequent
+            # observation tells the reader that its receipt has expired.
+            params = kwargs.get('params') or {}
+            if 'ack' not in params:
+                expired_reads.append(params.get('action_nonce'))
+            client.last_http_status = 410
+            client.last_http_error = 'result_unavailable'
+            return 410, dict(error='result_unavailable')
+        reply = get(path, *args, **kwargs)
+        if path == '/transaction' and reply[0] == 200:
+            observed_states.append(reply[1]['transaction']['transaction_state'])
+        return reply
+
+    monkeypatch.setattr(client, '_get', expire_after_known)
+    result = handlers.handle_tool(ctx, 'wait', dict(action_nonce=nonce, timeout=5))
+    assert observed_states == [expected_state], result
+    assert nonce in expired_reads, result
+    return result
+
+
+def test_known_acceptance_does_not_prescribe_wait_after_result_expiry(bridge, monkeypatch, receipt_clock):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
     client, game, rows, ctx = make_hub(bridge, 'owned-review-expired-receipt')
     handlers.handle_tool(ctx, 'state', {})
     accepted = handlers.handle_tool(ctx, 'act', dict(target='1', wait=False))
-    nonce = accepted['action_nonce']
-    original = client._get
-    observed = []
-
-    def get(path, *args, **kwargs):
-        if path == '/transaction' and observed:
-            client.last_http_status = 410
-            client.last_http_error = 'result_unavailable'
-            return (410, dict(error='result_unavailable'))
-        response = original(path, *args, **kwargs)
-        if path == '/transaction' and response[0] == 200:
-            observed.append(copy.deepcopy(response[1]['transaction']))
-        return response
-    monkeypatch.setattr(client, '_get', get)
-    result = handlers.handle_tool(ctx, 'wait', dict(action_nonce=nonce, timeout=0.4))
-    assert observed[0]['transaction_state'] == 'accepted'
+    result = wait_past_expiry(ctx, accepted['action_nonce'], 'accepted', monkeypatch)
     assert action_recovery(result) == 'state', result
     text = handlers.render_tool_result_text(result)
     assert 'state()' in text and 'still settling' not in text
@@ -128,7 +153,7 @@ def test_known_acceptance_does_not_prescribe_wait_after_result_expiry(bridge, mo
 
 @pytest.mark.parametrize('state, verdict', [('applied', 'applied'), ('settled', 'applied'),
                                          ('failed', 'failed')])
-def test_expired_observation_keeps_definitive_receipt_guidance(bridge, monkeypatch, state, verdict):
+def test_expired_observation_keeps_definitive_receipt_guidance(bridge, monkeypatch, receipt_clock, state, verdict):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
     client, game, rows, ctx = make_hub(bridge, 'owned-known-expiry')
     handlers.handle_tool(ctx, 'state', {})
@@ -147,26 +172,9 @@ def test_expired_observation_keeps_definitive_receipt_guidance(bridge, monkeypat
     if state == 'settled':
         after_rows = list(reversed(rows))
         game.push_event(dict(type='game_state', interactions=after_rows, screen_buttons=after_rows))
-        # Observe the bridge's real quiet grace before expecting settlement.
-        time.sleep(game._ACTION_SETTLE_GRACE + .05)
-    get = client._get
-    known, expired = [], []
-
-    def expire_after_known(path, *args, **kwargs):
-        if path == '/transaction' and known:
-            expired.append(kwargs)
-            client.last_http_status = 410
-            client.last_http_error = 'result_unavailable'
-            return 410, dict(error='result_unavailable')
-        reply = get(path, *args, **kwargs)
-        if path == '/transaction' and reply[0] == 200:
-            known.append(copy.deepcopy(reply[1]['transaction']))
-        return reply
-
-    monkeypatch.setattr(client, '_get', expire_after_known)
-    result = handlers.handle_tool(ctx, 'wait', dict(action_nonce=nonce, timeout=.4))
+        receipt_clock.sleep(game._ACTION_SETTLE_GRACE)
+    result = wait_past_expiry(ctx, nonce, state, monkeypatch)
     text = handlers.render_tool_result_text(result)
-    assert known[0]['transaction_state'] == state and expired
     assert result['transaction']['receipt_read_error']['reason'] == 'result_unavailable'
     assert action_outcome(result) == verdict
     assert action_recovery(result) == 'state'

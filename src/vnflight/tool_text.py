@@ -379,7 +379,7 @@ def _games_text(result: dict) -> list[str]:
             "(briefing unreadable: {})".format(game["briefing_error"]) if game.get("briefing_error")
             else "(no briefing)"))
         mods = game.get("mods")
-        suffix = "  [{}]".format(render_game_text(str(mods))) if mods and mods != "no adapters" else ""
+        suffix = "  [{}]".format(render_game_text(str(mods))) if mods else ""
         lines.append("  {:30s} {}{}".format(str(game.get("id")), desc, suffix))
     lines.append("")
     if _TEXT_INTERFACE[0] == "cli":

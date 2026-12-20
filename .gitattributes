@@ -1,5 +1,2 @@
 /dist/vnflight.py text eol=lf
 /dist/_vnflight_runtime.py text eol=lf
-
-# Development-only files stay out of `git archive` exports (the public
-# source tree); folders with their own .gitattributes list theirs.

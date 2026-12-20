@@ -785,3 +785,21 @@ def test_a_number_on_id_less_rows_with_revisions_finds_its_own_shown_row(target)
     result = act(ctx, target)
     assert result.get("reason") is None, result
     assert acted(ctx) == [{"1": "North", "2": "South"}[target]]
+
+
+def test_open_known_section_even_when_second_section_is_not_on_screen():
+    ctx = session(chooser(list_collapse="closed"))
+    out = sections(ctx, open=["LIST", "Evening classes"])
+    assert "1: Alpha" in out["buttons"]
+    assert "LIST" in out["note"] and "Evening classes" in out["note"]
+
+
+@pytest.mark.parametrize("other", ["show", "close"])
+def test_missing_open_keeps_other_section_actions(other):
+    ctx = session(chooser(list_collapse="open"))
+    out = sections(ctx, open=["Evening classes", "Evening classes"], **{other: "LIST"})
+    assert out["note"].count("Evening classes") == 1
+    if other == "show":
+        assert "1: Alpha" in out["buttons"]
+    else:
+        assert "fold" in out["note"] and "LIST" in out["note"]

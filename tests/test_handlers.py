@@ -5739,13 +5739,10 @@ class TestHandleAct:
 
         _mark_act_result_timeout(result)
 
-        assert result["warning"].startswith(
-            "Available output is shown; transaction confirmation is still "
-            "settling."
-        )
-        assert "Call wait() to confirm it" in result["warning"]
+        assert result["warning"].startswith("Available output is shown. The action ran.")
+        assert "Do not repeat the action" in result["warning"]
+        assert "Call wait() to check its result" in result["warning"]
         assert "action_nonce" not in result["warning"]
-        assert "may contain no additional story" in result["warning"]
 
         result["transaction"]["admission_open"] = True
         _clear_settling_warning_for_actionable_decision(result)
@@ -23768,3 +23765,31 @@ def test_handle_tool_never_composes_for_a_format_no_reply_renders(fmt):
         assert "A line." in str(result.get("story"))
     else:
         assert result["reason"] == "invalid_argument" and not client.calls
+
+
+def test_closed_stream_followed_by_an_outage_never_offers_cached_choices(ctx):
+    from vnflight import handlers
+    ctx.client._bridge_up = False
+    ctx.client._stream_closed_seen = True
+    ctx.client._stream_process = "gone"
+    result = dict(transaction_state="applied", buttons="2: Stale", controls=[{"number": 2}],
+                  _data={"buttons": [{"label": "Stale"}]})
+    assert handlers._stop_bridge_unreachable_act(ctx, result)
+    handlers._finish_stream_reply(ctx, result)
+    text = handlers.render_tool_result_text(result)
+    assert "Stale" not in text and not result.get("controls") and "wait(" not in text, text
+    assert text.count("session is over") == 1, text
+    later = dict(reason="bridge_unavailable", error="Please retry")
+    handlers._finish_stream_reply(ctx, later)
+    text = handlers.render_tool_result_text(later)
+    assert "retry" not in text and text.count("session is over") == 1, text
+
+
+def test_pending_closure_keeps_only_the_final_drain_instruction(ctx):
+    from vnflight import handlers
+    from vnflight.act_settle import act_story_handback_hint
+    result = dict(warning=act_story_handback_hint(), _ended_by="story_window",
+                  closure_note=handlers._closure_note(ctx))
+    handlers._finish_stream_reply(ctx, result)
+    text = handlers.render_tool_result_text(result)
+    assert "No choice yet" not in text and text.count("wait") == 1, text

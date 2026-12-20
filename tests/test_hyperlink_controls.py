@@ -43,7 +43,7 @@ def environment(legacy=False):
                 return (object(), None, entry.screen) if entry.arg in covered else (entry.widget, entry.arg, entry.screen)
         return None
     snapshot = ([('screens', 'say', root, owner, True, False)], [root])
-    runtime = NS(hyperlink_bindings={}, timeline_serial=1)
+    runtime = NS(hyperlink_bindings={}, timeline_serial=1, _vnf_auto_advance_active=True)
     renpy = NS(text=NS(text=NS(Text=Text), textsupport=NS(TEXT=TEXT, TAG=TAG, PARAGRAPH=PARAGRAPH)),
         config=NS(hyperlink_protocol='call_in_new_context',
                   hyperlink_handlers={p: object() for p in ('call_in_new_context', 'show', 'showmenu', 'call', 'jump')}),
@@ -54,7 +54,7 @@ def environment(legacy=False):
         'renpy': renpy, '_vnf_runtime': runtime, '_vnf_uuid_module': uuid,
         '_vnf_focus_snapshot_is_current': lambda: True, '_vnf_text': str,
         '_VNF_CONTROL_EXCEPTIONS': (), 'basestring': str,
-        'vnf_player': NS(enabled=True, external_links='return'),
+        'vnf_player': NS(enabled=True, external_links='return', dialogue_advance_mode='afm'),
     })
     ns['_vnf_screen_input_snapshot'] = lambda: snapshot
     ns['_vnf_screen_root_blocker'] = lambda candidate, *args: None if candidate is root else 'absent'
@@ -368,3 +368,93 @@ def test_link_whose_callback_changed_in_place_is_a_new_control(version, monkeypa
     assert p.rows()[0]['id'] == fresh['id']
     assert click(first) == ['binding_changed']  # The old ID stays invalid.
     assert effects == [('one', 'glossary'), ('two', 'glossary'), ('two', 'glossary')]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("draw_first", [False, True])
+def test_external_only_dialogue_delivers_destination_once_without_holding(legacy, draw_first):
+    p = environment(legacy)
+    owner = {"text": p.widget.text[0], "widget": p.widget}
+    story = []
+    p.ns["_vnf_presented_say"] = lambda: owner
+    p.ns["_vnf_publish_narration"] = lambda text: story.append(text) or True
+    p.ns["vnf_player"].auto_advance = True
+    waiting = p.ns["_vnf_dialogue_links_waiting"]
+    assert waiting() and len(p.rows()) == 2 and not story
+    p.covered.add(1)
+    if draw_first:
+        assert not p.rows()
+    assert not waiting() and not p.rows() and not waiting()
+    assert story == ["[external link: https://example.invalid]"]
+    assert not p.called
+    p.ns["vnf_player"].auto_advance = False
+    assert len(p.rows()) == 1
+
+
+def test_link_tokens_survive_an_incomplete_draw_before_the_first_focus_rectangle():
+    p = environment()
+    owner = {"text": p.widget.text[0], "widget": p.widget}
+    p.ns["_vnf_presented_say"] = lambda: owner
+    p.ns["vnf_player"].auto_advance = True
+    p.widget.slow = True
+    p.focus.focus_list = []
+    waiting = p.ns["_vnf_dialogue_links_waiting"]
+    assert waiting() == "dialogue_revealing"
+    p.widget.tokens = [(TEXT, "Ordinary line")]
+    assert not waiting()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_external_focus_with_stuck_slow_neither_holds_nor_authorizes_a_click(legacy):
+    p = environment(legacy)
+    owner = {"text": p.widget.text[0], "widget": p.widget}
+    story = []
+    p.ns["_vnf_presented_say"] = lambda: owner
+    p.ns["_vnf_publish_narration"] = lambda text: story.append(text) or True
+    p.ns["vnf_player"].auto_advance = True
+    p.widget.slow = True
+    waiting = p.ns["_vnf_dialogue_links_waiting"]
+    assert waiting() == "dialogue_revealing"  # Mixed with a game link.
+    p.focus.focus_list.pop(0)
+    assert waiting() == "dialogue_revealing" and not story  # Missing a focus.
+    p.widget.tokens = p.widget.tokens[5:]
+    p.widget.layout.hyperlink_targets = {1: "https://example.invalid"}
+    p.focus.focus_list[0].arg = 1
+    assert not waiting() and not waiting()
+    assert story == ["[external link: https://example.invalid]"]
+    assert all(row["disabled"] for row in p.rows()) and not p.called
+
+
+@pytest.mark.parametrize("held", ["rewind", "disabled", "manual", "afm"])
+def test_a_paused_reader_keeps_the_external_control(held):
+    p = environment()
+    owner = {"text": p.widget.text[0], "widget": p.widget}
+    story = []
+    p.covered.add(1)
+    p.ns["_vnf_presented_say"] = lambda: owner
+    p.ns["_vnf_publish_narration"] = lambda text: story.append(text) or True
+    p.ns["vnf_player"].auto_advance = True
+    p.ns["vnf_player"].enabled = held != "disabled"
+    p.runtime._vnf_auto_advance_active = held != "manual"
+    p.runtime.rewind_hold = {} if held == "rewind" else None
+    p.runtime.preference_claims = {"afm_enable": {"auto_advance": (1, True)}}
+    p.renpy.game.preferences = NS(afm_enable=held != "afm", afm_time=3)
+    p.ns["_vnf_dialogue_links_waiting"]()
+    assert len(p.rows()) == 1 and not story
+    if held == "afm":
+        p.ns["_vnf_current_pause"] = lambda: None
+        p.ns["_vnf_dialogue_links_waiting"] = lambda: pytest.fail("paused")
+        assert p.ns["_vnf_playback_status"]()["pause_reason"] == "native_afm_disabled"
+
+
+@pytest.mark.parametrize("awaits", [True, False])
+def test_link_reveal_is_a_passage_even_with_toolbar(awaits):
+    from vnflight import client, handlers
+    status = dict(auto_advance_requested=True, native_afm_enabled=True, line_awaits_click=awaits)
+    row = dict(source="button", screen="_focus_list", action_names=["ShowMenu"], actions=["ShowMenu"])
+    frame = dict(playback_status=status)
+    rendered = dict(_data=dict(frame, _interactions=[row]))
+    for reason, active in (("dialogue_revealing", True), ("dialogue_links", False)):
+        status["pause_reason"] = reason
+        assert client._only_playback_shortcuts(dict(buttons=[row]), frame) is active
+        assert handlers._owned_passage_continues(rendered) is active

@@ -414,6 +414,8 @@ def _timeline_boundary_text(event: dict, *, adjacent_landing: str = "") -> str |
                 '; the line after it was shown before the rewind' if after is not None else '')]
             if before is not None:
                 lines.append('  ' + _landing_line(before))
+            if adjacent_landing == "below":
+                return '\n'.join(lines)  # The actual story row carries the marker and following quote.
             lines.append('> ' + ('(story line {})'.format(adjacent_landing) if adjacent_landing else _landing_line(landed)))
             if after is not None:
                 lines.append('  ' + _landing_line(after))
@@ -865,6 +867,17 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
                 continue
             if quotes(story[neighbor], landed):
                 item["text"] = _timeline_boundary_text(event, adjacent_landing=direction)
+                after = event["landed_after"].get("after")
+                following = isinstance(after, dict) and isinstance(after.get("what"), str)
+                if direction == "below" and (following or isinstance(landed.get("before"), dict)
+                                             and isinstance(landed["before"].get("what"), str)):
+                    # Keep this row's occurrence, speaker and pictures. An
+                    # empty following quote still marks the landing itself.
+                    row = story[neighbor]
+                    row["_rollback_following"] = _landing_line(after) if following else ""
+                    # Composition rebuilds extended lines from their atoms.
+                    if row.get("_story_parts"):
+                        row["_story_parts"][-1]["_rollback_following"] = row["_rollback_following"]
                 break
     out: dict[str, Any] = {"story": story}
     if command_results:
@@ -1634,8 +1647,8 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict
     if data.get("unread_story"):
         result["unread_story"] = True
         result["pacing_guidance"] = (
-            "There is unread story before the current decision. Call {} "
-            "to read it and receive the controls in order.".format(tool_ref("wait")))
+            "There is unread story. No decision is shown yet. Call {} "
+            "to read it and receive any controls in order.".format(tool_ref("wait")))
         return result
     timed = data.get("timed_choice")
     if isinstance(timed, dict):
@@ -1739,8 +1752,8 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict
         return result
     if status.get("pause_reason") == "dialogue_links":
         result["pacing_guidance"] = (
-            "This line contains clickable links. Use {} on a link, or {} "
-            "to continue reading without following one. Waiting alone keeps the line open.".format(
+            "Choose a numbered link with {}, or continue without following a link "
+            "with {}. Waiting alone keeps the line open.".format(
                 tool_ref("act"), tool_ref("advance")))
         return result
     if status.get("pause_reason") == "held_for_advance":

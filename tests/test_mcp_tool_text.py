@@ -159,7 +159,7 @@ def test_the_output_contract_is_stated_exactly_where_format_is_documented():
     assert tool_text.OUTPUT_FORMAT_CONTRACT == contract
     set_format = next(tool for tool in mcp._TOOLS if tool["name"] == "set_format")
     assert contract in set_format["description"]
-    for doc in ("docs/USER.md", "docs/PROTOCOL.md"):
+    for doc in ("docs/REFERENCE.md", "docs/PROTOCOL.md"):
         assert contract in (ROOT / doc).read_text(encoding="utf-8"), doc
 
 
@@ -249,6 +249,8 @@ def test_failed_save_text_names_recovery_paths():
 
 
 def test_games_profile_auto_skip_and_format_settings():
+    from vnflight.tool_text import _games_text
+    assert "[no adapters]" in "\n".join(_games_text({"games": [{"id": "sample", "mods": "no adapters"}]}))
     games = render("games")
     assert "owned-demo" in games and "An owned demo." in games and 'launch(game_id="<game>")' in games
     profile = render("set_profile")

@@ -73,17 +73,17 @@ This page lists known limitations and open issues in the current vnflight releas
 
 ## Platforms
 
+- On Linux, use native builds. Windows builds under Wine or Proton cannot register because vnflight cannot verify their process identity.
 - macOS is not supported yet: vnflight cannot tell whether a game it launched is still running there, and it does not plan launches of `.app` bundles, so recovery after a crash and isolated launches fail. Workaround: use Windows or Linux.
 - Windows: isolated launches of Ren'Py 6 and 7 games are refused when the vnflight data folder path contains characters outside the system's ANSI code page (for example some non-Latin user names). Workaround: set `VNFLIGHT_DATA_DIR` to an ASCII path such as `C:\vnflight-data`.
 - Windows: isolated launches are refused when the private save folder under the vnflight data folder is too deep for the game's own files there to fit in 259 characters; the refusal names the folder and how much shorter it must be. Workaround: set `VNFLIGHT_DATA_DIR` to a short path such as `C:\vnflight-data`.
-- Image handoff folders on FAT/exFAT drives (and other drives without hard links) work. On systems other than Windows, a log reader can briefly see an incomplete frame and a crash during a write can leave one behind; on any system, coarse timestamps can let a cleanup remove a frame that another reply reused. Agents still receive their images.
+- In image handoff folders on drives without hard links (including FAT and exFAT), a log reader on Linux can briefly see an incomplete frame and a crash during a write can leave one behind. On any system, coarse timestamps can let a cleanup remove a frame that another reply reused. Agents still receive their images.
 
 ## Images (experimental)
 
 - Images are off by default (`see_visuals`). When on, there is no limit on the number of images, only byte limits, and those are generous: by default up to 1.5 GiB of image history per game on the bridge and 512 MiB in the game's outbox.
 - A single line can produce several near-identical frames, so long scenes produce many images. Some MCP clients drop earlier images from the agent's context once their request limit is reached.
 - Some frames are captured while text is still typing, some show the choice list cut off at the screen edge, and occasionally a picture arrives one line early. In one case a reply printed the choice list before that step's images.
-- `screenshot(hide_gui=True)` does not say when the GUI could not be hidden.
 
 ## Unusual game code
 

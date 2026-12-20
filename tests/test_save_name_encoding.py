@@ -117,7 +117,7 @@ def test_real_python2_save_location_roundtrip_and_overwrite(tmp_path, version, u
                              '_vnf_verified_save', '_vnf_replace_save_file', '_vnf_create_save_file',
                              '_vnf_save_destination', '_vnf_save_digest', '_vnf_save_version', '_vnf_pin_save_version', '_vnf_held_save_metadata', '_vnf_claim_save_file', '_vnf_shared_cycle',
                              '_vnf_apply_save_slot', '_vnf_validate_save_namespace',
-                             '_vnf_compact_save_slot', '_vnf_escape_save_name',
+                             '_vnf_escape_save_name',
                              '_vnf_unescape_save_name', '_vnf_save_backend_refusal',
                              '_vnf_quick_save_slot', '_vnf_quick_save_rotation', '_vnf_quick_save_reserved',
                              '_vnf_quick_save_write', '_vnf_quick_save_rotate', '_vnf_quick_save_files',

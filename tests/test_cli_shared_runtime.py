@@ -390,3 +390,107 @@ def test_cli_progress_lost_reply_is_a_failed_read_not_an_unconfirmed_action(monk
     assert rc == 1
     assert "Retry the same read-only query" in out
     assert "unconfirmed" not in out.lower() or json_mode
+
+
+@pytest.mark.parametrize("requested,budget", [(None, 240), (2, 2), (330, 330)])
+def test_plain_wait_uses_one_budget_across_story_chunks(requested, budget, monkeypatch, capsys):
+    client = MockClient()
+    now = [100.0]
+    monkeypatch.setattr(cli.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cli.time, "sleep", lambda dt: None)
+    monkeypatch.setattr(cli, "_make_session", lambda *a: client)
+    monkeypatch.setattr(cli, "_mark_current_events_seen_for_explicit_wait", lambda *a: None)
+    monkeypatch.setattr(cli, "_bridge_is_up", lambda *a: True)
+    monkeypatch.setattr(cli, "_save_session", lambda *a: None)
+    def handle(ctx, name, params):
+        assert 0 < params["timeout"] <= 60 and now[0] < 100 + budget
+        now[0] += params["timeout"]
+        return {"text": "Read through %s" % now[0]}
+    monkeypatch.setattr(cli, "handle_tool", handle)
+    assert cli.cmd_wait(args(timeout=requested), object()) == 0
+    out = capsys.readouterr().out
+    assert now[0] == 100 + budget
+    assert "Read through %s" % now[0] in out and out.count("No choice yet") == 1, out
+
+
+def test_claims_defaults_to_account_counts(monkeypatch, capsys):
+    from vnflight import launch_execution
+    monkeypatch.setattr(launch_execution, "list_claims", lambda **kw: [
+        {"phase": "pending", "id": "other-project"}, {"phase": "claimed"}])
+    for flags in ([], ["--all"]):
+        assert cli.cmd_claims(cli.build_parser().parse_args(["claims", *flags])) == 0
+        out = capsys.readouterr().out
+        assert ("other-project" in out) == bool(flags)
+        assert "pending" in out and "claimed" in out
+
+
+def test_stream_end_restored_only_for_same_incarnation(tmp_path, monkeypatch):
+    state = ClientState(str(tmp_path))
+    first = BridgeClient()
+    first.instance_id = "one"
+    first._stream_closed_seen = True
+    first._stream_process = "gone"
+    cli._write_session(first, args(), state)
+    def reopen(live):
+        fresh = BridgeClient()
+        monkeypatch.setattr(cli, "_select_cli_session", lambda *_: fresh)
+        fresh._get = lambda *a, **k: (200, live) if live else (0, {})
+        return cli._make_session(args(), ClientState(str(tmp_path)))
+    offline = reopen({})
+    assert offline._stream_closed_seen and offline._stream_process == "gone"
+    replacement = reopen(dict(instance_id="two", status="playing"))
+    assert not replacement._stream_closed_seen and replacement._stream_process is None
+
+
+def test_operator_exit_requires_newest_file_and_reader_agreement(tmp_path, monkeypatch):
+    from vnflight import credentials
+    from types import SimpleNamespace
+    import os
+    monkeypatch.delenv("VNFLIGHT_SESSION_ENVELOPE", raising=False)
+    monkeypatch.delenv("VNFLIGHT_PRINCIPAL", raising=False)
+    monkeypatch.setattr(credentials, "operator_session_directory", lambda *_: tmp_path)
+    paths = [tmp_path / (key * 64 + ".json") for key in ("a", "b")]
+    data = {}
+    url = "http://127.0.0.1:12345"
+    for i, path in enumerate(paths):
+        path.write_text("{}")
+        os.utime(path, (1000 + i, 1000 + i))
+        session = SimpleNamespace(bridge_url=url, slot_prefix="/1",
+            session_runtime=SimpleNamespace(path=path, principal=credentials.Principal.OPERATOR))
+        data[cli._cli_state_key(session)] = dict(stream_end=dict(
+            launch="game", bridge=path.stem, process="gone"))
+    monkeypatch.setattr(credentials, "load_session", lambda path: dict(
+        bridge=dict(url=url, bridge_launch_id=path.stem), principal="operator",
+        active_reservation="game", reservations={"game": dict(status="ended", slot_id=1)}))
+    monkeypatch.setattr(credentials, "session_credentials", lambda doc, key: dict(slot=SimpleNamespace(
+        binding=SimpleNamespace(slot_id=1, bridge_url=url, game_launch_id=key,
+                                bridge_launch_id=doc["bridge"]["bridge_launch_id"]))))
+    opts = args(session_file=None, bridge=url, target_slot=None)
+    state = SimpleNamespace(data=data)
+    assert cli._offline_stream_end(opts, state)._stream_process == "gone"
+    opts.slot_token_file = "other"
+    assert cli._offline_stream_end(opts, state) is None
+    opts.slot_token_file = None
+    latest = data[next(reversed(data))]
+    latest["active_actions"] = [["action", 1]]
+    assert cli._offline_stream_end(opts, state) is None
+    latest.clear()
+    assert cli._offline_stream_end(opts, state) is None
+    os.utime(paths[0], (1002, 1002))
+    assert cli._offline_stream_end(opts, state) is None
+
+
+@pytest.mark.parametrize("timeout,remaining", [(None, 240), (15, 5), (8, 0)])
+def test_launch_wait_does_not_spend_its_budget_twice(timeout, remaining, monkeypatch):
+    now = [0]
+    def launch(*a, **kwargs):
+        now[0] += 10
+        return True, "Connected", 1
+    monkeypatch.setattr(cli.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cli, "launch_game", launch)
+    monkeypatch.setattr(cli, "_make_session", lambda *a: object())
+    monkeypatch.setattr(cli, "_checkpoint_launched_slot", lambda *a: None)
+    monkeypatch.setattr(cli, "_perform_wait", lambda *a: a[3])
+    opts = args(game="test", bridge=None, games_dir=None, quiet=True, wait=True,
+                defer_default_profile=True, timeout=timeout)
+    assert cli.cmd_launch(opts, object()) == remaining

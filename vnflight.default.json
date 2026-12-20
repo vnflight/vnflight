@@ -1,5 +1,5 @@
 {
-  "_comment": "vnflight game configuration. This ships with NO games attached — add your own. Each key under 'games' is a game id you choose. Entries whose key starts with an underscore are DISABLED documentation examples: copy one, remove the leading underscore, and edit the paths. See docs/USER.md (The config file) for every field.",
+  "_comment": "vnflight game configuration. This ships with NO games attached — add your own. Each key under 'games' is a game id you choose. Entries whose key starts with an underscore are DISABLED documentation examples: copy one, remove the leading underscore, and edit the paths. See docs/REFERENCE.md (The config file) for every field.",
   "profiles": {
     "turbo": {
       "allow_user_override": true,
@@ -91,21 +91,19 @@
   "games": {
     "_comment": "No games are configured out of the box. Copy an example below, drop the leading underscore, and point the paths at a game you own. See docs/USER.md.",
     "_example_local_renpy_game": {
-      "_comment": "A locally owned Ren'Py game launched directly through a Ren'Py SDK you supply. 'launch' is the command to start it (SDK executable + game project dir); paths are relative to this vnflight.json (absolute paths also work).",
+      "_comment": "A local game launched through your Ren'Py SDK. Standard SDK and executable layouts infer the handoff. 'launch' is the command to start it (SDK executable + game project dir); paths are relative to this vnflight.json (absolute paths also work).",
       "name": "My Visual Novel",
       "launch": "path/to/renpy-sdk/renpy.exe path/to/my_game",
       "briefing": "path/to/my_game/game_briefing.md",
       "default_profile": "turbo",
-      "mods": [],
-      "handoff": "environment"
+      "mods": []
     },
     "_example_sample_game_repo": {
-      "_comment": "Wiring one of the self-made sample games (its own repo). Clone the sample-game repo (e.g. 'echoes_of_tomorrow') and the 'mods' repo, point 'launch' at your Ren'Py SDK + the cloned game dir, and set 'mods_manifest' above to the mods repo's manifest.json: this entry has no 'mods' key, so its adapters come from the manifest entry for its id.",
+      "_comment": "Wiring one of the self-made sample games (its own repo). Copy this example under the manifest id (e.g. echoes_of_tomorrow). Clone the sample-game repo (e.g. 'echoes_of_tomorrow') and the 'mods' repo, point 'launch' at your Ren'Py SDK + the cloned game dir, and set 'mods_manifest' above to the mods repo's manifest.json: this entry has no 'mods' key, so its adapters come from the manifest entry for its id.",
       "name": "Echoes of Tomorrow",
       "launch": "path/to/renpy-sdk/renpy.exe path/to/echoes_of_tomorrow",
       "briefing": "path/to/echoes_of_tomorrow/game_briefing.md",
-      "default_profile": "hybrid_text",
-      "handoff": "environment"
+      "default_profile": "hybrid_text"
     },
     "_example_steam_game": {
       "_comment": "Copy this entry as 'ddlc'. Adjust both paths for your Steam library. Ordinary launches use Steam. For private saves, isolated_launch must start the game directly.",
@@ -117,17 +115,11 @@
       "isolated_launch": "\"C:/Program Files (x86)/Steam/steamapps/common/Doki Doki Literature Club/DDLC.exe\""
     },
     "_example_gog_game": {
-      "_comment": "A commercial game you own on GOG, launched via GOG Galaxy. See the mods repo README before enabling a commercial-game adapter.",
+      "_comment": "Copy this entry as 'roadwarden' for GOG Galaxy. Set mods_manifest for both Roadwarden adapters. See the mods repo README before enabling a commercial-game adapter.",
       "name": "Roadwarden",
       "launch": "goggalaxy://launchGame/1763268053",
       "default_profile": "turbo",
       "always_on": true,
-      "mods": [
-        {
-          "source": "path/to/mods/roadwarden/roadwarden.rpy",
-          "target": "vnf_inventory_stats.rpy"
-        }
-      ],
       "handoff": "launch_file"
     }
   }

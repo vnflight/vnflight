@@ -4,6 +4,5 @@ __pycache__/
 .vnflight_state.json
 *.rpyc
 cache/
-vnflight_check.py
 vnflight.json
 bridge/logs/

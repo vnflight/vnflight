@@ -27,10 +27,10 @@ import sys
 import time
 import tempfile
 import uuid
-from .credentials import CredentialError
+from .credentials import reject_token_arguments, CredentialError
 from .render_text import render_game_label, render_game_text
 from .action_outcome import action_verdict, action_exit_code
-from .session_runtime import (open_session, stop_reservation, stop_session_bridge, delegate_session,
+from .session_runtime import (BridgeOffline, open_session, stop_reservation, stop_session_bridge, delegate_session,
                               StopIncomplete, stop_incomplete_result)
 from . import __version__
 from .mod_fetch import fetch_mods_manifest
@@ -497,8 +497,7 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
     game_cfg = games_cfg.get(config_game_id, {}) if config_game_id else {}
     display_id = config_game_id or game_id
 
-    # Apply per-game defaults from the config entry: "always_on": true (or
-    # the older install_shim_flags spelling) and --no-mods.
+    # Apply the per-game adapter installation policy.
     for flag in game_cfg.get("install_shim_flags", []) or []:
         if flag == "--no-mods":
             no_mods = True
@@ -891,6 +890,82 @@ def _cli_state_key(session: BridgeClient) -> str:
     return key
 
 
+def _stream_end(session):
+    if getattr(session, "_stream_closed_seen", False) is not True:
+        return None
+    binding = getattr(getattr(session, "credential", None), "binding", None)
+    return dict(process=getattr(session, "_stream_process", None),
+                launch=getattr(binding, "game_launch_id", None),
+                bridge=getattr(binding, "bridge_launch_id", None))
+
+
+def _restore_stream_end(session, saved):
+    end = saved.get("stream_end")
+    binding = getattr(getattr(session, "credential", None), "binding", None)
+    if (isinstance(end, dict) and end.get("launch") == getattr(binding, "game_launch_id", None)
+            and end.get("bridge") == getattr(binding, "bridge_launch_id", None)):
+        session._stream_closed_seen = True
+        session._stream_process = end.get("process")
+
+
+def _offline_stream_end(args, client_state):
+    """Only a matching local reservation can replace the initial outage message."""
+    from .credentials import load_session, operator_session_directory, session_credentials, Principal
+    from .session_runtime import _session_selection
+    from types import SimpleNamespace
+    if any(getattr(args, name, None) for name in
+           ("slot_token_file", "admin_token_file", "launcher_token_file")):
+        return None
+    path = args.session_file or os.environ.get("VNFLIGHT_SESSION_ENVELOPE")
+    principal = Principal(os.environ.get("VNFLIGHT_PRINCIPAL", "operator"))
+    implicit = not path
+    if implicit:
+        # Never fall back to an older launch if the newest file has no evidence.
+        from .lib import user_data_dir
+        url = args.bridge or DEFAULT_BRIDGE_URL
+        directory = operator_session_directory(user_data_dir(), url)
+        paths = [p for p in directory.glob("*.json") if len(p.stem) == 64]
+        try:
+            ranked = sorted((p.stat().st_mtime_ns, p) for p in paths)
+        except OSError:
+            return None
+        if not ranked or (len(ranked) > 1 and ranked[-1][0] == ranked[-2][0]):
+            return None
+        path = ranked[-1][1]
+    try:
+        document = load_session(path)
+        identity = _session_selection(document, args.target_slot)
+        if identity is None:
+            return None
+        credential = session_credentials(document, identity).get("slot")
+    except (OSError, CredentialError):
+        return None
+    if credential is None:
+        return None
+    binding = credential.binding
+    if (binding.bridge_url != (args.bridge or document["bridge"]["url"])
+            or document["principal"] != principal.value):
+        return None
+    # Read only local evidence. No bridge connection or command is attempted.
+    session = SimpleNamespace(bridge_url=binding.bridge_url, slot_prefix="/" + str(binding.slot_id),
+                              credential=credential, session_runtime=SimpleNamespace(path=path, principal=principal))
+    key = _cli_state_key(session)
+    if implicit and len(paths) > 1:
+        # ClientState stores updated continuations last. Require agreement
+        # with the newest operator file before attributing an offline exit.
+        prefix = binding.bridge_url + session.slot_prefix + "#"
+        if next((k for k in reversed(client_state.data) if k.startswith(prefix)), None) != key:
+            return None
+    saved = client_state.data.get(key, {})
+    if any(saved.get(field) for field in ("active_actions", "uncertain_act_commands",
+            "uncertain_command_submissions", "pending_load", "pending_input")):
+        return None
+    _restore_stream_end(session, saved)
+    if getattr(session, "_stream_process", None) in ("gone", "exiting"):
+        return session
+    return None
+
+
 def _make_session(args: argparse.Namespace, client_state: ClientState) -> BridgeClient:
     """Create a slot-bound client and restore its owned continuation."""
     session = _select_cli_session(args, client_state)
@@ -899,6 +974,7 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
     state_key = _cli_state_key(session)
     # The live probe below validates the saved continuation (held rows included).
     saved = getattr(client_state, "data", {}).get(state_key, {})
+    _restore_stream_end(session, saved)
     session._reset_gap_cursor = saved.get('reset_gap_cursor')
     session._reset_gap_held_min = saved.get('reset_gap_held_min')
     session._reset_read_held_min = saved.get('reset_read_held_min')
@@ -908,13 +984,8 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
     session._uncertain_act_commands = saved.get("uncertain_act_commands") or {}
     session._accepted_act_commands = saved.get("accepted_act_commands") or {}
     session._retained_drag_commands = saved.get('retained_drag_commands') or {}
-    # Move existing local replay evidence out of continuation JSON once. Never
-    # forget a spent nonce merely because the storage layout changed.
-    for nonce, record in (saved.get("drag_commands") or {}).items():
-        if not session._drag_commands.claim(nonce, record) and session._drag_commands.get(nonce) != record:
-            raise CredentialError("Conflicting local drag history; no input was submitted")
     if "drag_commands" in saved:
-        client_state.delete_continuation_metadata(state_key, "drag_commands")
+        raise CredentialError("Unsupported drag history. Start a new reservation before issuing commands.")
     session._auto_action_nonce_retired = {nonce: reason for nonce, reason in
         (saved.get("retired_actions") or {}).items() if reason in PERSISTED_ACTION_RETIREMENTS}
     session._pending_input = input_continuation_metadata(saved.get("pending_input"))
@@ -1184,6 +1255,7 @@ def _write_session(
         client_state.set_continuation_metadata(state_key, {
             "instance_id": getattr(session, "instance_id", None),
             "instance_reset_generation": getattr(session, "_instance_reset_generation", None),
+            "stream_end": _stream_end(session),
             "reset_gap_cursor": getattr(session, '_reset_gap_cursor', None),
             "reset_gap_held_min": getattr(session, '_reset_gap_held_min', None),
             "reset_read_held_min": getattr(session, '_reset_read_held_min', None),
@@ -1279,8 +1351,12 @@ def _bridge_unreachable_error(args: argparse.Namespace, session: Any) -> int:
     errors. It is the one outage refusal every tool gives (R1-1): a CLI
     session is bound to a game, so "launch a game first" would replace it.
     """
-    from .action_outcome import bridge_outage_refusal
+    from .action_outcome import bridge_outage_refusal, reservation_ended_refusal
     from .presentation_lane import bridge_outage_message
+    process = getattr(session, "_stream_process", None)
+    if getattr(session, "_stream_closed_seen", False) is True and process in ("gone", "exiting"):
+        ended = reservation_ended_refusal(process)
+        return _emit_cli_result(args, ended)
     return _emit_cli_result(args, bridge_outage_refusal(
         error=bridge_outage_message(None, session.bridge_url), bridge=session.bridge_url))
 
@@ -1529,7 +1605,7 @@ def _explicit_launch_flag_profile_overrides(
     ``launch <game> --fast-forward`` sends ``fast_forward_on`` right after
     the game connects; auto-applying a default profile whose
     ``fast_forward: false`` afterwards silently reverted the explicit flag
-    (self-clobber).  Same interplay for ``--auto`` vs the profile's
+    (self-clobber).  Same interplay for the launch default vs the profile's
     ``auto_advance`` keys.  Returns {profile_key: flag} for every conflict.
     """
     skip_keys: Dict[str, str] = {}
@@ -1537,7 +1613,7 @@ def _explicit_launch_flag_profile_overrides(
         skip_keys["fast_forward"] = "--fast-forward"
     if getattr(args, "auto", False):
         # Named by what was kept, not by a flag: auto-advance is the launch
-        # default, so most users never typed --auto.
+        # default.
         skip_keys["auto_advance"] = LAUNCH_AUTO_ADVANCE_REASON
         skip_keys["auto_advance_on_start"] = LAUNCH_AUTO_ADVANCE_REASON
     return skip_keys
@@ -1653,7 +1729,14 @@ def _checkpoint_launched_slot(args: argparse.Namespace, client_state: ClientStat
         pass
 
 
+def _story_wait_budget(args):
+    from .act_settle import STORY_WINDOW_LIMITS
+    supplied = getattr(args, "timeout", None)
+    return STORY_WINDOW_LIMITS[1] if supplied is None else supplied
+
+
 def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
+    launch_started = time.monotonic()
     fast_forward = getattr(args, "fast_forward", False)
     auto_advance = getattr(args, "auto", False)
     timeout = getattr(args, "timeout", None)
@@ -1669,9 +1752,6 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
         connect_timeout=timeout,
         runtime_factory=lambda: _cli_runtime(args, create=True),
         save_slot=save_slot,
-        token=getattr(args, "token", None),
-        reservation_token=getattr(args, "reservation_token", None),
-        replacement_token=getattr(args, "replacement_token", None),
         diagnostics=launch_diagnostics,
         debug=getattr(args, "shim_debug", None),
     )
@@ -1736,9 +1816,10 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
                 if not quiet:
                     _auto_apply_default_profile(args, session, client_state)
                 wait_started_at = time.monotonic()
-                rc = _perform_wait(
-                    session, args, client_state, getattr(args, "timeout", None)
-                )
+                budget = _story_wait_budget(args)
+                if timeout is not None:
+                    budget = max(0.0, budget - (wait_started_at - launch_started))
+                rc = _perform_wait(session, args, client_state, budget)
                 if args.json:
                     # A separate, later JSON object rather than threading this
                     # through _perform_wait's many internal exit points -- it
@@ -1844,9 +1925,20 @@ def cmd_claims(args, client_state=None):
         remove_private_storage(args.remove_storage)
     if getattr(args, 'prune_project', None):
         remove_private_storage(args.prune_project, project_only=True)
-    rows = list_claims()
-    data = {"claims": rows}
-    text = json.dumps(rows, indent=2)
+    details = getattr(args, "all", False)
+    rows = list_claims(details=details)
+    if details or not rows:
+        data = {"claims": rows}
+        text = json.dumps(rows, indent=2)
+    else:
+        # Claims coordinate all data directories of this OS user.
+        from collections import Counter
+        phases = dict(Counter("unreadable" if row.get("unreadable") else
+                              row.get("phase") or "unknown" for row in rows))
+        text = ("{} launch claims across this OS account ({}). "
+                "Run claims --all for IDs, paths and blockers.").format(
+                    len(rows), ", ".join(f"{key}: {value}" for key, value in sorted(phases.items())))
+        data = {"claim_count": len(rows), "phases": phases, "note": text}
     if args.remove_storage:
         data["removed_storage"] = args.remove_storage
         text = f"Removed private storage at {args.remove_storage}." + ("\n" + text if rows else "")
@@ -1905,6 +1997,10 @@ def cmd_stop(args, client_state):
                         if key.startswith(slot_key + "#")]
         for key in [slot_key] + session_rows:
             client_state.invalidate_continuation(key)
+            # Archive reads still use this reader's cursor and deferred rows.
+            # The live instance probe discards them for a replacement game.
+            if key != slot_key and client_state.data[key].get("instance_id"):
+                continue
             client_state.set_cursor(key, 0)
             client_state.set_deferred_events(key, [])
             client_state.set_delivered_action_events(key, {})
@@ -2360,6 +2456,12 @@ def _perform_wait(
             params["_result_deadline"] = deadline
         result = handle_tool(ctx, "wait", params)
         result = _cli_result_guidance(result)
+        if (result.get("stream_closed") and not result.get("closure_note")
+                and result.get("reason") != "reservation_ended" and result.get("status") != "ended"):
+            # A fresh CLI invocation needs the next step even when this
+            # read also delivered the closing marker.
+            from .action_outcome import _session_ended_text
+            result["closure_note"] = _session_ended_text(result.get("process"))
         diagnostics = result.get("_diagnostic_events") or []
         if _diag_events_enabled(args):
             result["diag_events"] = diagnostics
@@ -2377,6 +2479,10 @@ def _perform_wait(
             _save_session(session, args, client_state)
             return 3
         denied = _slot_access_denied(session)
+        if result.get("stream_closed") and result.get("reason") == "reservation_ended":
+            _emit_cli_result(args, result, json_tool="wait")
+            _save_session(session, args, client_state)
+            return action_exit_code(result) or 0
         if denied or not _bridge_is_up(session):
             # Render consumed story before reporting access or transport failure.
             if result.get("text") or result.get("story") or result.get("_outage_reported"):
@@ -2403,6 +2509,11 @@ def _perform_wait(
                       and not getattr(args, "continue_after_ending", False))
         boundary = transport_abort or new_ending or wait_reached_stop(result)
         expired = deadline is not None and time.monotonic() >= deadline
+        if (expired and not boundary and not result.get("error")
+                and not any(result.get(key) for key in ("warning", "pacing_guidance", "closure_note",
+                                                         "transaction", "action_nonce", "_interrupted"))):
+            from .act_settle import act_story_handback_hint
+            result["warning"] = act_story_handback_hint()
         if not (boundary or expired):
             # This command keeps waiting and receives the final lines itself.
             result.pop("closure_note", None)
@@ -2455,7 +2566,7 @@ def cmd_wait(args: argparse.Namespace, client_state: ClientState) -> int:
         _save_session(session, args, client_state)
         return rc
     _mark_current_events_seen_for_explicit_wait(session, args)
-    return _perform_wait(session, args, client_state, getattr(args, "timeout", None))
+    return _perform_wait(session, args, client_state, _story_wait_budget(args))
 
 
 def cmd_autoplay(args: argparse.Namespace, client_state: ClientState) -> int:
@@ -2609,11 +2720,14 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
         return _bridge_unreachable_error(args, session)
     visible = {key: value for key, value in result.items()
                if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason"}}
-    if not visible.get("pending") and not visible.get("buttons") and not visible.get("closed_sections"):
+    if result.get("stream_closed"):
+        # Keep state's terminal wording or its instruction to drain final lines.
+        visible = result
+    elif not visible.get("pending") and not visible.get("buttons") and not visible.get("closed_sections"):
         if result.get("unread_story") or (result.get("_data") or {}).get("unread_story"):
             # state holds the decision until its story is read; "no choices"
             # would be untrue.
-            visible["text"] = ("There is unread story before the current decision. "
+            visible["text"] = ("There is unread story. No decision is shown yet. "
                                "Call the CLI `wait` command to read it and receive the controls in order.")
         else:
             visible["text"] = "No choices or items available."
@@ -2931,7 +3045,7 @@ def cmd_cmd(args: argparse.Namespace, client_state: ClientState) -> int:
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, name, result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -2992,7 +3106,7 @@ def cmd_back_all(args: argparse.Namespace, client_state: ClientState) -> int:
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, "back_all", result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -3029,7 +3143,8 @@ def _cmd_story_navigation(
         if command_name == "rewind" and not isinstance(result.get("wait"), dict):
             # The landing read did not arrive; the game stays held there.
             line += " " + rewind_landing_unread_note()
-        elif command_name in ("replay", "advance") and not getattr(args, "wait", False):
+        elif (command_name in ("replay", "advance") and not getattr(args, "wait", False)
+              and not isinstance(result.get("wait"), dict)):
             # As the MCP reply says; with --wait the read follows right here.
             line += " " + story_landed_note()
         return line
@@ -3053,7 +3168,7 @@ def _cmd_story_navigation(
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, command_name, result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -3182,7 +3297,7 @@ def cmd_load(args: argparse.Namespace, client_state: ClientState) -> int:
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, "load", result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -3487,7 +3602,7 @@ def cmd_progress(args: argparse.Namespace, client_state: ClientState) -> int:
 
 
 # Subcommands that must not receive the common override copies: they
-# define their own --bridge/--token/--slot with distinct semantics.
+# define their own --bridge/--slot with distinct semantics.
 _NO_COMMON_OVERRIDE_SUBCOMMANDS = {"mcp", "bridge"}
 
 # (sub_dest, global_dest) pairs for post-subcommand copies of common
@@ -3498,7 +3613,6 @@ _NO_COMMON_OVERRIDE_SUBCOMMANDS = {"mcp", "bridge"}
 _COMMON_OVERRIDE_DESTS = (
     ("sub_target_slot", "target_slot"),
     ("sub_bridge", "bridge"),
-    ("sub_token", "token"),
     ("sub_quiet", "quiet"),
     ("sub_json", "json"),
     ("sub_debug_json", "debug_json"),
@@ -3532,12 +3646,6 @@ def _add_common_override_args(
             default=None,
             help="Bridge server URL (same as the global --bridge)",
         )
-    sub_parser.add_argument(
-        "--token",
-        dest="sub_token",
-        default=None,
-        help="Retired: use --session-file or a typed credential file",
-    )
     sub_parser.add_argument(
         "--quiet",
         dest="sub_quiet",
@@ -3641,18 +3749,11 @@ def build_parser() -> argparse.ArgumentParser:
             "a game launch id already provisioned in the selected session."
         ),
     )
-    connection.add_argument(
-        "--token",
-        default=None,
-        help=(
-            "Retired: use --session-file or a role-specific credential file"
-        ),
-    )
     for option in ("session-file", "admin-token-file", "launcher-token-file", "slot-token-file"):
         connection.add_argument("--" + option, default=None)
     connection.add_argument("--admin-override", action="store_true", help="Explicit audited operator override")
     connection.add_argument(
-        "--games-dir", help="Root directory containing games (default: auto-detect)"
+        "--games-dir", help="Project root holding vnflight.json (default: found next to the code)"
     )
 
     output.add_argument(
@@ -3731,15 +3832,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable fast-forward mode (instant text, no delays)",
     )
-    # Auto-advance is on by default, as for an MCP launch: `wait` then reads
-    # on to the next decision. --auto is kept as an accepted no-op.
-    p_launch.add_argument(
-        "--auto",
-        dest="auto",
-        action="store_true",
-        default=True,
-        help="Auto-advance on (the default; kept for existing commands)",
-    )
     p_launch.add_argument(
         "--no-auto",
         dest="auto",
@@ -3755,7 +3847,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=None,
-        help="Connection window in seconds, at most 900 (default: 30 direct, 90 store); also bounds --wait",
+        help="Connection window in seconds, at most 900 (default: 30 direct, 90 store); --wait uses the remaining budget",
     )
     p_launch.add_argument(
         "--save-slot",
@@ -3779,22 +3871,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Turn the shim's debug log off for this launch",
     )
     p_launch.add_argument(
-        "--reservation-token",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    p_launch.add_argument(
-        "--replacement-token",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    p_launch.add_argument(
         "--defer-default-profile",
         action="store_true",
         help=argparse.SUPPRESS,
     )
 
     p_claims = sub.add_parser('claims', help='Operator: inspect launch claims or release a proven-dead owner')
+    p_claims.add_argument('--all', action='store_true', help='Show individual claims across this OS account')
     p_claims.add_argument('--release', metavar='CLAIM_ID')
     p_claims.add_argument('--prune-project', metavar='PRIVATE_ROOT',
         help='Remove unclaimed generated project inputs while retaining saves and persistent data')
@@ -3870,7 +3953,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=None,
-        help="Event-wait budget in seconds; final screen settling may add time (default: none)",
+        help="Total budget in seconds (plain wait defaults to the story cap, normally 240 s)",
     )
     p_wait.add_argument(
         "--verbose",
@@ -4205,9 +4288,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_mcp = sub.add_parser(
-        "mcp", help="Start an MCP server for AI agents (Claude Desktop, Cursor, etc.)"
+        "mcp", allow_abbrev=False, help="Start an MCP server for AI agents (Claude Desktop, Cursor, etc.)"
     )
-    # Distinct dests from the global --bridge/--token: argparse subparser
+    # Distinct dests from the global --bridge: argparse subparser
     # defaults would otherwise clobber a value parsed by the main parser
     # (``vnflight.py --bridge URL mcp`` must keep working).
     p_mcp.add_argument(
@@ -4218,15 +4301,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Bridge server URL to connect this MCP session to "
             "(omit both bridge and session to start a private bridge)"
-        ),
-    )
-    p_mcp.add_argument(
-        "--token",
-        dest="mcp_token",
-        default=None,
-        metavar="TOKEN",
-        help=(
-            "Retired: use --session-file"
         ),
     )
     p_mcp.add_argument("--game", default=None, help="Game ID or slot to connect to")
@@ -4251,12 +4325,6 @@ def build_parser() -> argparse.ArgumentParser:
             "enabled by --capabilities."
         ),
     )
-    p_mcp.add_argument(
-        "--debug",
-        action="store_true",
-        help="Enable diagnostic/admin MCP tools (legacy alias)",
-    )
-
     p_bridge = sub.add_parser(
         "bridge", help="Start the bridge server (standalone, blocks until stopped)"
     )
@@ -4264,16 +4332,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge.add_argument("--port", type=int, default=8385, help="Port to bind (default: 8385)")
     p_bridge.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
                          help="Suppress routine HTTP request logs; retain bridge diagnostics")
-    # Its own dest: sharing the global one would clobber a global --token.
-    p_bridge.add_argument("--token", dest="bridge_token", default=None,
-                          help="Retired: use VNFLIGHT_ADMIN_TOKEN in the bridge environment")
-    p_bridge.add_argument(
-        "--require-token",
-        action="store_true",
-        default=False,
-        help="Deprecated no-op: authentication is always required",
-    )
-
     # Accept the common global flags after the subcommand too.  `reset`
     # keeps its historical `--bridge` (= also reset the bridge server),
     # so it only gets the non-conflicting copies.
@@ -4340,11 +4398,11 @@ COMMAND_MAP = {
 
 def main() -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    reject_token_arguments(parser, sys.argv[1:])
+    args, unknown = parser.parse_known_args()
+    if unknown:
+        parser.error("Unrecognized arguments. Use --help for supported options.")
     _merge_subcommand_override_flags(args)
-    if any(getattr(args, name, None) is not None for name in (
-            "token", "mcp_token", "bridge_token", "reservation_token", "replacement_token")):
-        parser.error("Raw-token arguments are retired; use --session-file or typed credential files")
     if args.bridge is not None:
         try:
             args.bridge = normalize_bridge_url(args.bridge)
@@ -4378,7 +4436,6 @@ def main() -> int:
                 bridge_url=bridge_url,
                 game=args.game,
                 slot=getattr(args, "slot", None) or getattr(args, "target_slot", None),
-                debug=getattr(args, "debug", False),
                 session_file=getattr(args, "session_file", None),
                 capabilities=getattr(args, "capabilities", None),
                 tools=getattr(args, "tools", None),
@@ -4407,7 +4464,6 @@ def main() -> int:
             port=args.port,
             verbose=not args.quiet,
             admin_token=None,
-            require_token=args.require_token,
         )
         return 0
 
@@ -4437,7 +4493,16 @@ def main() -> int:
                 args.bridge = load_session(path)["bridge"]["url"] if path else DEFAULT_BRIDGE_URL
             with client_state.invocation(args.bridge):
                 return _report_continuation_save_error(args, handler(args, client_state))
-        probe = _select_cli_session(args, client_state)
+        try:
+            probe = _select_cli_session(args, client_state)
+        except BridgeOffline:
+            if args.command in ("wait", "state", "poll", "act", "choices", "advance", "info",
+                                "adjust", "drag", "input", "back", "back_all", "rewind", "replay",
+                                "sections", "saves", "history", "screenshot", "inspect", "progress"):
+                closed = _offline_stream_end(args, client_state)
+                if closed is not None:
+                    return _bridge_unreachable_error(args, closed)
+            raise
         prefix = probe.slot_prefix
         selected = probe.resolve_slot_info(prefix.strip("/")) if prefix else None
         with client_state.invocation(args.bridge, slot=prefix or None):

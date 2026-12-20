@@ -30,6 +30,7 @@ import calendar
 import signal
 import subprocess
 import hmac
+import logging
 import random
 import secrets
 import urllib.parse
@@ -294,6 +295,15 @@ class JsonlStore:
 _session_held_locks = threading.local()
 
 
+def reject_token_arguments(parser, argv):
+    """Keep accidental secrets out of argparse's unknown-argument diagnostics."""
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg.partition("=")[0] in ("--token", "--reservation-token", "--replacement-token"):
+            parser.error("Use --session-file or typed credential files for authentication")
+
+
 def is_path_link(path):
     """Reject links/reparse points also on Python versions before is_junction."""
     try:
@@ -501,11 +511,14 @@ def resolve_credentials(principal, binding, explicit=None, environment=None, sto
     return ResolvedCredentials(principal, binding, **selected)
 
 
-def operator_session_path(data_dir, binding: CredentialBinding) -> Path:
-    def digest(value):
-        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+def operator_session_directory(data_dir, bridge_url: str) -> Path:
     return (Path(data_dir).absolute() / "sessions" / "operator" /
-            digest(binding.bridge_url) / (digest(binding.bridge_launch_id) + ".json"))
+            hashlib.sha256(bridge_url.encode("utf-8")).hexdigest())
+
+
+def operator_session_path(data_dir, binding: CredentialBinding) -> Path:
+    filename = hashlib.sha256(binding.bridge_launch_id.encode("utf-8")).hexdigest() + ".json"
+    return operator_session_directory(data_dir, binding.bridge_url) / filename
 
 
 def agent_session_path(data_dir, session_id: str) -> Path:
@@ -3184,9 +3197,12 @@ def claim_reclaimable(claim, *, owner_cleanup=False):
     return claim_recovery(claim, owner_cleanup=owner_cleanup)['reclaimable']
 
 
-def list_claims():
+def list_claims(*, details=True):
     with _registry_lock():
         claims = [(path, _claim_or_error(path)) for path in _install_claim_directory().glob('*.json')]
+    if not details:
+        return [dict(phase=claim.get("phase"), unreadable=claim.get("unreadable"))
+                for _, claim in claims if claim is not None]
     # Process census can take seconds. Listing never holds the registry lock
     # during it, and acquisition rechecks identities under its own lock.
     return [dict(claim, claim_id=path.stem,
@@ -3321,7 +3337,7 @@ def release_stopped_plan(runtime, identity, *, stopped_process=None):
     return True
 
 
-def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None):
+def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, blockers=None):
     """Would stop's claim release leave a possibly running game?
 
     Asked before stop releases its reservation, so the uncertainty becomes a
@@ -3341,6 +3357,8 @@ def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None):
             and _owned_identity_state(claim['game'], stopped_process) == 'alive'):
         return False
     decision = claim_recovery(claim, owner_cleanup=True)
+    if blockers is not None:
+        blockers.update(decision['blockers'])
     if decision['reclaimable']:
         return False
     return not (set(decision['blockers']) == {'creator'} and not claim.get('spawn_admitted'))
@@ -3965,6 +3983,10 @@ def _execute_plan(plan, runtime, identity, spawn, *, before_spawn=None):
 _PRIVATE_CREATOR_UNSET = object()
 
 
+class BridgeOffline(CredentialError):
+    """The CLI can still display a recorded end for the selected reader."""
+
+
 class _PrivateBridgeStartupRetry(CredentialError):
     """A private listener may race its chosen port; retry only after cleanup."""
     cleanup_verified = False
@@ -4253,7 +4275,7 @@ def slow_start_message(slow, attached=True):
     else:
         text = 'The game has not registered within {:g} s; it may still be starting.'
     options = ("auto-advance and the game's bridge settings were" if mcp else
-               "launch options such as --auto or --fast-forward and the game's bridge settings were")
+               "launch options such as --no-auto or --fast-forward and the game's bridge settings were")
     relaunch = (tool_ref('launch', game_id=game, timeout=Ellipsis) if mcp
                 else '`launch {} --timeout SECONDS`'.format(game))
     if not attached:
@@ -4758,9 +4780,10 @@ class SessionRuntime:
         return build_child_env(os.environ, kind='game', shim_token=secret,
             game_launch_id=identity, game_id=record['game_id'], bridge_url=self.binding.bridge_url, **options)
 
-    def reservation_status(self, identity):
+    def reservation_status(self, identity, *, deadline=None):
         client = self.client(selector=identity)
-        return client._request("GET", self.binding.bridge_url + "/reservations/" + quote(identity, safe=""))
+        return client._request("GET", self.binding.bridge_url + "/reservations/" + quote(identity, safe=""),
+                               deadline=deadline)
 
     def prune_retired_history(self, *, keep=128, max_checks=8):
         """Forget old local credentials only after authenticated bridge retirement.
@@ -4872,8 +4895,8 @@ def open_session(*, bridge_url=None, session_file=None, principal=None, selector
         status = probe_bridge(url)
     if status is None and not (allow_offline and supplied):
         if principal == Principal.AGENT:
-            raise CredentialError("Bridge unavailable. Ask the operator to restore the bridge for this session.")
-        raise CredentialError("Bridge unavailable. Start it or launch a game; for an old owned game, select its --session-file to clean up")
+            raise BridgeOffline("Bridge unavailable. Ask the operator to restore the bridge for this session.")
+        raise BridgeOffline("Bridge unavailable. Start it or launch a game; for an old owned game, select its --session-file to clean up")
     current = CredentialBinding(url, status["bridge_launch_id"]) if status else None
     if document is not None:
         binding = CredentialBinding(url, document["bridge"]["bridge_launch_id"])
@@ -5299,10 +5322,13 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
     # this stop can report clean success (a peer may have retained it
     # before or after freeing the slot).
     pending_seen = False
+    pending_census = None
+    blockers = {}
 
-    def read_status(*, before_decision=True):
+    def read_status(*, before_decision=True, deadline=None):
         nonlocal shared, record, exit_observation, pending_seen
-        code, reply = runtime.reservation_status(identity)
+        code, reply = (runtime.reservation_status(identity) if deadline is None else
+                       runtime.reservation_status(identity, deadline=deadline))
         cleanup = reply.get('cleanup') if isinstance(reply, dict) else None
         if isinstance(cleanup, dict) and cleanup.get('pending'):
             pending_seen = True
@@ -5342,6 +5368,40 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             terminal = _reservation_terminal(code, live_status)
         elif process_state != "dead":
             raise CredentialError("Reservation state is unresolved; retain the session and retry stop")
+        # Poll before choosing the claimed-game path. A store launch can
+        # register during this grace period and must then receive quit.
+        if (matching and not terminal and code == 200 and release_install
+                and record.get("launch_file") and not owned and not launched_children
+                and live_status.get("state") == "pending" and not live_status.get("game_pid")
+                and not pending_seen):
+            # (intra-package import stripped by build)
+            pass
+            deadline = time.monotonic() + 3.0
+            for attempt in range(12):
+                blockers.clear()
+                try:
+                    pending_census = stopped_plan_cleanup_uncertain(runtime, identity, blockers=blockers)
+                except (CredentialError, OSError):
+                    pending_census = True
+                    break
+                if not pending_census or attempt == 11 or deadline - time.monotonic() <= .25:
+                    break
+                logging.getLogger(__name__).debug("Stop awaiting installation census: %s", blockers)
+                time.sleep(.25)
+                code, fresh = read_status(deadline=deadline)
+                if _reservation_terminal(code, fresh):
+                    raise CredentialError("Reservation changed during stop; retain the session and retry stop")
+                if code != 200:
+                    # No observation. Recheck the census and the reservation
+                    # through normal cleanup before attempting a release.
+                    pending_census = None
+                    blockers.clear()
+                    break
+                live_status = fresh
+                if fresh.get("state") != "pending" or fresh.get("game_pid") or pending_seen:
+                    pending_census = None
+                    blockers.clear()
+                    break
         if matching and not terminal and code == 200 and live_status["state"] == "claimed":
             registered_pid = live_status.get('game_pid')
             if record.get('launch_resources') and registered_pid is None and process_state != 'dead':
@@ -5504,11 +5564,16 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # (intra-package import stripped by build)
         pass
         try:
-            uncertain = stopped_plan_cleanup_uncertain(runtime, identity, stopped_process=owned)
+            uncertain = (pending_census if pending_census is not None else
+                         stopped_plan_cleanup_uncertain(runtime, identity, stopped_process=owned,
+                                                        blockers=blockers))
         except (CredentialError, OSError):
             uncertain = True
         if uncertain:
             cleanup_problem = 'Installation cleanup is unconfirmed; the game may still be running.'
+            if blockers:
+                cleanup_problem += " Installation census: " + ", ".join(
+                    "{}={}".format(k, v) for k, v in sorted(blockers.items())) + "."
             # The census still finds a game process: never "has probably exited".
             progress["exited"] = False
             retain_body = {'operation': 'retain', 'basis': 'installation'}
@@ -5539,6 +5604,9 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 if attempt or process_state != "dead":
                     raise CredentialError("Could not confirm ended reservation; record retained")
                 break
+            if (final.get("state") == "claimed" and isinstance(live_status, dict)
+                    and live_status.get("state") == "pending"):
+                raise CredentialError("Game registered just before release; reservation retained. Retry stop.")
             ok, response = slot_client.free_slot(record["slot_id"])
             if ok:
                 reservation_released = True
@@ -7838,13 +7906,19 @@ def bridge_outage_refusal(error="Nothing was done: the bridge did not answer.", 
     return refusal("bridge_unavailable", error, _tool_error=True, **fields)
 
 
+def _session_ended_text(process):
+    fact = {"gone": "The game process exited.", "exiting": "The game is exiting."}.get(
+        process, "The reservation ended. Game exit is unconfirmed.")
+    return fact + " This session is over. Launch the game again to continue."
+
+
 def reservation_ended_refusal(process=None, **fields) -> dict:
     """The one refusal for any game tool after its reservation ended (R1-6).
 
     Nothing was sent: an ended reservation has no live controls. ``process``
     is what is known about the game process, as wait reports it.
     """
-    return refusal("reservation_ended", "The reservation ended. There are no live controls to act on.",
+    return refusal("reservation_ended", _session_ended_text(process),
                    stream_closed=True, process=process or "unconfirmed", **fields)
 
 
@@ -9761,10 +9835,15 @@ def has_new_actionable_button(screen: dict | None, initial_signature: str | None
                for row in enabled_button_content(screen))
 
 
+def playback_in_progress(status: dict) -> bool:
+    """A linked line is still advancing while its text is being revealed."""
+    return status.get("pause_reason") in (None, "dialogue_revealing")
+
+
 def auto_reading_line(status: object) -> bool:
     """A line that is on screen and advancing without the reader's help."""
     return bool(isinstance(status, dict) and status.get("line_awaits_click") is True
-                and not status.get("pause_reason")
+                and playback_in_progress(status)
                 and (status.get("auto_advance_requested") or status.get("native_afm_enabled")))
 
 
@@ -12190,6 +12269,8 @@ def append_story_part(rows: list[Section], part: Section) -> None:
     delta = _proven_extension(previous, part)
     if delta is not None:
         row = dict(part)
+        if "_rollback_following" in previous:
+            row.setdefault("_rollback_following", previous["_rollback_following"])
         if row.get("type") == "narration" and previous.get("type") == "dialogue":
             row.update(type="dialogue", character=previous["character"])
         if previous.get("continuation"):
@@ -12287,6 +12368,10 @@ def story_section(row: Section, *, protect_text: bool = True) -> Section:
     if row.get("type") == "dialogue":
         character = render_speaker(row["character"]) if protect_text else row["character"]
         text = ("[user] " if row.get("user") else "") + f"[{character}] {text}"
+    if "_rollback_following" in row:
+        text = "> " + text
+        if row["_rollback_following"]:
+            text += "\n  " + row["_rollback_following"]
     section = dict(channel="text", text=text)
     if is_story_progress(row):
         section["_story_progress"] = True
@@ -17930,7 +18015,7 @@ def _only_playback_shortcuts(screen, frame):
     status = frame.get("playback_status") or {}
     # Between automatic lines the click flag drops during the redraw.
     redraw = (isinstance(status, dict) and status.get("line_awaits_click") is False
-              and status.get("native_afm_enabled") and not status.get("pause_reason"))
+              and status.get("native_afm_enabled") and playback_in_progress(status))
     return ((auto_reading_line(status) or redraw)
             and not any(data.get(key) for data in (screen, frame)
                         for key in ("overlay_active", "modal_screens", "awaited_screens", "timed_choice",
@@ -21278,7 +21363,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
                 continue
             if (getattr(self, "_last_poll_held_for_advance", False)
-                    and not self._prefetched_events):
+                    and time.monotonic() >= _min_wait_until and not self._prefetched_events):
                 # A restored, rewound or fixed-rollback line held for
                 # advance(): the same stop as a held line, so a looping
                 # caller (the CLI wait) ends here too.
@@ -24502,14 +24587,14 @@ def cli_command_hint() -> str:
         # double quotes, so such paths get its literal single quotes (also
         # literal in POSIX shells; cmd, rarely used by agents, cannot take them).
         if os.name != "nt":
-            return "python " + shlex.quote(path)
+            return "python3 " + shlex.quote(path)
         if re.search(r"[$`]", path) and "'" not in path:
             return "python '" + path + "'"
         return "python " + (f'"{path}"' if re.search(r"[\s&|<>^()%!,;=`'$@{}]", path) else path)
     root = _find_project_root()
     if (root / "dist" / "vnflight.py").exists():
-        return "python dist/vnflight.py"
-    return "python vnflight.py"
+        return "python dist/vnflight.py" if os.name == "nt" else "python3 dist/vnflight.py"
+    return "python vnflight.py" if os.name == "nt" else "python3 vnflight.py"
 
 
 def default_state_dir() -> str:
@@ -24738,7 +24823,7 @@ class ClientState:
                 if 'cursor' in row and (type(row['cursor']) is not int or row['cursor'] < 0):
                     raise ValueError('Invalid cursor')
                 for name in ('uncertain_act_commands', 'accepted_act_commands', 'action_started',
-                             'action_unknown_streak', 'retained_drag_commands', 'drag_commands',
+                             'action_unknown_streak', 'retained_drag_commands',
                              'retired_actions', 'delivered_action_events'):
                     if name in row and not isinstance(row[name], dict):
                         raise ValueError('Invalid continuation ledger')
@@ -24759,7 +24844,7 @@ class ClientState:
                     raise ValueError('Invalid event row')
                 if any(not isinstance(item, str) or not item for item in row.get('delivered_input_results', [])):
                     raise ValueError('Invalid delivered input identity')
-                for name in ('uncertain_act_commands', 'accepted_act_commands', 'retained_drag_commands', 'drag_commands'):
+                for name in ('uncertain_act_commands', 'accepted_act_commands', 'retained_drag_commands'):
                     if any(not isinstance(item, dict) for item in row.get(name, {}).values()):
                         raise ValueError('Invalid ledger row')
                 if any(not isinstance(nonce, str) or not nonce or type(value) not in (int, float)
@@ -25011,10 +25096,6 @@ class ClientState:
         for name, value in values.items():
             self.data.setdefault(key, {})[name] = value
             self._record_mutation("set", (key, name), value)
-
-    def delete_continuation_metadata(self, key: str, name: str) -> None:
-        self.data.get(key, {}).pop(name, None)
-        self._record_mutation("delete", (key, name))
 
     def clear_row(self, key: str) -> None:
         """Reset exactly one continuation row (a session key keeps its '#owner')."""
@@ -25365,24 +25446,14 @@ def _shim_fingerprint(path: Path) -> str:
 
 
 def game_wants_always_on(game_cfg: Optional[dict]) -> bool:
-    """Whether a game entry asks for the always-on shim.
-
-    ``"always_on": true`` is the primary spelling; the older
-    ``"install_shim_flags": ["--always-on"]`` keeps working.  Both
-    install-shim and the stale-shim check go through here, so the two
-    never disagree about what the installed copy should look like.
-    """
-    cfg = game_cfg or {}
-    if cfg.get("always_on") is True:
-        return True
-    flags = cfg.get("install_shim_flags") or []
-    return isinstance(flags, (list, tuple)) and "--always-on" in flags
+    """Keep installation and stale-shim detection on the same activation setting."""
+    return (game_cfg or {}).get("always_on") is True
 
 
 def _expected_fingerprints(source: Path, always_on: bool) -> set:
     """Fingerprints an installed file may legitimately have.
 
-    ``--always-on`` games (see ``install_shim_flags`` in the config) get one
+    ``--always-on`` games (see ``always_on`` in the config) get one
     line rewritten at install time, so their correct installed shim does NOT
     match the source byte-for-byte. When always-on is required, only the
     patched form is valid.
@@ -26248,7 +26319,6 @@ def shim_source_path(games_dir: Optional[str] = None) -> Path:
 _CONFIG_NUMBER = (int, float)
 _CONFIG_FILE_FIELDS = {
     "games": dict, "profiles": dict, "mods_manifest": str, "mods_snapshot": dict,
-    "bridge_script": None,  # Read by companion tools sharing this file; core ignores it.
     # Default seconds of flowing story per act()/wait() (handlers._story_window).
     "story_window_seconds": _CONFIG_NUMBER,
 }
@@ -26257,15 +26327,9 @@ _CONFIG_GAME_FIELDS = {
                      "briefing_text", "default_profile", "debug_logs", "adapters",
                      "handoff", "isolated_handoff", "external_links"), str),
     **dict.fromkeys(("debug", "always_on", "move_host_pointer", "infer_endings",
-                     "multi_instance", "strict_action_bindings"), bool),
+                     "strict_action_bindings"), bool),
     "mods": list, "install_shim_flags": list,
     "story_window_seconds": _CONFIG_NUMBER,
-    # Companion tools that share this file own these values; core only
-    # recognizes the names so a shared file still passes strict validation.
-    **dict.fromkeys(("overlay", "default_hints", "hint_sets", "journal", "journal_scope")),
-    # False when the game disables rollback (Roadwarden), so a tool that writes
-    # the agent's prompt can say rewind is unavailable before it is needed.
-    "rewind": bool,
 }
 
 
@@ -26316,10 +26380,10 @@ def _config_validation_error(config: dict) -> Optional[str]:
                     return f"{prefix}.{key} must be environment or launch_file"
             if "external_links" in entry and entry["external_links"] not in ("return", "open"):
                 return f"{prefix}.external_links must be return or open"
-            if any(flag not in ("--always-on", "--no-mods")
+            if any(flag != "--no-mods"
                    for flag in entry.get("install_shim_flags", [])):
                 return (f"{prefix}.install_shim_flags must be a list containing only "
-                        "--always-on and --no-mods")
+                        "the --no-mods flag")
     if "mods_snapshot" in config:
         return fields(config["mods_snapshot"], {"url": str, "sha256": str}, "mods_snapshot.")
     return None
@@ -27920,6 +27984,8 @@ def _timeline_boundary_text(event: dict, *, adjacent_landing: str = "") -> str |
                 '; the line after it was shown before the rewind' if after is not None else '')]
             if before is not None:
                 lines.append('  ' + _landing_line(before))
+            if adjacent_landing == "below":
+                return '\n'.join(lines)  # The actual story row carries the marker and following quote.
             lines.append('> ' + ('(story line {})'.format(adjacent_landing) if adjacent_landing else _landing_line(landed)))
             if after is not None:
                 lines.append('  ' + _landing_line(after))
@@ -28371,6 +28437,17 @@ def build_wait_data(events: list[dict], pending: dict | None = None,
                 continue
             if quotes(story[neighbor], landed):
                 item["text"] = _timeline_boundary_text(event, adjacent_landing=direction)
+                after = event["landed_after"].get("after")
+                following = isinstance(after, dict) and isinstance(after.get("what"), str)
+                if direction == "below" and (following or isinstance(landed.get("before"), dict)
+                                             and isinstance(landed["before"].get("what"), str)):
+                    # Keep this row's occurrence, speaker and pictures. An
+                    # empty following quote still marks the landing itself.
+                    row = story[neighbor]
+                    row["_rollback_following"] = _landing_line(after) if following else ""
+                    # Composition rebuilds extended lines from their atoms.
+                    if row.get("_story_parts"):
+                        row["_story_parts"][-1]["_rollback_following"] = row["_rollback_following"]
                 break
     out: dict[str, Any] = {"story": story}
     if command_results:
@@ -29142,8 +29219,8 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict
     if data.get("unread_story"):
         result["unread_story"] = True
         result["pacing_guidance"] = (
-            "There is unread story before the current decision. Call {} "
-            "to read it and receive the controls in order.".format(tool_ref("wait")))
+            "There is unread story. No decision is shown yet. Call {} "
+            "to read it and receive any controls in order.".format(tool_ref("wait")))
         return result
     timed = data.get("timed_choice")
     if isinstance(timed, dict):
@@ -29247,8 +29324,8 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict
         return result
     if status.get("pause_reason") == "dialogue_links":
         result["pacing_guidance"] = (
-            "This line contains clickable links. Use {} on a link, or {} "
-            "to continue reading without following one. Waiting alone keeps the line open.".format(
+            "Choose a numbered link with {}, or continue without following a link "
+            "with {}. Waiting alone keeps the line open.".format(
                 tool_ref("act"), tool_ref("advance")))
         return result
     if status.get("pause_reason") == "held_for_advance":
@@ -33745,10 +33822,15 @@ def show_sections(client, fresh: dict, requested: dict, fmt: str) -> dict:
     names = display_names(headers.values())
     known = _known_sections(cats, extra)
     picked = {}
+    missing = []
     for action in SECTION_ARGUMENTS:
         for name in requested.get(action, ()):
             found = _find_section(known, name)
             if not found:
+                if action == "open":
+                    if name not in missing:
+                        missing.append(name)
+                    continue
                 return refusal("unknown_section", 'No section named "{}" on this screen. Its sections: {}.'.format(
                     name, _quoted_names(names[headers[cat]] for cat in cats)))
             if len(found) > 1 and len({_section_key(row[1]) for row in found}) == 1:
@@ -33764,6 +33846,9 @@ def show_sections(client, fresh: dict, requested: dict, fmt: str) -> dict:
                                '"{}" is always shown; it cannot be closed.'.format(names[header]))
             if cat not in picked.setdefault(action, []):
                 picked[action].append(cat)
+    if missing and not picked:
+        return refusal("unknown_section", 'No section named {} on this screen. Its sections: {}.'.format(
+            _quoted_names(missing), _quoted_names(names[headers[cat]] for cat in cats)))
     both = [cat for cat in picked.get("open", ()) if cat in picked.get("close", ())]
     if both:
         return refusal("invalid_arguments",
@@ -33783,6 +33868,8 @@ def show_sections(client, fresh: dict, requested: dict, fmt: str) -> dict:
     if picked.get("open"):
         notes.append("Replies show {} in full from now on.".format(
             _quoted_names(names[headers[cat]] for cat in picked["open"])))
+    if missing:
+        notes.append("Not on this screen, left unchanged: {}.".format(_quoted_names(missing)))
     if picked.get("close"):
         notes.append("Replies fold {} from now on.".format(
             _quoted_names(names[headers[cat]] for cat in picked["close"])))
@@ -37085,7 +37172,8 @@ def _run_public_tool_in_lane(ctx, name, params, handler):
                 return result
             if (
                 isinstance(result, dict)
-                and name in _OVERLAY_PRESENTATION_RESULT_TOOLS
+                and (name in _OVERLAY_PRESENTATION_RESULT_TOOLS
+                     or (name in ("advance", "command") and isinstance(result.get("wait"), dict)))
                 and result.get("requested_tool_was_run") is not False
             ):
                 # Nested waits may book rows, but the serialized composed
@@ -37292,7 +37380,7 @@ def _normalize_terminal_act_result(result: dict) -> None:
     if isinstance(warning, str) and warning.startswith((
         "The choice resolved,",
         "The action was accepted, but its result is still settling.",
-        "Available output is shown; transaction confirmation is still settling.",
+        "Available output is shown.",
         "The successor menu is visible, but the prior action is still settling.",
         "The transaction is still settling.",
         "The action was submitted, but execution is not confirmed.",
@@ -38050,7 +38138,8 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     if state == "settled":
         if (rendered.get("_title_boundary") and rendered.get("buttons")
                 and transaction.get("settled_by") == "native_choice_screen_successor"):
-            rendered["brief"] = _title_wait_hint()
+            controls = (rendered.get("_data") or {}).get("_title_controls")
+            rendered["brief"] = _game_menu_page_note() if _has_open_menu_page(controls) else _title_wait_hint()
             return
         disabled_only = _disabled_options_state(rendered)
         if disabled_only:
@@ -38911,7 +39000,7 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")
             and not out.get("error") and params.get("action_nonce") is None):
-        _add_title_guidance(out, data, screen.get("buttons"))
+        _add_title_guidance(out, data, screen.get("buttons"), drawn=screen.get("title_showing"))
     if read_stopped_by:
         out["_wait_stop_reason"] = getattr(result, "stop_detail", None) or read_stopped_by
     if "_ended_by" not in out:
@@ -38970,10 +39059,54 @@ def _title_wait_hint(start=None):
     return _TITLE_WAIT_PREFIX + action
 
 
-def _add_title_guidance(out, data, buttons):
+def _has_open_menu_page(buttons):
+    # A ShowMenu page may keep both the shared menu tag and the entire
+    # Start/Quit toolbar. The shim disables its selected menu destination.
+    # A selected toggle (language, display mode, etc.) is not a page.
+    rows = [b for b in buttons or () if isinstance(b, dict)]
+    if any(b.get("is_selected") and item_is_disabled(b)
+           and b.get("actions") == ["ShowMenu"] for b in rows):
+        return True
+    # Some pages have no shortcut of their own. Use the current frame,
+    # since a context poll may still describe the page we just left.
+    if any(b.get("screen") in _GAME_MENU_PAGE_OWNERS for b in rows):
+        return True
+    # Shared tags alone also occur on custom titles. Look for a Return
+    # alongside menu navigation, not a Return-based story choice.
+    return (any(b.get("screen") in ("menu", "navigation") and b.get("actions") == ["Return"]
+                for b in rows) and any("ShowMenu" in (b.get("actions") or ()) for b in rows))
+
+
+def _add_title_guidance(out, data, buttons, *, drawn=None):
     # The title waits for one of its controls; advance() refuses there
     # and waiting brings nothing.
     buttons = [b for b in buttons or () if isinstance(b, dict)]
+    # The menu tag can stay drawn through an opening story or difficulty
+    # picker. Ending text, however, can accompany a real return to title.
+    if drawn is False or _has_open_menu_page(buttons):
+        return
+    if buttons and (_rendered_has_story_text(out) or data.get("_screen_texts")):
+        returned = any(payload.get("endings") or any(
+            row.get("type") == "left_to_title" for row in payload.get("lifecycle") or ()
+            if isinstance(row, dict)) for payload in (out, data))
+        # A heading owned by main_menu is not opening narration. Some
+        # snapshots identify the title only by the controls' screen.
+        title_heading = (not data.get("story") and not out.get("text") and not out.get("story")
+                         and all(b.get("screen") == "main_menu" for b in buttons)
+                         and sum("Start" in (b.get("actions") or ()) for b in buttons) <= 1)
+        # Splash narration can share a reply with the first title. A
+        # lingering toolbar alone or several Start choices are insufficient.
+        # Preferences can reuse the title's entire navigation screen.
+        # A picker can also have its own ShowMenu shortcut back.
+        title_actions = [a for b in buttons
+                         if b.get("screen") not in ("quick_menu", "hud", "navigation")
+                         for a in b.get("actions") or ()
+                         if not (a == "ShowMenu" and str(b.get("label")).strip().casefold() == "back")]
+        start_menu = (title_actions.count("Start") == 1
+                      and any(a in ("Quit", "ShowMenu", "Continue", "Load", "FileLoad")
+                              for a in title_actions))
+        if not (title_heading or start_menu or (drawn and returned)):
+            return
     start = next((b for b in buttons if b.get("label") and not item_is_disabled(b)
                   and "Start" in (b.get("actions") or ())), None)
     if start:
@@ -40176,6 +40309,44 @@ def _strip_live_surface(data: dict) -> None:
     timer, input or pacing hint is live, whatever composition found."""
     for key in _LIVE_SURFACE_KEYS:
         data.pop(key, None)
+
+
+def _drop_unreachable_controls(result):
+    # (intra-package import stripped by build)
+    pass
+    clean = without_screen(result)
+    if "controls" in result:
+        clean["controls"] = []
+    _strip_live_surface(clean.get("_data") or {})
+    clean.pop("pacing_guidance", None)
+    result.clear()
+    result.update(clean)
+
+
+def _finish_stream_reply(ctx, result):
+    """Distinguish a drain still owed from an already observed terminal stream."""
+    if not isinstance(result, dict):
+        return
+    process = result.get("process") or getattr(ctx.client, "_stream_process", None)
+    outage = (result.get("reason") == "bridge_unavailable" or result.get("_outage_reported")
+              or result.get("observation_error") == "bridge_unreachable")
+    drained = getattr(ctx.client, "_stream_closed_seen", False) is True
+    if outage and drained and process in ("gone", "exiting"):
+        # A transport failure cannot reopen the already closed stream.
+        result.update(stream_closed=True, process=process)
+        if result.get("reason") == "bridge_unavailable":
+            result.update(reason="reservation_ended", error=_session_ended_text(process))
+        result.pop("closure_note", None)
+        result.pop("warning", None)
+    if not (result.get("stream_closed") or result.get("closure_note")):
+        return
+    # (intra-package import stripped by build)
+    pass
+    strip_wait_again_notes(result)
+    result.pop("story_continues", None)
+    if result.get("stream_closed"):
+        result["_ended_by"] = "game_ended"
+        _drop_unreachable_controls(result)
 
 
 def _closure_note(ctx: HandlerContext) -> str:
@@ -41416,6 +41587,9 @@ def _stop_bridge_unreachable_act(ctx: HandlerContext, result: dict) -> bool:
         # Never sent: the refusal's own "Did not act" is the
         # whole answer; there is no receipt to read back after a reconnect.
         return True
+    # A pre-outage menu cannot authorize a fresh act. Keep story and
+    # the receipt, never publish numbers from the disconnected screen.
+    _drop_unreachable_controls(result)
     if state in {"applied", "settled", "failed", "rejected"}:
         result["observation_error"] = "bridge_unreachable"
         result["warning"] = (
@@ -41674,7 +41848,7 @@ def _automatic_passage_frame(rendered: dict) -> bool:
     # auto-forward starts timing the next line. A new menu, pause or called
     # screen still ends the passage. Check the actual action, not the label.
     return (isinstance(status, dict) and status.get("line_awaits_click") is False
-            and bool(status.get("native_afm_enabled")) and not status.get("pause_reason")
+            and bool(status.get("native_afm_enabled")) and playback_in_progress(status)
             and _only_menu_shortcut(rendered))
 
 
@@ -41685,7 +41859,7 @@ def _owned_passage_continues(rendered: dict) -> bool:
     # screen. Require script evidence from the owned read in that gap.
     status = _playback_status(rendered)
     return (isinstance(status, dict) and status.get("auto_advance_requested")
-            and status.get("line_awaits_click") is False and not status.get("pause_reason")
+            and status.get("line_awaits_click") is False and playback_in_progress(status)
             and _rendered_has_script_story(rendered))
 
 
@@ -42112,7 +42286,7 @@ def render_tool_result_text(result: dict) -> str:
     # The story hand-back hint follows the story it hands back: above it,
     # agents read "No choice yet" below the story as "nothing happened".
     handback_note = (warning if isinstance(warning, str) and warning.startswith((
-        "No choice yet", "Every listed option is disabled", "The last action is still finishing",
+        "No choice yet", "Every listed option is disabled", "The action ran. Do not repeat it.",
         "The action ran; more story may still follow.", "The transaction is still settling.",
         "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
         "The choice resolved, but its successor menu is still settling.",
@@ -42383,12 +42557,13 @@ def render_tool_result_text(result: dict) -> str:
         sections.append("Note: " + render_game_text(handback_note))
     if isinstance(result.get("closure_note"), str):
         sections.append(result["closure_note"])
-    if result.get("stream_closed") and result.get("status") != "ended" and not any(
+    if (result.get("stream_closed") and not result.get("closure_note") and result.get("status") != "ended"
+            and result.get("reason") != "reservation_ended") and not any(
             row.get("type") in ("process_exiting", "process_gone", "reservation_ended")
             for row in result.get("lifecycle") or ()):
         # The closing row was delivered earlier; say why nothing follows.
         process = result.get("process") or (result.get("_data") or {}).get("process") or "unconfirmed"
-        sections.append("--- Stream closed for this session (game process {}) ---".format(process))
+        sections.append(_session_ended_text(process))
     if not sections and not err and result.get("success") is True:
         # A successful navigation command (rewind, replay, advance) carries no
         # story of its own; say what it did instead of "(no new events)".
@@ -43766,6 +43941,25 @@ def _bind_returned_pending(
         same_request = (binding is not None and
                         (raw.get("logical_request_id") or request_id) ==
                         (live_pending.get("logical_request_id") or live_pending.get("id")))
+        # A native single-row menu can publish before the screen that
+        # adds its other controls. Use the existing final read, never
+        # granting numbers for a new occurrence or an unread lead-up.
+        frame = live_state.get("game_state") or {}
+        if (same_request and request_id == live_pending.get("id") == frame.get("choice_request_id")
+                and len(visible_labels) == 1 and visible_labels == live_labels == returned_labels
+                and raw.get("full_items") == live_pending.get("full_items")
+                and not (rendered.get("error") or rendered.get("unread_story")
+                         or rendered.get("timed_choice") or _rendered_game_controls(rendered))
+                and _decision_prefix_delivered(ctx, live_state)):
+            fresh = _build_decision_state_data(live_state)
+            if _pending_id_from_data(fresh) == request_id and _rendered_game_controls({"_data": fresh}):
+                newer = format_state_text(fresh, fmt=ctx.output_format, footer_only=True,
+                                          anomalies=ctx.anomaly_visibility)
+                if _formatted_pending_labels(newer) == visible_labels:
+                    newer["_data"] = fresh
+                    _merge_newer_render(rendered, newer, keep_story=True)
+                    _adopt_live_decision(ctx, rendered, live_state, live_pending, live_choices, live_snapshot)
+                    return
         if (visible_labels == live_labels
                 and (response_proves_stale_metadata or
                      (same_request and actionable_snapshots_equivalent(returned_snapshot, live_snapshot)))
@@ -44026,7 +44220,7 @@ def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
     warning = result.get("warning")
     recognized_warning = isinstance(warning, str) and warning.startswith((
         "The action was accepted, but its result is still settling.",
-        "Available output is shown; transaction confirmation is still settling.",
+        "Available output is shown.",
         "The choice resolved, but its successor menu is still settling.",
         "The successor menu is visible, but the prior action is still settling.",
     ))
@@ -44262,7 +44456,8 @@ def _choose_wait_guidance(result: dict) -> None:
 
 
 def _plain_wait_hint() -> str:
-    return "The last action is still finishing; call {} to continue.".format(tool_ref("wait"))
+    return ("The action ran. Do not repeat it. Call {} for the result "
+            "before choosing again.").format(tool_ref("wait"))
 
 
 def _plain_settling_continuation(ctx, params, result) -> None:
@@ -45911,13 +46106,14 @@ def _mark_act_result_timeout(
             clear_presentation(data)
         result["_stale_pending_suppressed"] = True
         window = _STORY_READ.get()
-        if window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
+        if _rendered_has_story_text(result) and not presentation_only_timeout:
+            known = ("The action ran." if state == "applied" else "Execution is not confirmed.")
             result.setdefault("warning", (
-                "Available output is shown. Call {} to continue the story."
-                if presentation_only_timeout else
-                "Available output is shown; transaction confirmation is still settling. "
-                "Call {} to continue the story and check the action's outcome."
-            ).format(tool_ref("wait")))
+                "Available output is shown. {} Do not repeat the action. "
+                "Call {} to check its result and continue the story.".format(known, tool_ref("wait"))))
+        elif window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
+            result.setdefault("warning", "Available output is shown. Call {} to continue the story.".format(
+                tool_ref("wait")))
         elif presentation_only_timeout and _rendered_has_story_text(result):
             result.setdefault(
                 "warning",
@@ -45932,14 +46128,6 @@ def _mark_act_result_timeout(
                 "The action settled, but observation reached the result "
                 "timeout before any successor decision was confirmed. Call "
                 "{} to continue.".format(tool_ref("wait")),
-            )
-        elif _rendered_has_story_text(result):
-            result.setdefault(
-                "warning",
-                "Available output is shown; transaction confirmation is "
-                "still settling. "
-                "Call {} to confirm it; that wait may contain "
-                "no additional story.".format(tool_ref("wait")),
             )
         else:
             result.setdefault(
@@ -46280,7 +46468,7 @@ def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict
         result["pacing_guidance"] = act_story_handback_hint()
     elif not checked:
         result["pacing_guidance"] = (
-            "There may be unread story before the current decision; it could not be checked. "
+            "There may be unread story. It could not be checked, so no decision is shown yet. "
             "Call {} to read it and receive the controls in order.".format(tool_ref("wait")))
 
 
@@ -49733,9 +49921,12 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
         note_wait_again(out, "This screen's text is still arriving. Call {} to read it.".format(tool_ref("wait")))
     elif data.get("_ended_choice_request_id") and not data.get("unread_story"):
         note_wait_again(out, "The previous menu has ended. Call {} for the game's next screen.".format(tool_ref("wait")))
-    if out.get("stream_closed") and _closing_lines_unread(ctx, raw):
-        # State is a snapshot; wait drains the final lines.
-        out["closure_note"] = _closure_note(ctx)
+    if out.get("stream_closed"):
+        # State is a snapshot. Only suggest a drain if it still owes lines.
+        if _closing_lines_unread(ctx, raw):
+            out["closure_note"] = _closure_note(ctx)
+        else:
+            out["text"] = _session_ended_text(data.get("process"))
     if not params.get("_private_read"):
         _remember_delivered_actionable_screen(ctx, out, screen)
         publish(ctx, out, kind="read")
@@ -50395,7 +50586,8 @@ def _handle_story_navigation_command(
 ) -> dict:
     """Run one normal story navigation command through the shim."""
     unread = 0
-    deadline = (params or {}).get("_result_deadline")
+    held_line = False
+    deadline = _reply_deadline(params or {})
     budget_left = not isinstance(deadline, (int, float)) or deadline - time.monotonic() > 1.0
     if (command_name in ("rewind", "replay", "advance") and not (params or {}).get("command_nonce")
             and budget_left):
@@ -50403,7 +50595,14 @@ def _handle_story_navigation_command(
         # position, not from the last line the agent read. Advance likewise
         # dismisses the line showing now, which may be one the agent has not
         # received yet.
-        unread = _undelivered_story_count(ctx)
+        if command_name == "advance":
+            # (intra-package import stripped by build)
+            pass
+            raw = _navigation_state(ctx)
+            held_line = bool(raw and (held_for_advance(raw) or line_held_for_click(raw)))
+            unread = _undelivered_story_count(ctx, raw)
+        else:
+            unread = _undelivered_story_count(ctx)
     if ctx.hooks.before_action:
         ctx.hooks.before_action(tool_name, dict(params or {}))
     extra = {}
@@ -50412,14 +50611,27 @@ def _handle_story_navigation_command(
         if "count" in params:
             extra["count"] = params["count"]
     result = _run_transport_bounded_command(ctx, command_name, params, **extra)
+    if (held_line and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
+            and result.get("success") is True
+            and not result.get("pending") and not result.get("execution_pending")
+            and not result.get("outcome_unconfirmed")):
+        budget = STORY_READ_SECONDS if deadline is None else deadline - time.monotonic()
+        if budget > 0 and not cancellation_requested():
+            waited = handle_wait(ctx, dict(timeout=budget, _result_deadline=deadline, _min_wait=.3,
+                                           format=(params or {}).get("format", ctx.output_format)))
+            waited = _split_earlier_action(result, waited)
+            result["wait"] = waited
+            _merge_newer_render(result, waited, keep_story=False)
     if unread and isinstance(result, dict) and result.get("success") is True:
-        result["unread_story"] = True
-        if command_name == "rewind":
-            # The reply reads its own landing, and a wait would resume the
-            # game's pacing, not read those lines: say only that it was ahead.
-            result.setdefault("warning", "{} story line(s) were waiting to be delivered when you "
-                "called {}; it moved from the game's current position, which was past what you "
-                "had received.".format(unread, tool_name))
+        if command_name == "rewind" or "wait" not in result:
+            result["unread_story"] = True
+        if command_name == "rewind" or "wait" in result:
+            # The follow-up read owns any remaining unread flag. Preserve
+            # its guidance as well as the earlier position of the reader.
+            note = ("{} story line(s) were waiting to be delivered when you "
+                    "called {}; it moved from the game's current position, which was past what you "
+                    "had received.".format(unread, tool_name))
+            result["warning"] = " ".join(filter(None, (note, result.get("warning"))))
         else:
             result.setdefault("warning", "{} story line(s) were waiting to be delivered when you called {}; "
                 "it moved from the game's current position, which is past what you have received. Call "
@@ -50923,7 +51135,17 @@ def rewind_landing_unread_note() -> str:
     return "Call {} to see where it landed.".format(tool_ref("state"))
 
 
-def _undelivered_story_count(ctx: HandlerContext) -> int:
+def _navigation_state(ctx):
+    if type(getattr(ctx.client, "cursor", None)) is int:
+        try:
+            with private_read(ctx.client):
+                return ctx.client.state() or {}
+        except Exception:
+            pass
+    return {}
+
+
+def _undelivered_story_count(ctx: HandlerContext, state=None) -> int:
     """Story rows waiting for delivery (held, or retained past delivery).
 
     Navigation tools move the game and wait() delivers story, so this is
@@ -50932,12 +51154,8 @@ def _undelivered_story_count(ctx: HandlerContext) -> int:
     """
     if type(getattr(ctx.client, "cursor", None)) is not int:
         return 0  # Legacy clients without stream coordinates.
-    try:
-        # A count, not delivery: this read shows the reader nothing.
-        with private_read(ctx.client):
-            state = ctx.client.state()
-    except Exception:
-        state = None
+    if state is None:
+        state = _navigation_state(ctx)
     rows = {}
     for row in ((state or {}).get("transcript") if isinstance(state, dict) else None) or ():
         if isinstance(row, dict) and type(row.get("_seq")) is int:
@@ -51695,7 +51913,7 @@ def handle_launch(ctx: HandlerContext, params: dict) -> dict:
     ba = _bridge_args(ctx)
     cli_args = [
         "--yes", "--quiet", "--json", *ba,
-        "launch", "--auto",
+        "launch",
         # The parent owns all MCP profile work. The child must publish its
         # slot receipt before a potentially slow profile command.
         "--defer-default-profile",
@@ -52494,9 +52712,9 @@ def _nothing_numbered_refusal(idx: object, data: dict) -> dict:
 
 
 # Screens the stock game menu draws its pages and navigation on.
-_GAME_MENU_PAGE_SCREENS = frozenset({
-    "game_menu", "navigation", "menu", "history", "save", "load", "preferences",
-    "about", "help", "file_slots"})
+_GAME_MENU_PAGE_OWNERS = frozenset({
+    "game_menu", "history", "save", "load", "preferences", "about", "help", "file_slots"})
+_GAME_MENU_PAGE_SCREENS = _GAME_MENU_PAGE_OWNERS | {"navigation", "menu"}
 
 
 def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
@@ -52602,7 +52820,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
     # shows the screen once, in the wait that follows its action: an applied
     # action's reply then carries no screen and binds or delivers nothing.
     screen_deferred = bool(params.get('_screen_deferred'))
-    if '_screen_deferred' in params:
+    if name != "advance" and '_screen_deferred' in params:
         params = {key: value for key, value in params.items() if key != '_screen_deferred'}
     if name == "wait":
         params = dict(params, _public_wait=True)
@@ -52691,12 +52909,16 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         # the images of the story it delivered are shown here, once.
         _plain_settling_continuation(context, arguments, result)
         _choose_wait_guidance(result)
-        if name == "act" and result.get("buttons"):
+        # Back carries the restored frame in its receipt. Use only the
+        # controls published with this reply, without another screen read.
+        if result.get("buttons") and (
+                (name == "act" and result.get("transaction_state") == "settled")
+                or (name == "back" and result.get("presentation_ready") and _result_succeeded(result))):
             data = result.get("_data") or {}
-            if (data.get("_title_controls") and result.get("transaction_state") == "settled"
+            if (data.get("_title_controls")
                     and not any(result.get(key) for key in ("pending", "error", "brief", "warning", "stream_closed"))):
-                _add_title_guidance(result, data, data["_title_controls"])
-        if name in ("wait", "act"):
+                _add_title_guidance(result, data, data["_title_controls"], drawn=True)
+        if name in ("wait", "act", "back"):
             _number_title_hint(context, result, epoch)
         if name == "wait":
             _note_superseded_action(context, arguments, result)
@@ -52744,6 +52966,8 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         nonce = result.get("action_nonce") or (result.get("transaction") or {}).get("action_nonce")
         result["warning"] = bridge_outage_message(ctx, refused=False) + (
             " Then continue with {}.".format(_wait_ref(nonce)) if nonce else "")
+    if name in ("wait", "act", "state", "advance", "input_text", "recover_transport"):
+        _finish_stream_reply(ctx, result)
     return result
 
 
@@ -53481,7 +53705,7 @@ def _games_text(result: dict) -> list[str]:
             "(briefing unreadable: {})".format(game["briefing_error"]) if game.get("briefing_error")
             else "(no briefing)"))
         mods = game.get("mods")
-        suffix = "  [{}]".format(render_game_text(str(mods))) if mods and mods != "no adapters" else ""
+        suffix = "  [{}]".format(render_game_text(str(mods))) if mods else ""
         lines.append("  {:30s} {}{}".format(str(game.get("id")), desc, suffix))
     lines.append("")
     if _TEXT_INTERFACE[0] == "cli":
@@ -54574,6 +54798,7 @@ _TOOLS = [
         "capability": "play",
         "description": (
             "Advance one dialogue interaction, like pressing Space/click once. "
+            "On a held line this also reads what follows up to the next stop. "
             "Does not enable auto-forward and should not be used to pick choices."
         ),
         "parameters": {
@@ -55253,6 +55478,16 @@ def run_server(
         raise CredentialError("VNFLIGHT_TOKEN is retired; use a provisioned session")
     if "VNFLIGHT_ADMIN_TOKEN" in os.environ:
         raise CredentialError("Agents cannot receive administrator credentials")
+    try:
+        active_capabilities = parse_capabilities(capabilities, debug=debug)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        active_tools = select_tools(active_capabilities, tools)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
     owned_bridge = None
     owned_client = None
     owned_process_record = None
@@ -55400,16 +55635,6 @@ def run_server(
             return bool(client.is_up())
         except Exception:
             return False
-    try:
-        active_capabilities = parse_capabilities(capabilities, debug=debug)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(2)
-    try:
-        active_tools = select_tools(active_capabilities, tools)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(2)
     try:
         # (intra-package import stripped by build)
         pass
@@ -56303,7 +56528,7 @@ def mcp_main(argv: list[str] | None = None, observers: list | tuple | None = Non
     ``observers`` is passed to ``run_server``; see its docstring.
     """
     parser = argparse.ArgumentParser(
-        prog="vnflight-mcp",
+        prog="vnflight-mcp", allow_abbrev=False,
         description="Simple MCP server for playing visual novels via vnflight.",
     )
     parser.add_argument("--bridge", default=None,
@@ -56317,8 +56542,6 @@ def mcp_main(argv: list[str] | None = None, observers: list | tuple | None = Non
                             "Specific bridge slot ID or game_id to bind this MCP "
                             "session to, within its provisioned reservations."
                         ))
-    parser.add_argument("--debug", action="store_true",
-                        help="Enable diagnostic/admin tools (legacy alias)")
     parser.add_argument(
         "--capabilities",
         default=None,
@@ -56335,18 +56558,17 @@ def mcp_main(argv: list[str] | None = None, observers: list | tuple | None = Non
             "by --capabilities."
         ),
     )
-    parser.add_argument("--token", default=None,
-                        help="Retired: use --session-file")
     parser.add_argument("--session-file", default=None)
-    args = parser.parse_args(argv)
+    reject_token_arguments(parser, sys.argv[1:] if argv is None else argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        parser.error("Unrecognized arguments. Use --help for supported options.")
 
     try:
         run_server(
             bridge_url=args.bridge,
             game=args.game,
             slot=args.slot,
-            debug=args.debug,
-            token=args.token,
             session_file=args.session_file,
             capabilities=args.capabilities,
             tools=args.tools,
@@ -68186,7 +68408,7 @@ def run_bridge_server(host: str = "127.0.0.1", port: int = 8385, verbose: bool =
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Ren'Py LLM Player — Bridge Server",
+        description="vnflight bridge server",
     )
     parser.add_argument(
         "--host",
@@ -68219,26 +68441,12 @@ def main() -> None:
         default=16,
         help="Maximum concurrent game slots (default: 16)",
     )
-    parser.add_argument(
-        "--token",
-        default=None,
-        help="Admin token (generated if omitted)",
-    )
-    parser.add_argument(
-        "--require-token",
-        action="store_true",
-        default=False,
-        help="Deprecated no-op: authentication is always required",
-    )
-
+    reject_token_arguments(parser, sys.argv[1:])
     args = parser.parse_args()
-    if args.token is not None:
-        parser.error("--token is retired; pass VNFLIGHT_ADMIN_TOKEN at bridge startup")
     verbose = args.verbose and not args.quiet
 
     run_bridge_server(host=args.host, port=args.port, verbose=verbose,
-               max_slots=args.max_slots, admin_token=args.token,
-               require_token=args.require_token)
+               max_slots=args.max_slots)
 
 
 
@@ -68646,8 +68854,7 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
     game_cfg = games_cfg.get(config_game_id, {}) if config_game_id else {}
     display_id = config_game_id or game_id
 
-    # Apply per-game defaults from the config entry: "always_on": true (or
-    # the older install_shim_flags spelling) and --no-mods.
+    # Apply the per-game adapter installation policy.
     for flag in game_cfg.get("install_shim_flags", []) or []:
         if flag == "--no-mods":
             no_mods = True
@@ -69040,6 +69247,85 @@ def _cli_state_key(session: BridgeClient) -> str:
     return key
 
 
+def _stream_end(session):
+    if getattr(session, "_stream_closed_seen", False) is not True:
+        return None
+    binding = getattr(getattr(session, "credential", None), "binding", None)
+    return dict(process=getattr(session, "_stream_process", None),
+                launch=getattr(binding, "game_launch_id", None),
+                bridge=getattr(binding, "bridge_launch_id", None))
+
+
+def _restore_stream_end(session, saved):
+    end = saved.get("stream_end")
+    binding = getattr(getattr(session, "credential", None), "binding", None)
+    if (isinstance(end, dict) and end.get("launch") == getattr(binding, "game_launch_id", None)
+            and end.get("bridge") == getattr(binding, "bridge_launch_id", None)):
+        session._stream_closed_seen = True
+        session._stream_process = end.get("process")
+
+
+def _offline_stream_end(args, client_state):
+    """Only a matching local reservation can replace the initial outage message."""
+    # (intra-package import stripped by build)
+    pass
+    # (intra-package import stripped by build)
+    pass
+    from types import SimpleNamespace
+    if any(getattr(args, name, None) for name in
+           ("slot_token_file", "admin_token_file", "launcher_token_file")):
+        return None
+    path = args.session_file or os.environ.get("VNFLIGHT_SESSION_ENVELOPE")
+    principal = Principal(os.environ.get("VNFLIGHT_PRINCIPAL", "operator"))
+    implicit = not path
+    if implicit:
+        # Never fall back to an older launch if the newest file has no evidence.
+        # (intra-package import stripped by build)
+        pass
+        url = args.bridge or DEFAULT_BRIDGE_URL
+        directory = operator_session_directory(user_data_dir(), url)
+        paths = [p for p in directory.glob("*.json") if len(p.stem) == 64]
+        try:
+            ranked = sorted((p.stat().st_mtime_ns, p) for p in paths)
+        except OSError:
+            return None
+        if not ranked or (len(ranked) > 1 and ranked[-1][0] == ranked[-2][0]):
+            return None
+        path = ranked[-1][1]
+    try:
+        document = load_session(path)
+        identity = _session_selection(document, args.target_slot)
+        if identity is None:
+            return None
+        credential = session_credentials(document, identity).get("slot")
+    except (OSError, CredentialError):
+        return None
+    if credential is None:
+        return None
+    binding = credential.binding
+    if (binding.bridge_url != (args.bridge or document["bridge"]["url"])
+            or document["principal"] != principal.value):
+        return None
+    # Read only local evidence. No bridge connection or command is attempted.
+    session = SimpleNamespace(bridge_url=binding.bridge_url, slot_prefix="/" + str(binding.slot_id),
+                              credential=credential, session_runtime=SimpleNamespace(path=path, principal=principal))
+    key = _cli_state_key(session)
+    if implicit and len(paths) > 1:
+        # ClientState stores updated continuations last. Require agreement
+        # with the newest operator file before attributing an offline exit.
+        prefix = binding.bridge_url + session.slot_prefix + "#"
+        if next((k for k in reversed(client_state.data) if k.startswith(prefix)), None) != key:
+            return None
+    saved = client_state.data.get(key, {})
+    if any(saved.get(field) for field in ("active_actions", "uncertain_act_commands",
+            "uncertain_command_submissions", "pending_load", "pending_input")):
+        return None
+    _restore_stream_end(session, saved)
+    if getattr(session, "_stream_process", None) in ("gone", "exiting"):
+        return session
+    return None
+
+
 def _make_session(args: argparse.Namespace, client_state: ClientState) -> BridgeClient:
     """Create a slot-bound client and restore its owned continuation."""
     session = _select_cli_session(args, client_state)
@@ -69048,6 +69334,7 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
     state_key = _cli_state_key(session)
     # The live probe below validates the saved continuation (held rows included).
     saved = getattr(client_state, "data", {}).get(state_key, {})
+    _restore_stream_end(session, saved)
     session._reset_gap_cursor = saved.get('reset_gap_cursor')
     session._reset_gap_held_min = saved.get('reset_gap_held_min')
     session._reset_read_held_min = saved.get('reset_read_held_min')
@@ -69057,13 +69344,8 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
     session._uncertain_act_commands = saved.get("uncertain_act_commands") or {}
     session._accepted_act_commands = saved.get("accepted_act_commands") or {}
     session._retained_drag_commands = saved.get('retained_drag_commands') or {}
-    # Move existing local replay evidence out of continuation JSON once. Never
-    # forget a spent nonce merely because the storage layout changed.
-    for nonce, record in (saved.get("drag_commands") or {}).items():
-        if not session._drag_commands.claim(nonce, record) and session._drag_commands.get(nonce) != record:
-            raise CredentialError("Conflicting local drag history; no input was submitted")
     if "drag_commands" in saved:
-        client_state.delete_continuation_metadata(state_key, "drag_commands")
+        raise CredentialError("Unsupported drag history. Start a new reservation before issuing commands.")
     session._auto_action_nonce_retired = {nonce: reason for nonce, reason in
         (saved.get("retired_actions") or {}).items() if reason in PERSISTED_ACTION_RETIREMENTS}
     session._pending_input = input_continuation_metadata(saved.get("pending_input"))
@@ -69333,6 +69615,7 @@ def _write_session(
         client_state.set_continuation_metadata(state_key, {
             "instance_id": getattr(session, "instance_id", None),
             "instance_reset_generation": getattr(session, "_instance_reset_generation", None),
+            "stream_end": _stream_end(session),
             "reset_gap_cursor": getattr(session, '_reset_gap_cursor', None),
             "reset_gap_held_min": getattr(session, '_reset_gap_held_min', None),
             "reset_read_held_min": getattr(session, '_reset_read_held_min', None),
@@ -69432,6 +69715,10 @@ def _bridge_unreachable_error(args: argparse.Namespace, session: Any) -> int:
     pass
     # (intra-package import stripped by build)
     pass
+    process = getattr(session, "_stream_process", None)
+    if getattr(session, "_stream_closed_seen", False) is True and process in ("gone", "exiting"):
+        ended = reservation_ended_refusal(process)
+        return _emit_cli_result(args, ended)
     return _emit_cli_result(args, bridge_outage_refusal(
         error=bridge_outage_message(None, session.bridge_url), bridge=session.bridge_url))
 
@@ -69680,7 +69967,7 @@ def _explicit_launch_flag_profile_overrides(
     ``launch <game> --fast-forward`` sends ``fast_forward_on`` right after
     the game connects; auto-applying a default profile whose
     ``fast_forward: false`` afterwards silently reverted the explicit flag
-    (self-clobber).  Same interplay for ``--auto`` vs the profile's
+    (self-clobber).  Same interplay for the launch default vs the profile's
     ``auto_advance`` keys.  Returns {profile_key: flag} for every conflict.
     """
     skip_keys: Dict[str, str] = {}
@@ -69688,7 +69975,7 @@ def _explicit_launch_flag_profile_overrides(
         skip_keys["fast_forward"] = "--fast-forward"
     if getattr(args, "auto", False):
         # Named by what was kept, not by a flag: auto-advance is the launch
-        # default, so most users never typed --auto.
+        # default.
         skip_keys["auto_advance"] = LAUNCH_AUTO_ADVANCE_REASON
         skip_keys["auto_advance_on_start"] = LAUNCH_AUTO_ADVANCE_REASON
     return skip_keys
@@ -69804,7 +70091,15 @@ def _checkpoint_launched_slot(args: argparse.Namespace, client_state: ClientStat
         pass
 
 
+def _story_wait_budget(args):
+    # (intra-package import stripped by build)
+    pass
+    supplied = getattr(args, "timeout", None)
+    return STORY_WINDOW_LIMITS[1] if supplied is None else supplied
+
+
 def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
+    launch_started = time.monotonic()
     fast_forward = getattr(args, "fast_forward", False)
     auto_advance = getattr(args, "auto", False)
     timeout = getattr(args, "timeout", None)
@@ -69820,9 +70115,6 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
         connect_timeout=timeout,
         runtime_factory=lambda: _cli_runtime(args, create=True),
         save_slot=save_slot,
-        token=getattr(args, "token", None),
-        reservation_token=getattr(args, "reservation_token", None),
-        replacement_token=getattr(args, "replacement_token", None),
         diagnostics=launch_diagnostics,
         debug=getattr(args, "shim_debug", None),
     )
@@ -69887,9 +70179,10 @@ def cmd_launch(args: argparse.Namespace, client_state: ClientState) -> int:
                 if not quiet:
                     _auto_apply_default_profile(args, session, client_state)
                 wait_started_at = time.monotonic()
-                rc = _perform_wait(
-                    session, args, client_state, getattr(args, "timeout", None)
-                )
+                budget = _story_wait_budget(args)
+                if timeout is not None:
+                    budget = max(0.0, budget - (wait_started_at - launch_started))
+                rc = _perform_wait(session, args, client_state, budget)
                 if args.json:
                     # A separate, later JSON object rather than threading this
                     # through _perform_wait's many internal exit points -- it
@@ -69997,9 +70290,20 @@ def cmd_claims(args, client_state=None):
         remove_private_storage(args.remove_storage)
     if getattr(args, 'prune_project', None):
         remove_private_storage(args.prune_project, project_only=True)
-    rows = list_claims()
-    data = {"claims": rows}
-    text = json.dumps(rows, indent=2)
+    details = getattr(args, "all", False)
+    rows = list_claims(details=details)
+    if details or not rows:
+        data = {"claims": rows}
+        text = json.dumps(rows, indent=2)
+    else:
+        # Claims coordinate all data directories of this OS user.
+        from collections import Counter
+        phases = dict(Counter("unreadable" if row.get("unreadable") else
+                              row.get("phase") or "unknown" for row in rows))
+        text = ("{} launch claims across this OS account ({}). "
+                "Run claims --all for IDs, paths and blockers.").format(
+                    len(rows), ", ".join(f"{key}: {value}" for key, value in sorted(phases.items())))
+        data = {"claim_count": len(rows), "phases": phases, "note": text}
     if args.remove_storage:
         data["removed_storage"] = args.remove_storage
         text = f"Removed private storage at {args.remove_storage}." + ("\n" + text if rows else "")
@@ -70059,6 +70363,10 @@ def cmd_stop(args, client_state):
                         if key.startswith(slot_key + "#")]
         for key in [slot_key] + session_rows:
             client_state.invalidate_continuation(key)
+            # Archive reads still use this reader's cursor and deferred rows.
+            # The live instance probe discards them for a replacement game.
+            if key != slot_key and client_state.data[key].get("instance_id"):
+                continue
             client_state.set_cursor(key, 0)
             client_state.set_deferred_events(key, [])
             client_state.set_delivered_action_events(key, {})
@@ -70516,6 +70824,13 @@ def _perform_wait(
             params["_result_deadline"] = deadline
         result = handle_tool(ctx, "wait", params)
         result = _cli_result_guidance(result)
+        if (result.get("stream_closed") and not result.get("closure_note")
+                and result.get("reason") != "reservation_ended" and result.get("status") != "ended"):
+            # A fresh CLI invocation needs the next step even when this
+            # read also delivered the closing marker.
+            # (intra-package import stripped by build)
+            pass
+            result["closure_note"] = _session_ended_text(result.get("process"))
         diagnostics = result.get("_diagnostic_events") or []
         if _diag_events_enabled(args):
             result["diag_events"] = diagnostics
@@ -70534,6 +70849,10 @@ def _perform_wait(
             _save_session(session, args, client_state)
             return 3
         denied = _slot_access_denied(session)
+        if result.get("stream_closed") and result.get("reason") == "reservation_ended":
+            _emit_cli_result(args, result, json_tool="wait")
+            _save_session(session, args, client_state)
+            return action_exit_code(result) or 0
         if denied or not _bridge_is_up(session):
             # Render consumed story before reporting access or transport failure.
             if result.get("text") or result.get("story") or result.get("_outage_reported"):
@@ -70560,6 +70879,12 @@ def _perform_wait(
                       and not getattr(args, "continue_after_ending", False))
         boundary = transport_abort or new_ending or wait_reached_stop(result)
         expired = deadline is not None and time.monotonic() >= deadline
+        if (expired and not boundary and not result.get("error")
+                and not any(result.get(key) for key in ("warning", "pacing_guidance", "closure_note",
+                                                         "transaction", "action_nonce", "_interrupted"))):
+            # (intra-package import stripped by build)
+            pass
+            result["warning"] = act_story_handback_hint()
         if not (boundary or expired):
             # This command keeps waiting and receives the final lines itself.
             result.pop("closure_note", None)
@@ -70613,7 +70938,7 @@ def cmd_wait(args: argparse.Namespace, client_state: ClientState) -> int:
         _save_session(session, args, client_state)
         return rc
     _mark_current_events_seen_for_explicit_wait(session, args)
-    return _perform_wait(session, args, client_state, getattr(args, "timeout", None))
+    return _perform_wait(session, args, client_state, _story_wait_budget(args))
 
 
 def cmd_autoplay(args: argparse.Namespace, client_state: ClientState) -> int:
@@ -70770,11 +71095,14 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
         return _bridge_unreachable_error(args, session)
     visible = {key: value for key, value in result.items()
                if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason"}}
-    if not visible.get("pending") and not visible.get("buttons") and not visible.get("closed_sections"):
+    if result.get("stream_closed"):
+        # Keep state's terminal wording or its instruction to drain final lines.
+        visible = result
+    elif not visible.get("pending") and not visible.get("buttons") and not visible.get("closed_sections"):
         if result.get("unread_story") or (result.get("_data") or {}).get("unread_story"):
             # state holds the decision until its story is read; "no choices"
             # would be untrue.
-            visible["text"] = ("There is unread story before the current decision. "
+            visible["text"] = ("There is unread story. No decision is shown yet. "
                                "Call the CLI `wait` command to read it and receive the controls in order.")
         else:
             visible["text"] = "No choices or items available."
@@ -71092,7 +71420,7 @@ def cmd_cmd(args: argparse.Namespace, client_state: ClientState) -> int:
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, name, result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -71153,7 +71481,7 @@ def cmd_back_all(args: argparse.Namespace, client_state: ClientState) -> int:
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, "back_all", result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -71190,7 +71518,8 @@ def _cmd_story_navigation(
         if command_name == "rewind" and not isinstance(result.get("wait"), dict):
             # The landing read did not arrive; the game stays held there.
             line += " " + rewind_landing_unread_note()
-        elif command_name in ("replay", "advance") and not getattr(args, "wait", False):
+        elif (command_name in ("replay", "advance") and not getattr(args, "wait", False)
+              and not isinstance(result.get("wait"), dict)):
             # As the MCP reply says; with --wait the read follows right here.
             line += " " + story_landed_note()
         return line
@@ -71214,7 +71543,7 @@ def _cmd_story_navigation(
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, command_name, result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -71344,7 +71673,7 @@ def cmd_load(args: argparse.Namespace, client_state: ClientState) -> int:
     _save_session(session, args, client_state)
     grace = _follow_up_wait(args, "load", result) if rc == 0 else None
     if grace is not None:
-        return _perform_wait(session, args, client_state, getattr(args, "timeout", None),
+        return _perform_wait(session, args, client_state, _story_wait_budget(args),
                              initial_grace=grace)
     return rc
 
@@ -71652,7 +71981,7 @@ def cmd_progress(args: argparse.Namespace, client_state: ClientState) -> int:
 
 
 # Subcommands that must not receive the common override copies: they
-# define their own --bridge/--token/--slot with distinct semantics.
+# define their own --bridge/--slot with distinct semantics.
 _NO_COMMON_OVERRIDE_SUBCOMMANDS = {"mcp", "bridge"}
 
 # (sub_dest, global_dest) pairs for post-subcommand copies of common
@@ -71663,7 +71992,6 @@ _NO_COMMON_OVERRIDE_SUBCOMMANDS = {"mcp", "bridge"}
 _COMMON_OVERRIDE_DESTS = (
     ("sub_target_slot", "target_slot"),
     ("sub_bridge", "bridge"),
-    ("sub_token", "token"),
     ("sub_quiet", "quiet"),
     ("sub_json", "json"),
     ("sub_debug_json", "debug_json"),
@@ -71697,12 +72025,6 @@ def _add_common_override_args(
             default=None,
             help="Bridge server URL (same as the global --bridge)",
         )
-    sub_parser.add_argument(
-        "--token",
-        dest="sub_token",
-        default=None,
-        help="Retired: use --session-file or a typed credential file",
-    )
     sub_parser.add_argument(
         "--quiet",
         dest="sub_quiet",
@@ -71806,18 +72128,11 @@ def build_parser() -> argparse.ArgumentParser:
             "a game launch id already provisioned in the selected session."
         ),
     )
-    connection.add_argument(
-        "--token",
-        default=None,
-        help=(
-            "Retired: use --session-file or a role-specific credential file"
-        ),
-    )
     for option in ("session-file", "admin-token-file", "launcher-token-file", "slot-token-file"):
         connection.add_argument("--" + option, default=None)
     connection.add_argument("--admin-override", action="store_true", help="Explicit audited operator override")
     connection.add_argument(
-        "--games-dir", help="Root directory containing games (default: auto-detect)"
+        "--games-dir", help="Project root holding vnflight.json (default: found next to the code)"
     )
 
     output.add_argument(
@@ -71896,15 +72211,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable fast-forward mode (instant text, no delays)",
     )
-    # Auto-advance is on by default, as for an MCP launch: `wait` then reads
-    # on to the next decision. --auto is kept as an accepted no-op.
-    p_launch.add_argument(
-        "--auto",
-        dest="auto",
-        action="store_true",
-        default=True,
-        help="Auto-advance on (the default; kept for existing commands)",
-    )
     p_launch.add_argument(
         "--no-auto",
         dest="auto",
@@ -71920,7 +72226,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=None,
-        help="Connection window in seconds, at most 900 (default: 30 direct, 90 store); also bounds --wait",
+        help="Connection window in seconds, at most 900 (default: 30 direct, 90 store); --wait uses the remaining budget",
     )
     p_launch.add_argument(
         "--save-slot",
@@ -71944,22 +72250,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Turn the shim's debug log off for this launch",
     )
     p_launch.add_argument(
-        "--reservation-token",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    p_launch.add_argument(
-        "--replacement-token",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    p_launch.add_argument(
         "--defer-default-profile",
         action="store_true",
         help=argparse.SUPPRESS,
     )
 
     p_claims = sub.add_parser('claims', help='Operator: inspect launch claims or release a proven-dead owner')
+    p_claims.add_argument('--all', action='store_true', help='Show individual claims across this OS account')
     p_claims.add_argument('--release', metavar='CLAIM_ID')
     p_claims.add_argument('--prune-project', metavar='PRIVATE_ROOT',
         help='Remove unclaimed generated project inputs while retaining saves and persistent data')
@@ -72035,7 +72332,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=None,
-        help="Event-wait budget in seconds; final screen settling may add time (default: none)",
+        help="Total budget in seconds (plain wait defaults to the story cap, normally 240 s)",
     )
     p_wait.add_argument(
         "--verbose",
@@ -72370,9 +72667,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_mcp = sub.add_parser(
-        "mcp", help="Start an MCP server for AI agents (Claude Desktop, Cursor, etc.)"
+        "mcp", allow_abbrev=False, help="Start an MCP server for AI agents (Claude Desktop, Cursor, etc.)"
     )
-    # Distinct dests from the global --bridge/--token: argparse subparser
+    # Distinct dests from the global --bridge: argparse subparser
     # defaults would otherwise clobber a value parsed by the main parser
     # (``vnflight.py --bridge URL mcp`` must keep working).
     p_mcp.add_argument(
@@ -72383,15 +72680,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Bridge server URL to connect this MCP session to "
             "(omit both bridge and session to start a private bridge)"
-        ),
-    )
-    p_mcp.add_argument(
-        "--token",
-        dest="mcp_token",
-        default=None,
-        metavar="TOKEN",
-        help=(
-            "Retired: use --session-file"
         ),
     )
     p_mcp.add_argument("--game", default=None, help="Game ID or slot to connect to")
@@ -72416,12 +72704,6 @@ def build_parser() -> argparse.ArgumentParser:
             "enabled by --capabilities."
         ),
     )
-    p_mcp.add_argument(
-        "--debug",
-        action="store_true",
-        help="Enable diagnostic/admin MCP tools (legacy alias)",
-    )
-
     p_bridge = sub.add_parser(
         "bridge", help="Start the bridge server (standalone, blocks until stopped)"
     )
@@ -72429,16 +72711,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge.add_argument("--port", type=int, default=8385, help="Port to bind (default: 8385)")
     p_bridge.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
                          help="Suppress routine HTTP request logs; retain bridge diagnostics")
-    # Its own dest: sharing the global one would clobber a global --token.
-    p_bridge.add_argument("--token", dest="bridge_token", default=None,
-                          help="Retired: use VNFLIGHT_ADMIN_TOKEN in the bridge environment")
-    p_bridge.add_argument(
-        "--require-token",
-        action="store_true",
-        default=False,
-        help="Deprecated no-op: authentication is always required",
-    )
-
     # Accept the common global flags after the subcommand too.  `reset`
     # keeps its historical `--bridge` (= also reset the bridge server),
     # so it only gets the non-conflicting copies.
@@ -72505,11 +72777,11 @@ COMMAND_MAP = {
 
 def main() -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    reject_token_arguments(parser, sys.argv[1:])
+    args, unknown = parser.parse_known_args()
+    if unknown:
+        parser.error("Unrecognized arguments. Use --help for supported options.")
     _merge_subcommand_override_flags(args)
-    if any(getattr(args, name, None) is not None for name in (
-            "token", "mcp_token", "bridge_token", "reservation_token", "replacement_token")):
-        parser.error("Raw-token arguments are retired; use --session-file or typed credential files")
     if args.bridge is not None:
         try:
             args.bridge = normalize_bridge_url(args.bridge)
@@ -72546,7 +72818,6 @@ def main() -> int:
                 bridge_url=bridge_url,
                 game=args.game,
                 slot=getattr(args, "slot", None) or getattr(args, "target_slot", None),
-                debug=getattr(args, "debug", False),
                 session_file=getattr(args, "session_file", None),
                 capabilities=getattr(args, "capabilities", None),
                 tools=getattr(args, "tools", None),
@@ -72576,7 +72847,6 @@ def main() -> int:
             port=args.port,
             verbose=not args.quiet,
             admin_token=None,
-            require_token=args.require_token,
         )
         return 0
 
@@ -72607,7 +72877,16 @@ def main() -> int:
                 args.bridge = load_session(path)["bridge"]["url"] if path else DEFAULT_BRIDGE_URL
             with client_state.invocation(args.bridge):
                 return _report_continuation_save_error(args, handler(args, client_state))
-        probe = _select_cli_session(args, client_state)
+        try:
+            probe = _select_cli_session(args, client_state)
+        except BridgeOffline:
+            if args.command in ("wait", "state", "poll", "act", "choices", "advance", "info",
+                                "adjust", "drag", "input", "back", "back_all", "rewind", "replay",
+                                "sections", "saves", "history", "screenshot", "inspect", "progress"):
+                closed = _offline_stream_end(args, client_state)
+                if closed is not None:
+                    return _bridge_unreachable_error(args, closed)
+            raise
         prefix = probe.slot_prefix
         selected = probe.resolve_slot_info(prefix.strip("/")) if prefix else None
         with client_state.invocation(args.bridge, slot=prefix or None):

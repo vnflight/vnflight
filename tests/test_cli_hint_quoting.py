@@ -21,14 +21,14 @@ def test_hint_quotes_a_path_with_spaces(monkeypatch, tmp_path):
     monkeypatch.setattr(lib, "_single_file_artifact", lambda: artifact)
     monkeypatch.chdir(tmp_path)
     hint = lib.cli_command_hint()
-    assert hint in ('python "My Games/vnflight.py"', "python 'My Games/vnflight.py'")
+    assert hint in ('python "My Games/vnflight.py"', "python3 'My Games/vnflight.py'")
     assert (shlex.split(hint, posix=os.name != "nt")[1].strip('"') == "My Games/vnflight.py")
 
 
 def test_plain_path_stays_unquoted(monkeypatch, tmp_path):
     monkeypatch.setattr(lib, "_single_file_artifact", lambda: tmp_path / "vnflight.py")
     monkeypatch.chdir(tmp_path)
-    assert lib.cli_command_hint() == "python vnflight.py"
+    assert lib.cli_command_hint() == ("python vnflight.py" if os.name == "nt" else "python3 vnflight.py")
 
 
 def test_windows_hint_quotes_shell_metacharacters(monkeypatch, tmp_path):
@@ -61,4 +61,4 @@ def test_a_named_launcher_replaces_the_script_path(monkeypatch, tmp_path):
     monkeypatch.setenv('VNFLIGHT_COMMAND', 'vnflight')
     assert lib.cli_command_hint() == 'vnflight'
     monkeypatch.setenv('VNFLIGHT_COMMAND', '  ')
-    assert lib.cli_command_hint() == 'python vnflight.py'
+    assert lib.cli_command_hint() == ("python vnflight.py" if os.name == "nt" else "python3 vnflight.py")

@@ -548,7 +548,7 @@ def test_claims_confirms_storage_removal(tmp_path, monkeypatch, capsys, as_json)
     monkeypatch.setenv("VNFLIGHT_PRINCIPAL", "operator")
     monkeypatch.delenv("VNFLIGHT_SESSION_ENVELOPE", raising=False)
     monkeypatch.setattr(launch_execution, "remove_private_storage", removed.append)
-    monkeypatch.setattr(launch_execution, "list_claims", lambda: [])
+    monkeypatch.setattr(launch_execution, "list_claims", lambda **kw: [])
     folder = str(tmp_path / "private slot")
     params = ["--json"] if as_json else []
     args = cli.build_parser().parse_args(params + ["claims", "--remove-storage", folder])

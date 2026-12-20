@@ -78,7 +78,7 @@ def test_settling_note_says_plain_wait_when_it_continues_this_action(monkeypatch
     for surface in ("pending", "buttons"):
         shown = dict(result(), **{surface: "1: Leave"})
         _plain_settling_continuation(only, {}, shown)
-        assert shown["warning"] == "The last action is still finishing; call wait() to continue."
+        assert shown["warning"] == "The action ran. Do not repeat it. Call wait() for the result before choosing again."
 
 
 def test_no_choice_yet_follows_the_story_it_hands_back():
@@ -89,9 +89,9 @@ def test_no_choice_yet_follows_the_story_it_hands_back():
     assert text.index("Selected 15:") < text.index("The bell!") < text.index(
         "Note: No choice yet") < text.index("Day 1")
     # A settling instruction also follows the story. Other alerts lead.
-    shown["warning"] = "The last action is still finishing; call wait() to continue."
+    shown["warning"] = "The action ran. Do not repeat it. Call wait() for the result before choosing again."
     text = render_tool_result_text(shown)
-    assert text.index("The bell!") < text.index("Note: The last action")
+    assert text.index("The bell!") < text.index("Note: The action ran")
     shown["warning"] = "Action refused."
     assert render_tool_result_text(shown).startswith("Note: Action refused.")
 

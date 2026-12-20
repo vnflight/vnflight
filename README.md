@@ -12,7 +12,7 @@ Let an AI agent play a visual novel, follow its decisions, or use it to help pla
 
 The bridge runs locally by default. A connected AI client may send the story text and screenshots it receives to its model provider; that depends on the client and its configuration.
 
-The shim supports Ren'Py 7 and 8, plus Ren'Py 6.99.12 as bundled with DDLC (Python 2 and 3 engines). Adapters (the CLI flags call them mods) are executable Python compatibility code that runs inside the game; install only adapters you trust. They live in the separate [mods repository](https://github.com/vnflight/mods) (see [Adapters](docs/USER.md#adapters-mods)).
+The game needs Ren'Py 6.99 or later with Python 2.7 or newer. Tested engines include 6.99.12 as bundled with DDLC, 7.x and 8.x. Adapters (the CLI flags call them mods) are executable Python compatibility code that runs inside the game; install only adapters you trust. They live in the separate [mods repository](https://github.com/vnflight/mods) (see [Adapters](docs/REFERENCE.md#adapters-mods)).
 
 The project was developed mostly with the help of local and frontier AI models.
 
@@ -25,10 +25,10 @@ Get vnflight in one of two layouts:
 
 Requirements:
 
-- Windows or Linux, and Python 3.10 or newer. macOS is not supported yet (see [Known issues](KNOWN_ISSUES.md#platforms)).
-- On NixOS, the repository's Nix flake provides a `vnflight` command that also runs SDK games directly; see [NixOS](docs/USER.md#nixos) in the user guide.
+- Windows or Linux, and Python 3.10 or newer. See [platform limitations](KNOWN_ISSUES.md#platforms).
+- On NixOS, the repository's Nix flake provides a `vnflight` command that also runs SDK games directly; see [NixOS](docs/REFERENCE.md#nixos) in the user guide.
 - A locally installed Ren'Py game and a command that starts it. A built game (Steam, GOG, itch) starts from its own executable.
-- For a game distributed as a Ren'Py project, such as the two sample games ([Mystic Cafe](https://github.com/vnflight/mystic_cafe), [Echoes of Tomorrow](https://github.com/vnflight/echoes_of_tomorrow)), a Ren'Py SDK from [renpy.org](https://www.renpy.org/latest.html); the game then starts as `<sdk>/renpy.exe <project dir>` (`renpy.sh` on Linux and macOS).
+- For a game distributed as a Ren'Py project, such as the two sample games ([Mystic Cafe](https://github.com/vnflight/mystic_cafe), [Echoes of Tomorrow](https://github.com/vnflight/echoes_of_tomorrow)), a Ren'Py SDK from [renpy.org](https://www.renpy.org/latest.html); the game then starts as `<sdk>/renpy.exe <project dir>` (`renpy.sh` on Linux).
 - For MCP mode only, the `mcp` package, 1.x (`python -m pip install "mcp>=1.26,<2"`, or `pip install -r requirements.txt` in a clone; tested with mcp 1.26 to 1.30). The CLI and the bridge need no third-party packages.
 
 Open a terminal in the vnflight folder. If you already have `vnflight.json`, keep it and skip the copy.
@@ -47,6 +47,8 @@ if not exist vnflight.json copy vnflight.default.json vnflight.json
 
 **Linux**
 
+Use `python3` for the Python commands in this guide. On Windows use `py -3` instead.
+
 ```bash
 cp -n vnflight.default.json vnflight.json
 ```
@@ -64,8 +66,7 @@ file. For [Steam or GOG](#steam-and-gog), skip the SDK example below.
 }
 ```
 
-Quote each path that contains spaces inside the launch string. On Linux and
-macOS, also quote paths containing apostrophes (double quotes preserve an
+Quote each path that contains spaces inside the launch string. On Linux, also quote paths containing apostrophes (double quotes preserve an
 apostrophe literally). Unquoted paths with spaces are separate arguments;
 vnflight does not guess where one path ends and the next begins.
 
@@ -73,11 +74,15 @@ vnflight does not guess where one path ends and the next begins.
 "launch": "\"C:/Program Files/renpy-sdk/renpy.exe\" \"C:/Games/My Game\""
 ```
 
+vnflight infers `handoff` for a standard SDK or direct executable launch. See [launch settings](docs/REFERENCE.md#additional-options) for wrappers and custom layouts.
+
 ## Steam and GOG
 
 Use the store URL by itself for `launch`. Commands such as `steam -applaunch` and
 `xdg-open steam://…` are refused. Set `always_on` for the first install so the
 shim can register when the store starts the game.
+
+On Linux use the native Linux build. Windows games running through Proton or Wine cannot register. For a library under `~/.local/share/Steam/steamapps/common/`, use the full installation path, for example `"game_dir": "/home/alex/.local/share/Steam/steamapps/common/My Game"`. Replace `alex` and the folder name. A literal `~` in this field does not expand.
 
 The Steam app ID is the number after `/app/` in the store page URL, for
 example `698780` for [Doki Doki Literature Club](https://store.steampowered.com/app/698780/).
@@ -113,17 +118,19 @@ shown above if it contains spaces.
 **Saves are shared by default.** For private Ren'Py saves and preferences with a
 store URL, set `isolated_launch` to a working direct command and request
 `--save-slot NAME` (MCP `save_slot`). Without that command, the slot only
-identifies who owns saves in the shared folder. See [Installing the shim](docs/USER.md#installing-the-shim)
+identifies who owns saves in the shared folder. See [Installing the shim](docs/REFERENCE.md#installing-the-shim)
 for the limits of isolation.
 
 ## Install the shim
 
-Close the game. If you want [adapters](docs/USER.md#adapters-mods), first run
+Close the game. If you want [adapters](docs/REFERENCE.md#adapters-mods), first run
 `py -3 dist\vnflight.py fetch-mods --output mods` on Windows or
-`python dist/vnflight.py fetch-mods --output mods` on Linux, then set
+`python3 dist/vnflight.py fetch-mods --output mods` on Linux, then set
 `"mods_manifest": "mods/manifest.json"` at the top level of `vnflight.json`.
 
-Check that `games` lists your game. Use its key in place of `ddlc` or `my_game`
+By default, the key under `games` must match the manifest ID. The bundled snapshot lists `echoes_of_tomorrow`, `echoes_of_tomorrow_r7`, `long_live_the_queen`, `mystic_cafe`, `roadwarden` and `slay_the_princess`. To keep your own key, set `"adapters": "roadwarden"` (or the matching ID) in that entry. Leave out `mods` to use the manifest. An explicit list overrides it, even an empty list.
+
+Check that `games` lists your game and the intended adapter source. Use its key in place of `ddlc` or `my_game`
 and check the target folder before confirming the install.
 
 **Windows (Command Prompt)**
@@ -136,19 +143,19 @@ py -3 dist\vnflight.py install-shim ddlc
 **Linux**
 
 ```bash
-python dist/vnflight.py games
-python dist/vnflight.py install-shim my_game
+python3 dist/vnflight.py games
+python3 dist/vnflight.py install-shim my_game
 ```
 
 If Steam opens but the game never registers, check for a prompt in Steam.
-See [Troubleshooting](docs/USER.md#troubleshooting) before trying another launch.
+See [Troubleshooting](docs/REFERENCE.md#troubleshooting) before trying another launch.
 
 Besides buttons and choices, agents can press screen keys, move sliders and
-drag supported widgets; see [Keys, sliders and drags](docs/USER.md#keys-sliders-and-drags).
+drag supported widgets; see [Keys, sliders and drags](docs/REFERENCE.md#keys-sliders-and-drags).
 
 ## MCP server
 
-The same file is also an MCP server over stdio. Register it with your MCP client as a command; with the `lifecycle` capability the agent lists the configured games, launches the one it wants, plays it and stops it, all through tools:
+On Linux, use `python3` for the command in the example below. The same file is also an MCP server over stdio. Register it with your MCP client as a command; with the `lifecycle` capability the agent lists the configured games, launches the one it wants, plays it and stops it, all through tools:
 
 ```json
 { "mcpServers": 
@@ -162,17 +169,33 @@ The same file is also an MCP server over stdio. Register it with your MCP client
 
 With no bridge or session supplied, MCP owns a private local bridge that stays alive between games. It cleans up its owned games on exit. Default CLI commands target the operator's bridge, so they do not inspect or stop that private session.
 
-For operator oversight, launch and delegate one game explicitly:
+### Delegating a session
+
+For operator oversight, launch a game and delegate that reservation. Use an absolute path for the session file. The default data directory (`<data-dir>`) is `%LOCALAPPDATA%\vnflight` on Windows and `~/.local/share/vnflight` on Linux. If you set `VNFLIGHT_DATA_DIR`, use that directory in both commands and in your MCP client.
+
+**Linux (Bash)**
 
 ```bash
-python dist/vnflight.py launch my_game
-python dist/vnflight.py delegate my_game --out-session-file "<data-dir>/sessions/agent.json"
-VNFLIGHT_SESSION_ENVELOPE="<data-dir>/sessions/agent.json" python dist/vnflight.py mcp
+session="${VNFLIGHT_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/vnflight}/sessions/agent.json"
+python3 dist/vnflight.py launch my_game
+python3 dist/vnflight.py delegate my_game --out-session-file "$session"
+VNFLIGHT_SESSION_ENVELOPE="$session" python3 dist/vnflight.py mcp
 ```
 
-Set `VNFLIGHT_SESSION_ENVELOPE` in the agent process's environment (in PowerShell: `$env:VNFLIGHT_SESSION_ENVELOPE = "<data-dir>/sessions/agent.json"`). A supplied `--session-file` must match that provisioned envelope; it cannot select another operator or agent's session. `delegate` never overwrites a session file: for the next launch, use a new `--out-session-file` or delete the old one once its agent has stopped.
+**Windows (PowerShell)**
 
-Without `lifecycle`, the agent gets only playing tools. Delegation grants access to that reservation without handing over the operator's admin credential or local process-kill ownership. See the [user guide](docs/USER.md#mcp-server).
+```powershell
+$root = if ($env:VNFLIGHT_DATA_DIR) { $env:VNFLIGHT_DATA_DIR } else { "$env:LOCALAPPDATA\vnflight" }
+$session = Join-Path $root 'sessions\agent.json'
+py -3 dist\vnflight.py launch my_game
+py -3 dist\vnflight.py delegate my_game --out-session-file $session
+$env:VNFLIGHT_SESSION_ENVELOPE = $session
+py -3 dist\vnflight.py mcp
+```
+
+Set `VNFLIGHT_SESSION_ENVELOPE` in the agent process's environment. A supplied `--session-file` must match that provisioned envelope; it cannot select another operator or agent's session. `delegate` never overwrites a session file: for the next launch, use a new `--out-session-file` or delete the old one once its agent has stopped.
+
+Without `lifecycle`, the agent gets only playing tools. Delegation grants access to that reservation without handing over the operator's admin credential or local process-kill ownership. See the [user guide](docs/REFERENCE.md#mcp-server).
 
 Neither client is required. The CLI and the MCP server are thin wrappers over the same tool handlers, so a custom integration can call those handlers from Python directly and render the results its own way (see [Building your own client](docs/DEVELOPER.md#building-your-own-client)).
 
@@ -192,14 +215,14 @@ Compatibility depends on the game and engine version. Image-only buttons or cust
 # Usage
 
 ```bash
-python dist/vnflight.py launch my_game --wait     # starts the bridge and the game, waits for the menu
-python dist/vnflight.py act Start                 # click a menu button by label
-python dist/vnflight.py input "Mira"              # answer a text prompt, when the game asks for one
-python dist/vnflight.py wait                      # read the story until a choice is needed
-python dist/vnflight.py act 2                     # pick a choice by number (or by label)
-python dist/vnflight.py state                     # footer, stats, inventory, visible buttons
-python dist/vnflight.py stop my_game              # quit a game you launched
-python dist/vnflight.py stop --bridge-only        # close your bridge once empty
+python3 dist/vnflight.py launch my_game --wait     # starts the bridge and the game, waits for the menu
+python3 dist/vnflight.py act Start                 # click a menu button by label
+python3 dist/vnflight.py input "Mira"              # answer a text prompt, when the game asks for one
+python3 dist/vnflight.py wait                      # read the story until a choice is needed
+python3 dist/vnflight.py act 2                     # pick a choice by number (or by label)
+python3 dist/vnflight.py state                     # footer, stats, inventory, visible buttons
+python3 dist/vnflight.py stop my_game              # quit a game you launched
+python3 dist/vnflight.py stop --bridge-only        # close your bridge once empty
 ```
 
 `launch` (CLI and MCP) turns the game's auto-advance on, so `wait` reads on to the next choice. For line-by-line play, launch with `--no-auto`: the game's `default_profile` then decides, and with auto-advance off each line waits for `advance`.
@@ -211,13 +234,13 @@ An MCP client gets the same actions as tools once the server from [Quick Install
 Example CLI flow on the sample game Mystic Cafe (`--wait` reads the story after native input confirmation):
 
 ```text
-$ python dist/vnflight.py act Start
+$ python3 dist/vnflight.py act Start
 --- INPUT REQUIRED ---
 What is your name? (default: Alex)
 
-Answer with python dist/vnflight.py input "your text".
+Answer with python3 dist/vnflight.py input "your text".
 
-$ python dist/vnflight.py input "Mira" --wait
+$ python3 dist/vnflight.py input "Mira" --wait
 [Narrator] The city felt different tonight. A thick fog rolled through the narrow streets, muffling the sounds of traffic and turning the streetlights into pale ghosts.
 [Mira] I really should have left the office earlier...
 ...
@@ -234,7 +257,7 @@ Story lines carry the speaker in brackets, and `wait` reads until something need
 
 # In-depth guide
 
-For a more in-depth guide, see [docs/USER.md](docs/USER.md) for the user-facing features and [docs/DEVELOPER.md](docs/DEVELOPER.md) for developer notes.
+For a more in-depth guide, see [docs/USER.md](docs/USER.md) for your first session and [the reference](docs/REFERENCE.md) for all settings and [docs/DEVELOPER.md](docs/DEVELOPER.md) for developer notes.
 
 # Related projects
 

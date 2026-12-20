@@ -278,3 +278,50 @@ def test_wait_reads_through_a_quick_menu_and_a_later_wait_shows_late_rows(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_cli_wait_after_closed_stream_and_bridge_exit(tmp_path):
+    manager = bridge.SlotManager(admin_token="test-only", storage_dir=str(tmp_path / "bridge"))
+    server = bridge.ThreadedHTTPServer(("127.0.0.1", 0), bridge.BridgeHandler, manager=manager)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = provision(server, "short-game")
+        slot = client.credential.binding.slot_id
+        game = manager.get(slot)
+        root = Path(__file__).resolve().parents[1]
+        env = agent_environment(client, tmp_path / "client",
+            dict(os.environ, PYTHONPATH=str(root / "src"), PYTHONIOENCODING="utf-8"))
+        cmd = [sys.executable, "-c", "from vnflight.cli import main; raise SystemExit(main())",
+               "--slot", str(slot), "wait", "--timeout", "2"]
+        def wait():
+            p = subprocess.run(cmd, env=env, cwd=tmp_path, capture_output=True,
+                               text=True, encoding="utf-8", timeout=30)
+            return p.stdout + p.stderr
+        wait()  # Attach before the game publishes its story.
+        game.push_event(dict(type="narration", text="Already read."))
+        first = wait()
+        assert first.count("Already read.") == 1, first
+        game.push_event(dict(type="process_exiting"))
+        stop = subprocess.run(cmd[:-3] + ["stop"], env=env, cwd=tmp_path, capture_output=True,
+                              text=True, encoding="utf-8", timeout=30)
+        assert stop.returncode == 0, (stop.stdout, stop.stderr)
+        again = wait()
+        assert "Already read." not in again and "exiting" in again, again
+        choices = subprocess.run(cmd[:-3] + ["choices"], env=env, cwd=tmp_path, capture_output=True,
+                                 text=True, encoding="utf-8", timeout=30)
+        assert choices.returncode == 0 and "No choices" not in choices.stdout, choices
+        for reply in (again, choices.stdout):
+            assert reply.count("session is over") == 1 and "Already read." not in reply, reply
+        ended = wait()
+        assert "Already read." not in ended and ended.count("session is over") == 1, ended
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    later = wait()
+    assert later.count("session is over") == 1 and "restore the bridge" not in later, later
+    for action in (["act", "1"], ["choices"], ["advance"], ["info"]):
+        p = subprocess.run(cmd[:-3] + action, env=env, cwd=tmp_path, capture_output=True,
+                           text=True, encoding="utf-8", timeout=30)
+        assert "session is over" in p.stdout + p.stderr, (action, p.stdout, p.stderr)

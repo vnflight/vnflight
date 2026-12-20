@@ -624,7 +624,8 @@ def _run_public_tool_in_lane(ctx, name, params, handler):
                 return result
             if (
                 isinstance(result, dict)
-                and name in _OVERLAY_PRESENTATION_RESULT_TOOLS
+                and (name in _OVERLAY_PRESENTATION_RESULT_TOOLS
+                     or (name in ("advance", "command") and isinstance(result.get("wait"), dict)))
                 and result.get("requested_tool_was_run") is not False
             ):
                 # Nested waits may book rows, but the serialized composed

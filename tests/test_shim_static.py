@@ -1663,7 +1663,7 @@ def _fixture_code(source: str, filename: str, selection: bytes | tuple[str, ...]
         "_vnf_hyperlink_hit", "_vnf_hyperlink_layout_pending", "_vnf_prepare_hyperlink_layouts",
         "_vnf_run_hyperlink", "_vnf_hyperlink_binding", "_vnf_hyperlink_rows",
         "_vnf_button_alternate", "_vnf_alternate_rows", "_vnf_live_alternate_action",
-        "_vnf_dialogue_links_waiting", "_vnf_wrap_hyperlink_afm",
+        "_vnf_dialogue_links_waiting", "_vnf_report_external_links", "_vnf_wrap_hyperlink_afm",
         "_vnf_timer_clock", "_vnf_timed_scope", "_vnf_timed_held", "_vnf_internal_timer",
         "_vnf_exempt_timer", "_vnf_timer_can_end_decision", "_vnf_timer_outcome", "_vnf_timer_part_outcome",
         "_vnf_timer_event_blocked", "_vnf_timer_observe", "_vnf_timer_writer_parts", "_vnf_timer_tick_progress",
@@ -1686,7 +1686,7 @@ def _fixture_code(source: str, filename: str, selection: bytes | tuple[str, ...]
         "_vnf_action_is_sensitive", "_vnf_button_is_sensitive",
         "_vnf_slider_number", "_vnf_wire_number",
         "_vnf_validate_save_namespace", "_vnf_save_name_collision",
-        "_vnf_save_path_fits", "_vnf_compact_save_slot",
+        "_vnf_save_path_fits",
         "_vnf_verified_save", "_vnf_replace_save_file", "_vnf_save_version", "_vnf_pin_save_version", "_vnf_held_save_metadata", "_vnf_claim_save_file", "_vnf_shared_cycle", "_vnf_create_save_file", "_vnf_save_destination", "_vnf_save_digest",
         "_vnf_slot_metadata", "_vnf_same_save_name", "_vnf_save_owner_kind", "_vnf_save_metadata_owner", "_vnf_save_copies", "_vnf_location_copy",
         "_vnf_quick_save_plan", "_vnf_copies_owner",
@@ -1820,7 +1820,7 @@ def _fixture_code(source: str, filename: str, selection: bytes | tuple[str, ...]
         "_vnf_bare_number_slot", "_vnf_page_one_slot", "_vnf_bare_quick_load_target", "_vnf_active_save_locations", "_vnf_file_save_locations",
         # Shared predicates: menu return identity, a stuck skip, the key event prelude.
         "_vnf_same_return_value", "_vnf_is_plain_value", "_vnf_skip_stuck_on", "_vnf_key_event_prelude",
-        "_vnf_native_afm_plays",
+        "_vnf_native_afm_plays", "_vnf_native_afm_paused",
         # The published interaction surface (rows and the tables keyed by them).
         "_vnf_set_interaction_surface", "_vnf_retain_interaction_surface",
         "_vnf_interaction_surface_snapshot", "_vnf_restore_interaction_surface",

@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from .credentials import Credential, CredentialRole, CredentialError, credential_bridge_url
-from .action_surface import auto_reading_line, playback_shortcut, project_bridge_actionable_items, selectable_row, surface_overlay_state
+from .action_surface import auto_reading_line, playback_in_progress, playback_shortcut, project_bridge_actionable_items, selectable_row, surface_overlay_state
 from .delivery_ownership import (
     ActionDeliveryOwnership,
     _event_seq,
@@ -509,7 +509,7 @@ def _only_playback_shortcuts(screen, frame):
     status = frame.get("playback_status") or {}
     # Between automatic lines the click flag drops during the redraw.
     redraw = (isinstance(status, dict) and status.get("line_awaits_click") is False
-              and status.get("native_afm_enabled") and not status.get("pause_reason"))
+              and status.get("native_afm_enabled") and playback_in_progress(status))
     return ((auto_reading_line(status) or redraw)
             and not any(data.get(key) for data in (screen, frame)
                         for key in ("overlay_active", "modal_screens", "awaited_screens", "timed_choice",
@@ -3847,7 +3847,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
                 continue
             if (getattr(self, "_last_poll_held_for_advance", False)
-                    and not self._prefetched_events):
+                    and time.monotonic() >= _min_wait_until and not self._prefetched_events):
                 # A restored, rewound or fixed-rollback line held for
                 # advance(): the same stop as a held line, so a looping
                 # caller (the CLI wait) ends here too.

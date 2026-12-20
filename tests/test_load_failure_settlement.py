@@ -347,7 +347,7 @@ def test_load_receipt_belongs_to_the_requested_archive(tmp_path, change):
         from vnflight.save_names import _save_slot_from_display_name
         name = "Owned checkpoint"
         args.update(name_derived=True, display_name=name, slot=_save_slot_from_display_name(name))
-        target = ns["_vnf_named_save_slots"](args["slot"], TAG, False)[1]
+        target = ns["_vnf_named_save_slots"](args["slot"], TAG)[1]
         replacement = dict(_vnf_owner=TAG, _save_name="Changed")
     for slot, metadata, data in [(target, dict(_vnf_owner=TAG, _save_name="Owned checkpoint"), b"original"),
                                  ("1-other", replacement, b"player")]:

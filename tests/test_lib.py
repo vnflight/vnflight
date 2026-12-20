@@ -1943,7 +1943,7 @@ def test_always_on_is_the_primary_spelling_and_the_flag_list_still_works():
     from vnflight.lib import game_wants_always_on
 
     assert game_wants_always_on({"always_on": True}) is True
-    assert game_wants_always_on({"install_shim_flags": ["--always-on"]}) is True
+    assert game_wants_always_on({"install_shim_flags": ["--always-on"]}) is False
     assert game_wants_always_on({"always_on": True, "install_shim_flags": []}) is True
     assert game_wants_always_on({"always_on": False}) is False
     assert game_wants_always_on({"always_on": "yes"}) is False   # booleans only

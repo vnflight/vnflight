@@ -110,3 +110,36 @@ def test_bare_pause_without_prediction_is_still_capped(version):
     assert ns['_vnf_pause_wrapper']() is True
     assert timers == [(5.0, True)]
     assert interactions == [False]
+
+
+def test_passive_panel_pause_charges_new_lines_after_append_and_scroll():
+    ns, _, timers, _ = setup("8.5.2", pause_timeout=1.0)
+    ns["vnf_player"].reading_cps = 10
+    lines = ["h" * 20, "a" * 60, "b" * 30]
+    ns["_vnf_passive_overlay_screens"] = {"history"}
+    ns["_vnf_get_showing_screens"] = lambda: [("history", lines)]
+    ns["_vnf_walk_screen"] = lambda panel, data: data.update(texts=panel)
+    pause = ns["_vnf_pause_wrapper"]
+    pause()
+    lines.append("c" * 40)
+    pause()
+    del lines[1]
+    lines.append("d" * 20)
+    pause()
+    ns["_vnf_passive_overlay_screens"].clear()
+    pause()
+    assert [t for t, _ in timers] == [11, 4, 2, 11]
+
+
+def test_last_terminal_row_before_a_menu_does_not_buy_another_silence_window():
+    ns, _, timers, _ = setup("8.5.2", pause_timeout=1.0)
+    ns["vnf_player"].reading_cps = 20
+    lines = ["history" * 10] * 8
+    ns["_vnf_passive_overlay_screens"] = {"history"}
+    ns["_vnf_get_showing_screens"] = lambda: [("history", lines)]
+    ns["_vnf_walk_screen"] = lambda panel, data: data.update(texts=panel)
+    pause = ns["_vnf_pause_wrapper"]
+    pause()
+    lines.append("final " * 10)
+    pause()
+    assert timers[0][0] > 20 and 2.9 <= timers[1][0] <= 3

@@ -106,7 +106,7 @@ Refusals change nothing: `unknown_section` (lists the screen's sections),
 full names, or two sections with the same header), `section_always_shown` (`close` on a section the adapter declared
 `collapse="never"`), `unread_story` (call `wait` first), `state_unavailable`,
 `no_sections`, `invalid_arguments` (including an unknown argument). See
-`DESIGN_TREE_SECTIONS.md`.
+[Folded sections](REFERENCE.md#folded-sections-in-replies).
 
 Only a returned decision updates the client's presented binding: the request id,
 choices and actionable snapshot the CLI session file saves move with the reply's
@@ -149,7 +149,7 @@ The independent, authenticated `/transport` diagnostic endpoint publishes the su
 
 This outbox is bounded and in memory, not a durable game-side journal. Restarting the game loses its undelivered queue; recovery across a game process crash is not guaranteed. Source-sequenced observations already admitted to the ordered outbox retry uncertain delivery too. The critical queue holds at most 64 request/receipt occurrences; story has a separate 256-occurrence budget. Screenshots remain replaceable. A full queue can reject new publications with a log message; recovery guarantees apply to occurrences already retained in the queue. Native player or script progression during a prolonged outage can exhaust that capacity. The diagnostic control plane intentionally bypasses story ordering but cannot submit or execute game actions. Old bridge versions without these endpoints cannot recover a suspended new shim; update the bridge and installed shim together.
 
-CLI `wait` streams complete shared-handler responses, using the same decision settling and delivery ownership as MCP. It preserves its explicit deadline across chunks; without a timeout it continues across quiet chunks. Text is flushed before the CLI checkpoints its cursor. JSON uses the shared `story`, `pending`, and screen fields; `poll` remains the raw event interface. Coverage includes shared-handler, real-bridge, and separate-process continuation tests.
+CLI `wait` streams complete shared-handler responses, using the same decision settling and delivery ownership as MCP. It keeps one deadline across chunks, including quiet chunks. Plain waits and command follow-up waits default to 240 seconds. An explicit launch timeout leaves only its remaining budget for the follow-up wait. Text is flushed before the CLI checkpoints its cursor. JSON uses the shared `story`, `pending`, and screen fields; `poll` remains the raw event interface. Coverage includes shared-handler, real-bridge, and separate-process continuation tests.
 
 ## Reading a passage
 
@@ -166,8 +166,10 @@ NVL menu preview similarly waits up to five seconds for its request.
 
 When a passage remains open, continue with the indicated `wait`. A named
 action nonce keeps the read on that action. The streaming CLI can make
-successive reads until its own deadline or a decision. A single `advance`
-still moves one line, and a rewind reads only through its held landing.
+successive reads until a decision or its deadline (240 seconds for a plain CLI
+`wait`, adjustable with `--timeout`). A single `advance` dismisses one line.
+If it was held, the reply includes the following story through the next stop.
+A rewind reads only through its held landing.
 
 ## Execution and continuation identity
 
@@ -212,7 +214,7 @@ The launch passes the configured id as ASCII JSON in `VNFLIGHT_GAME_ID` (includi
 
 The shim secret is not persisted in an agent session or delegated envelope. A launcher's durable session contains its hash only. If the launcher exits before spawning, its saved intent can be inspected and cancelled, but a new launch is required to obtain another secret. `SessionRuntime.shim_environment()` is the launcher integration API. Both credentials can read the reservation's bounded registration-failure diagnostic. Client resets keep their scoped client-reset body and agent credential; a reset carrying shim source evidence requires the shim credential.
 
-Update core, shim and integrations together. Old shared-token claims are refused; `/reserve` and `/unreserve` remain retired.
+Update core, shim and integrations together.
 
 Pending reservations expire after 15 minutes. Ended credentials receive 410 and never regain control or register a replacement, including when an old slot number is requested. A free is not an execution fence for a command already fetched by the game. Live re-provisioning after a bridge restart is unsupported; explicitly clean up the owned game and relaunch.
 
@@ -296,9 +298,15 @@ The CLI holds an OS lock for the normalized bridge URL and resolved slot through
 
 Transaction journal appends repair an incomplete final line under the journal write lock before adding more records. This prevents a partial write or flush failure from corrupting the next record; complete records remain intact and buffered events are retried. Existing malformed interior records still fail closed rather than being silently discarded.
 
-Older six-digit ownership tags are still discoverable. They cannot establish shared ownership. Use an explicit slot and `other=true` to load one, and review its contents before authorizing any overwrite.
+Name-only saves retain the original display name in metadata. Only a name that is already lowercase ASCII letters and digits joined by single hyphens (at most 72 characters) maps losslessly to `named-<name>`; any other name (uppercase, spaces, punctuation, non-ASCII or longer) receives a deterministic ASCII alias `namedh-<slug>-<hash>`, the hash taken over the full NFC-normalized name, returned in the save receipt and accepted by load. Python 2 engines refuse explicit non-ASCII save slots before writing because native save enumeration cannot round-trip them reliably; use a display name or an ASCII slot instead. Existing files keep their names. Load by exact physical slot when needed. Overwriting an existing slot still requires explicit authorization.
 
-Name-only saves retain the original display name in metadata. Only a name that is already lowercase ASCII letters and digits joined by single hyphens (at most 72 characters) maps losslessly to `named-<name>`; any other name (uppercase, spaces, punctuation, non-ASCII or longer) receives a deterministic ASCII alias `namedh-<slug>-<hash>`, the hash taken over the full NFC-normalized name, returned in the save receipt and accepted by load. Python 2 engines refuse explicit non-ASCII save slots before writing because native save enumeration cannot round-trip them reliably; use a display name or an ASCII slot instead. Existing files are never renamed or migrated (a load by name still finds the earlier `named-…` and `vnf-<tag>-…` spellings), and older non-ASCII slots may require manual recovery. Overwriting an existing slot still requires explicit authorization. On disk a name-only save keeps the engine's page-slot shape, page 1 and a single hyphen: its slot is `1-<alias>` with the alias's hyphens written as underscores, because games split the newest slot at the hyphen. In a shared save store (no isolation) the shim writes it as `1-vnf<tag>_<alias>`, with the launcher slot's tag (32 hex digits from `VNFLIGHT_SAVE_OWNER` or the launch file's `save_owner`; a launcher that names no slot gets one default tag), and every save the game writes while vnflight runs it stores the tag as `_vnf_owner` in its JSON metadata (through `config.save_json_callbacks`), in an isolated launch too (with the namespace's tag), though ownership checks apply only to a shared store. An isolated launch builds the engine's save store from the private save directory recorded at launch whenever Ren'Py builds it (a game's later `config.savedir` change does not move its saves), with a guarded `add`; that directory is known by its exact absolute path (after resolving `.` and `..`), so a spelling that differs only in case counts as another folder; while the run lasts, the engine's `MultiLocation.active_locations` and `newest` select only that directory for every save, load and listing, and every file change of a `FileLocation` in another folder (`save`, `rename`, `copy`, `unlink`, `save_persistent`, `unlink_persistent`) runs on that directory instead (constructing one touches nothing there: the engine's writability test, which creates the folder and writes and deletes `text.txt`, is skipped), so a native Quick Save rotates and writes only there, whatever store instance or location the game installs; vnflight's debug checkpoints are archived and staged under that directory too, and the store is put back to that directory alone at the end of init, periodically, and before each `save`, `load` and `saves`; it publishes one narration row per location left out with `source: "vnflight"`. A quick save follows the game's rotation and final write (after the game's slot-name callback) per location, comparing destinations by their exact file names: when a name it touches and another of those names, or a name already in that location, are different spellings that differ only in letter case or Unicode form (NFKC/NFKD, lower or upper case; `quick-2` and `QUICK-2`, say), which one filesystem takes for one file and another for two, it refuses with `existing_saves_unverifiable` before anything moves; stock `quick-N` names refuse only beside such a twin; any save refuses the same way, before anything moves, when two of the store's native save folders give file paths that differ only in that way (folders `Store` and `STORE`, say), since the save writer could take one folder's file for the other's. It also refuses with `save_not_own` before anything moves when either would destroy a save that is not `own`. A `save_backend_unverifiable` refusal names the failed check in `backend_check`; `quick_save_disabled_by_game` (the game set the engine's rotation to something other than a function, which disables the standard quick-save rotation; the game may still offer a quick save of its own) and `no_quick_save_rotation` (an engine without the rotation) mean a named save still works. `saves` marks each row's `owner` as `own`, `slot` (another vnflight slot's) or `player` (untagged). A load of a save that is not `own` refuses with `save_not_own` unless the load carries `other: true`; replacing one refuses with `save_exists` (without `overwrite`) or `save_not_own` (without `other`), and a bare save refuses with `save_not_own` when its quick save rotation would drop such a save. Both checks read the slot's copy in every save location the write or rotation replaces, not only the newest copy the engine loads, and refuse before any file changes; when only an older copy the game does not show is not `own`, the refusal says so and carries `hidden_copy: true`, `saves` marks that `own` row with `other_copies` (`player` or `slot`), and a save with `other: true` lists the older copies it replaced in `replaced_copies` (`slot`, `owner`, `name`). The refusals carry `other_save: true` and `save_owner`.
+On disk a name-only save keeps the engine's page-slot shape, page 1 and a single hyphen: its slot is `1-<alias>` with the alias's hyphens written as underscores, because games split the newest slot at the hyphen. In a shared save store (no isolation) the shim writes it as `1-vnf<tag>_<alias>`, with the launcher slot's tag (32 hex digits from `VNFLIGHT_SAVE_OWNER` or the launch file's `save_owner`; a launcher that names no slot gets one default tag), and every save the game writes while vnflight runs it stores the tag as `_vnf_owner` in its JSON metadata (through `config.save_json_callbacks`), in an isolated launch too (with the namespace's tag), though ownership checks apply only to a shared store.
+
+An isolated launch builds the engine's save store from the private save directory recorded at launch whenever Ren'Py builds it (a game's later `config.savedir` change does not move its saves), with a guarded `add`; that directory is known by its exact absolute path (after resolving `.` and `..`), so a spelling that differs only in case counts as another folder; while the run lasts, the engine's `MultiLocation.active_locations` and `newest` select only that directory for every save, load and listing, and every file change of a `FileLocation` in another folder (`save`, `rename`, `copy`, `unlink`, `save_persistent`, `unlink_persistent`) runs on that directory instead (constructing one touches nothing there: the engine's writability test, which creates the folder and writes and deletes `text.txt`, is skipped), so a native Quick Save rotates and writes only there, whatever store instance or location the game installs; vnflight's debug checkpoints are archived and staged under that directory too, and the store is put back to that directory alone at the end of init, periodically, and before each `save`, `load` and `saves`; it publishes one narration row per location left out with `source: "vnflight"`.
+
+A quick save follows the game's rotation and final write (after the game's slot-name callback) per location, comparing destinations by their exact file names: when a name it touches and another of those names, or a name already in that location, are different spellings that differ only in letter case or Unicode form (NFKC/NFKD, lower or upper case; `quick-2` and `QUICK-2`, say), which one filesystem takes for one file and another for two, it refuses with `existing_saves_unverifiable` before anything moves; stock `quick-N` names refuse only beside such a twin; any save refuses the same way, before anything moves, when two of the store's native save folders give file paths that differ only in that way (folders `Store` and `STORE`, say), since the save writer could take one folder's file for the other's. It also refuses with `save_not_own` before anything moves when either would destroy a save that is not `own`. A `save_backend_unverifiable` refusal names the failed check in `backend_check`; `quick_save_disabled_by_game` (the game set the engine's rotation to something other than a function, which disables the standard quick-save rotation; the game may still offer a quick save of its own) and `no_quick_save_rotation` (an engine without the rotation) mean a named save still works.
+
+`saves` marks each row's `owner` as `own`, `slot` (another vnflight slot's) or `player` (untagged). A load of a save that is not `own` refuses with `save_not_own` unless the load carries `other: true`; replacing one refuses with `save_exists` (without `overwrite`) or `save_not_own` (without `other`), and a bare save refuses with `save_not_own` when its quick save rotation would drop such a save. Both checks read the slot's copy in every save location the write or rotation replaces, not only the newest copy the engine loads, and refuse before any file changes; when only an older copy the game does not show is not `own`, the refusal says so and carries `hidden_copy: true`, `saves` marks that `own` row with `other_copies` (`player` or `slot`), and a save with `other: true` lists the older copies it replaced in `replaced_copies` (`slot`, `owner`, `name`). The refusals carry `other_save: true` and `save_owner`.
 
 Load reconciliation retains fresh rows after the authoritative load boundary, including rows delivered in the same batch as confirmation. The shim marks the initial restored snapshot, which is excluded from new story delivery. Neither CLI nor MCP fast-forwards over unclassified fresh narration.
 
@@ -487,3 +495,53 @@ CLI mutation exit code 3 means the outcome is unconfirmed; code 2 is reserved fo
 The shim's wire encoder stringifies sets, custom objects and non-finite numbers (`nan`, `inf`, `-inf`) before JSON publication. Non-finite dictionary keys use the same text policy; a conversion that would merge keys is refused. Invalid dictionary keys, cycles and malformed Unicode are refused locally. JSON object key order is not significant and can differ on Python 2's fast path. An unencodable result preserves explicit execution evidence; completed success implies `execution_applied: true`, while pending success alone does not. An encoding failure is not permission to run the command again.
 
 Shim credentials separate bridge API roles, not processes running as the same OS user. A process with same-user shell or debugger access may read the game's environment or store handoff file. Do not treat this API boundary as a sandbox against a shell-enabled agent. The shim can publish and poll `pending`, `action` and `command`; it cannot consume agent transaction/input receipts or issue a client-origin reset. Registration diagnostics are bounded by reservation retention and are unavailable after that identity is evicted.
+
+## Process identity and session maintenance
+
+On Linux, owned-process cleanup records the kernel start ticks and boot identity;
+wall-clock changes do not affect ownership.
+
+At shim registration, the bridge also captures process creation identity when it
+can. If the executable query fails, that smaller record still lets the watchdog
+recognize the original process exiting or its PID being reused. It does not grant
+permission to terminate a process. If creation identity itself is unavailable,
+the watchdog waits for a confirmed exit; it never adopts a later process as the
+original owner.
+
+New launches also trim old local reservation credentials and their drag-history files,
+keeping at least the newest 128 records. Removal requires the bridge to confirm
+that the credential's reservation has retired beyond its recovery window.
+Unavailable results or an offline bridge do not authorize removal. Records with
+unfinished process or installation cleanup remain. A configured data directory
+may be a junction or symlink; cleanup resolves that root and refuses links below
+it or a root that changes while retirement is being checked. CLI operations on
+different slots use separate locks. Finished slot-lock files are removed under a
+persistent admission lock; a later invocation reclaims markers left by a crash.
+The admission lock also protects global resets, which wait for live slot calls.
+An older CLI's still-held lock is retained until it releases it. Admission locks
+remain persistent; they are not age-based cleanup targets.
+
+Starting or stopping an operator bridge also checks up to eight older session
+records for that endpoint. An empty session and its administrator credential are
+removed only when their recorded bridge process is provably dead. Current,
+unverified, busy or linked records stay. Sessions with reservation history remain
+available for historical transaction reads, including reservations marked ended,
+until a completed archive compaction proves that all their results have retired.
+That proof must match the recorded archive store and its unchanged index. Missing
+or damaged evidence, legacy sessions without a store identity, and unfinished
+process or installation cleanup preserve the credentials.
+A small per-endpoint cursor advances past retained records, so they cannot keep
+older eligible sessions out of every subsequent scan.
+The bridge ownership note records an interrupted credential cleanup so it can
+resume; journals and game/save folders are not removed by this maintenance.
+Unused session locks are reclaimed under a shared admission lock after their
+documents disappear. Busy, linked or unrecognized lock files stay. A later scan
+also handles locks left by interrupted cleanup. Each directory keeps one small
+admission lock so a waiting writer always opens the current session lock.
+
+## Remote setting validation
+
+Remote settings use declared types and ranges. Both polling intervals must be finite
+and between 0.01 and 60 seconds; invalid values are refused before mutation.
+`enabled` is local-only: remotely disabling polling would prevent its acknowledgement
+and any later command from arriving. Use `stop` to end an owned session instead.

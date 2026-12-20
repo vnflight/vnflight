@@ -304,14 +304,14 @@ def cli_command_hint() -> str:
         # double quotes, so such paths get its literal single quotes (also
         # literal in POSIX shells; cmd, rarely used by agents, cannot take them).
         if os.name != "nt":
-            return "python " + shlex.quote(path)
+            return "python3 " + shlex.quote(path)
         if re.search(r"[$`]", path) and "'" not in path:
             return "python '" + path + "'"
         return "python " + (f'"{path}"' if re.search(r"[\s&|<>^()%!,;=`'$@{}]", path) else path)
     root = _find_project_root()
     if (root / "dist" / "vnflight.py").exists():
-        return "python dist/vnflight.py"
-    return "python vnflight.py"
+        return "python dist/vnflight.py" if os.name == "nt" else "python3 dist/vnflight.py"
+    return "python vnflight.py" if os.name == "nt" else "python3 vnflight.py"
 
 
 def default_state_dir() -> str:
@@ -540,7 +540,7 @@ class ClientState:
                 if 'cursor' in row and (type(row['cursor']) is not int or row['cursor'] < 0):
                     raise ValueError('Invalid cursor')
                 for name in ('uncertain_act_commands', 'accepted_act_commands', 'action_started',
-                             'action_unknown_streak', 'retained_drag_commands', 'drag_commands',
+                             'action_unknown_streak', 'retained_drag_commands',
                              'retired_actions', 'delivered_action_events'):
                     if name in row and not isinstance(row[name], dict):
                         raise ValueError('Invalid continuation ledger')
@@ -561,7 +561,7 @@ class ClientState:
                     raise ValueError('Invalid event row')
                 if any(not isinstance(item, str) or not item for item in row.get('delivered_input_results', [])):
                     raise ValueError('Invalid delivered input identity')
-                for name in ('uncertain_act_commands', 'accepted_act_commands', 'retained_drag_commands', 'drag_commands'):
+                for name in ('uncertain_act_commands', 'accepted_act_commands', 'retained_drag_commands'):
                     if any(not isinstance(item, dict) for item in row.get(name, {}).values()):
                         raise ValueError('Invalid ledger row')
                 if any(not isinstance(nonce, str) or not nonce or type(value) not in (int, float)
@@ -813,10 +813,6 @@ class ClientState:
         for name, value in values.items():
             self.data.setdefault(key, {})[name] = value
             self._record_mutation("set", (key, name), value)
-
-    def delete_continuation_metadata(self, key: str, name: str) -> None:
-        self.data.get(key, {}).pop(name, None)
-        self._record_mutation("delete", (key, name))
 
     def clear_row(self, key: str) -> None:
         """Reset exactly one continuation row (a session key keeps its '#owner')."""
@@ -1167,24 +1163,14 @@ def _shim_fingerprint(path: Path) -> str:
 
 
 def game_wants_always_on(game_cfg: Optional[dict]) -> bool:
-    """Whether a game entry asks for the always-on shim.
-
-    ``"always_on": true`` is the primary spelling; the older
-    ``"install_shim_flags": ["--always-on"]`` keeps working.  Both
-    install-shim and the stale-shim check go through here, so the two
-    never disagree about what the installed copy should look like.
-    """
-    cfg = game_cfg or {}
-    if cfg.get("always_on") is True:
-        return True
-    flags = cfg.get("install_shim_flags") or []
-    return isinstance(flags, (list, tuple)) and "--always-on" in flags
+    """Keep installation and stale-shim detection on the same activation setting."""
+    return (game_cfg or {}).get("always_on") is True
 
 
 def _expected_fingerprints(source: Path, always_on: bool) -> set:
     """Fingerprints an installed file may legitimately have.
 
-    ``--always-on`` games (see ``install_shim_flags`` in the config) get one
+    ``--always-on`` games (see ``always_on`` in the config) get one
     line rewritten at install time, so their correct installed shim does NOT
     match the source byte-for-byte. When always-on is required, only the
     patched form is valid.
@@ -2046,7 +2032,6 @@ def shim_source_path(games_dir: Optional[str] = None) -> Path:
 _CONFIG_NUMBER = (int, float)
 _CONFIG_FILE_FIELDS = {
     "games": dict, "profiles": dict, "mods_manifest": str, "mods_snapshot": dict,
-    "bridge_script": None,  # Read by companion tools sharing this file; core ignores it.
     # Default seconds of flowing story per act()/wait() (handlers._story_window).
     "story_window_seconds": _CONFIG_NUMBER,
 }
@@ -2055,15 +2040,9 @@ _CONFIG_GAME_FIELDS = {
                      "briefing_text", "default_profile", "debug_logs", "adapters",
                      "handoff", "isolated_handoff", "external_links"), str),
     **dict.fromkeys(("debug", "always_on", "move_host_pointer", "infer_endings",
-                     "multi_instance", "strict_action_bindings"), bool),
+                     "strict_action_bindings"), bool),
     "mods": list, "install_shim_flags": list,
     "story_window_seconds": _CONFIG_NUMBER,
-    # Companion tools that share this file own these values; core only
-    # recognizes the names so a shared file still passes strict validation.
-    **dict.fromkeys(("overlay", "default_hints", "hint_sets", "journal", "journal_scope")),
-    # False when the game disables rollback (Roadwarden), so a tool that writes
-    # the agent's prompt can say rewind is unavailable before it is needed.
-    "rewind": bool,
 }
 
 
@@ -2114,10 +2093,10 @@ def _config_validation_error(config: dict) -> Optional[str]:
                     return f"{prefix}.{key} must be environment or launch_file"
             if "external_links" in entry and entry["external_links"] not in ("return", "open"):
                 return f"{prefix}.external_links must be return or open"
-            if any(flag not in ("--always-on", "--no-mods")
+            if any(flag != "--no-mods"
                    for flag in entry.get("install_shim_flags", [])):
                 return (f"{prefix}.install_shim_flags must be a list containing only "
-                        "--always-on and --no-mods")
+                        "the --no-mods flag")
     if "mods_snapshot" in config:
         return fields(config["mods_snapshot"], {"url": str, "sha256": str}, "mods_snapshot.")
     return None

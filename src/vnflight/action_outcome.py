@@ -214,13 +214,19 @@ def bridge_outage_refusal(error="Nothing was done: the bridge did not answer.", 
     return refusal("bridge_unavailable", error, _tool_error=True, **fields)
 
 
+def _session_ended_text(process):
+    fact = {"gone": "The game process exited.", "exiting": "The game is exiting."}.get(
+        process, "The reservation ended. Game exit is unconfirmed.")
+    return fact + " This session is over. Launch the game again to continue."
+
+
 def reservation_ended_refusal(process=None, **fields) -> dict:
     """The one refusal for any game tool after its reservation ended (R1-6).
 
     Nothing was sent: an ended reservation has no live controls. ``process``
     is what is known about the game process, as wait reports it.
     """
-    return refusal("reservation_ended", "The reservation ended. There are no live controls to act on.",
+    return refusal("reservation_ended", _session_ended_text(process),
                    stream_closed=True, process=process or "unconfirmed", **fields)
 
 

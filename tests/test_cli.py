@@ -604,29 +604,18 @@ def test_install_shim_no_mods_configured_is_reported(tmp_path, capsys):
     assert "no mods configured for 'mygame'" in out
 
 
-class TestMcpSubcommandBridgeToken:
-    """`vnflight.py mcp --bridge URL --token T` — the documented form.
-
-    The mcp subparser used to accept only --game/--slot/--capabilities,
-    so the invocation shown in mcp.py's own docstring was an argparse
-    error (exit 2), and binding a single-file MCP server to a specific
-    slot bridge required running src/vnflight/mcp.py instead of the
-    downloadable artifact.  Token passthrough matches the bridge
-    security plumbing (ca4ba72): a token-gated bridge needs the token
-    at BridgeClient construction.
-    """
-
-    def test_mcp_subcommand_accepts_bridge_and_token(self):
+class TestMcpSubcommandBridgeSession:
+    def test_mcp_subcommand_accepts_bridge_and_session(self):
         parser = cli.build_parser()
         args = parser.parse_args([
             "mcp",
             "--bridge", "http://127.0.0.1:9501",
-            "--token", "sekrit",
+            "--session-file", "sekrit.json",
             "--game", "owned_game",
         ])
         assert args.command == "mcp"
         assert args.mcp_bridge == "http://127.0.0.1:9501"
-        assert args.mcp_token == "sekrit"
+        assert args.session_file == "sekrit.json"
         assert args.game == "owned_game"
 
     def test_mcp_subcommand_bridge_defaults_to_global_flag(self):
@@ -636,7 +625,7 @@ class TestMcpSubcommandBridgeToken:
         args = parser.parse_args(["--bridge", "http://127.0.0.1:7777", "mcp"])
         assert args.bridge == "http://127.0.0.1:7777"
         assert args.mcp_bridge is None
-        assert args.mcp_token is None
+        assert args.session_file is None
 
     @pytest.mark.parametrize("argv", [["--token", "owned-secret", "bridge"],
                                       ["bridge", "--token", "owned-secret"]])
@@ -648,7 +637,7 @@ class TestMcpSubcommandBridgeToken:
         with pytest.raises(SystemExit) as exited:
             cli.main()
         assert exited.value.code == 2
-        assert "Raw-token arguments are retired" in capsys.readouterr().err
+        assert "Use --session-file" in capsys.readouterr().err
 
     def test_main_wires_mcp_bridge_and_session_to_run_server(self, monkeypatch):
         import vnflight.mcp as vmcp
@@ -1148,10 +1137,8 @@ def test_launch_auto_flag_survives_default_profile(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("argv,auto", [
-    ([], True), (["--auto"], True), (["--no-auto"], False), (["--no-auto", "--auto"], True)])
+    ([], True), (["--no-auto"], False)])
 def test_cli_launch_turns_auto_advance_on_by_default(argv, auto):
-    """CLI launch matches MCP launch; --no-auto keeps the old opt-in
-    behaviour and --auto stays an accepted no-op alias."""
     args = cli.build_parser().parse_args(["launch", "mygame", *argv])
     assert args.auto is auto
     skip = cli._explicit_launch_flag_profile_overrides(args)
@@ -1430,18 +1417,18 @@ def test_cli_raw_token_flag_refuses_without_printing_secret(monkeypatch, capsys)
         cli.main()
     assert error.value.code == 2
     text = capsys.readouterr().err
-    assert "retired" in text
+    assert "Use --session-file" in text
     assert "do-not-print-me" not in text
 
 
 # ---------------------------------------------------------------------------
-# (j) common flags accepted after the subcommand (--slot/--bridge/--token/...)
+# (j) common flags accepted after the subcommand (--slot/--bridge/--session-file/...)
 # ---------------------------------------------------------------------------
 
 
 class TestSubcommandCommonFlags:
     """`vnflight.py state --slot 1` was an argparse error: --slot (and
-    --bridge/--token/--quiet/--json) were global-only.  The subcommand
+    --bridge/--session-file/--quiet/--json) were global-only.  The subcommand
     copies use distinct dests (the 3c17347 mcp --bridge pattern) so a
     subparser default can't clobber a value the main parser already
     parsed."""
@@ -1464,27 +1451,27 @@ class TestSubcommandCommonFlags:
         args = self._parse_and_merge(["--slot", "2", "state", "--slot", "7"])
         assert args.target_slot == "7"
 
-    def test_bridge_token_quiet_json_after_subcommand(self):
+    def test_bridge_session_quiet_json_after_subcommand(self):
         args = self._parse_and_merge([
             "act", "1",
             "--bridge", "http://127.0.0.1:9999",
-            "--token", "tok",
+            "--session-file", "tok.json",
             "--quiet",
             "--json",
         ])
         assert args.bridge == "http://127.0.0.1:9999"
-        assert args.token == "tok"
+        assert args.session_file == "tok.json"
         assert args.quiet is True
         assert args.json is True
 
     def test_globals_survive_when_subcommand_flags_absent(self):
         args = self._parse_and_merge([
             "--bridge", "http://127.0.0.1:8000",
-            "--token", "global-tok",
+            "--session-file", "global-tok.json",
             "wait",
         ])
         assert args.bridge == "http://127.0.0.1:8000"
-        assert args.token == "global-tok"
+        assert args.session_file == "global-tok.json"
 
     def test_reset_keeps_its_own_bridge_flag(self):
         # `reset --bridge` historically means "also reset the bridge
@@ -1495,11 +1482,11 @@ class TestSubcommandCommonFlags:
 
     def test_mcp_keeps_distinct_dests(self):
         args = self._parse_and_merge([
-            "mcp", "--bridge", "http://127.0.0.1:9000", "--token", "t",
+            "mcp", "--bridge", "http://127.0.0.1:9000", "--session-file", "t.json",
             "--slot", "3",
         ])
         assert args.mcp_bridge == "http://127.0.0.1:9000"
-        assert args.mcp_token == "t"
+        assert args.session_file == "t.json"
         assert args.slot == "3"
 
     def test_stop_accepts_slot_flag(self):
@@ -2981,3 +2968,23 @@ def test_cli_replay_and_advance_say_where_to_read_as_mcp_does(monkeypatch, capsy
         set_text_interface("mcp")
     out = capsys.readouterr().out
     assert "applied." in out and mcp_note in out, out
+
+@pytest.mark.parametrize("argv", [
+    ["launch", "owned", "--auto"], ["mcp", "--debug"], ["bridge", "--require-token"],
+    ["mcp", "--token=x"], ["--token=x", "games"], ["state", "--token=x"],
+    ["launch", "owned", "--replacement-token=x"], ["launch", "owned", "--reservation-token=x"],
+])
+def test_unavailable_options_do_not_parse(argv):
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(argv)
+    assert exc.value.code == 2
+
+@pytest.mark.parametrize("module,command", [("bridge", "main"), ("mcp", "mcp_main")])
+def test_direct_entry_rejects_secret_without_echo(module, command, monkeypatch, capsys):
+    import importlib
+    entry = getattr(importlib.import_module("vnflight." + module), command)
+    monkeypatch.setattr(sys, "argv", [module, "--token=do-not-print-me"])
+    with pytest.raises(SystemExit) as exc:
+        entry()
+    assert exc.value.code == 2
+    assert "do-not-print-me" not in capsys.readouterr().err

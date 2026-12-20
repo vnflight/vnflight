@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import json
 import math
 import os
@@ -32,6 +33,10 @@ from .archive_retention import archived_session_history_retired
 from .launch_isolation import isolated_launch_command, plan_launch, private_storage_container
 
 _PRIVATE_CREATOR_UNSET = object()
+
+
+class BridgeOffline(CredentialError):
+    """The CLI can still display a recorded end for the selected reader."""
 
 
 class _PrivateBridgeStartupRetry(CredentialError):
@@ -319,7 +324,7 @@ def slow_start_message(slow, attached=True):
     else:
         text = 'The game has not registered within {:g} s; it may still be starting.'
     options = ("auto-advance and the game's bridge settings were" if mcp else
-               "launch options such as --auto or --fast-forward and the game's bridge settings were")
+               "launch options such as --no-auto or --fast-forward and the game's bridge settings were")
     relaunch = (tool_ref('launch', game_id=game, timeout=Ellipsis) if mcp
                 else '`launch {} --timeout SECONDS`'.format(game))
     if not attached:
@@ -816,9 +821,10 @@ class SessionRuntime:
         return build_child_env(os.environ, kind='game', shim_token=secret,
             game_launch_id=identity, game_id=record['game_id'], bridge_url=self.binding.bridge_url, **options)
 
-    def reservation_status(self, identity):
+    def reservation_status(self, identity, *, deadline=None):
         client = self.client(selector=identity)
-        return client._request("GET", self.binding.bridge_url + "/reservations/" + quote(identity, safe=""))
+        return client._request("GET", self.binding.bridge_url + "/reservations/" + quote(identity, safe=""),
+                               deadline=deadline)
 
     def prune_retired_history(self, *, keep=128, max_checks=8):
         """Forget old local credentials only after authenticated bridge retirement.
@@ -928,8 +934,8 @@ def open_session(*, bridge_url=None, session_file=None, principal=None, selector
         status = probe_bridge(url)
     if status is None and not (allow_offline and supplied):
         if principal == Principal.AGENT:
-            raise CredentialError("Bridge unavailable. Ask the operator to restore the bridge for this session.")
-        raise CredentialError("Bridge unavailable. Start it or launch a game; for an old owned game, select its --session-file to clean up")
+            raise BridgeOffline("Bridge unavailable. Ask the operator to restore the bridge for this session.")
+        raise BridgeOffline("Bridge unavailable. Start it or launch a game; for an old owned game, select its --session-file to clean up")
     current = CredentialBinding(url, status["bridge_launch_id"]) if status else None
     if document is not None:
         binding = CredentialBinding(url, document["bridge"]["bridge_launch_id"])
@@ -1347,10 +1353,13 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
     # this stop can report clean success (a peer may have retained it
     # before or after freeing the slot).
     pending_seen = False
+    pending_census = None
+    blockers = {}
 
-    def read_status(*, before_decision=True):
+    def read_status(*, before_decision=True, deadline=None):
         nonlocal shared, record, exit_observation, pending_seen
-        code, reply = runtime.reservation_status(identity)
+        code, reply = (runtime.reservation_status(identity) if deadline is None else
+                       runtime.reservation_status(identity, deadline=deadline))
         cleanup = reply.get('cleanup') if isinstance(reply, dict) else None
         if isinstance(cleanup, dict) and cleanup.get('pending'):
             pending_seen = True
@@ -1390,6 +1399,39 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             terminal = _reservation_terminal(code, live_status)
         elif process_state != "dead":
             raise CredentialError("Reservation state is unresolved; retain the session and retry stop")
+        # Poll before choosing the claimed-game path. A store launch can
+        # register during this grace period and must then receive quit.
+        if (matching and not terminal and code == 200 and release_install
+                and record.get("launch_file") and not owned and not launched_children
+                and live_status.get("state") == "pending" and not live_status.get("game_pid")
+                and not pending_seen):
+            from .launch_execution import stopped_plan_cleanup_uncertain
+            deadline = time.monotonic() + 3.0
+            for attempt in range(12):
+                blockers.clear()
+                try:
+                    pending_census = stopped_plan_cleanup_uncertain(runtime, identity, blockers=blockers)
+                except (CredentialError, OSError):
+                    pending_census = True
+                    break
+                if not pending_census or attempt == 11 or deadline - time.monotonic() <= .25:
+                    break
+                logging.getLogger(__name__).debug("Stop awaiting installation census: %s", blockers)
+                time.sleep(.25)
+                code, fresh = read_status(deadline=deadline)
+                if _reservation_terminal(code, fresh):
+                    raise CredentialError("Reservation changed during stop; retain the session and retry stop")
+                if code != 200:
+                    # No observation. Recheck the census and the reservation
+                    # through normal cleanup before attempting a release.
+                    pending_census = None
+                    blockers.clear()
+                    break
+                live_status = fresh
+                if fresh.get("state") != "pending" or fresh.get("game_pid") or pending_seen:
+                    pending_census = None
+                    blockers.clear()
+                    break
         if matching and not terminal and code == 200 and live_status["state"] == "claimed":
             registered_pid = live_status.get('game_pid')
             if record.get('launch_resources') and registered_pid is None and process_state != 'dead':
@@ -1546,11 +1588,16 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # bridge must keep the obligation if the game may outlive it.
         from .launch_execution import stopped_plan_cleanup_uncertain
         try:
-            uncertain = stopped_plan_cleanup_uncertain(runtime, identity, stopped_process=owned)
+            uncertain = (pending_census if pending_census is not None else
+                         stopped_plan_cleanup_uncertain(runtime, identity, stopped_process=owned,
+                                                        blockers=blockers))
         except (CredentialError, OSError):
             uncertain = True
         if uncertain:
             cleanup_problem = 'Installation cleanup is unconfirmed; the game may still be running.'
+            if blockers:
+                cleanup_problem += " Installation census: " + ", ".join(
+                    "{}={}".format(k, v) for k, v in sorted(blockers.items())) + "."
             # The census still finds a game process: never "has probably exited".
             progress["exited"] = False
             retain_body = {'operation': 'retain', 'basis': 'installation'}
@@ -1581,6 +1628,9 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 if attempt or process_state != "dead":
                     raise CredentialError("Could not confirm ended reservation; record retained")
                 break
+            if (final.get("state") == "claimed" and isinstance(live_status, dict)
+                    and live_status.get("state") == "pending"):
+                raise CredentialError("Game registered just before release; reservation retained. Retry stop.")
             ok, response = slot_client.free_slot(record["slot_id"])
             if ok:
                 reservation_released = True

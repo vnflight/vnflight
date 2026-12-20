@@ -75,6 +75,8 @@ def append_story_part(rows: list[Section], part: Section) -> None:
     delta = _proven_extension(previous, part)
     if delta is not None:
         row = dict(part)
+        if "_rollback_following" in previous:
+            row.setdefault("_rollback_following", previous["_rollback_following"])
         if row.get("type") == "narration" and previous.get("type") == "dialogue":
             row.update(type="dialogue", character=previous["character"])
         if previous.get("continuation"):
@@ -172,6 +174,10 @@ def story_section(row: Section, *, protect_text: bool = True) -> Section:
     if row.get("type") == "dialogue":
         character = render_speaker(row["character"]) if protect_text else row["character"]
         text = ("[user] " if row.get("user") else "") + f"[{character}] {text}"
+    if "_rollback_following" in row:
+        text = "> " + text
+        if row["_rollback_following"]:
+            text += "\n  " + row["_rollback_following"]
     section = dict(channel="text", text=text)
     if is_story_progress(row):
         section["_story_progress"] = True

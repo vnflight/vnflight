@@ -26,7 +26,8 @@ from .delivery_ownership import (_VISIBLE_STORY_EVENT_TYPES, _DECISION_EVENT_TYP
                                  row_shown_in_story_order)
 from .decision import DecisionRef, decision_still_valid
 from .save_names import _save_slot_from_display_name
-from .action_surface import auto_reading_line, line_awaits_click, line_held_by_playback, playback_shortcut, request_decision_id, selectable_row
+from .action_outcome import _session_ended_text
+from .action_surface import auto_reading_line, playback_in_progress, line_awaits_click, line_held_by_playback, playback_shortcut, request_decision_id, selectable_row
 from .shim_schema import ADJUSTMENT_RESULT_FIELDS, DRAG_RESULT_FIELDS, EXTERNAL_LINK_RESULT_FIELDS, TIMER_RESULT_FIELDS, transport_health
 from .presentation import (presentation_value, presentation_snapshot, presentation_decision,
                            set_presentation, copy_presentation, clear_presentation)
@@ -348,7 +349,7 @@ def _normalize_terminal_act_result(result: dict) -> None:
     if isinstance(warning, str) and warning.startswith((
         "The choice resolved,",
         "The action was accepted, but its result is still settling.",
-        "Available output is shown; transaction confirmation is still settling.",
+        "Available output is shown.",
         "The successor menu is visible, but the prior action is still settling.",
         "The transaction is still settling.",
         "The action was submitted, but execution is not confirmed.",
@@ -1104,7 +1105,8 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     if state == "settled":
         if (rendered.get("_title_boundary") and rendered.get("buttons")
                 and transaction.get("settled_by") == "native_choice_screen_successor"):
-            rendered["brief"] = _title_wait_hint()
+            controls = (rendered.get("_data") or {}).get("_title_controls")
+            rendered["brief"] = _game_menu_page_note() if _has_open_menu_page(controls) else _title_wait_hint()
             return
         disabled_only = _disabled_options_state(rendered)
         if disabled_only:
@@ -1964,7 +1966,7 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")
             and not out.get("error") and params.get("action_nonce") is None):
-        _add_title_guidance(out, data, screen.get("buttons"))
+        _add_title_guidance(out, data, screen.get("buttons"), drawn=screen.get("title_showing"))
     if read_stopped_by:
         out["_wait_stop_reason"] = getattr(result, "stop_detail", None) or read_stopped_by
     if "_ended_by" not in out:
@@ -2021,10 +2023,54 @@ def _title_wait_hint(start=None):
     return _TITLE_WAIT_PREFIX + action
 
 
-def _add_title_guidance(out, data, buttons):
+def _has_open_menu_page(buttons):
+    # A ShowMenu page may keep both the shared menu tag and the entire
+    # Start/Quit toolbar. The shim disables its selected menu destination.
+    # A selected toggle (language, display mode, etc.) is not a page.
+    rows = [b for b in buttons or () if isinstance(b, dict)]
+    if any(b.get("is_selected") and item_is_disabled(b)
+           and b.get("actions") == ["ShowMenu"] for b in rows):
+        return True
+    # Some pages have no shortcut of their own. Use the current frame,
+    # since a context poll may still describe the page we just left.
+    if any(b.get("screen") in _GAME_MENU_PAGE_OWNERS for b in rows):
+        return True
+    # Shared tags alone also occur on custom titles. Look for a Return
+    # alongside menu navigation, not a Return-based story choice.
+    return (any(b.get("screen") in ("menu", "navigation") and b.get("actions") == ["Return"]
+                for b in rows) and any("ShowMenu" in (b.get("actions") or ()) for b in rows))
+
+
+def _add_title_guidance(out, data, buttons, *, drawn=None):
     # The title waits for one of its controls; advance() refuses there
     # and waiting brings nothing.
     buttons = [b for b in buttons or () if isinstance(b, dict)]
+    # The menu tag can stay drawn through an opening story or difficulty
+    # picker. Ending text, however, can accompany a real return to title.
+    if drawn is False or _has_open_menu_page(buttons):
+        return
+    if buttons and (_rendered_has_story_text(out) or data.get("_screen_texts")):
+        returned = any(payload.get("endings") or any(
+            row.get("type") == "left_to_title" for row in payload.get("lifecycle") or ()
+            if isinstance(row, dict)) for payload in (out, data))
+        # A heading owned by main_menu is not opening narration. Some
+        # snapshots identify the title only by the controls' screen.
+        title_heading = (not data.get("story") and not out.get("text") and not out.get("story")
+                         and all(b.get("screen") == "main_menu" for b in buttons)
+                         and sum("Start" in (b.get("actions") or ()) for b in buttons) <= 1)
+        # Splash narration can share a reply with the first title. A
+        # lingering toolbar alone or several Start choices are insufficient.
+        # Preferences can reuse the title's entire navigation screen.
+        # A picker can also have its own ShowMenu shortcut back.
+        title_actions = [a for b in buttons
+                         if b.get("screen") not in ("quick_menu", "hud", "navigation")
+                         for a in b.get("actions") or ()
+                         if not (a == "ShowMenu" and str(b.get("label")).strip().casefold() == "back")]
+        start_menu = (title_actions.count("Start") == 1
+                      and any(a in ("Quit", "ShowMenu", "Continue", "Load", "FileLoad")
+                              for a in title_actions))
+        if not (title_heading or start_menu or (drawn and returned)):
+            return
     start = next((b for b in buttons if b.get("label") and not item_is_disabled(b)
                   and "Start" in (b.get("actions") or ())), None)
     if start:
@@ -3223,6 +3269,42 @@ def _strip_live_surface(data: dict) -> None:
     timer, input or pacing hint is live, whatever composition found."""
     for key in _LIVE_SURFACE_KEYS:
         data.pop(key, None)
+
+
+def _drop_unreachable_controls(result):
+    from .presented_table import without_screen
+    clean = without_screen(result)
+    if "controls" in result:
+        clean["controls"] = []
+    _strip_live_surface(clean.get("_data") or {})
+    clean.pop("pacing_guidance", None)
+    result.clear()
+    result.update(clean)
+
+
+def _finish_stream_reply(ctx, result):
+    """Distinguish a drain still owed from an already observed terminal stream."""
+    if not isinstance(result, dict):
+        return
+    process = result.get("process") or getattr(ctx.client, "_stream_process", None)
+    outage = (result.get("reason") == "bridge_unavailable" or result.get("_outage_reported")
+              or result.get("observation_error") == "bridge_unreachable")
+    drained = getattr(ctx.client, "_stream_closed_seen", False) is True
+    if outage and drained and process in ("gone", "exiting"):
+        # A transport failure cannot reopen the already closed stream.
+        result.update(stream_closed=True, process=process)
+        if result.get("reason") == "bridge_unavailable":
+            result.update(reason="reservation_ended", error=_session_ended_text(process))
+        result.pop("closure_note", None)
+        result.pop("warning", None)
+    if not (result.get("stream_closed") or result.get("closure_note")):
+        return
+    from .act_settle import strip_wait_again_notes
+    strip_wait_again_notes(result)
+    result.pop("story_continues", None)
+    if result.get("stream_closed"):
+        result["_ended_by"] = "game_ended"
+        _drop_unreachable_controls(result)
 
 
 def _closure_note(ctx: HandlerContext) -> str:
@@ -4460,6 +4542,9 @@ def _stop_bridge_unreachable_act(ctx: HandlerContext, result: dict) -> bool:
         # Never sent: the refusal's own "Did not act" is the
         # whole answer; there is no receipt to read back after a reconnect.
         return True
+    # A pre-outage menu cannot authorize a fresh act. Keep story and
+    # the receipt, never publish numbers from the disconnected screen.
+    _drop_unreachable_controls(result)
     if state in {"applied", "settled", "failed", "rejected"}:
         result["observation_error"] = "bridge_unreachable"
         result["warning"] = (
@@ -4718,7 +4803,7 @@ def _automatic_passage_frame(rendered: dict) -> bool:
     # auto-forward starts timing the next line. A new menu, pause or called
     # screen still ends the passage. Check the actual action, not the label.
     return (isinstance(status, dict) and status.get("line_awaits_click") is False
-            and bool(status.get("native_afm_enabled")) and not status.get("pause_reason")
+            and bool(status.get("native_afm_enabled")) and playback_in_progress(status)
             and _only_menu_shortcut(rendered))
 
 
@@ -4729,7 +4814,7 @@ def _owned_passage_continues(rendered: dict) -> bool:
     # screen. Require script evidence from the owned read in that gap.
     status = _playback_status(rendered)
     return (isinstance(status, dict) and status.get("auto_advance_requested")
-            and status.get("line_awaits_click") is False and not status.get("pause_reason")
+            and status.get("line_awaits_click") is False and playback_in_progress(status)
             and _rendered_has_script_story(rendered))
 
 
@@ -5151,7 +5236,7 @@ def render_tool_result_text(result: dict) -> str:
     # The story hand-back hint follows the story it hands back: above it,
     # agents read "No choice yet" below the story as "nothing happened".
     handback_note = (warning if isinstance(warning, str) and warning.startswith((
-        "No choice yet", "Every listed option is disabled", "The last action is still finishing",
+        "No choice yet", "Every listed option is disabled", "The action ran. Do not repeat it.",
         "The action ran; more story may still follow.", "The transaction is still settling.",
         "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
         "The choice resolved, but its successor menu is still settling.",
@@ -5417,12 +5502,13 @@ def render_tool_result_text(result: dict) -> str:
         sections.append("Note: " + render_game_text(handback_note))
     if isinstance(result.get("closure_note"), str):
         sections.append(result["closure_note"])
-    if result.get("stream_closed") and result.get("status") != "ended" and not any(
+    if (result.get("stream_closed") and not result.get("closure_note") and result.get("status") != "ended"
+            and result.get("reason") != "reservation_ended") and not any(
             row.get("type") in ("process_exiting", "process_gone", "reservation_ended")
             for row in result.get("lifecycle") or ()):
         # The closing row was delivered earlier; say why nothing follows.
         process = result.get("process") or (result.get("_data") or {}).get("process") or "unconfirmed"
-        sections.append("--- Stream closed for this session (game process {}) ---".format(process))
+        sections.append(_session_ended_text(process))
     if not sections and not err and result.get("success") is True:
         # A successful navigation command (rewind, replay, advance) carries no
         # story of its own; say what it did instead of "(no new events)".
@@ -6796,6 +6882,25 @@ def _bind_returned_pending(
         same_request = (binding is not None and
                         (raw.get("logical_request_id") or request_id) ==
                         (live_pending.get("logical_request_id") or live_pending.get("id")))
+        # A native single-row menu can publish before the screen that
+        # adds its other controls. Use the existing final read, never
+        # granting numbers for a new occurrence or an unread lead-up.
+        frame = live_state.get("game_state") or {}
+        if (same_request and request_id == live_pending.get("id") == frame.get("choice_request_id")
+                and len(visible_labels) == 1 and visible_labels == live_labels == returned_labels
+                and raw.get("full_items") == live_pending.get("full_items")
+                and not (rendered.get("error") or rendered.get("unread_story")
+                         or rendered.get("timed_choice") or _rendered_game_controls(rendered))
+                and _decision_prefix_delivered(ctx, live_state)):
+            fresh = _build_decision_state_data(live_state)
+            if _pending_id_from_data(fresh) == request_id and _rendered_game_controls({"_data": fresh}):
+                newer = format_state_text(fresh, fmt=ctx.output_format, footer_only=True,
+                                          anomalies=ctx.anomaly_visibility)
+                if _formatted_pending_labels(newer) == visible_labels:
+                    newer["_data"] = fresh
+                    _merge_newer_render(rendered, newer, keep_story=True)
+                    _adopt_live_decision(ctx, rendered, live_state, live_pending, live_choices, live_snapshot)
+                    return
         if (visible_labels == live_labels
                 and (response_proves_stale_metadata or
                      (same_request and actionable_snapshots_equivalent(returned_snapshot, live_snapshot)))
@@ -7054,7 +7159,7 @@ def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
     warning = result.get("warning")
     recognized_warning = isinstance(warning, str) and warning.startswith((
         "The action was accepted, but its result is still settling.",
-        "Available output is shown; transaction confirmation is still settling.",
+        "Available output is shown.",
         "The choice resolved, but its successor menu is still settling.",
         "The successor menu is visible, but the prior action is still settling.",
     ))
@@ -7289,7 +7394,8 @@ def _choose_wait_guidance(result: dict) -> None:
 
 
 def _plain_wait_hint() -> str:
-    return "The last action is still finishing; call {} to continue.".format(tool_ref("wait"))
+    return ("The action ran. Do not repeat it. Call {} for the result "
+            "before choosing again.").format(tool_ref("wait"))
 
 
 def _plain_settling_continuation(ctx, params, result) -> None:
@@ -8932,13 +9038,14 @@ def _mark_act_result_timeout(
             clear_presentation(data)
         result["_stale_pending_suppressed"] = True
         window = _STORY_READ.get()
-        if window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
+        if _rendered_has_story_text(result) and not presentation_only_timeout:
+            known = ("The action ran." if state == "applied" else "Execution is not confirmed.")
             result.setdefault("warning", (
-                "Available output is shown. Call {} to continue the story."
-                if presentation_only_timeout else
-                "Available output is shown; transaction confirmation is still settling. "
-                "Call {} to continue the story and check the action's outcome."
-            ).format(tool_ref("wait")))
+                "Available output is shown. {} Do not repeat the action. "
+                "Call {} to check its result and continue the story.".format(known, tool_ref("wait"))))
+        elif window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
+            result.setdefault("warning", "Available output is shown. Call {} to continue the story.".format(
+                tool_ref("wait")))
         elif presentation_only_timeout and _rendered_has_story_text(result):
             result.setdefault(
                 "warning",
@@ -8953,14 +9060,6 @@ def _mark_act_result_timeout(
                 "The action settled, but observation reached the result "
                 "timeout before any successor decision was confirmed. Call "
                 "{} to continue.".format(tool_ref("wait")),
-            )
-        elif _rendered_has_story_text(result):
-            result.setdefault(
-                "warning",
-                "Available output is shown; transaction confirmation is "
-                "still settling. "
-                "Call {} to confirm it; that wait may contain "
-                "no additional story.".format(tool_ref("wait")),
             )
         else:
             result.setdefault(
@@ -9299,7 +9398,7 @@ def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict
         result["pacing_guidance"] = act_story_handback_hint()
     elif not checked:
         result["pacing_guidance"] = (
-            "There may be unread story before the current decision; it could not be checked. "
+            "There may be unread story. It could not be checked, so no decision is shown yet. "
             "Call {} to read it and receive the controls in order.".format(tool_ref("wait")))
 
 
@@ -12710,9 +12809,12 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
         note_wait_again(out, "This screen's text is still arriving. Call {} to read it.".format(tool_ref("wait")))
     elif data.get("_ended_choice_request_id") and not data.get("unread_story"):
         note_wait_again(out, "The previous menu has ended. Call {} for the game's next screen.".format(tool_ref("wait")))
-    if out.get("stream_closed") and _closing_lines_unread(ctx, raw):
-        # State is a snapshot; wait drains the final lines.
-        out["closure_note"] = _closure_note(ctx)
+    if out.get("stream_closed"):
+        # State is a snapshot. Only suggest a drain if it still owes lines.
+        if _closing_lines_unread(ctx, raw):
+            out["closure_note"] = _closure_note(ctx)
+        else:
+            out["text"] = _session_ended_text(data.get("process"))
     if not params.get("_private_read"):
         _remember_delivered_actionable_screen(ctx, out, screen)
         publish(ctx, out, kind="read")
@@ -13370,7 +13472,8 @@ def _handle_story_navigation_command(
 ) -> dict:
     """Run one normal story navigation command through the shim."""
     unread = 0
-    deadline = (params or {}).get("_result_deadline")
+    held_line = False
+    deadline = _reply_deadline(params or {})
     budget_left = not isinstance(deadline, (int, float)) or deadline - time.monotonic() > 1.0
     if (command_name in ("rewind", "replay", "advance") and not (params or {}).get("command_nonce")
             and budget_left):
@@ -13378,7 +13481,13 @@ def _handle_story_navigation_command(
         # position, not from the last line the agent read. Advance likewise
         # dismisses the line showing now, which may be one the agent has not
         # received yet.
-        unread = _undelivered_story_count(ctx)
+        if command_name == "advance":
+            from .lifecycle import held_for_advance, line_held_for_click
+            raw = _navigation_state(ctx)
+            held_line = bool(raw and (held_for_advance(raw) or line_held_for_click(raw)))
+            unread = _undelivered_story_count(ctx, raw)
+        else:
+            unread = _undelivered_story_count(ctx)
     if ctx.hooks.before_action:
         ctx.hooks.before_action(tool_name, dict(params or {}))
     extra = {}
@@ -13387,14 +13496,27 @@ def _handle_story_navigation_command(
         if "count" in params:
             extra["count"] = params["count"]
     result = _run_transport_bounded_command(ctx, command_name, params, **extra)
+    if (held_line and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
+            and result.get("success") is True
+            and not result.get("pending") and not result.get("execution_pending")
+            and not result.get("outcome_unconfirmed")):
+        budget = STORY_READ_SECONDS if deadline is None else deadline - time.monotonic()
+        if budget > 0 and not cancellation_requested():
+            waited = handle_wait(ctx, dict(timeout=budget, _result_deadline=deadline, _min_wait=.3,
+                                           format=(params or {}).get("format", ctx.output_format)))
+            waited = _split_earlier_action(result, waited)
+            result["wait"] = waited
+            _merge_newer_render(result, waited, keep_story=False)
     if unread and isinstance(result, dict) and result.get("success") is True:
-        result["unread_story"] = True
-        if command_name == "rewind":
-            # The reply reads its own landing, and a wait would resume the
-            # game's pacing, not read those lines: say only that it was ahead.
-            result.setdefault("warning", "{} story line(s) were waiting to be delivered when you "
-                "called {}; it moved from the game's current position, which was past what you "
-                "had received.".format(unread, tool_name))
+        if command_name == "rewind" or "wait" not in result:
+            result["unread_story"] = True
+        if command_name == "rewind" or "wait" in result:
+            # The follow-up read owns any remaining unread flag. Preserve
+            # its guidance as well as the earlier position of the reader.
+            note = ("{} story line(s) were waiting to be delivered when you "
+                    "called {}; it moved from the game's current position, which was past what you "
+                    "had received.".format(unread, tool_name))
+            result["warning"] = " ".join(filter(None, (note, result.get("warning"))))
         else:
             result.setdefault("warning", "{} story line(s) were waiting to be delivered when you called {}; "
                 "it moved from the game's current position, which is past what you have received. Call "
@@ -13887,7 +14009,17 @@ def rewind_landing_unread_note() -> str:
     return "Call {} to see where it landed.".format(tool_ref("state"))
 
 
-def _undelivered_story_count(ctx: HandlerContext) -> int:
+def _navigation_state(ctx):
+    if type(getattr(ctx.client, "cursor", None)) is int:
+        try:
+            with private_read(ctx.client):
+                return ctx.client.state() or {}
+        except Exception:
+            pass
+    return {}
+
+
+def _undelivered_story_count(ctx: HandlerContext, state=None) -> int:
     """Story rows waiting for delivery (held, or retained past delivery).
 
     Navigation tools move the game and wait() delivers story, so this is
@@ -13896,12 +14028,8 @@ def _undelivered_story_count(ctx: HandlerContext) -> int:
     """
     if type(getattr(ctx.client, "cursor", None)) is not int:
         return 0  # Legacy clients without stream coordinates.
-    try:
-        # A count, not delivery: this read shows the reader nothing.
-        with private_read(ctx.client):
-            state = ctx.client.state()
-    except Exception:
-        state = None
+    if state is None:
+        state = _navigation_state(ctx)
     rows = {}
     for row in ((state or {}).get("transcript") if isinstance(state, dict) else None) or ():
         if isinstance(row, dict) and type(row.get("_seq")) is int:
@@ -14650,7 +14778,7 @@ def handle_launch(ctx: HandlerContext, params: dict) -> dict:
     ba = _bridge_args(ctx)
     cli_args = [
         "--yes", "--quiet", "--json", *ba,
-        "launch", "--auto",
+        "launch",
         # The parent owns all MCP profile work. The child must publish its
         # slot receipt before a potentially slow profile command.
         "--defer-default-profile",
@@ -15442,9 +15570,9 @@ def _nothing_numbered_refusal(idx: object, data: dict) -> dict:
 
 
 # Screens the stock game menu draws its pages and navigation on.
-_GAME_MENU_PAGE_SCREENS = frozenset({
-    "game_menu", "navigation", "menu", "history", "save", "load", "preferences",
-    "about", "help", "file_slots"})
+_GAME_MENU_PAGE_OWNERS = frozenset({
+    "game_menu", "history", "save", "load", "preferences", "about", "help", "file_slots"})
+_GAME_MENU_PAGE_SCREENS = _GAME_MENU_PAGE_OWNERS | {"navigation", "menu"}
 
 
 def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
@@ -15546,7 +15674,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
     # shows the screen once, in the wait that follows its action: an applied
     # action's reply then carries no screen and binds or delivers nothing.
     screen_deferred = bool(params.get('_screen_deferred'))
-    if '_screen_deferred' in params:
+    if name != "advance" and '_screen_deferred' in params:
         params = {key: value for key, value in params.items() if key != '_screen_deferred'}
     if name == "wait":
         params = dict(params, _public_wait=True)
@@ -15635,12 +15763,16 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         # the images of the story it delivered are shown here, once.
         _plain_settling_continuation(context, arguments, result)
         _choose_wait_guidance(result)
-        if name == "act" and result.get("buttons"):
+        # Back carries the restored frame in its receipt. Use only the
+        # controls published with this reply, without another screen read.
+        if result.get("buttons") and (
+                (name == "act" and result.get("transaction_state") == "settled")
+                or (name == "back" and result.get("presentation_ready") and _result_succeeded(result))):
             data = result.get("_data") or {}
-            if (data.get("_title_controls") and result.get("transaction_state") == "settled"
+            if (data.get("_title_controls")
                     and not any(result.get(key) for key in ("pending", "error", "brief", "warning", "stream_closed"))):
-                _add_title_guidance(result, data, data["_title_controls"])
-        if name in ("wait", "act"):
+                _add_title_guidance(result, data, data["_title_controls"], drawn=True)
+        if name in ("wait", "act", "back"):
             _number_title_hint(context, result, epoch)
         if name == "wait":
             _note_superseded_action(context, arguments, result)
@@ -15683,6 +15815,8 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         nonce = result.get("action_nonce") or (result.get("transaction") or {}).get("action_nonce")
         result["warning"] = bridge_outage_message(ctx, refused=False) + (
             " Then continue with {}.".format(_wait_ref(nonce)) if nonce else "")
+    if name in ("wait", "act", "state", "advance", "input_text", "recover_transport"):
+        _finish_stream_reply(ctx, result)
     return result
 
 

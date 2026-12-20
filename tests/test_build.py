@@ -527,3 +527,11 @@ class TestVersionConstant:
             assert not re.search(r'^VERSION\s*=\s*"', text, re.M), name
             assert not re.search(r'"version":\s*"\d+\.\d+', text), name
 
+
+
+@pytest.mark.parametrize("unknown", [["--to=sample-value"], ["--to", "sample-value"]])
+def test_mcp_cli_usage_error_omits_option_values(unknown):
+    result = subprocess.run([sys.executable, os.path.join(_root, "dist", "vnflight.py"), "mcp", *unknown],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 2 and "error" in result.stderr
+    assert "sample-value" not in result.stderr + result.stdout

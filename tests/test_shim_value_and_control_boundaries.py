@@ -169,7 +169,7 @@ def test_explicit_auto_advance_takes_back_a_zero_auto_forward_speed():
             _VNF_NATIVE_DICT_TYPE=dict, _vnf_effective_dialogue_advance_mode=lambda: "afm",
             _vnf_compute_afm_time=lambda: 6, _vnf_log=lambda *a: None,
             _vnf_current_pause=lambda: None,
-            _vnf_dialogue_links_waiting=lambda: False, _vnf_engine_entry=lambda fn, *a, **k: fn(*a, **k)))
+            _vnf_dialogue_links_waiting=lambda pacing=True: False, _vnf_engine_entry=lambda fn, *a, **k: fn(*a, **k)))
     sync = ns["_vnf_pref_sync_auto_advance"]
     sync(explicit=True)
     assert (prefs.afm_enable, prefs.afm_time) == (True, 6)

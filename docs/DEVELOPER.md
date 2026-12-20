@@ -13,22 +13,12 @@ Code-wise, the project is split into two pieces: `vnflight.rpy`, the shim that r
 ```
 
 - **Shim.** Installed into `game/`, it hooks Ren'Py's say, menu, input and screen machinery and pushes events to the bridge: `dialogue`, `narration`, `nvl_show` / `nvl_clear`, `choice_request`, `input_request`, `screen_content`, `stats_update`, `inventory_update`, `progress_change`, the lifecycle facts `game_started` / `game_resumed` / `left_to_title` / `process_exiting`, the `ending` event (`basis: inferred | adapter`), `context` (main menu vs in game), `renpy_exception`, and `command_result` for every command it executes. It polls the bridge for commands on a background thread and runs them on the main thread from a screen timer.
-- **Bridge.** A stateful HTTP server. It keeps the transcript, the current pending request (the menu or input the game is waiting on), the latest stats/inventory/progress, and per-slot command queues. Clients read events from a cursor and submit commands with a nonce; the bridge matches the shim's `command_result` back to the nonce. A bridge can host several games at once, one **slot** each; slots are addressed by id or game_id and can be reserved with a token.
+- **Bridge.** A stateful HTTP server. It keeps the transcript, the current pending request (the menu or input the game is waiting on), the latest stats/inventory/progress, and per-slot command queues. Clients read events from a cursor and submit commands with a nonce; the bridge matches the shim's `command_result` back to the nonce. A bridge can host several games at once, one **slot** each; slots are addressed by id or game_id and provisioned through the launcher.
 - **Clients.** The CLI and the MCP server are thin: both call the same handlers, which turn "act on choice 2" into a command, wait for the result, settle on the next story state, and format it. A refusal from the shim (`rollback_disabled_by_game`, `nothing_to_close`, a stale surface) travels back unchanged.
 
 The protocol version is defined by `SHIM_PROTOCOL_VERSION` in `src/vnflight/shim_schema.py`, mirrored as `_VNFLIGHT_SHIM_PROTOCOL_VERSION` in the shim. Every shim request carries it in the `X-VNFlight-Shim-Protocol` header, and the bridge rejects a mismatch outright: HTTP 409 with `reason: shim_protocol_mismatch`, the expected and received numbers, and the remediation (`install-shim`, then restart the game and the bridge). Nothing is merely warned about; a stale shim never gets to talk.
 
 ## The generated build
-
-Drag replay evidence is indexed in SQLite under the client data directory's
-`drag-history/`, scoped to the complete reservation binding. Each compact nonce
-record commits before submission; clients look up individual records instead of
-loading or rewriting the whole history in CLI continuation JSON. Existing local
-continuations migrate their records before removing the old JSON copy. The index
-survives client restarts and missing bridge results; uncertain storage refuses
-submission. Do not evict nonces or delete an active reservation's index to recover
-space: that loses replay protection. The page cache and continuation size are
-bounded; the on-disk index retains compact records for the reservation's lifetime.
 
 `dist/vnflight.py` and `dist/_vnflight_runtime.py` are **build artifacts**: `src/vnflight/` is bundled by
 
@@ -100,7 +90,7 @@ Integrations provision a launcher and reservation before spawning a game, using 
 
 Process adoption rests on two proofs taken at registration. The launcher mints one reservation identity (`game_launch_id`) and a shim secret per launch; `build_child_env` passes both as `VNFLIGHT_LAUNCH_ID` and `VNFLIGHT_SHIM_TOKEN` (a store launch writes them to `game/vnflight_launch.json` instead). The shim sends `launch_id` and its own `game_pid` in `POST /slots/assign`. `ReservationAuthority.claim` accepts it only with that reservation's shim secret: this proves the launch. The secret does not prove the process, so `SlotManager.claim_registration` captures the reported PID's identity and then asks the operating system whether that PID holds the registering connection (`process_ownership.tcp_connection_owned_by`, Windows and Linux; anything else fails closed). Only then does the reservation reply carry `process_verified: true`, and `launch_execution.registered_plan_process` adopts no other registration. The executable's folder plays no part, so wrappers anywhere on disk work. The captured start time must precede the registration, and stop compares it again before any signal, so a reused PID never matches. The plan's `census_scopes` remain, for claim recovery only. A game that never registers is still this launch's when its launcher started it: a Ren'Py 6.99 `renpy.exe` starts the engine as its child and exits. The launch holds the launcher's spawn handle for its whole wait, so the launcher's PID names no other process; `process_ownership.capture_launched_children` records the exact identity of each process whose parent is that PID and that started after it (`launched_children` on the reservation), and stop ends them through the same identity check. They are recorded when the launcher is first seen exited, when the wait ends without registration, and before the launch gives up on a registration (a refused shim, a failed receipt). A stop that ends an unregistered launch whose launcher still runs records and ends what that launcher started as well: it holds no spawn handle, so the launcher must still be alive after the process census was read (`capture_launched_children(handle_held=False)`). On Windows stop then holds a handle to the launcher while ending it and reads its children once more (`process_ownership.held_owned_process`): an engine started between the first census and the launcher's end is ended too. POSIX offers no such hold for a process another client started, so there that window remains (a Ren'Py `renpy.sh` launcher replaces itself with the engine rather than starting a child). While a recorded child is not proven gone, the launch never concludes that the game exited before registering: the installation census may not look where a wrapper started its engine. Nothing is matched by name or folder. In the test suite the test process may register on behalf of a game it simulates, but only over a connection the operating system confirms it holds; tests marked `real_connection_owner` get the production check unchanged.
 
-Credential activation changes bridge/client/CLI/MCP together. Keep an old integration pinned to a fixed compatible checkout until its adapter is migrated; a new slot start must not pick up a newly built bridge with old provisioning code. Independent HTTP servers own separate slot tables and bridge identities. The authentication tests exercise real HTTP; process-cleanup tests verify which actual subprocesses survive.
+Independent HTTP servers own separate slot tables and bridge identities. The authentication tests exercise real HTTP; process-cleanup tests verify which actual subprocesses survive.
 
 ## Writing a mod
 
@@ -480,7 +470,7 @@ behaviour. Saves are refused during engine startup and splash screens.
 Agent preference claims apply live. Persistent serialization uses a separate
 snapshot with the player's values, preserving subsequent player edits. Removing
 the shim after a killed session therefore does not leave those agent claims on
-disk. Existing recovery stashes from earlier versions are still reconciled.
+disk.
 
 Changes to the shim or decision ownership need the unit tests and a live check
 on both Ren'Py 7 and Ren'Py 8; see [Testing](#testing).
@@ -660,8 +650,7 @@ a reload claims a new incarnation before resetting the story state. Public clien
 reset uses `{"origin": "client", "request_id": "...", "issued_against": ...}` under the agent slot credential;
 it does not claim a shim incarnation or consume a shim sequence position.
 
-This does not repair a malformed critical payload. The existing suspended-outbox
-policy remains a separate tracked issue. Retired incarnation IDs are retained for
+A malformed critical payload can still suspend delivery. Retired incarnation IDs are retained for
 the reservation lifetime; a new bridge is a new authority and requires registration.
 
 ### Experimental automatic visual screen policy

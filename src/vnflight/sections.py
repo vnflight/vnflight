@@ -358,10 +358,15 @@ def show_sections(client, fresh: dict, requested: dict, fmt: str) -> dict:
     names = display_names(headers.values())
     known = _known_sections(cats, extra)
     picked = {}
+    missing = []
     for action in SECTION_ARGUMENTS:
         for name in requested.get(action, ()):
             found = _find_section(known, name)
             if not found:
+                if action == "open":
+                    if name not in missing:
+                        missing.append(name)
+                    continue
                 return refusal("unknown_section", 'No section named "{}" on this screen. Its sections: {}.'.format(
                     name, _quoted_names(names[headers[cat]] for cat in cats)))
             if len(found) > 1 and len({_section_key(row[1]) for row in found}) == 1:
@@ -377,6 +382,9 @@ def show_sections(client, fresh: dict, requested: dict, fmt: str) -> dict:
                                '"{}" is always shown; it cannot be closed.'.format(names[header]))
             if cat not in picked.setdefault(action, []):
                 picked[action].append(cat)
+    if missing and not picked:
+        return refusal("unknown_section", 'No section named {} on this screen. Its sections: {}.'.format(
+            _quoted_names(missing), _quoted_names(names[headers[cat]] for cat in cats)))
     both = [cat for cat in picked.get("open", ()) if cat in picked.get("close", ())]
     if both:
         return refusal("invalid_arguments",
@@ -396,6 +404,8 @@ def show_sections(client, fresh: dict, requested: dict, fmt: str) -> dict:
     if picked.get("open"):
         notes.append("Replies show {} in full from now on.".format(
             _quoted_names(names[headers[cat]] for cat in picked["open"])))
+    if missing:
+        notes.append("Not on this screen, left unchanged: {}.".format(_quoted_names(missing)))
     if picked.get("close"):
         notes.append("Replies fold {} from now on.".format(
             _quoted_names(names[headers[cat]] for cat in picked["close"])))

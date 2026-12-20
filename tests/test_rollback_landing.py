@@ -803,13 +803,13 @@ def test_the_hold_names_wait_only_when_auto_advance_would_resume(monkeypatch, au
 
 def test_a_rewind_that_read_its_landing_does_not_send_the_agent_to_wait(monkeypatch):
     from vnflight import handlers
-    monkeypatch.setattr(handlers, '_undelivered_story_count', lambda ctx: 2)
+    monkeypatch.setattr(handlers, '_undelivered_story_count', lambda ctx, state=None: 2)
     monkeypatch.setattr(handlers, '_run_transport_bounded_command', lambda ctx, name, params: {'success': True})
     monkeypatch.setattr(handlers, '_recover_advance_menu_race', lambda ctx, result, params, command_name: result)
     landed = [True]
     monkeypatch.setattr(handlers, '_read_rewind_landing',
                         lambda ctx, result, params: dict(result, wait={}) if landed[0] else result)
-    ctx = NS(hooks=NS(before_action=None, after_command=None))
+    ctx = NS(client=NS(), hooks=NS(before_action=None, after_command=None))
     result = handlers._handle_story_navigation_command(ctx, {}, tool_name='rewind', command_name='rewind')
     # It says only that the game was ahead: the landing read may have delivered nothing.
     assert 'past what you had received' in result['warning'] and 'to read them' not in result['warning']
@@ -1648,3 +1648,54 @@ def test_the_terminal_row_before_a_rewind_keeps_its_delivery_id_and_only_one_cop
     # Ordinary modal text can be withheld, so it cannot replace a quote.
     modal = dict(type="screen_text", _seq=95, texts=["Link ready."])
     assert "Link ready." in build_wait_data([modal, notice])["story"][-1]["text"]
+
+
+def test_following_quote_follows_the_actual_marked_landing_row():
+    from vnflight.format import build_wait_data, format_wait_text
+    data = build_wait_data([
+        dict(type="game_resumed", reason="rollback", landed_after={
+            "what": "Landing.", "after": {"what": "Later."}}),
+        dict(type="narration", text="Landing.")])
+    text = format_wait_text(data)["text"]
+    assert text.count("Landing.") == 1 and text.index("> ") < text.index("Landing.") < text.index("Later."), text
+    assert "story line below" not in text
+
+
+def test_extended_landing_keeps_marker_when_recomposed():
+    from vnflight.format import build_wait_data
+    from vnflight.presentation import story_section, merge_sections, render_sections, _join_story_text
+    data = build_wait_data([
+        dict(type="game_resumed", reason="rollback", landed_after={
+            "what": "One more.", "after": {"what": "Later."}}),
+        dict(type="narration", text="One", story_id="a"),
+        dict(type="narration", text="One more.", story_id="b", extends="a", append_text=" more.")])
+    from vnflight.presentation import public_story_rows
+    for row in public_story_rows(data["story"]):
+        assert "rollback_following" not in row and "_rollback_following" not in row
+    sections = [story_section(row) for row in data["story"]]
+    text = render_sections(merge_sections([sections], join_story_text=_join_story_text))
+    assert text.count("> One more.") == 1 and text.index("> One more.") < text.index("Later."), text
+
+
+def test_unread_following_occurrence_is_delivered_once_before_marked_landing():
+    from vnflight.format import build_wait_data, format_wait_text
+    data = build_wait_data([
+        dict(type="dialogue", character="B", text="Next."),
+        dict(type="game_resumed", reason="rollback", landed_after={
+            "who": "A", "what": "Here.", "before": {"what": "Before."},
+            "after": {"who": "B", "what": "Next."}}),
+        dict(type="dialogue", character="A", text="Here.", story_id="line")])
+    text = format_wait_text(data)["text"]
+    assert text.count("Next.") == 1
+    assert text.index("Next.") < text.index("Game rolled back") < text.index("> [A] Here."), text
+
+
+def test_following_marker_stays_private_and_survives_more_extensions():
+    from vnflight.presentation import merge_story_rows, public_story_rows, story_section
+    parts = [dict(type="narration", text="Go", _story_id="a", _rollback_following="Later.")]
+    for i, word in enumerate((" on", " now")):
+        parts.append(dict(type="narration", text=parts[-1]["text"] + word, _story_id="bc"[i],
+                          _extends=parts[-1]["_story_id"], _append_text=word))
+    row, = merge_story_rows(parts)
+    assert story_section(row)["text"] == "> Go on now" + chr(10) + "  Later."
+    assert public_story_rows([row]) == [dict(type="narration", text="Go on now")]

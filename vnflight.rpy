@@ -124,7 +124,7 @@ init -990 python:
         _vnf_log_ring.append(_line)
         if getattr(globals().get("vnf_player"), "debug", False):
             try:
-                print("[LLM Player] " + _vnf_text(msg))
+                print("[vnflight] " + _vnf_text(msg))
             except Exception:
                 pass
             try:
@@ -1684,7 +1684,7 @@ init -990 python:
 
     class VNFPlayerConfig(_VNF_NATIVE_OBJECT_TYPE):
         """
-        Runtime configuration for the LLM Player mod.
+        Runtime configuration for the vnflight shim.
 
         Set these in a script or from the console:
             vnf_player.enabled = True
@@ -8453,7 +8453,7 @@ init -990 python:
             renpy.display.render.redraw(text, 0)
         return False
 
-    def _vnf_hyperlink_facts(widget, index, owner, snapshot, labels=None):
+    def _vnf_hyperlink_facts(widget, index, owner, snapshot, labels=None, reading=False):
         """Only the exact drawn link can grant authority, including its sub-focus."""
         if (not _vnf_focus_snapshot_is_current()
                 or not isinstance(widget, renpy.text.text.Text)
@@ -8482,7 +8482,8 @@ init -990 python:
         check = getattr(widget, "hyperlink_sensitive", None)
         sensitive = bool(check(target)) if callable(check) else bool(functions[3](target)) if len(functions) > 3 else True
         # A native click during slow text finishes revelation, not the link.
-        sensitive = sensitive and not (getattr(widget, "slow", False) and widget.style.slow_abortable)
+        if not reading:
+            sensitive = sensitive and not (getattr(widget, "slow", False) and widget.style.slow_abortable)
         kind, resolved = _vnf_hyperlink_kind(target, functions[1])
         callback = functions[1]
         handler = None
@@ -8570,6 +8571,7 @@ init -990 python:
             return []
         previous = getattr(_vnf_runtime, "hyperlink_bindings", {})
         bindings, rows, labels = _VNF_NATIVE_DICT_TYPE(), [], {}
+        external = _VNF_NATIVE_DICT_TYPE()
         for focus in tuple(renpy.display.focus.focus_list):
             widget, index, owner = focus.widget, focus.arg, getattr(focus, "screen", None)
             if not isinstance(widget, text_type) or not isinstance(index, int):
@@ -8592,6 +8594,8 @@ init -990 python:
                     cached = _vnf_hyperlink_binding(widget, index, owner, facts)
                 bindings[key] = cached
                 action, locator = cached
+                if facts["kind"] == "external" and facts["sensitive"]:
+                    external[locator[14][1]["control_id"]] = facts["resolved"]
                 descriptions = {"opens": "link: opens a popup or screen; returns here",
                     "story": "link: changes the story", "game": "link: game-defined action",
                     "external": "external link: " + facts["resolved"]}
@@ -8606,10 +8610,24 @@ init -990 python:
             except Exception as exc:
                 _vnf_log("Hyperlink discovery refused: " + _vnf_bi_type(exc).__name__)
         _vnf_runtime.hyperlink_bindings = bindings
+        if external and getattr(vnf_player, "auto_advance", False):
+            say = _vnf_presented_say()
+            if say:
+                # Suppress only the transient links already delivered in
+                # this say. Never suppress HUD links or a mixed decision.
+                widget = say.get("widget")
+                if isinstance(widget, tuple) and len(widget) == 3:
+                    widget = renpy.display.screen.get_widget(*widget)
+                if not _vnf_bi_any(row["_displayable"] is widget and row["_wait_after_action"]
+                                   and not row["disabled"] for row in rows):
+                    sent = _vnf_report_external_links(say, [external[row["id"]] for row in rows
+                        if row["_displayable"] is widget and row["id"] in external])
+                    rows = [row for row in rows if row["_displayable"] is not widget
+                            or external.get(row["id"]) not in sent]
         return rows
 
     def _vnf_dialogue_links_waiting():
-        """An active line's visible links must survive automatic dialogue pacing."""
+        """Return the pacing hold reason. Only offer a drawn decision."""
         owner = _vnf_presented_say()
         if owner is None:
             return False
@@ -8618,22 +8636,54 @@ init -990 python:
             widget = renpy.display.screen.get_widget(*widget)
         if not isinstance(widget, renpy.text.text.Text):
             return False
+        slow = getattr(widget, "slow", False)
         if not _vnf_focus_snapshot_is_current():
-            # Native display_say updates processed tokens before show_done.
-            # Links wait for their first draw; ordinary/escaped text does not.
-            return bool(_vnf_hyperlink_labels(widget))
+            return "dialogue_revealing" if _vnf_hyperlink_labels(widget) else False
+        # A rebuilt Text can keep slow set even after drawing all links.
+        # Release only once every processed link has a verified focus and
+        # none is an in-game decision. This never enables a native click.
+        unseen = _vnf_hyperlink_labels(widget) if slow else None
+        if slow and not unseen:
+            return False
         if not _vnf_prepare_hyperlink_layouts(widget=widget):
-            return True
+            return "dialogue_revealing"
         snapshot = None
+        external = []
         for focus in renpy.display.focus.focus_list:
             if focus.widget is not widget:
                 continue  # A permanent HUD link does not hold unrelated dialogue.
             if snapshot is None:
                 snapshot = _vnf_screen_input_snapshot()
-            facts = _vnf_hyperlink_facts(widget, focus.arg, getattr(focus, "screen", None), snapshot)
+            facts = _vnf_hyperlink_facts(widget, focus.arg, getattr(focus, "screen", None),
+                snapshot, reading=slow)
+            if slow and facts is not None:
+                unseen.pop(focus.arg, None)
             if facts is not None and facts["sensitive"]:
-                return True
+                if facts["kind"] != "external":
+                    return "dialogue_revealing" if slow else "dialogue_links"
+                if facts["resolved"] not in external:
+                    external.append(facts["resolved"])
+        if unseen:
+            return "dialogue_revealing"
+        # An automatic reader may never see this frame. Keep the resolved
+        # destination with the story, once per drawn say, without firing it.
+        if external and getattr(vnf_player, "auto_advance", False):
+            _vnf_report_external_links(owner, external)
         return False
+
+    def _vnf_report_external_links(owner, external):
+        # Both focus discovery and pacing can reach this before the other.
+        # A manual reader still needs the actual control.
+        if (not getattr(vnf_player, "enabled", False)
+                or not getattr(_vnf_runtime, "_vnf_auto_advance_active", False)
+                or getattr(_vnf_runtime, "rewind_hold", None) is not None
+                or _vnf_native_afm_paused(True, _vnf_effective_dialogue_advance_mode())):
+            return ()
+        sent = owner.setdefault("reported_links", _VNF_NATIVE_LIST_TYPE())
+        for url in external:
+            if url not in sent and _vnf_publish_narration(u"[external link: " + url + u"]"):
+                sent.append(url)
+        return sent
 
     _vnf_timer_descriptions = _VNF_NATIVE_DICT_TYPE()
     _vnf_timer_exempt_screens = _VNF_NATIVE_DICT_TYPE()
@@ -17211,7 +17261,7 @@ init -990 python:
             for f in frames:
                 if "game/" in f and ".rpy" in f:
                     game_frame = f.strip()
-            renpy.write_log("[LLM Player] WARNING: possible infinite loop detected "
+            renpy.write_log("[vnflight] WARNING: possible infinite loop detected "
                             "({} batches, {:.1f}s since last interact). "
                             u"Current node: {}. Location: {}".format(
                                 _vnf_loop_check_count[0] // 1000, elapsed, ctx_current, game_frame))
@@ -17270,7 +17320,7 @@ init -990 python:
             frames = "".join(_tb_mod.format_stack())
             label = args[1] if len(args) > 1 else kwargs.get("label", "_invoke_main_menu")
             target = args[2] if len(args) > 2 else kwargs.get("target", "_main_menu")
-            renpy.write_log(u"[LLM Player] DIAG: full_restart called. label={}, target={}. Stack:\n{}".format(
+            renpy.write_log(u"[vnflight] DIAG: full_restart called. label={}, target={}. Stack:\n{}".format(
                 label, target, frames))
         try:
             return _vnf_orig_full_restart(*args, **kwargs)
@@ -17344,7 +17394,7 @@ init -990 python:
                     _diag_vars[_dv] = getattr(renpy.store, _dv, "<undef>")
                 except Exception:
                     _diag_vars[_dv] = "<error>"
-            renpy.write_log("[LLM Player] DIAG: run_context returned normally "
+            renpy.write_log("[vnflight] DIAG: run_context returned normally "
                             "(top={}, rv={}, last_node={}).\n"
                             "Game state: {}\n"
                             u"Last {} of {} statements:\n{}".format(
@@ -24192,20 +24242,15 @@ init -990 python:
             return None
         return matching[0]
 
-    def _vnf_named_save_slots(slot, tag, legacy=False):
+    def _vnf_named_save_slots(slot, tag):
         """A name-derived save slot's two spellings in this store: (full, compact).
 
         Page 1 and one dash, as the engine names a short slot ("1-<name>"):
         games split the newest slot at "-" into page and slot, and a name
         with more dashes crashed one at its title screen. In a shared store
         both spellings start with this slot's "1-vnf<tag>_"; the compact one
-        is used when the full path would be too long. legacy gives the
-        earlier "vnf-<tag>-named-..." spelling, which loads still find.
+        is used when the full path would be too long.
         """
-        if legacy:
-            prefix = u"vnf-" + tag + u"-" if tag is not None else u""
-            full = prefix + slot
-            return full, prefix + _vnf_compact_save_slot(full)
         import hashlib
         # The host's name-derived slots hold no "_", so this stays one-to-one.
         prefix = u"1-vnf" + tag + u"_" if tag is not None else u"1-"
@@ -24712,10 +24757,6 @@ init -990 python:
                    len(stage.encode("utf-16-le")) // 2, byte_length) >= 260:
                 return False
         return True
-
-    def _vnf_compact_save_slot(slot):
-        import hashlib
-        return "n-" + hashlib.sha256(slot.encode("utf-8")).hexdigest()[:32]
 
     def _vnf_validate_save_namespace(value):
         """Portable agent namespace; parity checked with credentials.py."""
@@ -28165,11 +28206,29 @@ init 999 python:
             if vnf_player.reading_cps > 0:
                 try:
                     text_len = 0
+                    previous = getattr(_vnf_runtime, "pause_panels", None) or {}
+                    panels = _VNF_NATIVE_DICT_TYPE()
                     for _tag, _scr in _vnf_get_showing_screens():
                         _sd = {"texts": [], "choices": [], "value_map": {}, "buttons": []}
                         _vnf_walk_screen(_scr, _sd)
-                        for _t in _sd["texts"]:
+                        texts = _sd["texts"]
+                        if _tag in _vnf_passive_overlay_screens:
+                            # A scrolling panel leaves earlier rows visible
+                            # across bare pauses. Charge only the new suffix.
+                            panel = tuple(line for text in texts for line in text.splitlines())
+                            panels[_tag] = panel
+                            old = previous.get(_tag, ())
+                            # Skip a fixed header before matching the scrollback.
+                            prefix = 0
+                            while prefix < len(old) and prefix < len(panel) and old[prefix] == panel[prefix]:
+                                prefix += 1
+                            overlap = _vnf_bi_min(len(old), len(panel)) - prefix
+                            while overlap and old[-overlap:] != panel[prefix:prefix + overlap]:
+                                overlap -= 1
+                            texts = panel[prefix + overlap:]
+                        for _t in texts:
                             text_len += len(_t)
+                    _vnf_runtime.pause_panels = panels
                     if text_len > 0:
                         effective = _vnf_bi_max(effective, text_len / float(vnf_player.reading_cps))
                 except Exception:
@@ -31335,6 +31394,18 @@ init 999 python:
             return None
         return bool(enabled) and bool(getattr(prefs, "afm_time", 0))
 
+    def _vnf_native_afm_paused(requested, mode):
+        native = getattr(getattr(getattr(renpy, "game", None), "preferences", None), "afm_enable", None)
+        native = bool(native) if native is not None else None
+        claims = getattr(_vnf_runtime, "preference_claims", {}).get("afm_enable", {})
+        claim = claims.get("auto_advance")
+        return bool(getattr(vnf_player, "enabled", False) and requested
+            and getattr(_vnf_runtime, "_vnf_auto_advance_active", False)
+            and mode == "afm" and (native is False or (native and getattr(getattr(
+                getattr(renpy, "game", None), "preferences", None), "afm_time", None) == 0))
+            and getattr(_vnf_runtime, "rewind_hold", None) is None
+            and claim is not None and claim[1] is True)
+
     def _vnf_playback_status():
         """Observe requested pacing and native AFM without taking ownership.
 
@@ -31344,17 +31415,8 @@ init 999 python:
         """
         requested = bool(getattr(vnf_player, "auto_advance", False))
         mode = _vnf_effective_dialogue_advance_mode() if requested else None
-        native = getattr(getattr(getattr(renpy, "game", None), "preferences", None), "afm_enable", None)
-        native = bool(native) if native is not None else None
         plays = _vnf_native_afm_plays()
-        claims = getattr(_vnf_runtime, "preference_claims", {}).get("afm_enable", {})
-        claim = claims.get("auto_advance")
-        paused = bool(getattr(vnf_player, "enabled", False) and requested
-            and getattr(_vnf_runtime, "_vnf_auto_advance_active", False)
-            and mode == "afm" and (native is False or (native and getattr(getattr(
-                getattr(renpy, "game", None), "preferences", None), "afm_time", None) == 0))
-            and getattr(_vnf_runtime, "rewind_hold", None) is None
-            and claim is not None and claim[1] is True)
+        paused = _vnf_native_afm_paused(requested, mode)
         pause = _vnf_current_pause()
         hold = getattr(_vnf_runtime, "rewind_hold", None)
         rewind_held = hold is not None
@@ -31376,9 +31438,9 @@ init 999 python:
                     else "decision_controls") if getattr(vnf_player, "enabled", False)
                     and pause is not None and pause.get("held_for_decision")
                     and not _vnf_pause_is_timed(pause)
-                else "dialogue_links" if getattr(vnf_player, "enabled", False)
-                    and _vnf_engine_entry(_vnf_dialogue_links_waiting)
-                else ("native_afm_disabled" if paused else None)))
+                else "native_afm_disabled" if paused
+                else (_vnf_engine_entry(_vnf_dialogue_links_waiting) or None)
+                    if getattr(vnf_player, "enabled", False) else None))
         if returned:
             status["rewind_returned"] = True
         transient = globals().get("_vnf_has_transient_custom_screen")
@@ -32414,7 +32476,7 @@ init 999 python:
                 # captured.  We therefore take a normal screenshot and
                 # log a warning so callers know the limitation.
                 if vnf_player.debug:
-                    print("[LLM Player] hide_gui screenshot requested but "
+                    print("[vnflight] hide_gui screenshot requested but "
                           "not supported — capturing with GUI visible.")
 
             raw_bytes = _vnf_frame_png(size, marks) if marks else _vnf_frame_png(size)
@@ -34658,17 +34720,14 @@ init 999 python:
                 if _tag is not None:
                     _found_tags = _VNF_NATIVE_SET_TYPE()
                     for _name in _available_slots:
-                        _match = (re.match(u"1-vnf([0-9a-f]{32}|[0-9a-f]{6})_|vnf-([0-9a-f]{6})-", _name)
+                        _match = (re.match(u"1-vnf([0-9a-f]{32})_", _name)
                                   if isinstance(_name, basestring) else None)
                         if _match:
-                            _found_tags.add(_match.group(1) or _match.group(2))
+                            _found_tags.add(_match.group(1))
                     _found_tags.discard(_tag)
                     _tags.extend(_vnf_bi_sorted(_found_tags))
-                # Owner first: this slot's save in the earlier spelling beats
-                # another slot's in the new one.
                 for _each in _tags:
-                    for _legacy in (False, True):
-                        _named_slots.append(_vnf_named_save_slots(slot, _each, _legacy))
+                    _named_slots.append(_vnf_named_save_slots(slot, _each))
                 slot = _named_slots[0][0]
                 for _full, _short in _named_slots:
                     if _full in _available_slots or _short in _available_slots:
@@ -34683,7 +34742,7 @@ init 999 python:
             if _exact:
                 pass  # Physical names from saves() and save receipts load as named.
             elif _listed and cmd_args.get("name_derived") is True:
-                _compact = _VNF_NATIVE_DICT_TYPE(_named_slots).get(slot) or _vnf_compact_save_slot(slot)
+                _compact = _VNF_NATIVE_DICT_TYPE(_named_slots)[slot]
                 if _compact in _available_slots:
                     _stored_name = _vnf_unescape_save_name(
                         (_vnf_slot_metadata(_compact) or {}).get("_save_name"))
@@ -39736,6 +39795,7 @@ init 999 python:
                 "story_interactions": ("process", None),
                 "story_loaded_unknown": ("process", None),
                 "story_mark_panel": ("timeline", None),
+                "pause_panels": ("timeline", None),
                 "story_mark_screen_step": ("timeline", None),
                 "rollback_log_snapshot": ("process", None),
                 "fast_skipped_rows": ("timeline", None),
@@ -40118,6 +40178,7 @@ init 999 python:
             _vnf_runtime.story_marks = None
             _vnf_runtime.story_interactions = None
             _vnf_runtime.story_loaded_unknown = None
+        _vnf_runtime.pause_panels = None
         _vnf_runtime.timeline_serial += 1
         # Equal dialogue after a timeline boundary is a new occurrence, not
         # the prior menu's redisplay. Keep this native cache's fixed shape.
@@ -40828,7 +40889,7 @@ init 999 python:
                     see_visuals=vnf_player.see_visuals,
                 ),
             ))
-            _vnf_log("LLM Player mod loaded (bridge reset). Bridge: " + vnf_player.bridge_url)
+            _vnf_log("vnflight shim loaded (bridge reset). Bridge: " + vnf_player.bridge_url)
             _vnf_publish_utter_restart_return()
 
         # All supported engines acquire on a worker. Their existing engine
@@ -40975,7 +41036,7 @@ screen vnf_player_debug():
             ypadding 4
             background "#00000088"
             has vbox spacing 2
-            text "LLM Player" size 12 color "#88ff88"
+            text "vnflight" size 12 color "#88ff88"
             text "Bridge: [vnf_player.bridge_url]" size 10 color "#aaaaaa"
             text "Auto-advance: [vnf_player.auto_advance]" size 10 color "#aaaaaa"
             text "Hybrid: [vnf_player.allow_user_override]" size 10 color "#aaaaaa"

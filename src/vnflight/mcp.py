@@ -36,7 +36,7 @@ def normalize_tool_arguments(arguments):
     return {key: value for key, value in arguments.items() if not key.startswith("_")}
 
 
-from .credentials import CredentialError, CredentialRole, record_install_claim, record_is_settled
+from .credentials import reject_token_arguments, CredentialError, CredentialRole, record_install_claim, record_is_settled
 from .session_runtime import (open_session, create_private_runtime, stop_reservation, StopIncomplete,
                               stop_incomplete_result)
 from .process_ownership import terminate_owned_process
@@ -657,6 +657,7 @@ _TOOLS = [
         "capability": "play",
         "description": (
             "Advance one dialogue interaction, like pressing Space/click once. "
+            "On a held line this also reads what follows up to the next stop. "
             "Does not enable auto-forward and should not be used to pick choices."
         ),
         "parameters": {
@@ -1336,6 +1337,16 @@ def run_server(
         raise CredentialError("VNFLIGHT_TOKEN is retired; use a provisioned session")
     if "VNFLIGHT_ADMIN_TOKEN" in os.environ:
         raise CredentialError("Agents cannot receive administrator credentials")
+    try:
+        active_capabilities = parse_capabilities(capabilities, debug=debug)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        active_tools = select_tools(active_capabilities, tools)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
     owned_bridge = None
     owned_client = None
     owned_process_record = None
@@ -1476,16 +1487,6 @@ def run_server(
             return bool(client.is_up())
         except Exception:
             return False
-    try:
-        active_capabilities = parse_capabilities(capabilities, debug=debug)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(2)
-    try:
-        active_tools = select_tools(active_capabilities, tools)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(2)
     try:
         from .lib import _load_config_with_error
         profile_config, profile_config_error = (
@@ -2350,7 +2351,7 @@ def mcp_main(argv: list[str] | None = None, observers: list | tuple | None = Non
     ``observers`` is passed to ``run_server``; see its docstring.
     """
     parser = argparse.ArgumentParser(
-        prog="vnflight-mcp",
+        prog="vnflight-mcp", allow_abbrev=False,
         description="Simple MCP server for playing visual novels via vnflight.",
     )
     parser.add_argument("--bridge", default=None,
@@ -2364,8 +2365,6 @@ def mcp_main(argv: list[str] | None = None, observers: list | tuple | None = Non
                             "Specific bridge slot ID or game_id to bind this MCP "
                             "session to, within its provisioned reservations."
                         ))
-    parser.add_argument("--debug", action="store_true",
-                        help="Enable diagnostic/admin tools (legacy alias)")
     parser.add_argument(
         "--capabilities",
         default=None,
@@ -2382,18 +2381,17 @@ def mcp_main(argv: list[str] | None = None, observers: list | tuple | None = Non
             "by --capabilities."
         ),
     )
-    parser.add_argument("--token", default=None,
-                        help="Retired: use --session-file")
     parser.add_argument("--session-file", default=None)
-    args = parser.parse_args(argv)
+    reject_token_arguments(parser, sys.argv[1:] if argv is None else argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        parser.error("Unrecognized arguments. Use --help for supported options.")
 
     try:
         run_server(
             bridge_url=args.bridge,
             game=args.game,
             slot=args.slot,
-            debug=args.debug,
-            token=args.token,
             session_file=args.session_file,
             capabilities=args.capabilities,
             tools=args.tools,

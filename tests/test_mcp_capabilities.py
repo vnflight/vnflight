@@ -1392,3 +1392,16 @@ def test_private_bootstrap_refuses_unbound_environment_secret(monkeypatch, name)
     monkeypatch.setattr(server, "create_private_runtime", lambda *a: pytest.fail("Invalid input bootstrapped a bridge"))
     with pytest.raises(CredentialError, match="bound --session-file"):
         server.run_server()
+
+
+def test_standalone_mcp_rejects_bad_options_before_runtime(monkeypatch, capsys):
+    import pytest
+    from vnflight import mcp
+    monkeypatch.setattr(mcp, "create_private_runtime", lambda *a: pytest.fail("started bridge"))
+    with pytest.raises(SystemExit) as exc:
+        mcp.mcp_main(["--to=sample-value"])
+    assert exc.value.code == 2 and "sample-value" not in capsys.readouterr().err
+    pytest.importorskip("mcp")
+    with pytest.raises(SystemExit) as exc:
+        mcp.mcp_main(["--tools=no_such_tool"])
+    assert exc.value.code == 2

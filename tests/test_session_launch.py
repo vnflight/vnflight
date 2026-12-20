@@ -897,7 +897,7 @@ def test_slow_start_guidance_uses_the_reading_interface():
     for name, arguments in calls:
         for argument in re.findall(r"(\w+)=", arguments):
             assert argument in schemas[name], (name, argument)
-    assert "`launch tq --timeout SECONDS`" in cli_text and "--auto" in cli_text and "wait()" not in cli_text
+    assert "`launch tq --timeout SECONDS`" in cli_text and "--no-auto" in cli_text and "wait()" not in cli_text
     store = session_runtime.slow_start_message(dict(slow, store=True))
     assert "store client may still be starting it" in store
 

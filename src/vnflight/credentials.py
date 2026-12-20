@@ -26,6 +26,15 @@ from .process_ownership import _valid_owned_record
 _session_held_locks = threading.local()
 
 
+def reject_token_arguments(parser, argv):
+    """Keep accidental secrets out of argparse's unknown-argument diagnostics."""
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg.partition("=")[0] in ("--token", "--reservation-token", "--replacement-token"):
+            parser.error("Use --session-file or typed credential files for authentication")
+
+
 def is_path_link(path):
     """Reject links/reparse points also on Python versions before is_junction."""
     try:
@@ -233,11 +242,14 @@ def resolve_credentials(principal, binding, explicit=None, environment=None, sto
     return ResolvedCredentials(principal, binding, **selected)
 
 
-def operator_session_path(data_dir, binding: CredentialBinding) -> Path:
-    def digest(value):
-        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+def operator_session_directory(data_dir, bridge_url: str) -> Path:
     return (Path(data_dir).absolute() / "sessions" / "operator" /
-            digest(binding.bridge_url) / (digest(binding.bridge_launch_id) + ".json"))
+            hashlib.sha256(bridge_url.encode("utf-8")).hexdigest())
+
+
+def operator_session_path(data_dir, binding: CredentialBinding) -> Path:
+    filename = hashlib.sha256(binding.bridge_launch_id.encode("utf-8")).hexdigest() + ".json"
+    return operator_session_directory(data_dir, binding.bridge_url) / filename
 
 
 def agent_session_path(data_dir, session_id: str) -> Path:

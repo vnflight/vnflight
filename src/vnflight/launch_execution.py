@@ -131,9 +131,12 @@ def claim_reclaimable(claim, *, owner_cleanup=False):
     return claim_recovery(claim, owner_cleanup=owner_cleanup)['reclaimable']
 
 
-def list_claims():
+def list_claims(*, details=True):
     with _registry_lock():
         claims = [(path, _claim_or_error(path)) for path in _install_claim_directory().glob('*.json')]
+    if not details:
+        return [dict(phase=claim.get("phase"), unreadable=claim.get("unreadable"))
+                for _, claim in claims if claim is not None]
     # Process census can take seconds. Listing never holds the registry lock
     # during it, and acquisition rechecks identities under its own lock.
     return [dict(claim, claim_id=path.stem,
@@ -268,7 +271,7 @@ def release_stopped_plan(runtime, identity, *, stopped_process=None):
     return True
 
 
-def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None):
+def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, blockers=None):
     """Would stop's claim release leave a possibly running game?
 
     Asked before stop releases its reservation, so the uncertainty becomes a
@@ -288,6 +291,8 @@ def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None):
             and _owned_identity_state(claim['game'], stopped_process) == 'alive'):
         return False
     decision = claim_recovery(claim, owner_cleanup=True)
+    if blockers is not None:
+        blockers.update(decision['blockers'])
     if decision['reclaimable']:
         return False
     return not (set(decision['blockers']) == {'creator'} and not claim.get('spawn_admitted'))

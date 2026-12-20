@@ -269,3 +269,77 @@ def test_debug_wait_names_the_screen_exit_in_both_frontends(game, monkeypatch, c
         data = json.loads(raw)
         assert data["stop_reason"] == "screen_buttons" and data["ended_by"] == "decision", data
         assert "_wait_stop_reason" not in data
+
+
+@pytest.mark.parametrize("reason", ["dialogue_links", "held_for_advance", None])
+def test_advance_reads_through_a_held_line(game, reason, monkeypatch):
+    from vnflight import presentation_lane
+    flush = presentation_lane._merge_passive_overlay_text
+    flushed = []
+    def tracked(*args, **kwargs):
+        flushed.append(True)
+        return flush(*args, **kwargs)
+    monkeypatch.setattr(presentation_lane, "_merge_passive_overlay_text", tracked)
+    from scripted_game import HELD
+    g = game("advance")
+    g.ev("context", context="in_game")
+    g.ev("narration", text="Still unread.")
+    g.frame(status=dict(HELD, pause_reason=reason), new=True)
+
+    def advance(g, command):
+        g.ev("command_result", command="advance", nonce=command["nonce"],
+             success=True, execution_applied=True)
+        if not g.stop.wait(.12):
+            g.ev("narration", text="Past the old line.")
+            g.menu("fork", ["Left", "Right"])
+    g.script["advance"] = advance
+    result, text, _ = call(g.ctx, "advance", {"timeout": 5})
+    assert result.get("success") and text.count("Past the old line.") == 1, text
+    assert "Still unread." in text and not result.get("unread_story"), result
+    assert flushed == [True]
+    assert "were waiting to be delivered" in text, text
+    assert "1: Left" in text, text
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_extra_button_drawn_at_final_menu_read(game, monkeypatch, replaced):
+    from vnflight import handlers
+    g = game("trade")
+    panel(g, "Trade", "topics", "Jump", AFM)
+    call(g.ctx, "state")
+    def click(g, command):
+        g.ev("command_result", command="act", nonce=command["nonce"], success=True,
+             resolved_as="button", click_executed=True, execution_pending=False, label="Trade")
+        g.ev("narration", text="The offer.")
+        g.menu("offer", ["Decline"])
+    g.script["act"] = click
+    bind = handlers._bind_returned_pending
+    def draw_before_bind(ctx, result, **kwargs):
+        if handlers._pending_request_id(result) == "offer" and not drawn:
+            drawn.append(True)
+            button = dict(id="shop:take", screen="shop", index=2, label="Take", actions=["Return"])
+            row = dict(id=button["id"], display_label="Take", source="button", screen="shop",
+                       type="other", index=2, action_names=["Return"], disabled=False)
+            if replaced:
+                g.ev("choice_withdrawn", id="offer", request_id="offer")
+                g.menu("other", ["Decline"], extra_inter=[row], extra_btn=[button])
+            else:
+                g.frame(list(g.state.pending_request["interactions"]) + [row], [button],
+                        choices=["Decline"], choice_request_id="offer")
+        return bind(ctx, result, **kwargs)
+    drawn = []
+    monkeypatch.setattr(handlers, "_bind_returned_pending", draw_before_bind)
+    result, text, _ = call(g.ctx, "act", {"target": "1", "timeout": 7})
+    assert drawn and text.count("The offer.") == 1, text
+    assert ("2: Take" in text) is not replaced, text
+    if not replaced:
+        import threading
+        clicked = threading.Event()
+        def take(g, command):
+            clicked.set()
+            g.ev("command_result", command="act", nonce=command["nonce"], success=True,
+                 resolved_as="button", click_executed=True, execution_pending=False, label="Take")
+        g.script["act"] = take
+        _, reply, _ = call(g.ctx, "act", {"target": "2", "wait": False})
+        assert clicked.wait(2), reply
+        assert "shop:take" in str(g.log[-1]), g.log[-1]

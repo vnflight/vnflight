@@ -834,3 +834,100 @@ def test_agent_session_recovery_names_an_available_next_step(running_bridge, tmp
         open_session(environment=environment, principal="agent")
     assert "--session-file" not in str(error.value)
     assert "operator" in str(error.value)
+
+
+@pytest.mark.parametrize("persists", [False, True])
+def test_one_stop_rechecks_unclaimed_store_handoff(running_bridge, tmp_path, monkeypatch, persists):
+    from vnflight import launch_execution
+    client = provision(running_bridge, "pending", claim=False)
+    runtime = open_session(environment=agent_environment(client, tmp_path / "agent", {}))
+    identity = client.credential.binding.game_launch_id
+    runtime.mutate(lambda doc: doc["reservations"][identity].update(
+        launch_file=dict(path=str(tmp_path / "vnflight_launch.json"), game_launch_id=identity)))
+    checks = []
+    def census(*args, **kwargs):
+        checks.append(True)
+        if persists or len(checks) < 5:
+            kwargs["blockers"].update(launcher="alive")
+            return True
+        return False
+    monkeypatch.setattr(launch_execution, "stopped_plan_cleanup_uncertain", census)
+    warnings = []
+    stop_reservation(runtime, identity, quit_wait=0, warnings=warnings)
+    if persists:
+        assert 1 < len(checks) <= 12
+    else:
+        assert len(checks) == 5
+    assert any("launcher=alive" in note for note in warnings) is persists
+    assert bool(runtime.selected(identity)[1].get("cleanup_pending")) is persists
+
+
+@pytest.mark.parametrize("at_release", [False, True])
+def test_store_claim_during_stop_gets_quit_and_process_cleanup(
+        running_bridge, tmp_path, sleepers, monkeypatch, at_release):
+    from vnflight import launch_execution
+    from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+    owner = sleepers()
+    client = provision(running_bridge, "pending", claim=False)
+    runtime = open_session(environment=agent_environment(client, tmp_path / "agent", {}))
+    identity = client.credential.binding.game_launch_id
+    runtime.mutate(lambda doc: doc["reservations"][identity].update(
+        launch_resources={"claim": None, "storage_roots": {}},
+        launch_file=dict(path=str(tmp_path / "vnflight_launch.json"), game_launch_id=identity)))
+    confirmed = []
+    def census(*args, **kwargs):
+        if kwargs.get("stopped_process"):
+            return False
+        code, result = shim_request(client, "POST", client.bridge_url + "/slots/assign", {
+            "game_id": "pending", "game_pid": owner.pid, "launch_id": identity,
+            "shim_instance": client.fixture_shim_instance, "shim_protocol_version": SHIM_PROTOCOL_VERSION})
+        assert code == 200, result
+        # A clear census goes straight to the final read before free_slot.
+        return not at_release
+    monkeypatch.setattr(launch_execution, "stopped_plan_cleanup_uncertain", census)
+    monkeypatch.setattr(launch_execution, "confirm_plan_process",
+                        lambda rt, key, process: confirmed.append(process["pid"]))
+    sent = []
+    send = type(client)._send_command
+    def observe(self, name, **kwargs):
+        sent.append(name)
+        return send(self, name, **kwargs)
+    monkeypatch.setattr(type(client), "_send_command", observe)
+    if at_release:
+        with pytest.raises(CredentialError, match="registered just before release"):
+            stop_reservation(runtime, identity, quit_wait=0)
+        assert not confirmed and "quit" not in sent and owner.poll() is None
+        assert runtime.reservation_status(identity)[1]["state"] == "claimed"
+    stop_reservation(runtime, identity, quit_wait=0)
+    assert confirmed == [owner.pid] and "quit" in sent
+    assert owner.poll() is not None
+    assert runtime.selected(identity)[1]["status"] == "ended"
+
+
+@pytest.mark.parametrize("code", [0, 503, 410])
+def test_store_census_status_gap(running_bridge, tmp_path, monkeypatch, code):
+    from vnflight import launch_execution
+    client = provision(running_bridge, "pending", claim=False)
+    runtime = open_session(environment=agent_environment(client, tmp_path / "agent", {}))
+    identity = client.credential.binding.game_launch_id
+    runtime.mutate(lambda doc: doc["reservations"][identity].update(
+        launch_file=dict(path=str(tmp_path / "vnflight_launch.json"), game_launch_id=identity)))
+    status = runtime.reservation_status
+    checks = []
+    def poll(key, *, deadline=None):
+        if deadline is not None:
+            return code, {"error": "reservation_retired"} if code == 410 else {}
+        return status(key)
+    def census(*args, **kwargs):
+        checks.append(True)
+        return len(checks) == 1
+    monkeypatch.setattr(runtime, "reservation_status", poll)
+    monkeypatch.setattr(launch_execution, "stopped_plan_cleanup_uncertain", census)
+    if code == 410:
+        with pytest.raises(CredentialError, match="Reservation changed"):
+            stop_reservation(runtime, identity, quit_wait=0)
+        assert len(checks) == 1
+    else:
+        stop_reservation(runtime, identity, quit_wait=0)
+        assert len(checks) == 2
+        assert runtime.selected(identity)[1]["status"] == "ended"

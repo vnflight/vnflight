@@ -1,14 +1,6 @@
-# Tree sections: collapsible screen sections in replies
+# Screen sections reference
 
-Status: implemented.
-
-## Problem
-
-Every `act`, `wait` and `state` reply ends with the current screen. Adapters group buttons into
-named sections (`--- MORNING CATEGORIES ---`, `--- MAP ---`), and many of
-those sections are long static lists. A reply that repeats four unchanged
-lists of 13 names after each click costs more tokens than the story it
-carries.
+See [Folded sections](REFERENCE.md#folded-sections-in-replies) for examples.
 
 ## What the reader sees
 
@@ -120,11 +112,11 @@ state privately (nothing is published by that read) and looks among the
 sections that screen shows. There is no pending choice for a screen not yet
 shown: with no sections on the screen the call is refused.
 
-Every name is checked before anything changes; a refusal changes nothing.
+Every name is checked before anything changes. A refusal changes nothing. An unknown `open` name is reported and skipped if another requested section can be opened, shown or closed. Unknown `close` and `show` names still refuse the whole call.
 
 | Case | `reason` | Text |
 | --- | --- | --- |
-| Name matches no section | `unknown_section` | `No section named "X" on this screen. Its sections: "GROUPS", "LIST", "OTHER".` |
+| Unknown name requiring refusal | `unknown_section` | `No section named "X" on this screen. Its sections: "GROUPS", "LIST", "OTHER".` |
 | Short name shared by two sections | `ambiguous_section` | `"PICKS" names more than one section: "PICKS (morning)", "PICKS (afternoon)". Use the full name.` |
 | Two sections with the same header | `ambiguous_section` | `"PICKS" names 2 sections with the same header; they cannot be told apart by name.` |
 | `close` on a `never` section | `section_always_shown` | `"MAP" is always shown; it cannot be closed.` |
@@ -291,7 +283,7 @@ omitted when it is `"open"`.
 | Partial-label refusal | an abbreviation into a closed section | one refused call; the exact label works |
 | Name refusals | unknown, ambiguous or always-shown name | one refused call naming the sections |
 
-## Out of scope
+## Limits
 
 - Folding pending choice menus or the actions inside them.
 - Per-row collapse, nested sections, and automatic closing by the host. Only

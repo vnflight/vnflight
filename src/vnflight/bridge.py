@@ -55,7 +55,7 @@ from .action_outcome import TERMINAL_UNKNOWN_COMMAND_REASONS
 from .shim_schema import ADJUSTMENT_RESULT_FIELDS, DRAG_RESULT_FIELDS, DRAG_READBACK_FIELDS, DRAG_PHASES, drag_result_error, transport_health, TRANSPORT_HEALTH, bridge_error_payload
 from . import __version__
 from .reservations import ReservationAuthority, ReservationError, BoundedLock, Busy
-from .credentials import credential_bridge_url, is_loopback_address
+from .credentials import reject_token_arguments, credential_bridge_url, is_loopback_address
 from .log_retention import note_owned_log, prune_owned_logs
 from .passive_storage import PassiveSnapshotStore
 from .visual_history import VisualHistory
@@ -11820,7 +11820,7 @@ def run_bridge_server(host: str = "127.0.0.1", port: int = 8385, verbose: bool =
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Ren'Py LLM Player — Bridge Server",
+        description="vnflight bridge server",
     )
     parser.add_argument(
         "--host",
@@ -11853,26 +11853,12 @@ def main() -> None:
         default=16,
         help="Maximum concurrent game slots (default: 16)",
     )
-    parser.add_argument(
-        "--token",
-        default=None,
-        help="Admin token (generated if omitted)",
-    )
-    parser.add_argument(
-        "--require-token",
-        action="store_true",
-        default=False,
-        help="Deprecated no-op: authentication is always required",
-    )
-
+    reject_token_arguments(parser, sys.argv[1:])
     args = parser.parse_args()
-    if args.token is not None:
-        parser.error("--token is retired; pass VNFLIGHT_ADMIN_TOKEN at bridge startup")
     verbose = args.verbose and not args.quiet
 
     run_bridge_server(host=args.host, port=args.port, verbose=verbose,
-               max_slots=args.max_slots, admin_token=args.token,
-               require_token=args.require_token)
+               max_slots=args.max_slots)
 
 
 if __name__ == "__main__":

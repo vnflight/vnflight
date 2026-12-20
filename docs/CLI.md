@@ -1,5 +1,7 @@
 Here is a list of all available commands and their explanation. Global options go before the command: `python dist/vnflight.py [global options] <command> ...` in a clone, `python vnflight.py ...` in a flat release folder; `<command> --help` shows a command's own options.
 
+Use `python3` on Linux and `py -3` on Windows for the Python examples. See the [guide](USER.md) for a first session and the [reference](REFERENCE.md) for setup and troubleshooting.
+
 ## Global options
 
 - `--bridge URL`\
@@ -9,7 +11,7 @@ Here is a list of all available commands and their explanation. Global options g
 - `--session-file PATH`\
   Use this private credential session, including its bridge binding and owned reservations. MCP needs one when connecting to an existing bridge.
 - `--admin-token-file PATH`, `--launcher-token-file PATH`, `--slot-token-file PATH`\
-  Explicit role-specific credential JSON files, bound to the selected bridge instance (and reservation for a slot). Secrets never travel in command arguments. An environment slot secret must match the session. Legacy `--token` and `VNFLIGHT_TOKEN` refuse.
+  Explicit role-specific credential JSON files, bound to the selected bridge instance (and reservation for a slot). Secrets never travel in command arguments. An environment slot secret must match the session.
 - `--admin-override`\
   Explicit audited administrator override for slot reaping; never implicit agent authority.
 - `--games-dir DIR`\
@@ -62,7 +64,7 @@ API. Install paired adapters and the matching shim together.
 - `fetch-mods [url --sha256 DIGEST] --output DIR`\
   Download a hash-verified adapter snapshot into a new directory. With no URL and no digest it uses the snapshot pinned under `mods_snapshot` in `vnflight.json`, prints it and asks first (`--yes` skips the question); a URL must be HTTPS and come with its trusted manifest digest.
 - `launch <game> [--wait] [--timeout S] [--no-auto] [--fast-forward] [--save-slot NAME] [--debug | --no-debug]`\
-  Start the bridge and the game, with auto-advance on as for an MCP launch. `--no-auto` leaves auto-advance to the game's profile, for line-by-line play with `advance` (`--auto`, the old opt-in, is still accepted). `--wait` returns once the first menu or choice is up, `--save-slot` isolates the game's saves under a name (a Steam/GOG launch without `isolated_launch` keeps the shared save folder and the name owns its saves there), `--debug`/`--no-debug` override the game's shim-log setting for this launch. A game whose installed shim no longer matches the source is refused with the fix spelled out.
+  Start the bridge and the game, with auto-advance on as for an MCP launch. An explicit timeout sets the connection window. The follow-up wait deducts elapsed launch time. Process checks and store startup can themselves take longer than the requested window. `--no-auto` leaves auto-advance to the game's profile, for line-by-line play with `advance`. `--wait` returns once the first menu or choice is up, `--save-slot` isolates the game's saves under a name (a Steam/GOG launch without `isolated_launch` keeps the shared save folder and the name owns its saves there), `--debug`/`--no-debug` override the game's shim-log setting for this launch. A game whose installed shim no longer matches the source is refused with the fix spelled out.
 - `stop <game>` or `stop --slot SLOT`\
   Quit a reservation from the selected session. A refusal from a matching live bridge blocks local force. Offline or ended-reservation cleanup requires that session's verified owned process record; it never uses shared PID state. Bare stop refuses. `stop --bridge-only` stops only an owned, confirmed-empty bridge. After a restart, use the old `--session-file` for old-process cleanup.
 - `delegate <game-or-slot> --out-session-file PATH`\
@@ -71,8 +73,8 @@ API. Install paired adapters and the matching shim together.
   Print a system prompt for an agent that will play this game through the CLI.
 - `mcp [--game GAME] [--slot SLOT] [--bridge URL] [--session-file PATH] [--capabilities LIST] [--tools LIST]`\
   Start the MCP server on stdio. `--capabilities` is `play` (default), `lifecycle`, `diagnostic`, `admin` or `all`; `--tools` is an exact allowlist within those. Without a bridge/session, it starts its own private keep-alive bridge. Existing-bridge connections require a provisioned agent session; startup never falls back to a shared bridge.
-- `bridge [--host HOST] [--port PORT] [--require-token]`\
-  Run a standalone authenticated loopback bridge. Admin credentials are generated privately (or supplied with `VNFLIGHT_ADMIN_TOKEN`), never as argv. `--require-token` is a deprecated no-op; open mode is unavailable. It exits after its last game has been gone for 10 seconds; set `VNFLIGHT_KEEP_ALIVE=1` to keep it running between games.
+- `bridge [--host HOST] [--port PORT]`\
+  Run a standalone authenticated loopback bridge. Admin credentials are generated privately (or supplied with `VNFLIGHT_ADMIN_TOKEN`), never as argv. It exits after its last game has been gone for 10 seconds; set `VNFLIGHT_KEEP_ALIVE=1` to keep it running between games.
 
 ## Playing
 
@@ -86,7 +88,7 @@ Supported gameplay sliders follow keys under SLIDERS and advertise `adjust`.
 Supported drag sources and drop targets follow sliders under DRAGS. Inputs listed only under discovery guidance are not operable.
 
 - `wait [--timeout S] [--verbose] [--action-nonce NONCE]`\
-  Read the story until something needs an answer: a choice, a text prompt, a screen with real controls, the end of the game, or the timeout. The quick menu alone never ends a wait. With no timeout, quiet periods do not end the command. `--verbose` includes scene and metadata events. JSON emits successive shared-handler objects with `story`, `pending`, and screen fields; use `poll` for raw events, or add `--diag` for diagnostic events alongside the rendered response.
+  Read the story until something needs an answer: a choice, a text prompt, a screen with real controls, the end of the game, or the timeout. The quick menu alone never ends a wait. A plain `wait` and follow-up `--wait` reads stream for up to 240 seconds by default. Set `--timeout` for a shorter or longer budget. If no choice has arrived by then, read on with `wait`. `--verbose` includes scene and metadata events. JSON emits successive shared-handler objects with `story`, `pending`, and screen fields; use `poll` for raw events, or add `--diag` for diagnostic events alongside the rendered response.
   `--action-nonce` reconciles that existing action. A retained uncertain submission may be retried under the same nonce while its decision is valid; it never creates a new action identity. If the transaction can no longer be resolved, read `state` before deciding what to do next. An unconfirmed outcome exits 3; invalid CLI usage exits 2. A nonce wait follows the shared story limits of 20 seconds of silence and 240 seconds total unless an earlier deadline applies. As over MCP, a `--timeout` (on any command) that is not a finite nonnegative number is refused with `invalid_timeout` before anything runs.
   An MCP `act` or `adjust` retry with the same nonce and original selector reads its retained transaction before resolving the current screen. Keep the original selector and adjustment value unchanged. A changed selector is refused; use `wait(action_nonce=...)` to observe an old action without supplying its target.
 - `act <N|label> [--by auto|number|label] [--no-wait] [--timeout S] [--action-nonce N]`\
@@ -121,7 +123,7 @@ Supported drag sources and drop targets follow sliders under DRAGS. Inputs liste
 - `back_all [--wait]`\
   Close overlays one after another until the story screen is back; bounded. With nothing open it is a no-op that succeeds ("Closed 0 overlays", exit 0).
 - `advance [--wait]`\
-  One dialogue step without auto-forward; refused while a menu is active.
+  Dismiss one line without enabling auto-forward. On a held line the reply reads what follows up to the next stop. A menu requires an answer instead.
 - `rewind [--to-choice [N]] [--wait]`\
   One step back through Ren'Py rollback; refused on games that disable rollback.
   With `--to-choice`, back to the last choice you made, or `N` choices back: a
@@ -157,8 +159,8 @@ Supported drag sources and drop targets follow sliders under DRAGS. Inputs liste
   Inspect shim delivery status. Busy or lost replies retry automatically, retaining the original source sequence. Four explicit server faults suspend critical delivery and retain the original receipt; a definite rejection suspends it immediately. `--retry` authorizes another bounded attempt at delivering that receipt; it never replays the game action. Permanent payload/protocol rejection requires correcting the installation and restarting. If the bridge itself is unreachable, restore it first.
 - `slots [--reap-stale]`\
   List the running games on the bridge; `--reap-stale` frees ended slots and slots whose game process is gone.
-- `claims [--release CLAIM_ID] [--abandon-unverified] [--prune-project PRIVATE_ROOT] [--remove-storage PRIVATE_ROOT]`\
-  Operator-only inspection and cleanup of launch ownership. `--release` reclaims a proven-dead owner; `--abandon-unverified` asserts that an unidentifiable old launch has stopped and never overrides a known-live owner. `--prune-project` removes generated project inputs while retaining saves and Ren'Py's save backup folders (`saves`, `saves_backup`, `game/saves`, `game/saves_backup`). `--remove-storage` permanently deletes a recorded, unclaimed private container, including its checkpoints.
+- `claims [--all] [--release CLAIM_ID] [--abandon-unverified] [--prune-project PRIVATE_ROOT] [--remove-storage PRIVATE_ROOT]`\
+  Operator-only inspection and cleanup of launch ownership. The default counts claims by phase across the current OS account. Add `--all` for individual records. `--release` reclaims a proven-dead owner; `--abandon-unverified` asserts that an unidentifiable old launch has stopped and never overrides a known-live owner. `--prune-project` removes generated project inputs while retaining saves and Ren'Py's save backup folders (`saves`, `saves_backup`, `game/saves`, `game/saves_backup`). `--remove-storage` permanently deletes a recorded, unclaimed private container, including its checkpoints.
 - `poll [--wait S] [--all] [--verbose]`\
   Raw bridge events since the last cursor; `--all` shows the whole retained history instead, followed by anything that arrived after it (`--wait` applies when the history is empty), while the cursor advances as for a plain poll. History larger than one state read is read in full from the retained transcript; only rows the bridge no longer retains show as a gap. If that second read fails or meets a game change, `poll --all` refuses with `history_read_incomplete`; retry it. When the game restarts during the read and the new game's history cannot be read, it shows the rows it did receive, says that only those are shown, and exits 1 with `history_read_incomplete`.
 - `reset [--bridge]`\

@@ -50,15 +50,13 @@ def test_invalid_config_fields_refuse_instead_of_falling_back(tmp_path, config, 
 
 def test_config_metadata_and_registered_adapter_profile_values_are_opaque(tmp_path):
     config = dict(
-        _operator_notes={'anything': [1, None]}, bridge_script='bridge.py',
+        _operator_notes={'anything': [1, None]},
         mods_snapshot=dict(url='https://example.test/manifest.json', sha256='a' * 64,
                            _publisher_notes='kept'),
         games={'owned': dict(name='Owned', launch='owned.exe', isolated_launch='private.exe',
                             game_dir='owned', handoff='environment', isolated_handoff='environment',
                             briefing='briefing.md', briefing_text='Owned game', default_profile='owned',
                             debug_logs='logs', adapters='owned', mods=[],
-                            journal=False, journal_scope='agent', overlay={'custom': []},
-                            default_hints=['owned'], hint_sets={'owned': []},
                             _operator_tag='kept'),
                '_disabled_example': {'handof': 'still documentation'}},
         profiles={'owned': {'adapter_option': {'native': [1, 2]}, 'text_cps': '45'},
@@ -78,7 +76,8 @@ def test_shipped_config_template_remains_valid(tmp_path):
     ('debug', 'false'), ('debug', 0), ('debug', []),
     ('always_on', 'true'), ('always_on', 1), ('always_on', None),
     ('move_host_pointer', 'false'), ('infer_endings', 'false'),
-    ('multi_instance', 'true'),
+    ('multi_instance', False), ('rewind', True), ('journal', False), ('journal_scope', 'agent'),
+    ('overlay', {}), ('default_hints', []), ('hint_sets', {}), ('install_shim_flags', ['--always-on']),
     ('install_shim_flags', '--always-on'), ('install_shim_flags', None),
     ('install_shim_flags', ['--always_on']), ('install_shim_flags', [True]),
     ('install_shim_flags', ['--no-mods', '--unknown']),
@@ -94,18 +93,16 @@ def test_invalid_launch_options_name_the_config_field(tmp_path, field, value):
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-@pytest.mark.parametrize('flags', [[], ['--always-on'], ['--no-mods'], ['--always-on', '--no-mods']])
+@pytest.mark.parametrize('flags', [[], ['--no-mods']])
 def test_valid_launch_flags_preserve_shared_config_and_profile_fields(tmp_path, enabled, flags):
     entry = dict(debug=enabled, always_on=enabled, move_host_pointer=enabled,
-                 infer_endings=enabled, multi_instance=enabled,
-                 install_shim_flags=flags, overlay={'title': 'owned'},
-                 default_hints=['owned'], hint_sets={'owned': []})
-    config = dict(bridge_script='owned bridge.py', games={'owned': entry,
+                 infer_endings=enabled, install_shim_flags=flags)
+    config = dict(games={'owned': entry,
                   '_example': {'debug': 'disabled documentation example'}},
                   profiles={'owned': {'auto_advance': 'false', 'text_cps': '45'}})
     (tmp_path / 'vnflight.json').write_text(json.dumps(config), encoding='utf-8')
     assert lib._load_config_with_error(str(tmp_path)) == (config, None)
-    assert lib.game_wants_always_on(entry) is (enabled or '--always-on' in flags)
+    assert lib.game_wants_always_on(entry) is enabled
 
 
 @pytest.mark.parametrize('field,value', [('always_on', 'true'), ('install_shim_flags', ['--always_on'])])
@@ -155,3 +152,8 @@ def test_cli_reports_bad_boolean_before_creating_a_bridge_or_installing(tmp_path
     assert target.read_bytes() == b'keep installed script'
     assert not list(data.rglob('*.admin.json'))
     assert not (install / 'game' / lib.INSTALL_RECEIPT_NAME).exists()
+
+def test_rejects_bridge_script(tmp_path):
+    (tmp_path / 'vnflight.json').write_text('{"bridge_script":"bridge.py","games":{}}', encoding='utf-8')
+    config, error = lib._load_config_with_error(str(tmp_path))
+    assert config is None and 'bridge_script' in error

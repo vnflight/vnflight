@@ -124,7 +124,7 @@ def test_invalid_record_is_not_a_missing_nonce(tmp_path):
         history.get('once')
 
 
-def test_cli_moves_existing_evidence_before_removing_json_copy(monkeypatch, tmp_path):
+def test_cli_refuses_unsupported_replay_index_without_altering_it(monkeypatch, tmp_path):
     client, _, _ = wire(monkeypatch)
     client._drag_commands = DragHistory(tmp_path/'drag.sqlite3')
     state = ClientState(str(tmp_path/'continuation'))
@@ -133,10 +133,10 @@ def test_cli_moves_existing_evidence_before_removing_json_copy(monkeypatch, tmp_
     state.set_continuation_metadata(key, {'drag_commands': {'old':value}})
     state.save()
     monkeypatch.setattr(cli, '_select_cli_session', lambda *a: client)
-    cli._make_session(SimpleNamespace(), state)
-    state.save()
-    assert client._drag_commands.get('old') == value
-    assert 'drag_commands' not in ClientState(str(tmp_path/'continuation')).data[key]
+    with pytest.raises(cli.CredentialError, match="Unsupported drag history"):
+        cli._make_session(SimpleNamespace(), state)
+    assert client._drag_commands.get('old') is None
+    assert ClientState(str(tmp_path/'continuation')).data[key]['drag_commands'] == {'old': value}
 
 
 def test_reservation_scopes_are_isolated_and_do_not_contain_credentials(tmp_path):

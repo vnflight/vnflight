@@ -178,10 +178,15 @@ def has_new_actionable_button(screen: dict | None, initial_signature: str | None
                for row in enabled_button_content(screen))
 
 
+def playback_in_progress(status: dict) -> bool:
+    """A linked line is still advancing while its text is being revealed."""
+    return status.get("pause_reason") in (None, "dialogue_revealing")
+
+
 def auto_reading_line(status: object) -> bool:
     """A line that is on screen and advancing without the reader's help."""
     return bool(isinstance(status, dict) and status.get("line_awaits_click") is True
-                and not status.get("pause_reason")
+                and playback_in_progress(status)
                 and (status.get("auto_advance_requested") or status.get("native_afm_enabled")))
 
 

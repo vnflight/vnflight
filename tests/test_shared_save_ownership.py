@@ -9,8 +9,8 @@ from test_shim_static import load_shim_functions, SHIM
 from vnflight import cli, credentials, format as vf, handlers, lib, mcp
 from vnflight.save_names import _save_slot_from_display_name, load_identity
 
-TAG = "abc123"
-OTHER = "def456"
+TAG = "abc123" + "0" * 26
+OTHER = "def456" + "0" * 26
 
 
 def tag_ns(*, owner="", launch_id="owned-launch", private=False, save_slot=""):
@@ -193,11 +193,11 @@ def test_a_named_save_from_an_earlier_run_of_this_slot_loads_by_name():
     # The tag is the slot's, so a save written before a relaunch or crash is still this slot's.
     derived = _save_slot_from_display_name("camp")
     own = {"_save_name": "camp", "_vnf_owner": TAG}
-    calls, _ = load_with(["vnf-%s-%s" % (OTHER, derived), "vnf-%s-%s" % (TAG, derived), derived],
-                         {"vnf-%s-%s" % (TAG, derived): own, derived: {"_save_name": "camp"},
-                          "vnf-%s-%s" % (OTHER, derived): {"_save_name": "camp", "_vnf_owner": OTHER}},
+    calls, _ = load_with(["1-vnf%s_named_camp" % OTHER, "1-vnf%s_named_camp" % TAG, derived],
+                         {"1-vnf%s_named_camp" % TAG: own, derived: {"_save_name": "camp"},
+                          "1-vnf%s_named_camp" % OTHER: {"_save_name": "camp", "_vnf_owner": OTHER}},
                          slot=derived, name_derived=True, display_name="camp")
-    assert calls == [("load", "vnf-%s-%s" % (TAG, derived))]
+    assert calls == [("load", "1-vnf%s_named_camp" % TAG)]
 
 
 def test_a_compact_named_save_of_this_slot_loads_by_name():
@@ -212,7 +212,7 @@ def test_a_compact_named_save_of_this_slot_loads_by_name():
 
 def test_a_name_load_of_another_slots_save_names_the_slot_saves_lists():
     derived = _save_slot_from_display_name("camp")
-    theirs = "vnf-%s-%s" % (OTHER, derived)
+    theirs = "1-vnf%s_named_camp" % OTHER
     metadata = {theirs: {"_save_name": "camp", "_vnf_owner": OTHER}}
     calls, events = load_with([theirs], metadata, slot=derived, name_derived=True, display_name="camp")
     assert calls == [] and events[-1]["reason"] == "save_not_own" and events[-1]["slot"] == theirs
@@ -223,7 +223,7 @@ def test_a_name_load_of_another_slots_save_names_the_slot_saves_lists():
 
 def test_named_load_of_an_untagged_save_needs_the_choice():
     derived = _save_slot_from_display_name("camp")
-    calls, events = load_with([derived], {derived: {"_save_name": "camp"}},
+    calls, events = load_with(["1-named_camp"], {"1-named_camp": {"_save_name": "camp"}},
                               slot=derived, name_derived=True, display_name="camp")
     assert calls == [] and events[-1]["reason"] == "save_not_own"
     assert "the player's own save" in events[-1]["error"]
@@ -383,17 +383,19 @@ def test_a_named_save_slot_splits_like_the_engines_page_slot(tag, name):
         assert page == "1" and rest
 
 
-def test_a_named_save_in_the_earlier_spelling_still_loads_by_name():
+def test_named_lookup_ignores_unrelated_spellings_but_accepts_explicit_slots():
     derived = _save_slot_from_display_name("camp")
-    for earlier in ("vnf-%s-%s" % (TAG, derived), derived):
-        calls, _ = load_with([earlier], {earlier: {"_save_name": "camp", "_vnf_owner": TAG}},
-                             slot=derived, name_derived=True, display_name="camp")
-        assert calls == [("load", earlier)]
+    for physical in ("vnf-%s-%s" % (TAG, derived), derived, "1-vnfabc123_named_camp"):
+        metadata = {physical: {"_save_name": "camp", "_vnf_owner": TAG}}
+        calls, events = load_with([physical], metadata, slot=derived, name_derived=True, display_name="camp")
+        assert not calls and events[-1]["reason"] == "save_slot_not_found"
+        calls, _ = load_with([physical], metadata, slot=physical)
+        assert calls == [("load", physical)]
 
 
-def test_this_slots_earlier_spelling_beats_another_slots_new_one():
+def test_this_slots_compact_spelling_beats_another_slots_full_one():
     derived = _save_slot_from_display_name("camp")
-    mine = "vnf-%s-%s" % (TAG, derived)
+    mine = load_shim_functions("_vnf_named_save_slots")["_vnf_named_save_slots"](derived, TAG)[1]
     theirs = "1-vnf%s_named_camp" % OTHER
     calls, _ = load_with([theirs, mine], {mine: {"_save_name": "camp", "_vnf_owner": TAG},
                                           theirs: {"_save_name": "camp", "_vnf_owner": OTHER}},

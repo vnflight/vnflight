@@ -4,9 +4,8 @@ import time
 import pytest
 
 import vnflight.bridge as bridge_module
-from credential_helpers import provision
+from credential_helpers import post_shim_row, provision
 from test_dispatch_handoff import shim_poll
-from test_input_retirement_http import shim
 from test_session_runtime import running_bridge
 from vnflight.bridge import GameState
 
@@ -56,9 +55,12 @@ def test_http_lease_redelivery_follows_elapsed_time_and_preserves_fifo(
     clock.advance(0.2)
     assert shim_poll(client)[1]['command']['nonce'] == 'first'
     assert shim_poll(client)[1]['command'] is None
-    code, reply = shim(client, 'POST', 'event', dict(
-        type='command_result', command=name, nonce='first', success=True))
-    assert code == 200, reply
+    # A busy journal retries the same event, without advancing the lease clock.
+    client.fixture_source_sequence += 1
+    post_shim_row(client, client._url('/event'), dict(
+        type='command_result', command=name, nonce='first', success=True,
+        _shim_instance=client.fixture_shim_instance, _source_lane='story',
+        _source_id=client.fixture_shim_instance, _source_seq=client.fixture_source_sequence))
     assert shim_poll(client)[1]['command']['nonce'] == 'second'
 
 
