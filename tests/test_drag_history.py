@@ -54,11 +54,29 @@ try:
                 tracemalloc.Filter(False, '*/pathlib/*')])
             peak = max(peak, sum(trace.size for trace in snapshot.traces))
             del snapshot
+            with open(sys.argv[2], 'ab') as progress:
+                progress.write(b'.')
 finally:
     tracemalloc.stop()
 assert peak < 512 * 1024, peak
 '''
-    subprocess.run([sys.executable, '-c', bounded, str(path)], env=env, check=True, timeout=60)
+    # Keep all 1,000 durable claims in one process. A busy CI disk can take
+    # more than a minute overall, so bound stalls between progress reports.
+    progress = tmp_path / 'progress'
+    progress.touch()
+    with subprocess.Popen([sys.executable, '-c', bounded, str(path), str(progress)], env=env) as child:
+        previous = 0
+        while True:
+            try:
+                code = child.wait(timeout=60)
+                assert code == 0
+                break
+            except subprocess.TimeoutExpired:
+                current = progress.stat().st_size
+                if current == previous:
+                    child.kill()
+                    raise
+                previous = current
     with sqlite3.connect(path) as db:
         plan = db.execute('EXPLAIN QUERY PLAN SELECT payload FROM drag_nonces WHERE nonce=?', ('0',)).fetchall()
         assert 'PRIMARY KEY' in str(plan)

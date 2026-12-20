@@ -11,7 +11,7 @@ from native_input_submission_helpers import (
 )
 from credential_helpers import shim_request
 from test_native_input_submission import scenario
-from test_native_input_masking import connect_http
+from test_native_input_masking import ANSWER, connect_http
 from test_session_runtime import running_bridge
 import test_shim_static
 
@@ -324,7 +324,7 @@ def test_screen_variable_input_callbacks_match_enclosing_sdk_event_over_http(
             # A real typing event reaches update_text through ScreenDisplayable.event.
             p.renpy.display.screen.push_current_screen(owner)
             try:
-                widget.update_text('abc123', True, check_size=True)
+                widget.update_text(ANSWER, True, check_size=True)
             finally:
                 p.renpy.display.screen.pop_current_screen()
                 p.renpy.display.screen._current_screen = outside
@@ -347,7 +347,7 @@ def test_screen_variable_input_callbacks_match_enclosing_sdk_event_over_http(
     root, tick = install_input_dispatch(p), periodic(p)
     peer, _ = connect_http(p, running_bridge)
     assert p.run() == 'later-user-confirmation'
-    result = peer.input_text('abc123', wait=False, timeout=2)
+    result = peer.input_text(ANSWER, wait=False, timeout=2)
     if not native:
         assert result['confirmed'] and result['screen_open'], result
 
@@ -449,7 +449,7 @@ def test_callback_mask_unwind_redacts_new_native_value_without_rewriting_accepte
         assert p.run() == private
     status, record = peer._get('/input-result', params={'request_id': p.client.requests[0]['id']})
     assert status == 200 and record['success'] is False and record['status'] != 'pending'
-    assert record['submitted_text'] == 'abc123' and record['masked'] is False
+    assert record['submitted_text'] == ANSWER and record['masked'] is False
     assert seen == [p.current.scene_lists.screens['screens', 'custom_input']]
     public = json.dumps(dict(state=peer.state(), record=record, events=p.client.events, logs=logs))
     assert private not in public

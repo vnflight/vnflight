@@ -19,6 +19,7 @@ from test_session_runtime import running_bridge  # noqa: F401
 from test_shim_static import exec_shim_nodes, shim_nodes
 from test_visible_action_scrape import Button, ChoiceReturn, ShowIf
 from vnflight import handlers
+from vnflight.jsonl_store import JsonlStore
 from vnflight.session_runtime import open_session
 
 
@@ -311,6 +312,9 @@ def run_decision(peer, directory, menu, scrape, selector, source, monkeypatch):
 @pytest.mark.parametrize('scrape', ['none', 'before_read', 'after_read'])
 @pytest.mark.parametrize('menu', SHAPES, ids=[row['name'] for row in SHAPES])
 def test_every_menu_shape_and_displayed_choice(running_bridge, tmp_path, monkeypatch, scrape, menu):
+    # This matrix checks menu identity through real HTTP, not crash recovery.
+    # Keep journal writes visible without racing the storage deadline on fsync.
+    monkeypatch.setattr(JsonlStore, 'sync', staticmethod(lambda stream: stream.flush()))
     # Retain one owned slot until fixture teardown so per-case releases cannot
     # trigger the bridge's empty-server shutdown between independent cases.
     provision(running_bridge, 'matrix-keepalive')
