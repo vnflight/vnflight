@@ -268,7 +268,8 @@ def test_a_repaint_is_not_a_new_topic_decision(game, monkeypatch):
 
 
 def test_input_handler_keeps_the_prompt_boundary_across_hook_polling(game, monkeypatch):
-    from vnflight import handlers
+    from types import SimpleNamespace
+    from vnflight import client, handlers
     from vnflight.settle import poll_preserving_events
 
     g = game("hook-topics")
@@ -294,7 +295,18 @@ def test_input_handler_keeps_the_prompt_boundary_across_hook_polling(game, monke
     def observe(**kwargs):
         serial = g.client.last_decision_state["game_state"]["interaction_serial"]
         assert g.client._prefetched_events
-        result = wait(**kwargs)
+        # Charge the decision loop for its own delays, not loopback scheduling.
+        # Keep the real hook, prefetched narration and frame reads.
+        now = client.time.monotonic()
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "time", SimpleNamespace(
+                sleep=sleep, monotonic=lambda: now, time=client.time.time))
+            result = wait(**kwargs)
         observed.append((serial, result.stop_reason))
         return result
 

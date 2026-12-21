@@ -250,3 +250,29 @@ def test_cache_refuses_renderer_observation_that_no_longer_verifies(tmp_path, de
     else:
         path.write_text('{"renderer":"gl"}')
     assert baselines.load(inputs, 'key_precedence') is None
+
+
+def test_cache_hit_keeps_verified_renderer_in_the_new_run(tmp_path):
+    from test_native_baseline_cache import native_record
+    engine = {'renderer': 'sw'}
+    inputs = dict(engine_config=engine)
+    baselines = cache.NativeBaselineCache(tmp_path / 'cache')
+    record = native_record()
+    old = tmp_path / 'old' / 'renderer.json'
+    new = tmp_path / 'new' / 'renderer.json'
+    old.parent.mkdir()
+    new.parent.mkdir()
+    raw = b'{ "renderer": "sw" }\r\n'
+    old.write_bytes(raw)
+    renderer.record_renderer(engine, record, old)
+    baselines.store(inputs, 'key_precedence', record)
+    hit = baselines.load(inputs, 'key_precedence', renderer_path=new)
+    assert hit['baseline_cache']['hit']
+    old.unlink()
+    old.parent.rmdir()
+    assert new.read_bytes() == raw
+    assert hit['renderer']['observations']['interaction']['path'] == str(new.resolve())
+    renderer.validate_renderer_evidence(engine, json.loads(json.dumps(hit)))
+    new.write_bytes(b'{"renderer":"sw"}')
+    with pytest.raises(ValueError, match='Renderer observation'):
+        renderer.validate_renderer_evidence(engine, hit)

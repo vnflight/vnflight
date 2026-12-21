@@ -26,6 +26,9 @@ def sealed_archive(tmp_path):
 
 @pytest.mark.parametrize('error', [PermissionError, FileNotFoundError, OSError])
 def test_temporary_archive_error_recovers_on_same_manager(tmp_path, monkeypatch, error):
+    from types import SimpleNamespace
+    from vnflight import bridge as bridge_module
+
     slot, path = sealed_archive(tmp_path)
     original_bytes = path.read_bytes()
     original = GameState._load_transaction_journal
@@ -39,17 +42,21 @@ def test_temporary_archive_error_recovers_on_same_manager(tmp_path, monkeypatch,
 
     monkeypatch.setattr(GameState, '_load_transaction_journal', load)
     restored = SlotManager(storage_dir=str(tmp_path))
+    # Keep the whole burst of reads in the first retry interval. Disk
+    # scheduling on the worker must not advance the archive retry clock.
+    now = time.monotonic()
+    clock = SimpleNamespace(**dict(vars(time), monotonic=lambda: now))
+    monkeypatch.setattr(bridge_module, "time", clock)
     with pytest.raises(Busy):
         restored.get_transaction_archive(slot)
     attempt = restored._archive_loads[slot]
     assert attempt['ready'].is_set()
-    assert time.monotonic() < attempt['retry_at'] <= time.monotonic() + .25
+    assert clock.monotonic() < attempt['retry_at'] <= clock.monotonic() + .25
     for _ in range(10):
         with pytest.raises(Busy):
             restored.get_transaction_archive(slot)
     assert len(attempts) == 1
-    # Advance only this retry's clock, not the journal/writer deadlines.
-    attempt['retry_at'] = 0
+    now = attempt['retry_at']
     archive = restored.get_transaction_archive(slot)
     assert archive.get_action_transaction('owned')['transaction_state'] == 'failed'
     assert len(attempts) == 2

@@ -92,10 +92,12 @@ def test_crashed_owned_launch_is_reported_without_waiting_for_registration(launc
     fx = launch_fixture
     fx.mode = 'no_claim'
     _crash_after_spawn(fx, monkeypatch)
-    before = time.monotonic()
+    # The crash hook waits for the child to exit. Measure the registration
+    # loop against its own clock, independent of OS census and cleanup costs.
+    before = fx.clock.monotonic()
     diagnostics = {}
     ok, message, slot = fx.launch(connect_timeout=30, diagnostics=diagnostics)
-    assert time.monotonic() - before < 10
+    assert fx.clock.monotonic() - before < 10
     assert not ok
     assert 'exited before registering' in message and 'log' in message
     assert 'stale shim' not in message

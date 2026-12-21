@@ -1,11 +1,10 @@
 """A timed-out command's eventual receipt reaches the ordinary wait frontend."""
 from vnflight.cli import _cli_state_key
 from argparse import Namespace
-import time
 
 import pytest
 
-from session_fixtures import agent_sessions
+from session_fixtures import agent_sessions, command_without_receipt
 from vnflight import cli, handlers
 from vnflight.client import BridgeClient
 from vnflight.format import build_wait_data, format_wait_text
@@ -19,7 +18,7 @@ def test_late_save_receipt_is_delivered_once_and_survives_cli_restart(
     fixture = agent_sessions[0]
     client = fixture.client
     state = fixture.server.slots.get(client.credential.binding.slot_id)
-    result = client.command("save", slot="owned-checkpoint", _deadline=time.monotonic() + .3)
+    result = command_without_receipt(client, "save", slot="owned-checkpoint")
     nonce = result["command_nonce"]
     assert result["mutation_may_have_applied"] is True
     assert state.consume_command()["nonce"] == nonce

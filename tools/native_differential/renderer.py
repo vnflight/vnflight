@@ -78,16 +78,20 @@ def record_renderer(engine, record, path, phase='interaction'):
 
 
 def validate_renderer_evidence(engine, record, phases=('interaction',)):
+    """Return the exact bytes verified for each requested phase."""
     requested = requested_renderer(engine)
     if requested is None:
-        return
+        return {}
     evidence = record.get('renderer', {})
     observations = evidence.get('observations', {})
     if evidence.get('requested') != requested or set(observations) != set(phases):
         raise ValueError('Missing requested renderer evidence')
-    for row in observations.values():
+    verified = {}
+    for phase, row in observations.items():
         raw = Path(row['path']).read_bytes()
         if (row.get('renderer') != requested
                 or hashlib.sha256(raw).hexdigest() != row.get('sha256')
                 or json.loads(raw).get('renderer') != requested):
             raise ValueError('Renderer observation differs from captured evidence')
+        verified[phase] = raw
+    return verified

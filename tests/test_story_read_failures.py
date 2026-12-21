@@ -278,7 +278,7 @@ def test_navigation_preread_does_not_record_an_unseen_menu_as_shown(running_brid
         before = binding()
         game.ev("dialogue", character="Guide", text="Unseen lead-up line.", mode="adv")
         game.menu("menu-unseen", ["Unseen A", "Unseen B"], status=plain)
-        time.sleep(0.3)
+        game.state._durability.barrier(timeout=3)
         assert handlers._undelivered_story_count(game.ctx) == 1
         assert binding() == before
     finally:

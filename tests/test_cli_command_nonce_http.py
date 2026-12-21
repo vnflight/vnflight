@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from credential_helpers import provision
+from credential_helpers import provision, publish_shim_event
 from test_command_eviction_http import cli_environment
 from test_input_retirement_http import bridge, shim
 
@@ -40,7 +40,7 @@ def invoke(peer, directory, arguments):
                                      reset_generation=command['reset_generation'])
                     if not success:
                         event.update(reason='owned_probe_refusal', error='Owned probe did not execute a game command')
-                    assert shim(peer, 'POST', 'event', event)[0] == 200
+                    publish_shim_event(peer, event)
                 time.sleep(.01)
             stdout, stderr = process.communicate(timeout=2)
             assert process.returncode in (0, 1), (process.returncode, stdout, stderr)

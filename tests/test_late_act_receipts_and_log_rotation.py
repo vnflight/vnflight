@@ -200,15 +200,22 @@ def _dispatched(bridge, instance="previous", nonce="open-menu"):
 def test_a_later_failure_corrects_a_provisional_menu_entry(provisioned_bridge, replaced):
     bridge = provisioned_bridge
     slot, gs = _dispatched(bridge)
+    gs._durability.barrier(timeout=3)
     if replaced:
         assert _claim(bridge, slot, "replacement", "previous") == 200
 
     def receipt(seq, **fields):
-        assert _send(bridge, slot, "previous", seq, kind="command_result", command="act",
-                     nonce="open-menu", execution_pending=False, **fields)[0] == 200
+        code, body, _ = _send(bridge, slot, "previous", seq, kind="command_result", command="act",
+                              nonce="open-menu", execution_pending=False, **fields)
+        assert code == 200, body
 
     receipt(2, success=True, navigation_entered=True, resolved_as="button", interaction_type="nav")
+    gs._durability.barrier(timeout=3)
+    provisional = gs.get_action_transaction("open-menu")
+    assert provisional["receipt_position"] == ["previous", 2], provisional
+    assert provisional.get("success") is True, provisional
     receipt(3, success=False, reason="native_exception", error="Native menu failed on return.")
+    gs._durability.barrier(timeout=3)
     if replaced:
         assert _send(bridge, slot, "replacement", 1, route="reset")[0] == 200
     record = gs.get_action_transaction("open-menu")

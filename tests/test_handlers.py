@@ -5573,7 +5573,7 @@ class TestHandleAct:
     def test_handle_act_warns_when_settled_story_reaches_deadline_before_menu(
         self, monkeypatch,
     ):
-        import time
+        from unittest.mock import Mock
         import vnflight.handlers as handlers
         from vnflight.handlers import HandlerContext, handle_act, handle_wait
 
@@ -5630,7 +5630,7 @@ class TestHandleAct:
             if isinstance(data, dict):
                 data.pop("pending", None)
                 data.pop("buttons", None)
-            time.sleep(0.6)
+            clock.monotonic.return_value += 0.6
             transaction = {
                 "action_nonce": result["action_nonce"],
                 "action_id": result["action_id"],
@@ -5648,14 +5648,18 @@ class TestHandleAct:
             result["transaction_state"] = "settled"
             result["resolved_as"] = "button"
 
-        # Long enough for a cold preflight (run alone, its first imports
-        # took over 10 ms and the act refused before submitting).
+        # Only settlement consumes the budget. A slow preflight must not
+        # turn this into a refusal before the simulated click.
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = time.monotonic()
         monkeypatch.setattr(handlers, "_act_result_timeout", lambda _params: 0.5)
         monkeypatch.setattr(
             handlers, "_settle_after_successful_act", settle_at_deadline)
         ctx = HandlerContext(client=BoundaryClient())
 
-        acted = handle_act(ctx, {"target": "Start", "wait": True})
+        with monkeypatch.context() as act_clock:
+            act_clock.setattr(handlers, "time", clock)
+            acted = handle_act(ctx, {"target": "Start", "wait": True})
 
         assert acted["transaction_state"] == "settled"
         assert acted.get("result_timeout_reached") is True, acted

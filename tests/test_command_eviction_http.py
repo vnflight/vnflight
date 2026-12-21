@@ -15,7 +15,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import vnflight
 
-from credential_helpers import agent_environment, provision
+from credential_helpers import agent_environment, provision, publish_shim_event
 from test_input_retirement_http import bridge, shim  # noqa: F401
 from test_shim_static import load_shim_functions
 
@@ -46,7 +46,7 @@ class CounterPeer:
         def publish(event, **kwargs):
             if self.drop_receipt:
                 return False
-            assert shim(self.client, 'POST', 'event', event)[0] == 200
+            publish_shim_event(self.client, event)
             return True
 
         self.namespace = load_shim_functions(

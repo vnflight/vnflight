@@ -84,6 +84,7 @@ def launch_fixture(running_bridge, tmp_path, monkeypatch, sleepers):
     (install / "fixture.exe").touch()
     game = {"id": "fixture", "launch_cmd": '"' + str(install / "fixture.exe") + '"'}
     fixture = SimpleNamespace(runtime=runtime, install=install, game=game, spawns=[],
+                              clock=session_runtime.time,
                               mode="ready", server=running_bridge, admin=admin)
     monkeypatch.setattr(lib, "shim_report", lambda *a: (None, ""))
     monkeypatch.setattr(lib, "shim_status", lambda *a, **kw: dict(checked=True, ok=True, unchecked=[]))
@@ -343,13 +344,13 @@ def test_replacement_isolates_an_old_inflight_read_and_checkpoint(launch_fixture
 @pytest.mark.parametrize("mode", ["no_claim", "no_events"])
 def test_partial_launch_retains_ownership_and_refuses_implicit_retry(launch_fixture, mode):
     launch_fixture.mode = mode
-    started = time.monotonic()
+    started = launch_fixture.clock.monotonic()
     ok, message, slot = launch_fixture.launch(connect_timeout=.25)
     assert not ok and slot is not None
     assert "may still be starting" in message and "`wait`" in message
     assert 'stale shim' not in message
     assert ("shim registered" in message) is (mode == "no_events")
-    assert time.monotonic() - started < 5
+    assert launch_fixture.clock.monotonic() - started < 5
     _, record = launch_fixture.runtime.selected()
     assert owned_process_state(record["process"]) == "alive"
     assert "launch_file" not in record
@@ -375,11 +376,11 @@ def test_registration_failure_is_reported_before_timeout_even_with_ready_state(l
     launch_fixture.mode = mode
     if mode == "failed_receipt":
         launch_fixture.game["launch_cmd"] = "steam://run/fixture"
-    started = time.monotonic()
+    started = launch_fixture.clock.monotonic()
     ok, message, slot = launch_fixture.launch(connect_timeout=30)
     assert not ok and 'registration failed' in message
     assert slot == launch_fixture.runtime.selected()[1]['slot_id']
-    assert time.monotonic() - started < 5
+    assert launch_fixture.clock.monotonic() - started < 5
     assert launch_fixture.process.poll() is None
     assert "process" in launch_fixture.runtime.selected()[1] or mode == "failed_receipt"
     if mode == "bad_protocol":

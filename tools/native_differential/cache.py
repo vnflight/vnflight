@@ -134,7 +134,7 @@ class NativeBaselineCache:
     def key(self, inputs, case):
         return value_hash(dict(inputs=inputs, case=case))
 
-    def load(self, inputs, case):
+    def load(self, inputs, case, *, renderer_path=None):
         key = self.key(inputs, case)
         path = self.directory / (key + '.json')
         try:
@@ -148,10 +148,17 @@ class NativeBaselineCache:
             if record.get('driver') != 'native':
                 return None
             validate_native(record, case)
-            validate_renderer_evidence(inputs.get('engine_config', {}), record)
-            return dict(record, baseline_cache=dict(key=key, hit=True))
+            verified = validate_renderer_evidence(inputs.get('engine_config', {}), record)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, AssertionError):
             return None
+        if renderer_path is not None and verified:
+            # A gate may outlive the run that populated this cache. Copy the
+            # validated bytes, without reopening the old file or rewriting it.
+            path = Path(renderer_path)
+            with path.open('xb') as stream:
+                stream.write(verified['interaction'])
+            record['renderer']['observations']['interaction']['path'] = str(path.resolve())
+        return dict(record, baseline_cache=dict(key=key, hit=True))
 
     def store(self, inputs, case, record):
         if record.get('driver') != 'native':

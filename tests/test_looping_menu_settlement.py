@@ -8,6 +8,7 @@ from credential_helpers import provision
 from test_session_runtime import running_bridge
 from vnflight import handlers
 from vnflight.bridge import GameState
+from vnflight.jsonl_store import JsonlStore
 
 
 LABELS = ["Ask about the road", "Ask about the weather", "Leave"]
@@ -45,7 +46,10 @@ class MenuStream:
         return self.event("command_result", execution_pending=False, **fields)
 
 
-def test_same_labels_new_occurrence_finishes_public_act_promptly(running_bridge):
+def test_same_labels_new_occurrence_finishes_public_act_promptly(running_bridge, monkeypatch):
+    # Measure how quickly the reader recognizes the new occurrence. Keep
+    # the journal visible, without timing the disk's crash-durability sync.
+    monkeypatch.setattr(JsonlStore, "sync", staticmethod(lambda stream: stream.flush()))
     client = provision(running_bridge, "owned-loop-menu")
     game = running_bridge.slots.get(client.credential.binding.slot_id)
     stream = MenuStream(game, client.fixture_shim_instance)
@@ -59,10 +63,15 @@ def test_same_labels_new_occurrence_finishes_public_act_promptly(running_bridge)
                 if command is None:
                     continue
                 commands.append(command)
-                stream.clicked(command)
-                stream.event("choice_resolved", request_id="menu-" + str(stream.menu_id))
-                stream.request()
-                stream.frame()
+                # Submit on the same writer as the HTTP reader. Direct
+                # journal writes can collide with its in-flight snapshots.
+                with game._durability.batch():
+                    stream.clicked(command)
+                    stream.event("choice_resolved", request_id="menu-" + str(stream.menu_id))
+                with game._durability.batch():
+                    stream.request()
+                    stream.frame()
+                game._durability.barrier(timeout=3)
         except Exception as error:
             errors.append(error)
     worker = threading.Thread(target=engine, daemon=True)

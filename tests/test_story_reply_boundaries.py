@@ -6,6 +6,44 @@ from scripted_game import call, game, running_bridge  # noqa: F401
 from vnflight import handlers
 
 
+@pytest.mark.parametrize("final_line", ["none", "rescued", "pending"])
+def test_exit_during_act_only_promises_an_unread_line(game, monkeypatch, final_line):
+    g = game("closing-act")
+    panel(g, "Done", "week", "Jump", AFM)
+    assert "Done" in call(g.ctx, "state")[1]
+
+    def click(g, command):
+        g.ev("command_result", command="act", nonce=command["nonce"], success=True,
+             execution_pending=False, click_executed=True, resolved_as="button", label="Done")
+        g.ev("narration", text="Week 29 - Morning")
+        g.menu("next", ["Stay", "Go"])
+
+    g.script["act"] = click
+    wait = g.client.wait
+
+    def exit_after_read(**kwargs):
+        result = wait(**kwargs)
+        if any(e.get("text") == "Week 29 - Morning" for e in result.events):
+            if final_line == "pending":
+                g.ev("choice_withdrawn", request_id="next", id="next")
+            if final_line != "none":
+                g.ev("narration", text="Week 29 - Afternoon")
+            g.ev("process_exiting", reason="quit")
+        return result
+
+    monkeypatch.setattr(g.client, "wait", exit_after_read)
+    _, text, _ = call(g.ctx, "act", {"target": 1, "timeout": 8})
+    assert "Clicked" in text and text.count("Week 29 - Morning") == 1, text
+    assert text.count("Week 29 - Afternoon") == int(final_line == "rescued"), text
+    if final_line == "pending":
+        assert text.count("wait()") == 1 and "session is over" not in text, text
+    else:
+        assert text.count("session is over") == 1 and "wait()" not in text, text
+    _, tail, _ = call(g.ctx, "wait", {"timeout": 2})
+    assert "Morning" not in tail and "Game closing" in tail, tail
+    assert tail.count("Week 29 - Afternoon") == int(final_line == "pending"), tail
+
+
 @pytest.mark.parametrize("arrives", [False, True])
 def test_map_transition_with_only_settings_waits_or_names_wait(game, arrives):
     g = game("early-settings")

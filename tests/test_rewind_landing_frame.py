@@ -1148,6 +1148,21 @@ def test_rewind_hold_only_released_by_story_moving_navigation(running_bridge, mo
             game.ev('ending', replay=True)  # Dropped by the bridge, advancing only the shim clock.
         _rewind(game)
         handlers.handle_tool(game.ctx, 'state', {})
+        # Account for requested polling delays but not scheduler stalls in
+        # the loopback HTTP calls. Keep the four-second result budget, and
+        # let the real game thread service both the click and the release.
+        from types import SimpleNamespace
+        from vnflight import client, settle
+        now = time.monotonic()
+
+        def sleep(delay):
+            nonlocal now
+            time.sleep(delay)
+            now += delay
+
+        clock = SimpleNamespace(**dict(vars(time), monotonic=lambda: now, sleep=sleep))
+        for module in (handlers, client, settle):
+            monkeypatch.setattr(module, "time", clock)
         result = handlers.handle_tool(game.ctx, 'act', dict(target='Toolkit', result_timeout=4, format=fmt))
         assert result.get('transaction_state') in ('applied', 'settled'), result
         releases = [cmd['args']['hold'] for cmd in game.log if cmd['name'] == 'release_rewind_hold']

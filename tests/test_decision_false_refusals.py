@@ -82,16 +82,21 @@ def test_label_act_hud_tick_after_admission_before_poll(running_bridge):
     assert served and served["args"]["id"] == "2", recs
 
 
-def test_numeric_act_after_wait_render(running_bridge):
+def test_numeric_act_after_wait_render(running_bridge, monkeypatch):
     client = provision(running_bridge, "fr-wait")
     state = running_bridge.slots.get(client.credential.binding.slot_id)
     state.push_event({"type": "narration", "text": "Playing"})
     ctx = handlers.HandlerContext(client)
-    import threading
-    def later():
-        time.sleep(0.3)
-        setup(state)
-    threading.Thread(target=later, daemon=True).start()
+    poll = client.poll
+
+    def publish_after_opening(*args, **kwargs):
+        events = poll(*args, **kwargs)
+        if any(e.get("text") == "Playing" for e in events):
+            monkeypatch.setattr(client, "poll", poll)
+            setup(state)
+        return events
+
+    monkeypatch.setattr(client, "poll", publish_after_opening)
     w = handlers.handle_tool(ctx, "wait", {"timeout": 3})
     pres = getattr(client, "presented_decision", None) or {}
     print("\n[wait] presented decision:", pres.get("decision"))

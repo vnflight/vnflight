@@ -41,6 +41,14 @@ def post_shim_row(peer, url, wire):
         delay = min(1.0, delay * 2)
 
 
+def publish_shim_event(peer, event):
+    """Wait for one acknowledgement, retaining the source position across retries."""
+    peer.fixture_source_sequence += 1
+    post_shim_row(peer, peer._url('/event'), dict(
+        event, _shim_instance=peer.fixture_shim_instance,
+        _source_lane='story', _source_seq=peer.fixture_source_sequence))
+
+
 def scripted_credential(url, slot=1):
     """Explicit binding for fixtures that replace HTTP transport with a script."""
     slot = int(str(slot).strip("/"))

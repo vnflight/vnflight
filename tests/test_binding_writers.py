@@ -42,7 +42,7 @@ def test_client_reads_never_write_the_binding(running_bridge, monkeypatch):  # n
         _opening(game)
         before = _binding(game.client)
         game.menu("menu-unseen", ["Unseen A", "Unseen B"], status=PLAIN)
-        time.sleep(0.3)
+        game.state._durability.barrier(timeout=3)
         client = game.client
         assert (client.state().get("pending_request") or {}).get("id") == "menu-unseen"
         client.poll(timeout=0)
@@ -69,7 +69,7 @@ def test_advance_refused_by_an_unread_menu_records_nothing_as_shown(running_brid
         before = _binding(game.client)
         game.ev("dialogue", character="Guide", text="Unseen lead-up line.", mode="adv")
         game.menu("menu-unseen", ["Unseen A", "Unseen B"], status=PLAIN)
-        time.sleep(0.3)
+        game.state._durability.barrier(timeout=3)
         reply = _call(game, "advance")
         assert "menu-unseen" not in str({k: v for k, v in reply.items() if not k.startswith("_")})
         assert _binding(game.client) == before
@@ -88,7 +88,7 @@ def test_a_shown_menu_binds_the_reply_and_its_table_alike(running_bridge, monkey
         game.script["act"] = act
         _opening(game)
         game.menu("menu-shown", ["Shown A", "Shown B"], status=PLAIN)
-        time.sleep(0.3)
+        game.state._durability.barrier(timeout=3)
         reply = _call(game, "wait", timeout=2, _public_wait=True)
         assert "Shown B" in str(reply.get("text") or reply)
         table = table_record(game.client)

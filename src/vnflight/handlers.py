@@ -1796,7 +1796,7 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             and not data.get("stream_closed")):
         # A status read is not a transcript barrier: the game is closing, but
         # its final rows arrive with the next wait, which reports closure.
-        data["_closure_pending"] = True
+        _mark_closing_from_state(ctx, data, lifecycle_state)
         if lifecycle_state.get("process"):
             ctx.client._stream_process = lifecycle_state["process"]
     _remember_stream_process(ctx, data)
@@ -1841,7 +1841,7 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
     out = format_wait_text(
         data, fmt=fmt, anomalies=ctx.anomaly_visibility)
     if data.get("_closure_pending"):
-        out["closure_note"] = _closure_note(ctx)
+        out["closure_note"] = _closure_note(ctx, unread=data.get("_closing_unread"))
     out["_delivered_output"] = delivered_output
     if "deliver_through" in wait_kwargs:
         out["_delivered_through"] = ctx.client.delivered_through(deliver_through, poll_serial_at_start)
@@ -2480,6 +2480,13 @@ def _mark_closing_from_state(ctx: HandlerContext, data: dict, raw: dict) -> bool
         return False
     if not data.get("stream_closed"):
         data["_closure_pending"] = True
+        # A status-only sample cannot say whether the stream has a tail.
+        # A full snapshot can answer that without advancing the reader.
+        if _closing_lines_unread(ctx, raw):
+            data["_closing_unread"] = True
+        elif (type(getattr(ctx.client, "cursor", None)) is int
+              and isinstance(raw.get("transcript"), list) and not raw.get("transcript_truncated")):
+            data["_closing_unread"] = False
     if raw.get("process") in ("exiting", "gone"):
         ctx.client._stream_process = raw["process"]
     return True
@@ -3307,12 +3314,16 @@ def _finish_stream_reply(ctx, result):
         _drop_unreachable_controls(result)
 
 
-def _closure_note(ctx: HandlerContext) -> str:
+def _closure_note(ctx: HandlerContext, *, unread: bool | None = None) -> str:
+    if unread is False:
+        return _session_ended_text(getattr(ctx.client, "_stream_process", None))
     if getattr(ctx.client, "_stream_process", None) in ("exiting", "gone"):
         subject = "The game is closing"
     else:
         # A reservation can end while the game is still running.
         subject = "This session's stream is closing"
+    if unread is None:
+        return subject + ". Call {} to check for any remaining output.".format(tool_ref("wait"))
     return subject + "; its final lines are not read yet. Call {} again to receive them.".format(tool_ref("wait"))
 
 
@@ -3374,11 +3385,13 @@ def _closing_lines_unread(ctx: HandlerContext, raw: object) -> bool:
     floor = getattr(ctx.client, "_abandoned_story_floor", None)
     floor = floor if type(floor) is int else 0
     held = list(getattr(ctx.client, "_prefetched_events", ()) or ())
-    rows = held + [e for e in raw.get("transcript") or ()
-                   if isinstance(e, dict) and int(e.get("_seq", 0) or 0) > cursor
-                   and not e.get("restored_snapshot")
-                   and (int(e.get("_seq", 0) or 0) >= floor or e.get("type") == "ending")]
-    return any(isinstance(e, dict) and e.get("type") in _CLOSING_LINE_TYPES for e in rows)
+    return any(
+        isinstance(e, dict) and e.get("type") in _CLOSING_LINE_TYPES
+        and not e.get("restored_snapshot")
+        and (int(e.get("_seq", 0) or 0) >= floor or e.get("type") == "ending")
+        and not _story_row_delivered(ctx, e, raw.get("reset_generation"))
+        for e in held + list(raw.get("transcript") or ())
+    )
 
 
 def _reservation_ended_refusal(ctx: HandlerContext) -> dict:
@@ -12812,7 +12825,7 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
     if out.get("stream_closed"):
         # State is a snapshot. Only suggest a drain if it still owes lines.
         if _closing_lines_unread(ctx, raw):
-            out["closure_note"] = _closure_note(ctx)
+            out["closure_note"] = _closure_note(ctx, unread=True)
         else:
             out["text"] = _session_ended_text(data.get("process"))
     if not params.get("_private_read"):

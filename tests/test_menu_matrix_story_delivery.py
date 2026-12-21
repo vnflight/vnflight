@@ -1,13 +1,14 @@
 """Exercise the matrix's real public reads across an actual HTTP timeout."""
 import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
 
 from credential_helpers import provision
 from test_input_retirement_http import bridge, shim
-from test_menu_decision_matrix_http import read_after_story
+import test_menu_decision_matrix_http as matrix
 from vnflight import handlers
 from vnflight.bridge import BridgeHandler
 
@@ -26,6 +27,18 @@ def test_matrix_read_keeps_fence_until_real_http_delivery(bridge, monkeypatch, w
     original_wait, original_state = handlers.handle_wait, handlers.handle_state
     gates, waits, states, reads = [], [], [], []
     active = None
+    # Keep real socket timeouts. Only the outer retry schedule is scripted:
+    # each blocked read costs 200 ms plus 150 ms for the surrounding work.
+    # Two attempts cross the 650 ms deadline without racing a third short read.
+    now = time.monotonic()
+    if withheld:
+        monkeypatch.setattr(matrix, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def http_params(params):
+        if not withheld:
+            return params
+        remaining = max(0, params['_result_deadline'] - now)
+        return dict(params, _result_deadline=time.monotonic() + remaining)
 
     def delayed_get(handler):
         gate = active
@@ -44,7 +57,7 @@ def test_matrix_read_keeps_fence_until_real_http_delivery(bridge, monkeypatch, w
         return original_get(handler)
 
     def wait(context, params):
-        nonlocal active
+        nonlocal active, now
         gate = None
         if withheld or not waits:
             gate = dict(entered=threading.Event(), released=threading.Event(),
@@ -53,7 +66,8 @@ def test_matrix_read_keeps_fence_until_real_http_delivery(bridge, monkeypatch, w
             active = gate
         before = client.cursor
         try:
-            response = original_wait(context, params)
+            response = original_wait(context, http_params(params))
+            now += params['timeout'] + .15
             reads.append(dict(before=before, after=client.cursor,
                               error=client.poll_error))
             waits.append(response)
@@ -66,7 +80,7 @@ def test_matrix_read_keeps_fence_until_real_http_delivery(bridge, monkeypatch, w
                 assert gate['finished'].wait(3)
 
     def state(context, params):
-        response = original_state(context, params)
+        response = original_state(context, http_params(params))
         states.append(response)
         if response.get('unread_story'):
             assert not response.get('controls') and not response.get('pending')
@@ -75,18 +89,18 @@ def test_matrix_read_keeps_fence_until_real_http_delivery(bridge, monkeypatch, w
     monkeypatch.setattr(BridgeHandler, 'do_GET', delayed_get)
     monkeypatch.setattr(handlers, 'handle_wait', wait)
     monkeypatch.setattr(handlers, 'handle_state', state)
-    started = time.monotonic()
+    started = matrix.time.monotonic()
     try:
         if withheld:
             with pytest.raises(AssertionError, match='Story delivery deadline expired'):
-                read_after_story(ctx, timeout=.65)
-            assert time.monotonic() - started < 2
+                matrix.read_after_story(ctx, timeout=.65)
+            assert matrix.time.monotonic() - started < 2
             assert len(waits) >= 2
             assert client.cursor == initial_cursor
             assert all(s.get('unread_story') for s in states)
             assert all(not s.get('controls') for s in states)
         else:
-            current = read_after_story(ctx)
+            current = matrix.read_after_story(ctx)
             assert len(waits) >= 2
             assert states[0]['unread_story'] and states[1]['unread_story']
             assert not current.get('unread_story') and current.get('pending')
@@ -118,5 +132,5 @@ def test_matrix_ready_state_does_not_wait(bridge, monkeypatch):
         pytest.fail('An already delivered decision must not consume another wait.')
 
     monkeypatch.setattr(handlers, 'handle_wait', unexpected_wait)
-    result = read_after_story(ctx)
+    result = matrix.read_after_story(ctx)
     assert [row['label'] for row in result['controls']] == ['Continue']

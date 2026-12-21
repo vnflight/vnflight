@@ -1011,8 +1011,20 @@ class TestConfigRoute:
         assert status == 200
         assert len(data["slots"]) == 1
 
-    def test_quit_still_ends_and_frees_with_gate_off(self, provisioned_bridge):
+    def test_quit_still_ends_and_frees_with_gate_off(self, provisioned_bridge, monkeypatch):
         slot_id = _assign_slot(provisioned_bridge)
+        # The HTTP acknowledgement precedes the stream-close callback.
+        # Observe this slot's retirement before asking for the public list.
+        retired = threading.Event()
+        free = provisioned_bridge.manager.free_with_status
+
+        def observe_free(key, **kwargs):
+            result = free(key, **kwargs)
+            if key == slot_id and result[0]:
+                retired.set()
+            return result
+
+        monkeypatch.setattr(provisioned_bridge.manager, "free_with_status", observe_free)
         status, _, _ = provisioned_bridge.post(
             f"/{slot_id}/config", {"config": {"infer_endings": False}})
         assert status == 200
@@ -1023,6 +1035,7 @@ class TestConfigRoute:
             f"/{slot_id}/event", {"type": "process_exiting", "reason": "quit"})
         assert status == 200
         # process_exiting closes the stream: the slot is auto-freed.
+        assert retired.wait(timeout=5), "stream closure did not retire the slot"
         status, data, _ = provisioned_bridge.get("/slots", token=ADMIN_TOKEN)
         assert status == 200
         assert data["slots"] == []

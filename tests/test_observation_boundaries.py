@@ -761,6 +761,10 @@ def test_switching_session_file_checks_and_retires_a_private_bridge(
         assert captured["started"].get("ok") is True
         assert len(spawned_private) == 1
         priv_proc = spawned_private[0][1]
+        # The reply describes the new bridge. Observe the old child's exit
+        # before cleanup can kill it, even when the OS defers reaping.
+        if not reserve and captured["rebound"].get("ok"):
+            priv_proc.wait(timeout=5)
         priv_still_alive = priv_proc.poll() is None
         payload = captured["rebound"]
     finally:

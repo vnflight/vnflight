@@ -2,7 +2,7 @@
 import threading
 import time
 
-from session_fixtures import agent_sessions  # noqa: F401
+from session_fixtures import agent_sessions, command_without_receipt  # noqa: F401
 from vnflight.format import build_wait_data, format_wait_text
 
 
@@ -32,7 +32,7 @@ def test_correction_after_retired_receipt_is_reported(agent_sessions):
     fixture = agent_sessions[0]
     client = fixture.client
     state = fixture.server.slots.get(client.credential.binding.slot_id)
-    result = client.command("save", slot="owned-checkpoint", _deadline=time.monotonic() + .3)
+    result = command_without_receipt(client, "save", slot="owned-checkpoint")
     nonce = result["command_nonce"]
     assert state.consume_command()["nonce"] == nonce
     state.push_event(dict(type="game_resumed", reason="rollback"))
@@ -74,7 +74,7 @@ def test_late_receipt_of_a_read_is_not_a_story_row(agent_sessions):
     client = fixture.client
     state = fixture.server.slots.get(client.credential.binding.slot_id)
     for name in sorted(SHIM_READ_COMMANDS):
-        result = client.command(name, _deadline=time.monotonic() + .3)
+        result = command_without_receipt(client, name)
         nonce = result["command_nonce"]
         assert state.consume_command()["nonce"] == nonce
         assert nonce not in client._command_receipt_watches
