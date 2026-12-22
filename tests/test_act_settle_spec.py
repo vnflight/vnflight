@@ -2543,7 +2543,7 @@ def test_s14_surface_change_menu_page_rewind_budget_and_sole_option_predicates()
     assert handlers._rendered_surface_left_pre_act_screen(gm_only, pre_sig, game_menu=False) is False
     assert handlers._rendered_surface_left_pre_act_screen(gm_only, pre_sig, game_menu=True) is True
 
-    assert handlers._kept_rewind_landing(NS(client=NS(rewind_landing=lambda _n: pytest.fail("expired"))), "n1", time.monotonic() - 1.0) is None
+    assert handlers._kept_rewind_landing(NS(client=NS(rewind_landing=lambda _n: pytest.fail("expired"))), "n1", handlers.time.monotonic() - 1.0) is None
     got_rl = handlers._kept_rewind_landing(NS(client=NS(rewind_landing=lambda _n: {"abandoned": True}, _private_read_depth=0)), "n1", time.monotonic() + 0.5)
     assert got_rl == {"abandoned": True}
 

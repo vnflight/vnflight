@@ -329,7 +329,7 @@ def _forbid_network_sockets_in_specs(request, monkeypatch):
 
     def _in_stdlib_socketpair() -> bool:
         return any(
-            Path(fr.filename).name == "socket.py" and "_socketpair" in fr.name
+            Path(fr.filename).name == "socket.py" and fr.name in ("socketpair", "_fallback_socketpair")
             for fr in traceback.extract_stack()
         )
 

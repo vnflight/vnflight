@@ -966,7 +966,7 @@ def test_p10_part_2(tmp_path: Path) -> None:
             adv_rec = handlers._recover_advance_menu_race(
                 ctx_adv,
                 {"success": False, "error": "A choice request is active; use act().", "reason": "choice_active"},
-                {"_result_deadline": time.monotonic() - 1},
+                {"_result_deadline": handlers.time.monotonic() - 1},
                 command_name="advance",
             )
             assert adv_rec["success"] is False and not adv_rec.get("controls") and "wait()" in adv_rec["pacing_guidance"]

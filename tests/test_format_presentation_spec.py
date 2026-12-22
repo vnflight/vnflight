@@ -3125,7 +3125,7 @@ def test_fp_cancelled_admission_and_non_applied_verdict_fallbacks(
 
         cl_b = BridgeClient("http://127.0.0.1:9")
         exp_to = handlers._transport_timeout_before_submission()
-        assert exp_to == transport_timeout_before_submission() == cl_b._command("owned_command", _deadline=time.monotonic() - 1) == cl_b.set_config({"auto_advance": True}, deadline=time.monotonic() - 1)
+        assert exp_to == transport_timeout_before_submission() == cl_b._command("owned_command", _deadline=handlers.time.monotonic() - 1) == cl_b.set_config({"auto_advance": True}, deadline=handlers.time.monotonic() - 1)
         assert tt.render_tool_text("back", finalize_action_result(exp_to)).startswith("Did not mutate the game")
         assert "Enabled capabilities: observe, play." in tt.render_tool_text("act", finalize_action_result({"error": "tool_not_enabled", "tool": "act", "capabilities": ["observe", "play"]}))
         assert 'render_tool_text("stop", receipt)' in inspect.getsource(cli.cmd_stop)
@@ -3317,6 +3317,9 @@ def test_fp_bridge_queue_rejections_launch_limits_and_back_all_outcomes(
         finally:
             gs_q._durability.close()
 
+        # A whole-second clock: deadline - now is then exactly the budget, so the
+        # boundary value below does not depend on how long the machine has been up.
+        simulated_host_time.now = 1000.0
         ctx_l = handlers.HandlerContext(MockClient())
         ctx_l.client.is_up = lambda timeout=1.0: False
         calls_l: list[Any] = []
@@ -3870,7 +3873,7 @@ def test_fp_session_format_static_guard_transcript_failures_and_connect_session_
     unb = mcp.unbound_game_error("wait", None, {"state", "wait"})
     assert unb["error"] in mcp._mcp_result_text("wait", {}, unb, "text")
     ctx_b = handlers.HandlerContext(NS(), available_tools=frozenset({"wait", "state"}))
-    ctx_b._presentation_call_started_at = 1
+    ctx_b._presentation_call_started_at = ctx_b._presentation_call_watchdog_at = handlers.time.monotonic()
     err_b = _presentation_call_busy_result(ctx_b)["error"]
     assert "Ask the operator" in err_b and "call stop" not in err_b
 
