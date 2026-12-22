@@ -21,7 +21,7 @@ def button_client(transaction):
 
 @pytest.mark.parametrize("state", ["accepted", "applied", "acceptance_unknown"])
 @pytest.mark.parametrize("fmt", ["text", "json"])
-def test_empty_pending_receipt_does_not_admit_a_second_click(state, fmt, monkeypatch):
+def test_empty_pending_receipt_does_not_admit_a_second_click(state, fmt, monkeypatch, simulated_host_time):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
     client = button_client(dict(transaction_state=state, pending=True))
     ctx = handlers.HandlerContext(client=client)
@@ -57,35 +57,34 @@ def test_finished_or_explicitly_released_empty_receipt_allows_another_click(rele
     assert commands[0]["nonce"] != "first"
 
 
-def _drain(monkeypatch, budget, settle_after):
-    import time
+def _drain(clock, monkeypatch, budget, settle_after):
     from types import SimpleNamespace
     reads = []
     def wait(ctx, params):
-        reads.append(params["_result_deadline"] - time.monotonic())
+        reads.append(params["_result_deadline"] - clock.monotonic())
         if len(reads) >= settle_after:
             return {"transaction": {"transaction_state": "settled"}}
-        time.sleep(0.05)
+        clock.sleep(0.05)
         return {"transaction": {"transaction_state": "applied"}}
     monkeypatch.setattr(handlers, "handle_wait", wait)
     client = SimpleNamespace(_next_auto_action_nonce=lambda: "first", _active_action_nonces=())
-    call = SimpleNamespace(params={}, act_deadline=time.monotonic() + budget)
-    started = time.monotonic()
+    call = SimpleNamespace(params={}, act_deadline=clock.monotonic() + budget)
+    started = clock.monotonic()
     result = handlers._drain_previous_action_before_act(
         SimpleNamespace(client=client, output_format="text"), call)
-    return result, reads, time.monotonic() - started
+    return result, reads, clock.monotonic() - started
 
 
-def test_silent_pending_predecessor_gets_further_reads_then_the_act_proceeds(monkeypatch):
+def test_silent_pending_predecessor_gets_further_reads_then_the_act_proceeds(monkeypatch, simulated_host_time):
     # Echoes: the predecessor settled a moment after one 3 s read, so a
     # ready menu was refused as "has not finished".
-    result, reads, _ = _drain(monkeypatch, 60.0, settle_after=3)
+    result, reads, _ = _drain(simulated_host_time, monkeypatch, 60.0, settle_after=3)
     assert result is None and len(reads) == 3
     assert all(r <= 3.05 for r in reads), reads  # streaming story still returns promptly
 
 
-def test_silent_pending_predecessor_is_refused_when_budget_runs_short(monkeypatch):
+def test_silent_pending_predecessor_is_refused_when_budget_runs_short(monkeypatch, simulated_host_time):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
-    result, reads, elapsed = _drain(monkeypatch, 5.0, settle_after=10 ** 6)
+    result, reads, elapsed = _drain(simulated_host_time, monkeypatch, 5.0, settle_after=10 ** 6)
     assert result["reason"] == "previous_action_pending" and "wait(action_nonce=" in result["error"]
     assert 2.5 < elapsed < 3.6, elapsed  # 5 s budget keeps 2 s to submit

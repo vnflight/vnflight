@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from .decision import interaction_fingerprint
+from .decision import interaction_fingerprint, is_story_choice_row
 from .lifecycle import item_is_disabled
 
 from .shim_schema import (
@@ -439,9 +439,7 @@ def presentation_information(item: object, interaction: dict | None = None) -> b
     return category == "info"
 
 
-def _is_choice_row(item: dict) -> bool:
-    return (item.get("source") == "choice"
-            or (not item.get("source") and item.get("type") == "choice"))
+_is_choice_row = is_story_choice_row
 
 
 def project_presented_actionable_items(
@@ -619,3 +617,57 @@ def actionable_request_signature(
     )
     surface["request_id"] = request_decision_id(request)
     return _serialize_surface(surface)
+
+
+def utility_selection_signature(items: list[dict]) -> tuple:
+    """Selected controls change state; highlighted story answers do not."""
+    return tuple(
+        (
+            item.get("screen", ""),
+            item.get("display_label", item.get("label", "")),
+            bool(item["is_selected"]),
+        )
+        for item in items
+        if isinstance(item, dict)
+        and "is_selected" in item
+        and item.get("type") not in {"choice", "input"}
+        and not set(item.get("action_names") or item.get("actions") or []).intersection(
+            {"Return", "ChoiceReturn", "Jump", "Call", "Start"}
+        )
+    )
+
+
+_utility_selection_signature = utility_selection_signature
+
+
+def screen_signature(screen: dict | None) -> tuple:
+    """Compact signature for screen_content changes."""
+    if not screen:
+        return ()
+    return (
+        tuple(screen.get("screens") or []),
+        bool(screen.get("overlay_active")),
+        tuple(screen.get("modal_screens") or []),
+        tuple(
+            (
+                b.get("label"),
+                b.get("screen"),
+                tuple(b.get("actions") or []),
+                tuple(b.get("action_strs") or []),
+            )
+            for b in screen.get("buttons") or []
+        ),
+        tuple(
+            (
+                i.get("display_label"),
+                i.get("type"),
+                i.get("category"),
+                bool(i.get("disabled")),
+            )
+            for i in screen.get("interactions") or []
+        ),
+        tuple(str(t).strip() for t in screen.get("texts") or []),
+        utility_selection_signature(screen.get("interactions") or []),
+        utility_selection_signature(screen.get("buttons") or []),
+    )
+

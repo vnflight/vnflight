@@ -17,10 +17,10 @@ from vnflight.client import BridgeClient
     ("owned_noop", {}),
 ])
 @pytest.mark.parametrize("budget", [2, 12, None])
-def test_nonce_confirmation_uses_the_remaining_caller_budget(bridge, monkeypatch, command, args, budget):
+def test_nonce_confirmation_uses_the_remaining_caller_budget(bridge, monkeypatch, command, args, budget, simulated_host_time):
     peer = CounterPeer(bridge)
     observed = []
-    deadline = time.monotonic() + budget if budget is not None else None
+    deadline = simulated_host_time.monotonic() + budget if budget is not None else None
     def wait(name, **kwargs):
         observed.append(kwargs)
         return dict(type="command_result", command=name, nonce=kwargs["command_nonce"], success=True)

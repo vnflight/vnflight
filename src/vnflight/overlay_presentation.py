@@ -132,6 +132,8 @@ class OverlayPresentationState:
     # nonce recovery does not repeat navigation and GAME ENDED.
     terminal_presentation_receipts: set[tuple[int, str]] = field(
         default_factory=set, repr=False)
+    clock: Any = field(default=None, repr=False)
+    sleep: Any = field(default=None, repr=False)
 
     def baseline(self) -> None:
         """Drop the delivery ledger for a game generation that just began.
@@ -1521,7 +1523,7 @@ _OVERLAY_CLOSE_UNKNOWN = object()
 
 
 def _confirm_passive_overlay_closed(
-    ctx: Any, *, deadline: float | None = None,
+    ctx: Any, *, deadline: float | None = None, clock: Any = None, sleep: Any = None,
 ) -> dict | None | object:
     """Re-scrape once at a boundary that shows no overlay.
 
@@ -1529,11 +1531,13 @@ def _confirm_passive_overlay_closed(
     empty snapshot confirms closure, or a sentinel when the check failed and
     the existing generation must be retained.
     """
-    remaining = deadline - time.monotonic() if deadline is not None else 2.2
+    now_fn = clock or getattr(ctx.overlay, "clock", None) or time.monotonic
+    sleep_fn = sleep or getattr(ctx.overlay, "sleep", None) or time.sleep
+    remaining = deadline - now_fn() if deadline is not None else 2.2
     if remaining <= 0:
         return _OVERLAY_CLOSE_UNKNOWN
-    time.sleep(min(_OVERLAY_CLOSE_CONFIRM_DELAY, remaining))
-    remaining = deadline - time.monotonic() if deadline is not None else 2.0
+    sleep_fn(min(_OVERLAY_CLOSE_CONFIRM_DELAY, remaining))
+    remaining = deadline - now_fn() if deadline is not None else 2.0
     if remaining <= 0:
         return _OVERLAY_CLOSE_UNKNOWN
     try:
@@ -1613,10 +1617,11 @@ def _merge_passive_overlay_text_locked(
         # _book_drained_overlay_events and flush from the pending ledger below.
         screen = None
         sample_live = False
-    if sample_live and deadline is not None and time.monotonic() >= deadline:
+    now_fn = getattr(ctx.overlay, "clock", None) or time.monotonic
+    if sample_live and deadline is not None and now_fn() >= deadline:
         sample_live = False
     if screen is None and sample_live:
-        remaining = deadline - time.monotonic() if deadline is not None else 2.0
+        remaining = deadline - now_fn() if deadline is not None else 2.0
         if remaining <= 0:
             sample_live = False
         else:

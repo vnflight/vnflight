@@ -998,8 +998,7 @@ def iter_python_blocks(source: str) -> list[tuple[int, str]]:
 
 
 def parse_rpy_python(path: Path) -> ast.Module:
-    source = path.read_text(encoding="utf-8")
-    return _parse_rpy_source(source, str(path))
+    return _clone_cached_module(_decoded_source(path.read_bytes()), str(path))
 
 
 def _parse_rpy_source(source: str, filename: str) -> ast.Module:
@@ -1011,7 +1010,7 @@ def _parse_rpy_source(source: str, filename: str) -> ast.Module:
     return ast.parse(merged, filename=filename)
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _decoded_source(raw: bytes) -> str:
     # Read bytes on every request. Neither size nor mtime identifies an edit.
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -1021,7 +1020,7 @@ def _shim_source():
     return _decoded_source(SHIM.read_bytes())
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=8)
 def _whole_tree(source, filename):
     # Only for callers walking the entire tree. Keep mutations out of the
     # shared index, including edits to child nodes and location attributes.
@@ -1029,8 +1028,8 @@ def _whole_tree(source, filename):
     return pickle.dumps(module, protocol=pickle.HIGHEST_PROTOCOL)
 
 
-def parse_shim_python() -> ast.Module:
-    template = _whole_tree(_shim_source(), str(SHIM))
+def _clone_cached_module(source: str, filename: str) -> ast.Module:
+    template = _whole_tree(source, filename)
     # A full clone builds hundreds of thousands of acyclic objects. Avoid
     # repeatedly tracing the partially built tree during this single copy.
     enabled = gc.isenabled()
@@ -1042,14 +1041,27 @@ def parse_shim_python() -> ast.Module:
             gc.enable()
 
 
-def _builtin_table():
-    module = parse_shim_python()
+def parse_shim_python() -> ast.Module:
+    return _clone_cached_module(_shim_source(), str(SHIM))
+
+
+@lru_cache(maxsize=4)
+def _cached_builtin_table(source: str, filename: str) -> tuple[tuple[object, object], ...]:
+    module, _ = _fixture_source_index(source, filename)
     node = next(n for n in module.body if isinstance(n, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "_VNF_BUILTIN_COMMANDS" for t in n.targets))
-    return dict(ast.literal_eval(node.value.args[0]))
+    return tuple(dict(ast.literal_eval(node.value.args[0])).items())
+
+
+def _builtin_table():
+    return dict(_cached_builtin_table(_shim_source(), str(SHIM)))
 
 
 def function_node(module: ast.Module, name: str) -> ast.FunctionDef:
+    # Level-1 breadth-first scan matches ast.walk's first hit without expanding child deques.
+    for node in module.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
     for node in ast.walk(module):
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return node
@@ -1540,7 +1552,7 @@ def test_actionable_schema_matches_shim_emitters():
     )
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def _fixture_source_index(source: str, filename: str):
     """Private, read-only templates; public AST helpers still return fresh trees."""
     module = _parse_rpy_source(source, filename)
@@ -1549,6 +1561,16 @@ def _fixture_source_index(source: str, filename: str):
         if isinstance(node, ast.FunctionDef):
             functions.setdefault(node.name, node)  # Match function_node's first hit.
     return module, functions
+
+
+@lru_cache(maxsize=4)
+def _function_referenced_names(source: str, filename: str) -> dict[str, frozenset[str]]:
+    """Precompute referenced ast.Name identifiers once per shim source revision."""
+    _, functions = _fixture_source_index(source, filename)
+    return {
+        fn_name: frozenset(child.id for child in ast.walk(fn_node) if isinstance(child, ast.Name))
+        for fn_name, fn_node in functions.items()
+    }
 
 
 def _indexed_function(functions, name):
@@ -1574,7 +1596,7 @@ def shim_nodes(*names, classes=()):
     return pickle.loads(_selected_templates(_shim_source(), str(SHIM), names, tuple(classes)))
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=256)
 def _selected_templates(source, filename, names, classes):
     module, functions = _fixture_source_index(source, filename)
     if "_vnf_execute_native_action_once" in names:
@@ -1591,12 +1613,13 @@ def _selected_templates(source, filename, names, classes):
     return pickle.dumps(nodes, protocol=pickle.HIGHEST_PROTOCOL)
 
 
-@lru_cache(maxsize=128)
-def _fixture_code(source: str, filename: str, selection: bytes | tuple[str, ...]):
-    """Cache code, never executed globals. Content keys also detect same-size edits."""
+@lru_cache(maxsize=4)
+def _support_prelude_code(source: str, filename: str):
+    """Compile the 15k-line shared shim support prelude once per source revision.
+
+    Cache code objects only, never executed globals; content keys detect same-size edits.
+    """
     module, functions = _fixture_source_index(source, filename)
-    nodes = (pickle.loads(selection) if isinstance(selection, bytes) else
-             [_indexed_function(functions, name) for name in selection])
     support_assignments = {"_vnf_flow_rules", "_VNF_BUILTIN_COMMANDS", "_VNF_BUILTIN_COMMAND_NAMES", "_VNF_NATIVE_DICT_TYPE", "_VNF_NATIVE_LIST_TYPE", "_VNF_NATIVE_OBJECT_TYPE",
                            "_VNF_SCREEN_CATEGORIES", "_VNF_NAV_ACTIONS", "_VNF_QUICK_FILE_ACTIONS", "_VNF_FILE_SLOT_SCREENS",
                            "_VNF_INTERRUPTED_EXITS", "_VNF_CLI_COMMAND_NAMES", "_VNF_CLI_VERBS"}
@@ -1828,15 +1851,26 @@ def _fixture_code(source: str, filename: str, selection: bytes | tuple[str, ...]
     selected.extend(_indexed_function(functions, name) for name in support_functions)
     selected.extend(node for node in module.body
                     if isinstance(node, ast.ClassDef) and node.name in ('_VNFPublicCallable', '_VNFAutoSkipState', '_VNFRequestScope', '_VNFDeferredCommand', '_VNFExternalLinkReturned', '_VNFGuidance'))
-    selected.extend(
-        node for node in nodes
-        if not (
-            isinstance(node, ast.FunctionDef)
-            and node.name in support_functions
-        )
-    )
     # fix_missing_locations mutates ASTs, including the support templates.
     tree = ast.Module(body=copy.deepcopy(selected), type_ignores=[])
+    ast.fix_missing_locations(tree)
+    return compile(tree, filename, "exec"), frozenset(support_functions)
+
+
+@lru_cache(maxsize=1024)
+def _single_function_code(source: str, filename: str, name: str):
+    """Compile one template FunctionDef once per process; execute into fresh globals per call."""
+    _, functions = _fixture_source_index(source, filename)
+    tree = ast.Module(body=[copy.deepcopy(_indexed_function(functions, name))], type_ignores=[])
+    ast.fix_missing_locations(tree)
+    return compile(tree, filename, "exec")
+
+
+@lru_cache(maxsize=512)
+def _custom_node_code(filename: str, pickled_node: bytes):
+    """Compile a caller-constructed or mutated AST node keyed by its serialized form."""
+    node = pickle.loads(pickled_node)
+    tree = ast.Module(body=[node], type_ignores=[])
     ast.fix_missing_locations(tree)
     return compile(tree, filename, "exec")
 
@@ -1852,10 +1886,11 @@ _SAVE_STORE_HELPERS = ("_vnf_debug_paths", "_vnf_copy_checkpoint", "_vnf_save_di
                        "_vnf_private_save_backend", "_vnf_install_private_save_guard", "_vnf_shared_save_tag")
 
 
-def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None) -> dict:
+def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None, *, _source: str | None = None) -> dict:
     """Execute cached compilation in fresh fixture state on every call."""
-    source = _shim_source()
-    _, functions = _fixture_source_index(source, str(SHIM))
+    filename = str(SHIM)
+    source = _shim_source() if _source is None else _source
+    _, functions = _fixture_source_index(source, filename)
     mode_helper = "_vnf_effective_dialogue_advance_mode"
     # Playback status needs this dependency, but callers may deliberately stub
     # it to isolate their pacing mode. An explicitly requested AST still wins.
@@ -1870,13 +1905,17 @@ def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None) -> dict
         helpers = [name for name in _SAVE_STORE_HELPERS if name not in names and name not in (namespace or {})]
         nodes = [*nodes, *(_indexed_function(functions, name) for name in helpers)]
         names.update(helpers)
-    # Only the actual private templates can use a name key. Public nodes
-    # may have been rewritten even when every function name is identical.
-    if all(isinstance(n, ast.FunctionDef) and functions.get(n.name) is n for n in nodes):
-        selection = tuple(n.name for n in nodes)
-    else:
-        selection = pickle.dumps(nodes, protocol=pickle.HIGHEST_PROTOCOL)
-    code = _fixture_code(source, str(SHIM), selection)
+    prelude_code, support_names = _support_prelude_code(source, filename)
+    extra_codes = []
+    seen_template_names: set[str] = set()
+    for n in nodes:
+        if isinstance(n, ast.FunctionDef) and functions.get(n.name) is n:
+            if n.name in support_names or n.name in seen_template_names:
+                continue
+            seen_template_names.add(n.name)
+            extra_codes.append(_single_function_code(source, filename, n.name))
+        else:
+            extra_codes.append(_custom_node_code(filename, pickle.dumps(n, protocol=pickle.HIGHEST_PROTOCOL)))
     loaded = namespace if namespace is not None else {}
     if names & {"_vnf_cmd_save", "_vnf_cmd_saves", "_vnf_cmd_load"}:
         # Without a save tag the save store behaves as an isolated launch's:
@@ -1988,7 +2027,9 @@ def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None) -> dict
     from native_displayable_types import install_fixture_types
     if "renpy" in loaded:
         install_fixture_types(loaded["renpy"])
-    exec(code, loaded)
+    exec(prelude_code, loaded)
+    for extra_code in extra_codes:
+        exec(extra_code, loaded)
     # Binding fixtures declare their display tree; reachability executes against
     # a focus model rather than the old always-True execution stub.
     loaded.setdefault('_vnf_focus_snapshot_is_current', lambda: True)
@@ -2093,15 +2134,15 @@ SHOWN_INPUT_HELPERS = ('_vnf_type_input_text', '_vnf_input_type', '_vnf_retire_s
                        '_vnf_external_action_urls', '_vnf_browser_is_opener')
 
 
-def shown_input_helpers(names, namespace=None):
+def shown_input_helpers(names, namespace=None, *, _source: str | None = None):
     """The shown-input helpers the named shim functions call but lack."""
-    _, functions = _fixture_source_index(_shim_source(), str(SHIM))
+    source = _shim_source() if _source is None else _source
+    ref_names = _function_referenced_names(source, str(SHIM))
     wanted, pending = [], list(names)
     while pending:
-        node = functions.get(pending.pop())
-        if node is None:
+        called = ref_names.get(pending.pop())
+        if called is None:
             continue
-        called = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
         for helper in SHOWN_INPUT_HELPERS:
             if (helper in called and helper not in names and helper not in wanted
                     and helper not in (namespace or {})):
@@ -2120,7 +2161,10 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
     for alias in SHIM_BUILTIN_ALIASES:
         if not hasattr(builtins, "_vnf_bi_" + alias):
             setattr(builtins, "_vnf_bi_" + alias, getattr(builtins, alias))
-    _, functions = _fixture_source_index(_shim_source(), str(SHIM))
+    filename = str(SHIM)
+    source = _shim_source()
+    _, functions = _fixture_source_index(source, filename)
+    ref_names = _function_referenced_names(source, filename)
     names = list(names)
     if '_vnf_screenshot_after_draw' in names:
         names.extend(n for n in ('_vnf_visual_still_transition', '_vnf_visual_selected_after_draw', '_vnf_visual_scene_ready',
@@ -2175,10 +2219,9 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
                       '_vnf_row_records_choice', '_vnf_is_choice_row')
     pending = list(names)
     while pending:
-        node = functions.get(pending.pop())
-        if node is None:
+        used = ref_names.get(pending.pop())
+        if used is None:
             continue
-        used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
         for helper in prompt_helpers:
             if helper in used and helper not in names and helper not in (namespace or {}):
                 names.append(helper)
@@ -2302,13 +2345,13 @@ def load_shim_functions(*names: str, namespace: dict | None = None) -> dict:
                            ("_vnf_make_menu_wrapper", "_vnf_bind_menu_setup")):
         if caller in names and helper not in names and helper not in (namespace or {}):
             names.append(helper)
-    names.extend(shown_input_helpers(names, namespace))
+    names.extend(shown_input_helpers(names, namespace, _source=source))
     nodes = [_indexed_function(functions, name) for name in names]
     namespace = dict(namespace or {})
     if '_vnf_text_follows_seconds' in names:
         # No adapter declared a surface whose text follows it.
         namespace.setdefault('_vnf_text_follows_rules', [])
-    return exec_shim_nodes(nodes, namespace)
+    return exec_shim_nodes(nodes, namespace, _source=source)
 
 
 def test_text_fallback_decodes_python2_non_ascii_bytes():

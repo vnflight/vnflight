@@ -1,0 +1,1257 @@
+"""Canonical pure-shim specification for preference ledger claims, back/quit/rewind/skip commands, poller timers, and render-pending settlement."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import textwrap
+import threading
+from types import SimpleNamespace as NS
+
+import pytest
+
+from screen_snapshot_helpers import snapshot_pipeline
+from shim_spec_helpers import (
+    NativeScreen,
+    TIMED_ENGINES,
+    TIMER_RECORDS,
+    WAIT_SDK,
+    _executor,
+    dismiss_environment,
+    modal_engine,
+    native_screen_roots,
+    preference_session,
+    sdk_load,
+    timer_class,
+    timer_route,
+    wait_model,
+)
+from test_shim_static import SHIM, exec_shim_nodes, function_node, load_shim_functions, parse_shim_python, shim_nodes
+
+PAUSE_ENGINES = json.loads((Path(__file__).parent / "fixtures/engine_pause_event.json").read_text(encoding="utf-8"))
+
+
+def test_snc_preference_ledger_player_edits_survive_temporary_features_and_restarts() -> None:
+    for refresh_first in (False, True):
+        for kill in (False, True):
+            ns, prefs, persistent = preference_session()
+            ns["_vnf_pref_claim"]("text_speed", "text_cps", 45, 10)
+            prefs.text_cps = 60
+            if refresh_first:
+                ns["_vnf_pref_claim"]("text_speed", "text_cps", 45, 10)
+                assert prefs.text_cps == 60
+            ns["_vnf_enable_fast_forward"]()
+            assert prefs.text_cps == 0
+            if kill:
+                ns, _, _ = preference_session(prefs, persistent)
+                ns["_vnf_reconcile_stashed_prefs"]()
+            else:
+                ns["_vnf_disable_fast_forward"]()
+                assert prefs.text_cps == 60
+                ns["_vnf_pref_restore_all"]()
+            assert prefs.text_cps == 60 and not persistent._vnf_stashed_prefs
+
+    for refresh in (False, True):
+        for finish in ("release", "disable", "quit", "kill"):
+            upd_e: list[Any] = []
+            ns_e, prefs_e, pers_e = preference_session()
+            ns_e["renpy"].persistent = NS(update=upd_e.append)
+            ns_e["_vnf_set_config_key"]("allow_user_override", False)
+            ns_e["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+            prefs_e.text_cps = 60
+            if refresh:
+                ns_e["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+                assert prefs_e.text_cps == 0
+            if finish == "release":
+                ns_e["_vnf_pref_release"]("turbo")
+                ns_e["_vnf_pref_restore_all"]()
+            elif finish == "disable":
+                ns_e["_vnf_set_config_key"]("enabled", False, remote=False)
+            elif finish == "quit":
+                ns_e["_vnf_pref_shutdown"]()
+                assert upd_e == [True]
+            else:
+                ns_e, _, _ = preference_session(prefs_e, pers_e)
+                ns_e["_vnf_reconcile_stashed_prefs"]()
+            assert prefs_e.text_cps == 30 and not pers_e._vnf_stashed_prefs
+
+            ns_o, prefs_o, pers_o = preference_session()
+            ns_o["renpy"].persistent = NS(update=lambda *_a: None)
+            ns_o["_vnf_pref_claim"]("text_speed", "text_cps", 45, 10)
+            ns_o["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+            prefs_o.text_cps = 60
+            if refresh:
+                ns_o["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+                assert prefs_o.text_cps == 60
+            if finish == "release":
+                ns_o["_vnf_pref_release"]("turbo")
+                assert prefs_o.text_cps == 60
+                ns_o["_vnf_pref_claim"]("text_speed", "text_cps", 45, 10)
+                assert prefs_o.text_cps == 60
+                ns_o["_vnf_pref_release"]("text_speed")
+            elif finish == "disable":
+                ns_o["_vnf_set_config_key"]("enabled", False, remote=False)
+            elif finish == "quit":
+                ns_o["_vnf_pref_shutdown"]()
+            rst_o, _, _ = preference_session(prefs_o, pers_o)
+            rst_o["_vnf_reconcile_stashed_prefs"]()
+            assert prefs_o.text_cps == 60 and not pers_o._vnf_stashed_prefs and not pers_o._vnf_applied_prefs
+
+
+def test_snc_preference_mode_switches_fast_forward_toggles_and_rollforward_intent() -> None:
+    ns1, pr1, _ = preference_session()
+    ns1["_vnf_set_config_key"]("allow_user_override", False)
+    ns1["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+    pr1.text_cps = 60
+    ns1["_vnf_set_config_key"]("allow_user_override", True)
+    assert pr1.text_cps == 0
+    ns1["_vnf_pref_restore_all"]()
+    assert pr1.text_cps == 30
+
+    ns2, pr2, _ = preference_session()
+    ns2["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+    pr2.text_cps = 60
+    ns2["_vnf_set_config_key"]("allow_user_override", False)
+    assert pr2.text_cps == 0
+    pr2.text_cps = 75
+    ns2["_vnf_pref_restore_all"]()
+    assert pr2.text_cps == 60
+
+    for restart in (False, True):
+        ns3, pr3, ps3 = preference_session()
+        ns3["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+        pr3.text_cps = 60
+        ns3["_vnf_pref_claim"]("turbo", "text_cps", 0, 40)
+        pr3.text_cps = 0
+        if restart:
+            ns3, _, _ = preference_session(pr3, ps3)
+        ns3["_vnf_pref_restore_all"]()
+        assert pr3.text_cps == 0
+
+        ns4, pr4, ps4 = preference_session()
+        ns4["_vnf_pref_claim"]("text_speed", "text_cps", 45, 10)
+        pr4.text_cps = 60
+        ns4["_vnf_pref_claim"]("text_speed", "text_cps", 45, 10)
+        assert pr4.text_cps == 60
+        ns4["_vnf_pref_claim"]("text_speed", "text_cps", 75, 10)
+        assert pr4.text_cps == 75
+        if restart:
+            ns4, _, _ = preference_session(pr4, ps4)
+            ns4["_vnf_reconcile_stashed_prefs"]()
+        else:
+            ns4["_vnf_pref_release"]("text_speed")
+        assert pr4.text_cps == 60
+
+    ns5, pr5, _ = preference_session()
+    ns5["_vnf_set_config_key"]("fast_forward", True)
+    assert pr5.text_cps == 0 and pr5.afm_time == 1
+    ns5["_vnf_set_config_key"]("enabled", False, remote=False)
+    assert ns5["vnf_player"].fast_forward is True and pr5.text_cps == 30 and pr5.afm_time == 15
+    ns5["_vnf_set_config_key"]("enabled", True, remote=False)
+    assert pr5.text_cps == 0 and pr5.afm_time == 1
+    ns5["_vnf_set_config_key"]("enabled", False, remote=False)
+    assert pr5.text_cps == 30 and pr5.afm_time == 15
+
+    for ret_val in (True, None):
+        evs_r, res_r = [], []
+        ns_r = _executor(lambda _a, rv=ret_val: rv, "replay", evs_r)
+        ns_r["_vnf_runtime"].native_command_pending["kind"] = "rollforward"
+        ns_r["renpy"].end_interaction = lambda _v: None
+        ns_r["_vnf_execute_native_action_once"]()
+        ns_r["renpy"].game.after_rollback = ret_val is not None
+        ns_r["renpy"].game.log = NS(rolled_forward=False)
+        def _fin_rb(r: list[bool] = res_r) -> None:
+            r.append(True)
+            assert len(r) == 1
+        ns_r.update(_vnf_is_renpy6=False, _vnf_rollback_resume_seen=[False], _vnf_sys_mod=NS(_vnf_rollback_pending=[False]), _vnf_finish_rollback_resume=_fin_rb)
+        ns_r = load_shim_functions("_vnf_observe_rollback_resume", namespace=ns_r)
+        ns_r["_vnf_observe_rollback_resume"]()
+        ns_r["_vnf_observe_rollback_resume"]()
+        assert res_r == [] and not ns_r["_vnf_runtime"].rollforward_resume_pending
+        ns_r["renpy"].game.after_rollback = False
+        ns_r["_vnf_observe_rollback_resume"]()
+        ns_r["renpy"].game.after_rollback = True
+        ns_r["_vnf_runtime"].rollback_serial = 1
+        ns_r["_vnf_observe_rollback_resume"]()
+        ns_r["_vnf_observe_rollback_resume"]()
+        assert res_r == [True] and ns_r["_vnf_runtime"].rollback_observed_serial >= 1
+
+
+def test_snc_load_failure_label_timeline_reset_drag_release_jump_and_preresolve_caveats() -> None:
+    for ver in ("7.4.11", "8.2.3", "8.5.2"):
+        for lbl in ("load_failure", None):
+            ns, evs, _, log, _, transitions, restart, delayed = sdk_load(ver)
+            ns["renpy"].config.load_failed_label = lbl
+            resets = []
+            ns["_vnf_baseline_nvl_capture_state"] = lambda r=resets: r.append("nvl")
+            clr = ns["_vnf_clear_active_request"]
+            ns["_vnf_clear_active_request"] = lambda *a, r=resets, c=clr, **k: (r.append("request"), c(*a, **k))[1]
+            ser = ns["_vnf_runtime"].timeline_serial
+            raised = None
+            try:
+                log.unfreeze({}, label="_after_load")
+            except BaseException as err:
+                raised = err
+            if isinstance(raised, delayed):
+                try:
+                    raised.perform_unfreeze()
+                except BaseException as err:
+                    raised = err
+            resumed = [ev for ev in evs if ev.get("type") == "game_resumed"]
+            if lbl is None:
+                assert not isinstance(raised, restart) and resumed == [] and resets == []
+            else:
+                assert isinstance(raised, restart) and transitions[-1] == "load_failure" and len(resumed) == 1
+                assert resumed[0]["reason"] == "load" and "command_nonce" not in resumed[0]
+                assert ns["_vnf_runtime"].timeline_serial == ser + 1 and "nvl" in resets and "request" in resets
+
+    for rsn, rel in (("drag_control_flow", True), ("drag_callback_exception", True), ("drag_native_exception", False)):
+        pushed = []
+        op = {"terminal": False, "released": rel, "input_started": True, "pressed": True, "moved": True, "nonce": "drag-nonce", "client": NS(push_event=pushed.append), "source_control_id": "input:source", "target_control_id": "input:target"}
+        ns_d = load_shim_functions("_vnf_drag_finish", namespace={"_vnf_runtime": NS(drag_operation=op, drag_render_pending=None), "_vnf_drag_readback": lambda _o: {}, "_vnf_drag_cleanup": lambda _o, _r: "released", "_vnf_receipt": lambda **f: f, "_vnf_remember_command_result": lambda *_a: None})
+        ns_d["_vnf_remember_command_result"] = lambda *_a: None
+        ns_d["_vnf_drag_finish"](op, rsn, retained=False)
+        rcpt, = pushed
+        assert rcpt["success"] is False and rcpt["gesture_completed"] is False and rcpt["retry_safe"] is False and rcpt["reason"] == rsn
+        assert ("drop was delivered and the game moved elsewhere" in rcpt["error"]) is (rsn == "drag_control_flow")
+        assert ("drag stopped" in rcpt["error"]) is (rsn != "drag_control_flow")
+
+    for ran in ("nothing", "choice_setup", "button_setup"):
+        pushed_p = []
+        req_p = NS(choice_attempt={"setup_applied": True} if ran == "choice_setup" else {}, action_nonce="act-nonce", obs_start=1.0, obs_target=1)
+        pre_p = NS(steps=[{"type": "click_button"}, {"type": "wait"}], delivered=ran != "nothing", reset=lambda: None)
+        ns_p = load_shim_functions("_vnf_fail_pre_resolve", "_vnf_report_pending_choice", "_vnf_finish_choice_attempt", namespace={
+            "_vnf_request": req_p, "_vnf_preresolve": pre_p, "_VNFRequestState": NS(POLLING="polling"),
+            "_vnf_engine_entry": lambda fn, *a: fn(*a), "_vnf_release_choice_scroll": lambda: None,
+            "_vnf_unblock_mouse": lambda: None, "_vnf_text": lambda v: f"{v}", "_vnf_receipt": lambda **f: f,
+            "_vnf_client": NS(push_event=pushed_p.append),
+        })
+        ns_p["_vnf_fail_pre_resolve"]("required button not found")
+        rcpt_p, = pushed_p
+        assert rcpt_p["success"] is False and rcpt_p["nonce"] == "act-nonce"
+        if ran == "nothing":
+            assert "mutation_may_have_applied" not in rcpt_p and "retry_safe" not in rcpt_p and "may have" not in rcpt_p["error"]
+        else:
+            assert rcpt_p["mutation_may_have_applied"] is True and rcpt_p["retry_safe"] is False
+            assert rcpt_p["execution_applied"] is True and rcpt_p["outcome_unconfirmed"] is True
+            assert (rcpt_p["error"].count("Earlier setup-button actions may have run") + rcpt_p["error"].count("Earlier setup steps already ran")) == 1
+            if ran == "button_setup":
+                assert "not found. Earlier setup steps already ran" in rcpt_p["error"]
+
+
+def _back_engine(real_queue: bool = False):
+    e = modal_engine()
+    exec_shim_nodes(shim_nodes("_vnf_cmd_back", "_vnf_queue_back_action"), e.ns)
+    e.ns["Hide"] = lambda tag, _layer=None: ("Hide", tag, _layer)
+    e.ns["Return"] = lambda: ("Return",)
+    e.ns["_vnf_game_allows_rewind"] = lambda: True
+    queued: list[dict] = []
+    if not real_queue:
+        e.ns["_vnf_queue_back_action"] = lambda action, _args, **kw: queued.append(dict(kw, action=action))
+        e.ns["_vnf_overlay_screens"].add("journal")
+    return e, queued
+
+
+def test_snc_back_overlay_layers_modals_called_screens_delayed_click_and_page_one_slots() -> None:
+    e1, q1 = _back_engine()
+    e1.add("journal")
+    e1.add("popup", modal=True)
+    evs1 = []
+    e1.ns["_vnf_client"].push_event = evs1.append
+    e1.ns["_vnf_cmd_back"]("back", {"nonce": "b1"})
+    assert q1 == [] and evs1[-1]["success"] is False and evs1[-1]["reason"] == "custom_modal"
+
+    e2, q2 = _back_engine()
+    e2.add("popup", modal=True)
+    j2 = e2.add("journal")
+    e2.ns["_vnf_cmd_back"]("back", {"nonce": "b2"})
+    assert [q["target"] for q in q2] == ["journal"] and e2.ns["renpy"].exports.get_screen("journal", layer=q2[0]["layer"]) is j2
+
+    e3, _ = _back_engine(real_queue=True)
+    e3.ns["_vnf_overlay_screens"].add("journal")
+    j3 = e3.add("journal", layer="overlay")
+    hides3 = []
+    e3.ns["Hide"] = lambda tag, _layer=None: hides3.append((tag, _layer)) or ("Hide", tag, _layer)
+    e3.ns["_vnf_command_phase"] = lambda _p: None
+    e3.ns["_vnf_owe_command_result"] = lambda _n: None
+    e3.ns["_vnf_native_pending"] = lambda *_a: False
+    e3.ns["_vnf_runtime"]._vnf_back_pending = None
+    e3.ns["_vnf_cmd_back"]("back", {"nonce": "b3"})
+    assert hides3 == [("journal", "overlay")] and e3.ns["_vnf_runtime"]._vnf_back_pending["target_owner"] is j3
+
+    e4, q4 = _back_engine()
+    e4.add("journal", layer="overlay")
+    hid4 = []
+    e4.ns["Hide"] = type("Hide", (), {"__init__": lambda _s, _sc, transition=None: (_ for _ in ()).throw(AssertionError("no layer"))})
+    e4.ns["Function"] = lambda fn, *a, **kw: (lambda: fn(*a, **kw))
+    e4.ns["renpy"].exports.hide_screen = lambda tag, layer=None: hid4.append((tag, layer))
+    e4.ns["renpy"].exports.restart_interaction = lambda: hid4.append("restart")
+    e4.ns["_vnf_cmd_back"]("back", {"nonce": "b4"})
+    for act in q4[0]["action"]:
+        act()
+    assert hid4 == [("journal", "overlay"), "restart"]
+
+    for cover in (False, True):
+        ec, _ = _back_engine(real_queue=True)
+        ec.ns["_vnf_overlay_screens"].add("journal")
+        ec.add("journal", modal=True)
+        calls_c, res_c = [], []
+        ec.ns["_vnf_publish_back_result"] = lambda *a, **kw: res_c.append(dict(kw, args=a))
+        ec.ns["Hide"] = lambda tag, _layer=None, eng=ec, cl=calls_c: (lambda: (cl.append((tag, _layer)), eng.layers[_layer].__setitem__(slice(None), [r for r in eng.layers[_layer] if r.tag != tag]), None)[-1])
+        ec.ns["_vnf_command_phase"] = lambda _p: None
+        ec.ns["_vnf_owe_command_result"] = lambda _n: None
+        ec.ns["_vnf_native_pending"] = lambda *_a: False
+        ec.ns["_vnf_runtime"]._vnf_back_pending = None
+        ec.ns["_vnf_cmd_back"]("back", {"nonce": "owned-back"})
+        if cover:
+            ec.add("journal", layer="overlay", modal=True)
+        ec.ns["_vnf_execute_native_action_once"]()
+        assert (calls_c == [] and res_c[-1].get("reason") == "interaction_not_current") if cover else (calls_c == [("journal", "screens")])
+
+    for called_top in (False, True):
+        q_cs = []
+        scrs_cs = {t: NativeScreen(transient=(t == "probe_map"), modal=(t == "probe_panel")) for t in (["probe_panel", "probe_map"] if called_top else ["probe_map", "probe_panel"])}
+        ns_cs = load_shim_functions("_vnf_cmd_back", "_vnf_has_modal_overlay", "_vnf_has_transient_custom_screen", "_vnf_is_generic_game_menu_showing", namespace={
+            "_vnf_native_action_queue": None, "_vnf_client": NS(push_event=lambda _e: None),
+            "_vnf_get_showing_screens": lambda sc=scrs_cs: list(reversed(list(sc.items()))),
+            "_vnf_overlay_screens": set(scrs_cs), "_vnf_passive_overlay_screens": set(), "_vnf_current_menu_context": [None],
+            "_vnf_game_allows_rewind": lambda: True,
+            "renpy": NS(store=NS(main_menu=False), context=lambda: NS(_menu=False), exports=NS(get_screen=lambda t, layer=None, sc=scrs_cs: sc.get(t), current_interact_type=lambda: "screen")),
+            "Return": lambda: ("Return",), "Hide": lambda t, _layer=None: ("Hide", t),
+        })
+        native_screen_roots(ns_cs, lambda sc=scrs_cs: list(sc.items()))
+        ns_cs["_vnf_queue_back_action"] = lambda act, _a, q=q_cs, **kw: q.append(dict(kw, action=act))
+        ns_cs["_vnf_cmd_back"]("back", {"nonce": "called-above"})
+        assert [q["action"] for q in q_cs] == [("Hide", "probe_panel")]
+
+
+def test_snc_delayed_click_context_popup_reshow_and_page_one_slot_prefixes() -> None:
+    ns_dc = load_shim_functions("_vnf_execute_button_observation", "_vnf_queue_native_click", namespace={
+        "vnf_player": NS(enabled=True), "_vnf_clock": lambda: 10, "_vnf_show_button_outline": lambda *_a: True,
+        "_vnf_unblock_mouse": lambda: None, "_vnf_button_observation_delay": lambda _l: 0,
+        "_vnf_native_pending": lambda *_a: False, "_vnf_command_phase": lambda _p: None,
+        "_vnf_context_token": lambda: "1:later", "_vnf_client": NS(push_event=lambda _e: None),
+        "renpy": NS(restart_interaction=lambda: None),
+    })
+    ns_dc["_vnf_button_observation_delay"] = lambda _l: 0
+    rt_dc = ns_dc["_vnf_runtime"]
+    rt_dc._vnf_button_observation_start = 1
+    rt_dc._vnf_button_observation_target = (object(), object(), "Button", "panel", None, "owned", ("locator",), "1:admitted")
+    rt_dc._vnf_button_observation_focus_applied = True
+    ns_dc["_vnf_execute_button_observation"]()
+    assert rt_dc._vnf_pending_click["interaction_owner"] == "1:admitted"
+
+    e_adm = modal_engine()
+    e_adm.ns["vnf_player"].observation_delay_clicks = True
+    e_adm.ns["vnf_player"].allow_user_override = True
+    e_adm.ns["_vnf_show_button_outline"] = lambda *_a: True
+    e_adm.ns["_vnf_button_observation_delay"] = lambda _l: 1.0
+    e_adm.add("panel", label="Open")
+    e_adm.publish()
+    tok_adm = e_adm.ns["_vnf_context_token"]()
+    e_adm.ns["_vnf_cmd_act"]("act", {"id": "panel:Open", "nonce": "delayed"})
+    assert e_adm.ns["_vnf_runtime"]._vnf_button_observation_target[7] == tok_adm
+
+    fp = snapshot_pipeline()
+    assert [ev["texts"] for ev in fp.scrape("probe_notice", text="Probe notice line", modal=True)["wire"] if ev.get("type") == "screen_text"] == [["Probe notice line"]]
+    assert [ev["texts"] for ev in fp.scrape("probe_notice", text="Probe notice line", modal=True)["wire"] if ev.get("type") == "screen_text"] == []
+    fp.scrape()
+    assert [ev["texts"] for ev in fp.scrape("probe_notice", text="Probe notice line", modal=True)["wire"] if ev.get("type") == "screen_text"] == [["Probe notice line"]]
+
+    ns_sl = load_shim_functions("_vnf_page_one_slot", "_vnf_bare_number_slot", namespace={"renpy": NS(store=NS()), "_vnf_text": lambda v, *_a: f"{v}"})
+    for sl, exp_sl in (("probeslot", "1-probeslot"), ("autoprobe", "1-autoprobe"), ("quickprobe", "1-quickprobe"), ("auto-3", "auto-3"), ("quick-1", "quick-1"), ("_vnf_dbg_probe", "_vnf_dbg_probe")):
+        assert ns_sl["_vnf_page_one_slot"](sl) == exp_sl
+
+
+def test_snc_rewind_hold_over_paced_pauses_expired_advance_and_held_command_reserves() -> None:
+    def _paced(ver: str, src: str):
+        e = modal_engine()
+        exec_shim_nodes(shim_nodes("_vnf_pause_has_decision", "_vnf_wrap_paced_pause_event"), e.ns)
+        renpy = e.ns["renpy"]
+        timeouts = []
+        renpy.game.interface = NS(timeout=timeouts.append, drawn_since=lambda _t: True, force_redraw=False)
+        renpy.display.core = NS(TIMEEVENT=999)
+        nat = {"renpy": renpy}
+        exec(PAUSE_ENGINES[ver]["source"], nat)
+        wid = NS(delay=5, result=True, modal=False, self_voicing=False, voice=False)
+        e.ns["_vnf_runtime"].pause_scopes = [{"context": renpy.game.context(), "source": src, "paced_behavior": wid}]
+        return e, e.ns["_vnf_wrap_paced_pause_event"](nat["event"]), wid, timeouts
+
+    for ver in PAUSE_ENGINES:
+        for src in ("shim_limit", "external_instant"):
+            e_p, wr_p, wd_p, to_p = _paced(ver, src)
+            e_p.ns["_vnf_runtime"].rewind_hold = {"context": e_p.ns["renpy"].game.context(), "claimed": True}
+            assert wr_p(wd_p, NS(type=999, modal=False), 0, 0, 6) is None and to_p == [0.05]
+            assert e_p.ns["_vnf_playback_status"]()["pause_reason"] == "held_for_advance"
+            e_p.ns["_vnf_runtime"].rewind_hold = None
+            assert wr_p(wd_p, NS(type=999, modal=False), 0, 0, 6) is True
+
+        e_ff, wr_ff, wd_ff, to_ff = _paced(ver, "fast_forward")
+        e_ff.ns["_vnf_runtime"].rewind_hold = {"context": e_ff.ns["renpy"].game.context(), "claimed": True}
+        assert wr_ff(wd_ff, NS(type=999, modal=False), 0, 0, 6) is None and to_ff == [0.05]
+        e_ot, wr_ot, wd_ot, to_ot = _paced(ver, "shim_limit")
+        e_ot.ns["_vnf_runtime"].rewind_hold = {"context": object(), "claimed": False}
+        assert wr_ot(wd_ot, NS(type=999, modal=False), 0, 0, 6) is True and to_ot == []
+
+    for ver_w in WAIT_SDK:
+        pw = wait_model(ver_w)
+        pw.ns["_vnf_original_pause"] = lambda d, p=pw: p.interact(lambda: p.expire(d))
+        assert pw.ns["_vnf_pause_wrapper"](0.5) is False and len(pw.receipts) == 1
+        assert pw.receipts[0]["success"] is False and pw.receipts[0]["reason"] == "advance_pause_ended" and pw.receipts[0]["execution_applied"] is False
+
+    for nm_s, rt_kw in (("back", {"_vnf_back_pending": {"nonce": "held-1", "phase": "executed"}}), ("resync", {"resync_read": {"nonces": ["other", "held-1"]}})):
+        pub_s = []
+        stubs = {"_vnf_runtime": NS(command_poll_epoch=object(), native_command_pending=None, **rt_kw), "_vnf_command_result_cache": {}, "_vnf_receipt": lambda **f: f, "_vnf_publish_command_result": lambda _n, ev, p=pub_s: p.append(ev)}
+        ns_s = load_shim_functions("_vnf_reject_stale_polled_command", namespace=dict(stubs))
+        ns_s.update(stubs)
+        assert ns_s["_vnf_reject_stale_polled_command"]({"name": nm_s, "nonce": "held-1", "_vnf_poll_epoch": object()}) is True and pub_s == []
+        assert ns_s["_vnf_reject_stale_polled_command"]({"name": nm_s, "nonce": "new-1", "_vnf_poll_epoch": object()}) is True
+        assert [ev["reason"] for ev in pub_s] == ["timeline_superseded"]
+
+
+def _poller_cmd_timer(ns_t):
+    src = SHIM.read_text(encoding="utf-8")
+    scr = src.split("screen vnf_command_poller():", 1)[1]
+    blk = scr[scr.index("    if (_vnf_pending_command_box[0] is not None"):].split("    if _vnf_runtime._vnf_native_action_queue", 1)[0]
+    lns = [f"{m.group(1)}selected = ({idx}, {m.group(2)}, {m.group(3)}, {bool(m.group(4))})" if (m := re.match(r"(\s*)timer ([.\d]+) action (.+?)( repeat True)?$", ln)) else ln for idx, ln in enumerate(textwrap.dedent(blk).splitlines())]
+    ns_t["selected"] = None
+    exec("\n".join(lns), ns_t)
+    return ns_t["selected"]
+
+
+def test_snc_poller_executor_and_passive_route_timers() -> None:
+    src = SHIM.read_text(encoding="utf-8")
+    scr = src.split("screen vnf_command_poller():", 1)[1]
+
+    def _exec_timer(pending_click, native_cmd=None):
+        blk = scr[scr.index("    if _vnf_runtime._vnf_native_action_queue"):].split("    if vnf_player.enabled:", 1)[0]
+        lns = [f"{m.group(1)}selected = ({m.group(2)}, {bool(m.group(4))})" if (m := re.match(r"(\s*)timer ([.\d]+) action (.+?)( repeat True)?$", ln)) else ln for ln in textwrap.dedent(blk).splitlines()]
+        ns_t = {"selected": None, "_vnf_runtime": NS(_vnf_native_action_queue=object(), _vnf_pending_click=pending_click, native_command_pending=native_cmd)}
+        exec("\n".join(lns), ns_t)
+        return ns_t["selected"]
+
+    assert _exec_timer({"nonce": "n"}) == (0.01, False)
+    assert _exec_timer({"nonce": "n", "native_frame_deadline": 12.0}) == (0.05, True)
+    assert _exec_timer({"nonce": "n", "_target_activation": {}}) == (0.05, True)
+    assert _exec_timer(None, {"frame_deadline": 3.0}) == (0.05, True)
+
+    for eng in TIMED_ENGINES:
+        for fn_key in ("_vnf_execute_native_action_once", "_vnf_retry_pending_command"):
+            q = timer_route(eng)
+            cb = lambda: pytest.fail("route proof ran callback")
+            FnCls = type("Function", (), {"__init__": lambda self, f: setattr(self, "callable", f) or setattr(self, "args", ()) or setattr(self, "kwargs", {}) or setattr(self, "update_screens", False), "__call__": lambda self: pytest.fail("dispatched")})
+            q.ns[fn_key] = cb
+            q.runtime.drag_function_type = FnCls
+            q.runtime.drag_function_call = q.ns["_vnf_key_function"](FnCls.__call__)
+            q.p.timer.function = FnCls(cb)
+            q.install()
+            assert q.pointer() is True
+            if fn_key == "_vnf_execute_native_action_once":
+                q.p.timer.function = FnCls(lambda: None)
+                assert q.pointer() is False
+                rst_fn = FnCls(cb)
+                rst_fn.update_screens = True
+                q.p.timer.function, q.p.timer.state.started, q.p.timer.state.next_event = rst_fn, True, 9
+                assert q.pointer() is False
+
+    rt_cb = lambda: None
+    assert load_shim_functions("_vnf_internal_timer", namespace={"_vnf_retry_pending_command": rt_cb, "_vnf_exempt_timer": lambda _t: False})["_vnf_internal_timer"](NS(function=NS(callable=rt_cb))) is True
+
+
+def test_snc_poller_command_retry_holds_and_sdk_timer_progression() -> None:
+    def _disp(focus_box, **rt_flds):
+        evs, rsts, sc = [], [], object()
+        rt = NS(agent_action_depth=0, agent_action_scope=None, native_dismiss_scope=sc, _vnf_back_pending=None, native_command_pending=None, pending_command_held=None, _vnf_current_interactions=None)
+        for k, v in rt_flds.items():
+            setattr(rt, k, sc if v == "scope" else v)
+        bx = [{"name": "act", "nonce": "act-1", "args": {"target": "Pick me"}}]
+        ns = load_shim_functions("_vnf_execute_pending_command", "_vnf_retry_pending_command", "_vnf_prepare_ui_command", namespace={
+            "_vnf_runtime": rt, "_vnf_pending_command_box": bx, "vnf_player": NS(enabled=True),
+            "_vnf_client": NS(has_pending_critical_events=lambda: False, push_event_sync=evs.append),
+            "_vnf_reject_stale_polled_command": lambda _c: False, "_vnf_command_result_cache": {"act-1": {"type": "command_result", "nonce": "act-1", "ran": True}},
+            "_vnf_log": lambda *_a: None, "_VNF_BUILTIN_COMMANDS": {}, "_VNF_CONTROL_EXCEPTIONS": (), "_VNF_NATIVE_DICT_TYPE": dict,
+            "_vnf_is_renpy6": False, "_vnf_focus_snapshot_is_current": lambda: focus_box[0], "_vnf_key_frame_pending": lambda: False,
+            "_vnf_scrape_visible_screens": lambda force=False: None, "_vnf_signature_value": lambda v: v, "_vnf_time_monotonic": lambda: 0.0,
+            "renpy": NS(exports=NS(restart_interaction=lambda: rsts.append("restart")), display=NS(interface=NS(restart_interaction=False))),
+        })
+        ns["_vnf_is_mapping"] = lambda v: isinstance(v, dict)
+        exec_shim_nodes([function_node(parse_shim_python(), "_vnf_observation_timer_action")], ns)
+        ns["Function"] = lambda c: NS(callable=c, update_screens=True)
+        return ns, rt, bx, evs, rsts
+
+    for hold in ("agent_action", "back", "frame"):
+        fc = [hold != "frame"]
+        flds = {"agent_action_depth": 1, "agent_action_scope": "scope"} if hold == "agent_action" else {"_vnf_back_pending": {"nonce": "back-1"}} if hold == "back" else {}
+        ns_h, rt_h, bx_h, ev_h, rs_h = _disp(fc, **flds)
+        assert _poller_cmd_timer(ns_h)[1::2] == (0.01, False)
+        ns_h["_vnf_execute_pending_command"]()
+        _, dl, act_o, rep = _poller_cmd_timer(ns_h)
+        assert bx_h[0] is not None and ev_h == [] and (dl, rep) == (0.05, True) and act_o.callable is ns_h["_vnf_retry_pending_command"]
+        if hold == "agent_action":
+            ns_h["_vnf_retry_pending_command"]()
+            assert bx_h[0] is not None and ev_h == []
+            rt_h.agent_action_depth, rt_h._vnf_back_pending = 0, {"nonce": "back-1"}
+            ns_h["_vnf_retry_pending_command"]()
+            assert bx_h[0] is not None and ev_h == []
+            rt_h._vnf_back_pending = None
+            ns_h["_vnf_retry_pending_command"]()
+            assert bx_h[0] is None and [e.get("ran") for e in ev_h] == [True] and rs_h == ["restart"]
+
+    for ver_t in list(TIMER_RECORDS):
+        fc_t = [False]
+        ns_t, rt_t, bx_t, ev_t, _ = _disp(fc_t, _vnf_back_pending={"nonce": "back-1"})
+        Timer = timer_class(ver_t, NS(ns={"renpy": NS(run=lambda a, *_a, **_k: a.callable())}))
+        _, dl1, ac1, rp1 = _poller_cmd_timer(ns_t)
+        one_s = Timer(dl1, action=ac1, repeat=rp1)
+        ev_o = NS(type=1, modal=False)
+        one_s.event(ev_o, 0, 0, 0)
+        one_s.event(ev_o, 0, 0, 0.02)
+        rt_t._vnf_back_pending = None
+        rep_s = Timer(dl1, action=ac1, repeat=rp1, replaces=one_s)
+        for st_v in (0.5, 1.0, 1.5):
+            rep_s.event(ev_o, 0, 0, st_v)
+        assert bx_t[0] is not None and ev_t == []
+        _, dl2, ac2, rp2 = _poller_cmd_timer(ns_t)
+        ret_t = Timer(dl2, action=ac2, repeat=rp2)
+        for st_v in (2.0, 2.06, 2.12):
+            ret_t.event(ev_o, 0, 0, st_v)
+        assert bx_t[0] is not None and ret_t.state.next_event is not None
+        fc_t[0] = True
+        ret_t.event(ev_o, 0, 0, 2.18)
+        assert bx_t[0] is None and [e.get("ran") for e in ev_t] == [True]
+
+
+def test_snc_quit_truthfulness_and_click_outside_stale_refusal() -> None:
+    def _run_quit(legacy: bool, outcome: str, before_start: bool = False):
+        Quit = type("Quit", (Exception,), {})
+        Restart = type("Restart", (BaseException,), {})
+        evs = []
+        ns_q = {}
+
+        def _lbl(_l):
+            if outcome == "cancel":
+                ns_q["_vnf_finish_quit"](False, "quit_cancelled")
+            elif outcome == "decline":
+                raise Restart()
+            elif outcome == "error":
+                raise ValueError("quit failed")
+
+        def _nat(save=False):
+            if not legacy and outcome == "error":
+                raise ValueError("quit failed")
+            if not legacy and outcome == "decline":
+                raise Restart()
+            if outcome in ("return", "cancel"):
+                return None
+            raise Quit()
+
+        ns_q.update(load_shim_functions("_vnf_cmd_quit", "_vnf_finish_quit", namespace={
+            "_vnf_is_renpy6": legacy, "_VNF_CONTROL_EXCEPTIONS": (Restart,), "_vnf_runtime": NS(),
+            "_vnf_client": NS(push_event_sync=evs.append),
+            "renpy": NS(quit=_nat, has_label=lambda _l: (_ for _ in ()).throw(ValueError("lookup")) if before_start else True, call_in_new_context=_lbl, game=NS(QuitException=Quit)),
+        }))
+        ns_q["_vnf_receipt"] = lambda **f: f
+        try:
+            ns_q["_vnf_cmd_quit"]("quit", {"nonce": "quit-one"})
+        except Restart:
+            pass
+        return evs[-1], ns_q
+
+    for leg in (True, False):
+        for out_q, rsn_q in (("decline", "quit_declined"), ("error", "quit_failed"), ("return", "quit_declined")):
+            fin_q, _ = _run_quit(leg, out_q)
+            assert fin_q["success"] is False and fin_q["reason"] == rsn_q and fin_q["outcome_unconfirmed"] is True and fin_q["retry_safe"] is False
+    fin_b, _ = _run_quit(True, "error", before_start=True)
+    assert fin_b["reason"] == "quit_failed" and "outcome_unconfirmed" not in fin_b
+    fin_c, ns_qc = _run_quit(True, "cancel")
+    assert fin_c["reason"] == "quit_cancelled" and fin_c["outcome_unconfirmed"] is True and ns_qc["_vnf_runtime"].quit_started is False
+
+    p_d = dismiss_environment()
+    p_d.renpy.display.behavior.map_event = lambda _ev, _nm: False
+    assert p_d.rows() == []
+    p_d.renpy.display.behavior.map_event = lambda ev, nm: nm == "dismiss" and ev.button == 1
+    row_d, = p_d.rows()
+    assert row_d["label"] == "Continue (click outside)"
+    p_d.widget.veto = True
+    assert row_d["_action_obj"]() is None
+    p_d.widget.veto = False
+    p_d.renpy.display.behavior.map_event = lambda _ev, _nm: False
+    assert row_d["_action_obj"]() is p_d.ns["_VNF_NATIVE_DISMISS_STALE"]
+
+    cons = dismiss_environment()
+    r_c, = cons.rows()
+    pe = modal_engine()
+    pe.ns["_vnf_runtime"].native_dismiss_binding = cons.runtime.native_dismiss_binding
+    pe.ns["_vnf_native_dismiss_current"] = cons.ns["_vnf_native_dismiss_current"]
+    pe.ns["_VNF_NATIVE_DISMISS_STALE"] = cons.ns["_VNF_NATIVE_DISMISS_STALE"]
+    cons.ns["_vnf_run_native_dismiss"] = lambda _loc: cons.ns["_VNF_NATIVE_DISMISS_STALE"]
+    acts_c, _ = pe.ns["_vnf_build_action_list"]([], [r_c], [])
+    pub_c, = pe.ns["_vnf_build_interactions"](acts_c)
+    pe.act(pub_c["id"])
+    rcpt_c, = [ev for ev in pe.p.events if ev.get("nonce") == "owned-act" and ev.get("execution_pending") is False]
+    assert rcpt_c["success"] is False and rcpt_c["reason"] == "interaction_not_current" and rcpt_c["execution_applied"] is False
+
+
+def test_snc_superseded_click_and_drag_renders_and_queued_skip_toggle() -> None:
+    pub_cr = []
+    cl_cr = NS(_closed=False, push_event=lambda *_a, **_k: "taken")
+    rt_cr = NS(_vnf_native_action_queue=None, click_render_pending={"nonce": "click-1", "client": cl_cr}, target_hover_claim=None, suspended_target_hovers=[], _vnf_native_menu_entries=[], _vnf_pending_click=None, _vnf_pending_click_action=None, native_command_pending=None, _vnf_back_pending=None)
+    ns_cr = load_shim_functions("_vnf_cancel_unexecuted_native_actions", "_vnf_abandon_click_render", namespace={"_vnf_runtime": rt_cr, "_vnf_client": cl_cr, "vnf_player": NS(enabled=True), "_vnf_receipt": lambda **f: f, "_vnf_publish_command_result": lambda _n, r, *_a, **_k: (pub_cr.append(dict(r)), "taken")[1], "_VNF_NATIVE_LIST_TYPE": list, "_VNF_NATIVE_DICT_TYPE": dict})
+    ns_cr["_vnf_publish_command_result"] = lambda _n, r, *_a, **_k: (pub_cr.append(dict(r)), "taken")[1]
+    ns_cr["_vnf_cancel_unexecuted_native_actions"]("load")
+    assert (
+        pub_cr[0]["reason"] == "click_render_unconfirmed"
+        and pub_cr[0]["observation_reason"] == "timeline_superseded"
+        and pub_cr[0]["success"] is False
+        and pub_cr[0]["execution_pending"] is False
+        and pub_cr[0]["retry_safe"] is False
+        and pub_cr[0]["click_render_pending"] is False
+        and rt_cr.click_render_pending is None
+    )
+
+    for en_dr in (True, False):
+        pub_dr = []
+        rt_dr = NS(drag_operation=None, drag_render_pending={"nonce": "drag-1", "client": cl_cr, "moved": True, "cleanup_status": "clean", "render_floor": 3, "deadline": 99}, drag_frame_serial=3, command_result_lock=threading.RLock())
+        ns_dr = load_shim_functions("_vnf_drag_retire", namespace={"_vnf_runtime": rt_dr, "_vnf_client": cl_cr, "vnf_player": NS(enabled=en_dr), "_vnf_receipt": lambda **f: f, "_vnf_publish_command_result": lambda _n, r, *_a, **_k: (pub_dr.append(dict(r)), "taken")[1], "_vnf_drag_readback": lambda _o: {"readback_status": "unavailable"}})
+        ns_dr["_vnf_publish_command_result"] = lambda _n, r, *_a, **_k: (pub_dr.append(dict(r)), "taken")[1]
+        ns_dr["_vnf_drag_retire"]("drag_load", retained=False)
+        assert (
+            (pub_dr[0]["reason"] == "drag_render_unconfirmed" and pub_dr[0]["observation_reason"] == "timeline_superseded" and pub_dr[0]["success"] is False)
+            if en_dr
+            else pub_dr == []
+        ) and rt_dr.drag_render_pending is None
+
+    for init_sk, chg_sk, exp_calls, exp_sk in (("slow", True, [], False), (None, False, [None], True)):
+        evs_sk, calls_sk = [], []
+        ns_sk = load_shim_functions("_vnf_cmd_skip_toggle", "_vnf_skip_refusal", "_vnf_finish_native_command", "_vnf_execute_native_action_once", "_vnf_queue_native_command", namespace={"vnf_player": NS(enabled=True), "_vnf_client": NS(push_event=evs_sk.append, push_event_sync=evs_sk.append), "_vnf_remember_command_result": lambda *_a: None, "_vnf_receipt": lambda **kw: kw, "_vnf_publish_command_result": lambda _n, ev, *_a: evs_sk.append(ev)})
+        ns_sk["_vnf_screen_command_refusal"] = lambda _k: None
+        rp_sk = ns_sk["renpy"]
+        rp_sk.config = NS(skipping=init_sk, allow_skipping=True)
+        rp_sk.store = NS(_skipping=True, main_menu=False, _preferences=NS(skip_unseen=False))
+        rp_sk.context = rp_sk.game.context
+        rp_sk.game.JumpOutException = type("JumpOutException", (Exception,), {})
+        rp_sk.run = lambda a: a()
+        ns_sk["Skip"] = type("Skip", (), {"get_sensitive": lambda _s: True, "__call__": lambda _s, rp=rp_sk, cl=calls_sk: (cl.append(rp.config.skipping), setattr(rp.config, "skipping", None if rp.config.skipping else "slow"))[1]})
+        ns_sk["_vnf_cmd_skip_toggle"]("skip_toggle", {"nonce": "sk1"})
+        if chg_sk:
+            rp_sk.config.skipping = None
+        ns_sk["_vnf_execute_native_action_once"]()
+        last_sk = [e for e in evs_sk if e.get("nonce") == "sk1"][-1]
+        assert calls_sk == exp_calls and last_sk["success"] is True and last_sk["skipping"] is exp_sk
+
+
+def test_snc_native_auto_forward_slider_zero_time_holds_and_disabled_afm_stays_off() -> None:
+    from vnflight import handlers as h
+
+    for afm_time, should_hold in ((0, True), (10, False)):
+        ns, prefs, _ = preference_session()
+        ns["vnf_player"].auto_advance = False
+        prefs.using_afm_enable = False
+        prefs.afm_enable = True
+        prefs.afm_time = afm_time
+        status = ns["_vnf_playback_status"]()
+        assert status["native_afm_enabled"] is (not should_hold)
+        assert status["line_awaits_click"] is False
+        line = {"success": True, "text": "Owned line.", "playback_status": dict(status, line_awaits_click=True)}
+        assert h._story_tail_has_boundary(line) is should_hold
+        h._mark_story_only_act_result_continues(line)
+        assert bool(line.get("story_continues")) is (not should_hold)
+        assert bool(line.get("warning")) is (not should_hold)
+
+    ns_off, prefs_off, _ = preference_session()
+    prefs_off.afm_enable, prefs_off.afm_time = False, 10
+    assert ns_off["_vnf_playback_status"]()["native_afm_enabled"] is False
+    assert ns_off["_vnf_native_afm_plays"]() is False
+
+def test_snc_quit_sdk6_hooks_untagged_menu_back_rewind_aliases_and_config_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast as py_ast
+    import time as py_time
+    from shim_spec_helpers import click_trace_pipeline, run_guard_choice_back_scenario
+    from test_shim_static import _run_cmd_back
+
+    for leg in (False, True):
+        for hk in ("missing", "return", "decline", "error"):
+            q_exc, r_exc = type("Quit", (Exception,), {}), type("Restart", (BaseException,), {})
+            evs_q, cls_q = [], []
+
+            def _gh(lbl: str, _c: list[str] = cls_q, _h: str = hk, _re: Any = r_exc) -> None:
+                _c.append(lbl)
+                if _h == "decline":
+                    raise _re()
+                if _h == "error":
+                    raise ValueError("game quit failed")
+
+            ns_q = load_shim_functions("_vnf_cmd_quit", "_vnf_finish_quit", namespace={"_vnf_is_renpy6": leg, "_VNF_CONTROL_EXCEPTIONS": (r_exc,), "_vnf_runtime": NS(), "_vnf_client": NS(push_event_sync=evs_q.append), "renpy": NS(quit=lambda save=False, _c=cls_q, _qe=q_exc: (_c.append("native"), (_ for _ in ()).throw(_qe())), has_label=lambda _l, _h=hk: _h != "missing", call_in_new_context=_gh, game=NS(QuitException=q_exc))})
+            ns_q["_vnf_receipt"] = lambda **kw: kw
+            try:
+                ns_q["_vnf_cmd_quit"]("quit", {"nonce": "quit-one"})
+            except q_exc:
+                ns_q["_vnf_finish_quit"](True, "process_exiting")
+            except r_exc:
+                pass
+            fail_q = leg and hk in ("decline", "error")
+            assert cls_q == (["quit"] if fail_q else ["quit", "native"] if leg and hk != "missing" else ["native"])
+            assert len(evs_q) == 2 and evs_q[-1]["success"] is not fail_q and ns_q["_vnf_runtime"].quit_nonce is None
+
+    (res_bk,) = _run_cmd_back()
+    assert res_bk["success"] is False and res_bk["nothing_to_close"] and "queued" not in res_bk
+    for mn, ttl, itr, exp_b in ((False, False, "say", False), (False, False, "pause", False), (True, False, "misc", True), (True, True, "misc", False), (True, False, None, False), (True, False, "say", False), (True, False, "menu", False), (True, False, "pause", False), (True, False, "input", False), (True, False, "screen", False)):
+        evs_b: list[Any] = []
+        ns_b = load_shim_functions("_vnf_is_generic_game_menu_showing", "_vnf_cmd_back", namespace={"renpy": NS(store=NS(main_menu=ttl), context=lambda _m=mn: NS(_menu=_m), exports=NS(current_interact_type=lambda _i=itr: _i, get_screen=lambda nm, _t=ttl: object() if _t and nm == "main_menu" else None)), "_vnf_native_action_queue": None, "_vnf_queue_back_action": lambda act, _a, _e=evs_b, **kw: _e.append(dict(queued=act, **kw)), "_vnf_client": NS(push_event=evs_b.append), "_vnf_overlay_screens": set(), "_vnf_passive_overlay_screens": set(), "_vnf_has_modal_overlay": lambda _i=itr: "choice" if _i == "menu" else None, "_vnf_has_transient_custom_screen": lambda _i=itr: "custom_panel" if _i == "screen" else None, "_vnf_current_menu_context": [{} if itr == "menu" else None], "_vnf_game_allows_rewind": lambda: True, "_vnf_text": lambda v, default="": str(v), "Return": lambda: "Return", "Hide": lambda *_a: "Hide", "_vnf_get_showing_screens": lambda: [("custom_panel", object())]})
+        ns_b["_vnf_menu_is_current"] = lambda menu=None: menu is not None
+        assert ns_b["_vnf_is_generic_game_menu_showing"](allow_main_menu=True, require_menu_tag=False) is exp_b
+        ns_b["_vnf_cmd_back"]("back", {})
+        assert (evs_b[0]["queued"] == "Return") if exp_b else ("queued" not in evs_b[0] and evs_b[0]["success"] is False)
+
+    for eng_g in ("6.99", "7.5", "8.5"):
+        bk_txt = run_guard_choice_back_scenario(eng_g)
+        assert "a choice is on screen, and going back here would answer it" in bk_txt
+        bka_txt = run_guard_choice_back_scenario(eng_g, back_args={"nonce": "b1", "overlays_only": True})
+        assert "back" not in bka_txt.lower() and bka_txt.startswith("refused: Stopped: a choice is on screen")
+
+    for alias in ("rewind", "rollback", "backward", "story_back"):
+        ns_rw, evs_rw, cls_rw, *_ = click_trace_pipeline()
+        assert ns_rw["_vnf_cmd_rewind"](alias, {"nonce": "rewind"}) is None
+        ns_rw["_vnf_execute_native_action_once"]()
+        assert len(cls_rw) == 1 and evs_rw[-1]["command"] == alias and evs_rw[-1]["success"] is False and "Nothing was rolled back" in evs_rw[-1]["error"]
+
+    for cmd_d in ("advance", "rewind", "replay"):
+        ns_d, evs_d, cls_d, *_ = click_trace_pipeline()
+        tgt_d = (None, lambda: None, "Buy", "shop", None, "delayed")
+        ns_d["_vnf_runtime"]._vnf_button_observation_target = tgt_d
+        assert ns_d["_vnf_cmd_" + cmd_d](cmd_d, {"nonce": "later"})["success"] is False and ns_d["_vnf_runtime"]._vnf_button_observation_target is tgt_d and cls_d == evs_d == []
+
+    ns_co, evs_co, cls_co, *_ = click_trace_pipeline()
+    ns_co["_vnf_unblock_mouse"] = lambda: None
+    ns_co["_vnf_runtime"]._vnf_button_observation_target = (None, lambda: None, "Buy", "shop", None, "delayed")
+    ns_co["_vnf_cancel_button_observation"]("load")
+    ns_co["_vnf_cancel_button_observation"]("start")
+    assert len(evs_co) == 1 and evs_co[0]["nonce"] == "delayed" and evs_co[0]["success"] is False and not ns_co["_vnf_native_pending"]() and cls_co == []
+
+    nodes = list(py_ast.walk(parse_shim_python()))
+    assert not any(isinstance(n, py_ast.Name) and n.id == "_vnf_pending_click" for n in nodes) and any(isinstance(n, py_ast.Attribute) and n.attr == "_vnf_pending_click" for n in nodes)
+    for k_cfg, v_cfg in (("bridge_url", "http://example.invalid"), ("shim_token", "other"), ("_launch_id", "other"), ("auto_skip_predicate", "not-a-function"), ("debug_logs", "C:/elsewhere"), ("mod_private_path", "C:/elsewhere")):
+        plr_c = NS(**{k_cfg: None})
+        ns_c = load_shim_functions("_vnf_set_config_key", namespace={"vnf_player": plr_c})
+        with pytest.raises(KeyError):
+            ns_c["_vnf_set_config_key"](k_cfg, v_cfg)
+        assert getattr(plr_c, k_cfg) is None
+
+    cls_lp, wrn_lp = [], []
+    with monkeypatch.context() as mp:
+        mp.setattr(py_time, "time", lambda: 5.0)
+        ns_lp = load_shim_functions("_vnf_patched_check_infinite_loop", namespace={"vnf_player": NS(enabled=True), "_vnf_cil_orig": lambda: cls_lp.append("engine"), "_vnf_loop_check_count": [0], "_vnf_loop_last_interact": [1.0], "_vnf_loop_warned": [False], "renpy": NS(write_log=wrn_lp.append)})
+        for _ in range(5):
+            ns_lp["_vnf_patched_check_infinite_loop"]()
+    assert cls_lp == ["engine"] * 5 and wrn_lp == []
+    cls_dg: list[Any] = []
+    assert load_shim_functions("_vnf_diag_run_context", namespace={"vnf_player": NS(enabled=False, debug=True), "_vnf_orig_run_context": lambda top: cls_dg.append(top) or 42})["_vnf_diag_run_context"](False) == 42 and cls_dg == [False]
+
+
+def test_snc_advance_pacing_focus_mouse_modifier_pad_dismiss_and_click_root_evidence() -> None:
+    from shim_spec_helpers import (
+        Event,
+         _WidthInput,
+        advance_keyboard,
+        advance_pause,
+        click_helpers,
+        faulting_input_attempt,
+        modal_engine,
+        wait_model,
+    )
+
+    def _say_root(p: Any, sdk: Any) -> tuple[Any, list[int]]:
+        rp, presses = p.renpy, []
+
+        class _Root:
+            def event(self, ev: Any, _x: int, _y: int, _st: float) -> bool:
+                presses.append(ev.key)
+                pf = rp.game.preferences
+                if rp.config.skipping:
+                    rp.config.skipping = None
+                    raise sdk.IgnoreEvent()
+                if pf.using_afm_enable and pf.afm_enable and not pf.afm_after_click:
+                    pf.afm_enable = False
+                    raise sdk.IgnoreEvent()
+                return True
+
+        return _Root(), presses
+
+    for ver in WAIT_SDK:
+        p1 = wait_model(ver)
+        sdk1 = advance_keyboard(p1)
+        p1.renpy.game.preferences = NS(using_afm_enable=True, afm_enable=True, afm_after_click=False)
+        rt1, prs1 = _say_root(p1, sdk1)
+        assert advance_pause(p1, rt1) is True and prs1 == [32] and p1.renpy.game.preferences.afm_enable is True and [r["success"] for r in p1.receipts] == [True]
+
+        p2 = wait_model(ver)
+        sdk2 = advance_keyboard(p2)
+        p2.renpy.config.skipping = "slow"
+        rt2, _ = _say_root(p2, sdk2)
+        assert advance_pause(p2, rt2) is True and p2.renpy.config.skipping == "slow" and [r["success"] for r in p2.receipts] == [True]
+
+        p3 = wait_model(ver)
+        sdk3 = advance_keyboard(p3)
+        p3.renpy.game.preferences = NS(using_afm_enable=True, afm_enable=True, afm_after_click=False)
+        assert advance_pause(p3, type("R", (), {"event": lambda *_a, _s=sdk3: (_ for _ in ()).throw(_s.IgnoreEvent())})()) is None and p3.receipts[0]["reason"] == "dismissal_taken_by_game"
+
+        p4 = wait_model(ver)
+        advance_keyboard(p4, {"dismiss": ["K_RETURN", "mouseup_1"], "button_select": ["K_RETURN", "mouseup_1"]})
+        hov = object()
+        p4.contexts[0].scene_lists = sc4 = NS(focused=hov)
+        fa4 = p4.renpy.display.focus = NS(argument="hover-arg")
+        seen4: list[Any] = []
+        assert advance_pause(p4, type("R", (), {"event": lambda _self, ev, *_a, _s=seen4, _sc=sc4, _fa=fa4, _h=hov: (_s.append((ev.key, _sc.focused, _fa.argument)), "clicked" if _sc.focused is _h else None)[1]})()) is True
+        assert seen4 == [(13, None, None)] and sc4.focused is hov and fa4.argument == "hover-arg"
+
+        p5 = wait_model(ver)
+        sdk5 = advance_keyboard(p5, {"dismiss": ["mouseup_1"], "button_select": ["mouseup_1"]})
+        assert advance_pause(p5, type("MG", (), {"event": lambda *_a, _s=sdk5: (_ for _ in ()).throw(_s.IgnoreEvent())})()) is None and p5.receipts[0]["success"] is False and p5.receipts[0]["reason"] == "dismissal_taken_by_game"
+
+        p6 = wait_model(ver)
+        advance_keyboard(p6, {"dismiss": [], "button_select": ["mouseup_1"]})
+        assert advance_pause(p6, type("NB", (), {"event": lambda *_a: pytest.fail("unbound")})()) is None and p6.receipts[0]["success"] is False and p6.receipts[0]["reason"] == "dismiss_unbound"
+
+        p7 = wait_model(ver)
+        sdk7 = advance_keyboard(p7, {"dismiss": ["shift_K_RETURN"], "button_select": ["mouseup_1"]})
+        seen7: list[Any] = []
+        assert advance_pause(p7, type("C", (), {"event": lambda _sf, ev, *_a, _sn=seen7, _s=sdk7: (_sn.append(ev), (_ for _ in ()).throw(_s.IgnoreEvent()))})()) is None and p7.receipts[0]["success"] is False
+        assert (seen7[0].type, seen7[0].key, seen7[0].mod & sdk7.pygame.KMOD_SHIFT) == (sdk7.pygame.KEYDOWN, 13, 1)
+
+        p8 = wait_model(ver)
+        sdk8 = advance_keyboard(p8, {"dismiss": ["pad_a_press"], "button_select": ["mouseup_1"]})
+        hov8 = object()
+        p8.contexts[0].scene_lists.focused = hov8
+        seen8: list[Any] = []
+        foc8: list[Any] = []
+        assert advance_pause(p8, type("P", (), {"event": lambda _sf, ev, x, y, _st, _sn=seen8, _fc=foc8, _p=p8, _s=sdk8: (_sn.append((ev.eventnames, ev.controller, ev.up, x, y)), _fc.append(_p.contexts[0].scene_lists.focused), (_ for _ in ()).throw(_s.IgnoreEvent()))})()) is None
+        assert seen8 == [(["pad_a_press", "dismiss", "button_select"], "pad_a_press", False, -1, -1)] and foc8 == [None] and p8.contexts[0].scene_lists.focused is hov8
+        assert p8.receipts[0]["success"] is False and p8.receipts[0]["reason"] == "dismissal_taken_by_game"
+
+        for bad_dm in (["pad_x_press"], ["joy_dismiss"], ["osctrl_K_x"]):
+            p9 = wait_model(ver)
+            sdk9 = advance_keyboard(p9, {"dismiss": bad_dm, "button_select": ["mouseup_1"]})
+            p9.renpy.config.pad_bindings = {}
+            assert advance_pause(p9, type("U", (), {"event": lambda *_a, _s=sdk9: (_ for _ in ()).throw(_s.IgnoreEvent())})()) is None and p9.receipts[0]["success"] is False and p9.receipts[0]["reason"] == "dismiss_unsupported"
+
+
+def test_snc_click_through_root_press_release_evidence_and_partial_input_faults() -> None:
+    from shim_spec_helpers import (
+        Event,
+        _WidthInput,
+        click_helpers,
+        faulting_input_attempt,
+        modal_engine,
+    )
+
+    ns_ck = click_helpers()[0]
+    ig_exc = type("IgnoreEvent", (Exception,), {})
+    pg_ck = NS(MOUSEBUTTONDOWN=5, MOUSEBUTTONUP=6, event=NS(Event=lambda k, **f: Event(type=k, **f)))
+    ns_ck["renpy"] = NS(game=NS(context=lambda: NS(scene_lists=NS(focused=None))), display=NS(behavior=NS(pygame=pg_ck), focus=NS(argument=None), core=NS(IgnoreEvent=ig_exc)))
+    foc = NS(x=0, y=0, w=10, h=10, arg=None)
+    thr = ns_ck["_vnf_click_through_root"]
+    assert thr(object(), (type("Tk", (), {"event": lambda *_a: (_ for _ in ()).throw(ig_exc())})(), foc)) == (True, True, None)
+    assert thr(object(), (type("Dc", (), {"event": lambda *_a: None})(), foc)) == (False, False, None)
+    assert thr(object(), (type("Dn", (), {"event": lambda _sf, ev, *_a: (_ for _ in ()).throw(ig_exc()) if ev.type == 5 else None})(), foc)) == (True, False, None)
+
+    for res_tup, exp_ok, exp_rsn in (((False, False, None), False, "click_not_taken"), ((False, True, None), True, None), ((True, False, None), False, "click_outcome_unconfirmed")):
+        e_cl = modal_engine()
+        try:
+            rt_w = e_cl.add("owned_shop", label="Sell")
+            e_cl.ns["renpy"].display.behavior = NS(Button=type(rt_w.child), pygame=None)
+            e_cl.ns["_vnf_button_event_overridden"] = lambda w, _t=rt_w.child: w is _t
+            e_cl.ns["_vnf_click_root_target"] = lambda _w, _ow: ("root", "focus")
+            e_cl.ns["_vnf_click_through_root"] = lambda _w, _tg, _r=res_tup: _r
+            e_cl.publish()
+            e_cl.act("owned_shop:Sell")
+            fin = [r for r in e_cl.p.events if r.get("nonce") == "owned-act" and "success" in r][-1]
+            assert fin["success"] is exp_ok and (exp_rsn is None or fin["reason"] == exp_rsn)
+        finally:
+            e_cl.p.bridge._durability.close()
+
+    w_in = _WidthInput(200)
+    dlv_in = {"accepted": True, "input_nonce": "n-1", "text": "Max", "submitted": False}
+    ns_in = load_shim_functions("_vnf_show_input_text", "_vnf_constrain_input_text", namespace={"_vnf_find_input_widget": lambda: w_in, "_vnf_synthetic_input_req": None, "_vnf_request": NS(input_delivery=dlv_in), "renpy": NS(exports=NS(restart_interaction=lambda: None), display=NS(screen=NS()))})
+    ns_in["_vnf_input_observation_current"] = lambda: True
+    assert ns_in["_vnf_show_input_text"]("Ma") is True
+    evs_fi, _, sc_fi = faulting_input_attempt(dlv_in)[:3]
+    assert [e for e in evs_fi if e["type"] == "input_resolved"][0]["reason"].find("partly typed") >= 0 and sc_fi.request_id is None
+    assert "partly typed" in [e for e in faulting_input_attempt({"accepted": True, "input_nonce": "n-1", "text": "Secret", "submitted": False, "callback_in_flight": False, "callback_ran": True})[0] if e["type"] == "input_resolved"][0]["reason"]
+
+
+def test_snc_replay_at_restored_menu_rollback_serials_and_advance_menu_recheck() -> None:
+    from shim_spec_helpers import (
+        advance_called_screen_refusal,
+        modal_engine,
+        nvl_environment,
+        rewind_pipeline,
+    )
+
+    def _replay_at(rec_v: int, *, pre_sets: Any = None, pre_res: Any = None, pol: Any = None, cur: bool = True) -> tuple[list[Any], list[Any]]:
+        ns, evs, cls, _, ctx = rewind_pipeline()
+        load_shim_functions("_vnf_guidance", "_vnf_text", namespace=ns)
+        ns["renpy"].exports.roll_forward_info = lambda: rec_v
+        rt = ns["_vnf_runtime"]
+        rt.active_menu_serial, rt.timeline_serial = 7, 3
+        rt._vnf_choice_pre_sets, rt._vnf_choice_pre_resolve_steps = dict(pre_sets or {}), dict(pre_res or {})
+        rows = [{"index": 1, "label": "Ask about the road"}, {"index": 2, "label": "Leave"}]
+        if pol is not None:
+            rows[0]["_choice_policy"] = pol
+        ns["_vnf_current_menu_context"] = [{"native_input": (7, 3 if cur else 2, ctx, 1, (), None), "choices": rows, "value_map": {1: 0, 2: 1}, "pre_sets": {}}]
+        ns["_vnf_cmd_replay"]("replay", {"nonce": "forward"})
+        ns["_vnf_execute_native_action_once"]()
+        return evs, cls
+
+    ev_ok, cl_ok = _replay_at(1)
+    assert len(cl_ok) == 1 and ev_ok[-1]["success"] is True
+    for kw_s in ({"pre_sets": {1: [("at", "friendly")]}}, {"pre_res": {1: [{"label": "Friendly"}]}}, {"pol": {"source": "adapter_promoted", "pre_sets": (("at", "friendly"),)}}):
+        ev_rf, cl_rf = _replay_at(0, **kw_s)
+        assert cl_rf == [] and ev_rf[-1]["reason"] == "replay_skips_choice_setup"
+    ev_un, cl_un = _replay_at(5)
+    assert cl_un == [] and ev_un[-1]["reason"] == "replay_choice_unavailable"
+    ev_nc, cl_nc = _replay_at(5, pre_sets={1: [("at", "friendly")]}, cur=False)
+    assert len(cl_nc) == 1 and ev_nc[-1]["success"] is True
+
+    ns_rc, evs_rc, cls_rc, _, ctx_rc = rewind_pipeline()
+    load_shim_functions("_vnf_guidance", "_vnf_text", namespace=ns_rc)
+    ns_rc["renpy"].exports.roll_forward_info = lambda: 0
+    rt_rc = ns_rc["_vnf_runtime"]
+    rt_rc.active_menu_serial, rt_rc.timeline_serial = 7, 3
+    rt_rc._vnf_choice_pre_sets, rt_rc._vnf_choice_pre_resolve_steps = {}, {}
+    ns_rc["_vnf_current_menu_context"] = [None]
+    ns_rc["_vnf_cmd_replay"]("replay", {"nonce": "forward"})
+    rt_rc._vnf_choice_pre_sets = {1: [("at", "friendly")]}
+    ns_rc["_vnf_current_menu_context"][0] = {"native_input": (7, 3, ctx_rc, 1, (), None), "choices": [{"index": 1, "label": "Ask"}], "value_map": {1: 0}, "pre_sets": {}}
+    ns_rc["_vnf_execute_native_action_once"]()
+    assert cls_rc == [] and evs_rc[-1]["reason"] == "replay_skips_choice_setup"
+
+    for pre_fw, ref_fw in (({1: [("at", "friendly")]}, True), ({}, False)):
+        e_fw = modal_engine()
+        try:
+            rt_btn = e_fw.add("quick_menu", label="Forward")
+            rf_cls = type("RollForward", (), {"__call__": lambda _sf, _c=e_fw.calls: (_c.append("rolled forward"), 0)[1]})
+            e_fw.ns["renpy"].store.RollForward = rf_cls
+            e_fw.ns["renpy"].end_interaction = lambda v, _c=e_fw.calls: _c.append(("ended", v))
+            rt_btn.child.action = rf_cls()
+            exec_shim_nodes(shim_nodes(*(nm for nm in ("_vnf_guidance", "_vnf_text", "_vnf_replay_refusal", "_vnf_menu_is_current", "_vnf_is_sequence") if nm not in e_fw.ns)), e_fw.ns)
+            e_fw.ns["renpy"].exports.roll_forward_info = lambda: 0
+            rt_f = e_fw.ns["_vnf_runtime"]
+            rt_f.active_menu_serial, rt_f.timeline_serial = 7, 3
+            rt_f._vnf_choice_pre_sets, rt_f._vnf_choice_pre_resolve_steps = dict(pre_fw), {}
+            e_fw.ns["_vnf_current_menu_context"] = [{"native_input": (7, 3, e_fw.p.contexts[-1], 1, (), None), "choices": [{"index": 1, "label": "Ask"}], "value_map": {1: 0}, "pre_sets": {}}]
+            e_fw.publish()
+            e_fw.act("quick_menu:Forward")
+            fin_fw = [r for r in e_fw.p.events if r.get("nonce") == "owned-act" and "success" in r][-1]
+            assert (e_fw.calls == [] and fin_fw["reason"] == "replay_skips_choice_setup") if ref_fw else (e_fw.calls == ["rolled forward", ("ended", 0)] and fin_fw["success"] is True)
+        finally:
+            e_fw.p.bridge._durability.close()
+
+
+def test_snc_rollback_serial_counting_nvl_unwind_rollforward_and_advance_menu_recheck() -> None:
+    from shim_spec_helpers import advance_called_screen_refusal, nvl_environment
+
+    for abn in (False, True):
+        for r_nm in ("RestartContext", "RestartTopContext"):
+            for qd in (False, True):
+                rst_e = type(r_nm, (BaseException,), {})
+                gm_rb = NS(after_rollback=False, **{r_nm: rst_e})
+                bnds: list[str] = []
+                ns_rb = load_shim_functions("_vnf_rollback_wrapper", "_vnf_observe_rollback_resume", namespace={"renpy": NS(game=gm_rb), "vnf_player": NS(enabled=True), "_vnf_original_rollback": lambda _g=gm_rb, _r=rst_e, **kw: (setattr(_g, "after_rollback", kw["abnormal"]), (_ for _ in ()).throw(_r())), "_vnf_is_renpy6": False, "_vnf_sys_mod": NS(modules={}, _vnf_rollback_pending=[False]), "_vnf_rollback_resume_seen": [False], "_vnf_finish_rollback_resume": lambda _b=bnds: _b.append("rollback")})
+                for _ in range(2):
+                    with pytest.raises(rst_e):
+                        ns_rb["_vnf_rollback_wrapper"](abnormal=abn)
+                    if not qd:
+                        ns_rb["_vnf_observe_rollback_resume"]()
+                        gm_rb.after_rollback = False
+                ns_rb["_vnf_observe_rollback_resume"]()
+                assert bnds == ["rollback", "rollback"] and ns_rb["_vnf_runtime"].rollback_serial == 2
+
+    for r_nm in ("RestartContext", "RestartTopContext"):
+        for ent_ab in (False, True):
+            ns_nv, psh_nv, st_nv, ch_nv, _ = nvl_environment()
+            rst_nv = type(r_nm, (BaseException,), {})
+            setattr(ns_nv["renpy"].game, r_nm, rst_nv)
+            ns_nv["_vnf_sys_mod"].modules = {}
+            ns_nv.update(load_shim_functions("_vnf_rollback_wrapper", namespace=dict(ns_nv, _vnf_original_rollback=lambda _st=st_nv, _ns=ns_nv, _r=rst_nv, **kw: (setattr(_st, "nvl_list", [("Old", "one")]), setattr(_ns["renpy"].game, "after_rollback", kw["abnormal"]), (_ for _ in ()).throw(_r())), _vnf_is_renpy6=False)))
+            st_nv.NVLCharacter.do_display = lambda _sf, w, wt, _st=st_nv, _ns=ns_nv: (_st.nvl_list.append((w, wt)), setattr(_ns["renpy"].game, "after_rollback", False), _ns["_vnf_flush_nvl_entries"]("disp"), _ns["_vnf_rollback_wrapper"](abnormal=False))
+            ns_nv["_vnf_install_nvl_display_tracker"]()
+            ch_nv.do_add(None, "Current line")
+            ns_nv["renpy"].game.after_rollback = ent_ab
+            with pytest.raises(rst_nv):
+                ch_nv.do_display(None, "Current line")
+            ns_nv["_vnf_flush_nvl_entries"]("after")
+            assert [r["text"] for r in psh_nv] == ["Current line"]
+
+    for fwd in (False, True):
+        res_f: list[bool] = []
+        ns_f = load_shim_functions("_vnf_observe_rollback_resume", namespace={"vnf_player": NS(enabled=True), "_vnf_is_renpy6": False, "renpy": NS(game=NS(after_rollback=True, log=NS(rolled_forward=False))), "_vnf_runtime": NS(rollforward_resume_pending=fwd, rollback_serial=0 if fwd else 1, rollback_observed_serial=0), "_vnf_sys_mod": NS(_vnf_rollback_pending=[False]), "_vnf_rollback_resume_seen": [False], "_vnf_finish_rollback_resume": lambda _r=res_f: _r.append(True)})
+        ns_f["_vnf_observe_rollback_resume"]()
+        assert res_f == ([] if fwd else [True])
+
+    ran_ar, res_ar, cch_ar = [], [], {}
+    ns_ar = load_shim_functions("_vnf_execute_native_action_once", "_vnf_queue_native_command", namespace={"vnf_player": NS(enabled=True), "_vnf_story_advance_block_reason": lambda: {"success": False, "reason": "choice_active", "error": "A choice request is active; use act()."}, "_vnf_client": NS(push_event_sync=res_ar.append), "_vnf_remember_command_result": lambda n, e: cch_ar.update({n: e}), "renpy": NS(run=ran_ar.append)})
+    ns_ar["_vnf_presented_say"] = lambda: {"shown_serial": 1}
+    ns_ar["_vnf_queue_native_command"]("advance", {"nonce": "adv-race"}, object(), kind="advance")
+    ns_ar["_vnf_execute_native_action_once"]()
+    assert ran_ar == [] and res_ar[0]["reason"] == "choice_active" and cch_ar["adv-race"] == res_ar[0]
+
+    use_w = "A call_screen interaction is active; <use act()> on a visible control."
+    wait_w = "A called screen is waiting with no control to use yet; <wait()> if it may go on by itself, or <use rewind()>."
+    for rws_c, exp_w in (([{"screen": "_timed_choice", "type": "other", "disabled": False}], use_w), ([{"screen": "hud", "type": "choice", "disabled": False}], use_w), ([], wait_w), ([{"screen": "quick_menu", "type": "nav", "disabled": False}], wait_w), ([{"screen": "_focus_list", "type": "other", "disabled": False, "action_names": ["Rollback"]}], wait_w), ([{"screen": "_focus_list", "type": "choice", "disabled": False, "action_names": ["Return"]}], use_w)):
+        assert advance_called_screen_refusal(rws_c)["error"] == exp_w
+
+
+def test_snc_cancelled_queued_commands_tick_receipts_hover_refusals_and_continue_pacing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast as py_ast
+    from shim_spec_helpers import (
+        IgnoreEvent,
+        SayBehavior,
+        hover_setup,
+        shim_ast_calls,
+        shim_ast_owner,
+        shim_ast_parents,
+    )
+    from vnflight.action_outcome import action_not_executed, action_verdict
+    from vnflight.shim_schema import reason_category
+
+    def _cancel(pending: Any = None, click: Any = None, back: Any = None) -> tuple[list[Any], list[Any]]:
+        pub, bks = [], []
+        rt = NS(_vnf_native_action_queue=object(), click_render_pending=None, target_hover_claim=None, suspended_target_hovers=[], _vnf_native_menu_entries=[], _vnf_pending_click=click, _vnf_pending_click_action=None, native_command_pending=pending, _vnf_back_pending=back, action_binding_counts={}, timeline_serial=1)
+        stbs = {"_VNF_NATIVE_DICT_TYPE": dict, "_VNF_NATIVE_LIST_TYPE": list, "_vnf_runtime": rt, "_vnf_client": NS(push_event=None), "renpy": NS(config=NS(skipping=None)), "_vnf_publish_command_result": lambda _n, ev, deliver=None: pub.append(ev), "_vnf_publish_back_result": lambda _ok, err=None, **kw: bks.append(dict(kw, error=err)), "_vnf_command_causal_boundaries": {}}
+        ns_c = load_shim_functions("_vnf_cancel_unexecuted_native_actions", "_vnf_finish_native_command", "_vnf_receipt", "_vnf_refusal", namespace=dict(stbs))
+        ns_c.update(stbs)
+        ns_c["_vnf_cancel_unexecuted_native_actions"]("a rollback")
+        return pub, bks
+
+    for knd, nm in (("rollback", "rewind"), ("rollforward", "replay"), ("advance", "advance"), ("skip", "skip_toggle"), ("located_click", "start")):
+        (rcp,), _ = _cancel({"name": nm, "nonce": "n1", "kind": knd, "phase": "queued", "action": object(), "label": "x", "screen": "s"})
+        assert rcp["reason"] == "timeline_superseded" and action_not_executed(dict(rcp, delivery="sent", transaction_state="failed"))
+    assert _cancel({"name": "rewind", "nonce": "n1", "kind": "rollback", "phase": "executing", "action": object()})[0] == []
+    (rcp_lh,), _ = _cancel({"name": "start", "nonce": "n1", "kind": "located_click", "phase": "queued", "action": object(), "label": "x", "screen": "s"}, click={"nonce": None, "label": "x", "screen": "s", "_target_activation": {"hover_owned": True}})
+    assert rcp_lh["mutation_may_have_applied"] is True and action_verdict(dict(rcp_lh, delivery="sent", transaction_state="failed")).kind == "unconfirmed"
+    (rcp_ah,), _ = _cancel(click={"nonce": "a1", "label": "x", "screen": "s", "_target_activation": {"hover_owned": True}})
+    assert rcp_ah["target_hovered"] is True and rcp_ah["retry_safe"] is False
+    _, bks_c = _cancel(back={"phase": "queued", "nonce": "b1"})
+    assert bks_c == [{"reason": "timeline_superseded", "error": "Queued back was cancelled by a rollback."}]
+
+    tree = parse_shim_python()
+    parents = shim_ast_parents(tree)
+    for node in py_ast.walk(tree):
+        if isinstance(node, py_ast.Call) and isinstance(node.func, py_ast.Attribute) and node.func.attr in ("push_event", "push_event_sync") and node.args:
+            ev = node.args[0]
+            if isinstance(ev, py_ast.Call) and getattr(ev.func, "id", None) == "_vnf_receipt":
+                cmd_kw = {kw.arg: kw.value for kw in ev.keywords if kw.arg}.get("command")
+                ow = shim_ast_owner(node, parents) or ""
+                assert not (isinstance(cmd_kw, py_ast.Constant) and cmd_kw.value == "act" and not ow.startswith(("_vnf_cmd_", "_vnf_queue_")))
+
+    for fn_n, rsn_n in (("_vnf_execute_native_action_once", "replaced_before_execution"), ("_vnf_execute_button_observation", "button_observation_failed"), ("_vnf_finish_observation", "observation_preparation_failed"), ("_vnf_prepare_pre_resolve_steps", "native_setup_interrupted"), ("_vnf_abandon_click_render", "click_render_unconfirmed")):
+        fn_nd = function_node(tree, fn_n)
+        assert shim_ast_calls(fn_nd, "_vnf_publish_command_result") and repr(rsn_n) in py_ast.unparse(fn_nd)
+
+    for chg_h, rsn_h in (("disabled", None), ("binding", "binding_changed")):
+        p_h = hover_setup()
+        try:
+            orig_a = p_h.owner.child.action
+            p_h.owner.child.hovered = lambda _p=p_h, _c=chg_h, _o=orig_a: (_p.effects.append("hover"), setattr(_p.owner.child, "sensitive", False) if _c == "disabled" else setattr(_o, "callable", lambda: None), None)[-1]
+            p_h.queue()
+            p_h.ns["_vnf_execute_native_action_once"]()
+            p_h.frame()
+            p_h.ns["_vnf_execute_native_action_once"]()
+            (rcp_h,) = p_h.ending()
+            assert rcp_h["target_hovered"] is True and rcp_h["mutation_may_have_applied"] is True and (rsn_h is None or rcp_h["reason"] == rsn_h) and reason_category(rcp_h["reason"]) == "refused"
+        finally:
+            p_h.e.p.bridge._durability.close()
+
+    p_nh = hover_setup()
+    try:
+        p_nh.owner.child.hovered = None
+        p_nh.queue()
+        p_nh.owner.child.sensitive = False
+        p_nh.frame()
+        p_nh.ns["_vnf_execute_native_action_once"]()
+        (rcp_nh,) = p_nh.ending()
+        assert rcp_nh["execution_applied"] is False and "mutation_may_have_applied" not in rcp_nh
+    finally:
+        p_nh.e.p.bridge._durability.close()
+
+    holder: dict[str, Any] = {}
+    with monkeypatch.context() as mp:
+        mp.setattr(SayBehavior, "event", lambda self, ev, x, y, _st, _h=holder: (self.calls.append((ev, x, y)), (_ for _ in ()).throw(IgnoreEvent()) if (_h["pf"].using_afm_enable and _h["pf"].afm_enable and not _h["pf"].afm_after_click and (setattr(_h["pf"], "afm_enable", False) or True)) else True)[1])
+        p_dm = dismiss_environment()
+        holder["pf"] = pf_dm = p_dm.renpy.game.preferences
+        pf_dm.using_afm_enable = pf_dm.afm_enable = True
+        pf_dm.afm_after_click = False
+        (row_dm,) = p_dm.rows()
+        assert row_dm["_action_obj"]() is True and len(p_dm.widget.calls) == 1 and pf_dm.afm_enable is True
+
+
+def test_snc_static_variable_reasons_live_refusals_and_named_failure_receipts() -> None:
+    import ast as py_ast
+    from shim_spec_helpers import shim_ast_owner, shim_ast_parents
+    from vnflight.shim_schema import ACTION_REASON_CATEGORIES, reason_category, reasons_in
+
+    code_re = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
+    rsn_re = re.compile(r"(^|_)(reason|error|refusal)s?$")
+    not_rcp = {"_vnf_require_shim_api", "_vnf_pause_dismiss_reason", "frame_wait_reason"}
+    ref_srcs = ("_vnf_slider_live", "_vnf_slider_facts", "_vnf_key_consumer", "_vnf_key_scan_prepare", "_vnf_binding_policy_refusal")
+
+    def _consts(nd: Any) -> Any:
+        if isinstance(nd, py_ast.Constant) and isinstance(nd.value, str) and code_re.match(nd.value):
+            yield nd.value
+        elif isinstance(nd, py_ast.IfExp):
+            yield from _consts(nd.body)
+            yield from _consts(nd.orelse)
+        elif isinstance(nd, py_ast.BoolOp):
+            for v in nd.values:
+                yield from _consts(v)
+
+    def _fn_rets(fn: Any, pos: set[int] | None = None) -> Any:
+        for nd in py_ast.walk(fn):
+            if isinstance(nd, py_ast.Return) and nd.value is not None:
+                if isinstance(nd.value, py_ast.Tuple):
+                    for idx, el in enumerate(nd.value.elts):
+                        if pos is None or idx in pos:
+                            yield from _consts(el)
+                elif pos is None:
+                    yield from _consts(nd.value)
+
+    tree = parse_shim_python()
+    parents = shim_ast_parents(tree)
+    funcs = {n.name: n for n in py_ast.walk(tree) if isinstance(n, py_ast.FunctionDef)}
+    unpacked: dict[str, set[int]] = {}
+    for nd in py_ast.walk(tree):
+        if isinstance(nd, py_ast.Assign) and isinstance(nd.value, py_ast.Call) and isinstance(nd.value.func, py_ast.Name):
+            for tgt in nd.targets:
+                if isinstance(tgt, py_ast.Tuple):
+                    for idx, el in enumerate(tgt.elts):
+                        if isinstance(el, py_ast.Name) and rsn_re.search(el.id):
+                            unpacked.setdefault(nd.value.func.id, set()).add(idx)
+    found: dict[str, int] = {}
+
+    def _note(vals: Any, nd: Any, src: str | None) -> None:
+        if src not in not_rcp and shim_ast_owner(nd, parents) not in not_rcp:
+            for v in vals:
+                found.setdefault(v, nd.lineno)
+
+    for nd in py_ast.walk(tree):
+        if isinstance(nd, py_ast.Assign):
+            for tgt in nd.targets:
+                if isinstance(tgt, py_ast.Name) and rsn_re.search(tgt.id):
+                    _note(_consts(nd.value), nd, None)
+                elif isinstance(tgt, py_ast.Subscript) and isinstance(tgt.slice, py_ast.Constant) and tgt.slice.value in ("error", "reason"):
+                    _note(_consts(nd.value), nd, None)
+                elif isinstance(tgt, py_ast.Tuple) and isinstance(nd.value, py_ast.Tuple):
+                    for el, vl in zip(tgt.elts, nd.value.elts):
+                        if isinstance(el, py_ast.Name) and rsn_re.search(el.id):
+                            _note(_consts(vl), nd, None)
+        elif isinstance(nd, py_ast.Call) and isinstance(nd.func, py_ast.Attribute) and nd.func.attr == "append" and isinstance(nd.func.value, py_ast.Name) and rsn_re.search(nd.func.value.id) and nd.args:
+            _note(_consts(nd.args[0]), nd, None)
+    for nm, fn in funcs.items():
+        if nm in unpacked:
+            _note(_fn_rets(fn, unpacked[nm]), fn, nm)
+        elif rsn_re.search(nm) or nm in ref_srcs:
+            _note(_fn_rets(fn), fn, nm)
+
+    assert not {r: ln for r, ln in found.items() if r not in ACTION_REASON_CATEGORIES}
+    for exp_r in ("binding_changed", "hyperlink_frame_timeout", "target_activation_frame_timeout", "unknown_key_routing", "slider_scope_changed", "drag_grab_lost"):
+        assert exp_r in found
+
+    live_vals: set[str] = set()
+    for nm in ("_vnf_live_button_action", "_vnf_live_alternate_action", "_vnf_live_key_action", "_vnf_live_drag_click"):
+        for nd in py_ast.walk(funcs[nm]):
+            if isinstance(nd, py_ast.Call) and isinstance(nd.func, py_ast.Attribute) and nd.func.attr == "append" and getattr(nd.func.value, "id", None) == "refusal":
+                live_vals.update(_consts(nd.args[0]))
+            if isinstance(nd, py_ast.Assign) and any(getattr(t, "id", None) == "reason" for t in nd.targets):
+                live_vals.update(_consts(nd.value))
+    for nm in ref_srcs:
+        live_vals.update(_fn_rets(funcs[nm], {1, 2} if nm not in ("_vnf_binding_policy_refusal", "_vnf_key_scan_prepare") else None))
+    live_vals.discard("drag_click")
+    assert live_vals and not (live_vals - reasons_in("refused"))
+
+    offenders = []
+    for nd in py_ast.walk(tree):
+        if isinstance(nd, py_ast.Call) and isinstance(nd.func, py_ast.Name):
+            kws = {kw.arg: kw.value for kw in nd.keywords}
+            succ = kws.get("success")
+            fld = (isinstance(succ, py_ast.Constant) and succ.value is False) or (nd.func.id in ("_vnf_finish_native_command", "report_execution") and nd.args and isinstance(nd.args[0], py_ast.Constant) and nd.args[0].value is False)
+            if fld and "reason" not in kws and nd.func.id != "_vnf_refusal" and None not in kws:
+                offenders.append((nd.lineno, shim_ast_owner(nd, parents), nd.func.id))
+    assert offenders == []
+    fn_bk = funcs["_vnf_publish_back_result"]
+    nms_bk = [a.arg for a in fn_bk.args.args]
+    assert reason_category(fn_bk.args.defaults[nms_bk.index("reason") - len(nms_bk)].value) == "failed"
+
+
+def test_snc_back_result_phases_abandoned_click_render_start_checks_and_owner_veto() -> None:
+    from vnflight.action_outcome import action_verdict
+
+    def _run_back_res(state_in: dict[str, Any] | None, **kw: Any) -> list[dict[str, Any]]:
+        pub: list[dict[str, Any]] = []
+        rt = NS(_vnf_back_pending=state_in, _vnf_native_action_queue=None, action_binding_counts={})
+        stbs = {
+            "_vnf_runtime": rt,
+            "_VNF_NATIVE_DICT_TYPE": dict,
+            "_vnf_client": NS(_queue_post=lambda *_a, **_k: "item"),
+            "_vnf_publish_command_result": lambda _n, ev, deliver=None, retried=False: (pub.append(ev), deliver(ev) if deliver else "item")[1],
+        }
+        ns_br = load_shim_functions("_vnf_publish_back_result", "_vnf_receipt", namespace=dict(stbs))
+        ns_br.update(stbs)
+        ns_br["_vnf_publish_back_result"](False, "x", **kw)
+        return pub
+
+    assert _run_back_res(None) == []
+    pre_ev = {"type": "command_result", "command": "back", "reason": "kept_final"}
+    assert _run_back_res({"nonce": "b0", "instance_id": "i", "reset_generation": 1, "phase": "queued", "action": object(), "final_event": pre_ev}) == [pre_ev]
+    (q_ev,) = _run_back_res({"nonce": "b1", "instance_id": "i", "reset_generation": 1, "phase": "queued", "action": object()}, reason="replaced_before_execution")
+    assert q_ev["reason"] == "replaced_before_execution" and q_ev["execution_applied"] is False and action_verdict(dict(q_ev, delivery="sent", transaction_state="failed")).kind == "refused"
+    (d_ev,) = _run_back_res({"nonce": "b2", "instance_id": "i", "reset_generation": 1, "phase": "executed", "action": object()})
+    assert d_ev["execution_applied"] is True
+    (x_ev,) = _run_back_res({"nonce": "b3", "instance_id": "i", "reset_generation": 1, "phase": "executing", "action": object()})
+    assert x_ev["reason"] == "back_not_completed" and x_ev["outcome_unconfirmed"] is True and x_ev["retry_safe"] is False and "execution_applied" not in x_ev
+
+    pub_ab: list[Any] = []
+    cl_ab = NS(_closed=False, push_event=lambda _ev, return_item=False: "item")
+    rt_ab = NS(click_render_pending={"nonce": "a1", "client": cl_ab, "render_loss_reason": "scope_lost"}, action_binding_counts={})
+    stbs_ab = {"_vnf_runtime": rt_ab, "_vnf_client": cl_ab, "vnf_player": NS(enabled=True), "_VNF_NATIVE_DICT_TYPE": dict, "_vnf_publish_command_result": lambda n, ev, deliver=None, retried=False: (pub_ab.append((n, retried, deliver(ev))), "item")[1]}
+    ns_ab = load_shim_functions("_vnf_abandon_click_render", "_vnf_receipt", namespace=dict(stbs_ab))
+    ns_ab.update(stbs_ab)
+    ns_ab["_vnf_abandon_click_render"]("scope_lost")
+    assert pub_ab == [("a1", True, "item")] and rt_ab.click_render_pending is None
+
+    for mm_s, hl_s, rsn_s in ((False, True, "not_at_main_menu"), (True, False, "start_label_unavailable")):
+        psh_s: list[Any] = []
+        stbs_s = {"renpy": NS(store=NS(main_menu=mm_s), game=NS(contexts=[NS(info=None)]), exports=NS(has_label=lambda _l, _h=hl_s: _h)), "_vnf_runtime": NS(action_binding_counts={}), "_VNF_NATIVE_DICT_TYPE": dict, "_vnf_flow_command_refusal": lambda *_a: None, "_vnf_log": lambda *_a: None, "_vnf_text": str, "_vnf_client": NS(push_event=psh_s.append)}
+        ns_s = load_shim_functions("_vnf_cmd_start", "_vnf_receipt", "_vnf_refusal", namespace=dict(stbs_s))
+        ns_s.update(stbs_s)
+        ns_s["_vnf_cmd_start"]("start", {"label": "missing"})
+        assert psh_s[0]["reason"] == rsn_s and psh_s[0]["execution_applied"] is False
+
+    pub_pc: list[Any] = []
+    stbs_pc = {"_VNF_NATIVE_DICT_TYPE": dict, "_vnf_request": NS(action_nonce="n1", choice_attempt=None), "_vnf_runtime": NS(action_binding_counts={}), "_vnf_finish_choice_attempt": lambda _at, _ok, err, resolution=None: err, "_vnf_publish_command_result": lambda _n, ev, deliver=None: pub_pc.append(ev), "_vnf_client": NS(push_event=None)}
+    ns_pc = load_shim_functions("_vnf_report_pending_choice", "_vnf_receipt", namespace=dict(stbs_pc))
+    ns_pc.update(stbs_pc)
+    ns_pc["_vnf_report_pending_choice"](False, "The choice request ended.")
+    ns_pc["_vnf_request"].action_nonce = "n2"
+    ns_pc["_vnf_report_pending_choice"](True, None)
+    assert pub_pc[0]["reason"] == "choice_not_selected" and "reason" not in pub_pc[1]
+
+    for has_ms, exp_conf in ((False, True), (True, False)):
+        ns_io = load_shim_functions("_vnf_interaction_owner", namespace={"renpy": NS(store=NS(main_menu=False), exports=NS(get_screen=lambda nm, _m=has_ms: object() if _m and nm == "preferences" else None)), "_VNF_NATIVE_DICT_TYPE": dict, "_vnf_suspend_foreign_menu": lambda: None, "_vnf_has_modal_overlay": lambda: None, "_vnf_has_transient_custom_screen": lambda: None, "_vnf_current_menu_context": [None], "_vnf_autoskip": NS(pause_reasons=set()), "_vnf_request": NS(request_id=None, is_input=False), "_vnf_title_showing": lambda: False, "_vnf_is_generic_game_menu_showing": lambda **_k: True, "_vnf_get_showing_screens": lambda: [], "_vnf_screen_input_snapshot": lambda: ([],), "_vnf_overlay_screens": set(), "_vnf_passive_overlay_screens": set()})
+        ow_io = ns_io["_vnf_interaction_owner"]()
+        assert ow_io["confirmation_screen"] is exp_conf and bool(ow_io.get("ambiguous_menu")) is exp_conf
+
+    ctx_av = object()
+    p_tok, s_tok = {"id": "p1"}, {"shown_serial": 3}
+    for kind_o, cur_p, cur_s, exp_r in (("pause", p_tok, None, None), ("pause", {"id": "p2"}, None, "advance_pause_ended"), ("say", None, s_tok, None), ("say", None, {"shown_serial": 3}, "advance_dialogue_changed")):
+        res_av: list[Any] = []
+        act_av = lambda: True
+        pend_av = {"name": "advance", "nonce": "adv-1", "kind": "advance", "phase": "queued", "action": act_av, "advance_context": ctx_av, "advance_timeline": 1, "pause_owner": p_tok if kind_o == "pause" else None, "say_owner": s_tok if kind_o == "say" else None, "say_shown_serial": 3}
+        stbs_av = {"vnf_player": NS(enabled=True), "_vnf_runtime": NS(_vnf_native_action_queue=act_av, native_command_pending=pend_av, timeline_serial=1, _vnf_back_pending=None, _vnf_pending_click=None, _vnf_pending_click_action=None, action_binding_counts={}), "renpy": NS(game=NS(context=lambda: ctx_av, JumpOutException=type("J", (BaseException,), {})), display=NS(focus=NS(focus_list=[])), end_interaction=lambda _v: None), "_vnf_story_advance_block_reason": lambda: None, "_vnf_current_pause": lambda _cp=cur_p: _cp, "_vnf_presented_say": lambda _cs=cur_s: _cs, "_vnf_deliver_advance": lambda _a, **_k: ("ok", True), "_vnf_release_rewind_hold": lambda *_a: None, "_vnf_note_shim_advance": lambda *_a: None, "_vnf_finish_native_command": lambda ok=False, err=None, **kw: res_av.append(dict(kw, success=ok, error=err)), "_vnf_EndInteraction": type("E", (BaseException,), {}), "_VNF_CONTROL_EXCEPTIONS": (), "_VNF_NATIVE_LIST_TYPE": list, "_VNF_NATIVE_DICT_TYPE": dict, "_vnf_shim_resolved_flag": [False], "_vnf_current_menu_context": [None], "_vnf_clock": lambda: 1.0}
+        ns_av = load_shim_functions("_vnf_execute_native_action_once", "_vnf_refusal", namespace=dict(stbs_av))
+        ns_av.update(stbs_av)
+        ns_av["_vnf_execute_native_action_once"]()
+        assert (res_av[0]["success"] is True) if exp_r is None else (res_av[0]["reason"] == exp_r)

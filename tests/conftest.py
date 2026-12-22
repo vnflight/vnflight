@@ -31,6 +31,24 @@ for _name in _SHIM_BUILTIN_ALIASES:
 
 import pytest
 
+try:
+    from hypothesis import HealthCheck as _HealthCheck, settings as _hypothesis_settings
+except ImportError:  # pragma: no cover - optional only outside dev/CI environments
+    _hypothesis_settings = None
+else:
+    # A busy machine can pause any example. Judge examples by their result, not
+    # by elapsed time; the other health checks stay on.
+    _untimed = dict(deadline=None, suppress_health_check=[_HealthCheck.too_slow])
+    _hypothesis_settings.register_profile("local", **_untimed)
+    _hypothesis_settings.register_profile("ci", derandomize=True, database=None, **_untimed)
+    _active_hypothesis_profile = os.environ.get("HYPOTHESIS_PROFILE")
+    if _active_hypothesis_profile:
+        _hypothesis_settings.load_profile(_active_hypothesis_profile)
+    elif os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        _hypothesis_settings.load_profile("ci")
+    else:
+        _hypothesis_settings.load_profile("local")
+
 
 def pytest_configure(config):
     config.addinivalue_line('markers', 'real_connection_owner: the bridge checks registrations '
@@ -265,3 +283,133 @@ def simulated_story_time(monkeypatch):
     for module in (handlers, act_settle, presentation_lane, settle):
         monkeypatch.setattr(module, "time", clock)
     return clock
+
+
+@pytest.fixture
+def simulated_host_time(monkeypatch):
+    """Advance synchronous host client and handler poll loops when they would sleep."""
+    import time
+    from vnflight import act_settle, cli, client, handlers, presentation_lane, settle
+
+    class Clock:
+        now = time.monotonic()
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            assert seconds >= 0
+            self.now += seconds
+
+        def __getattr__(self, attr):
+            return getattr(time, attr)
+
+    clock = Clock()
+    for module in (act_settle, cli, client, handlers, presentation_lane, settle):
+        monkeypatch.setattr(module, "time", clock)
+    return clock
+
+
+@pytest.fixture(autouse=True)
+def _forbid_network_sockets_in_specs(request, monkeypatch):
+    """Canonical *_spec.py suites are strictly in-memory; fail fast and at teardown on any socket attempt."""
+    if not request.path.name.endswith("_spec.py"):
+        yield
+        return
+    from pathlib import Path
+    import socket
+    import threading
+    import traceback
+
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_bind = socket.socket.bind
+    violations: list[str] = []
+    violations_lock = threading.Lock()
+
+    def _in_stdlib_socketpair() -> bool:
+        return any(
+            Path(fr.filename).name == "socket.py" and "_socketpair" in fr.name
+            for fr in traceback.extract_stack()
+        )
+
+    def _forbidden_op(op: str, address: object) -> None:
+        msg = f"Network socket {op} forbidden in in-memory spec test: {address!r}"
+        with violations_lock:
+            violations.append(msg)
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda address, *a, **kw: _forbidden_op("create_connection", address),
+    )
+    monkeypatch.setattr(
+        socket,
+        "create_server",
+        lambda address, *a, **kw: _forbidden_op("create_server", address),
+    )
+    monkeypatch.setattr(
+        socket.socket,
+        "connect",
+        lambda self, address: real_connect(self, address)
+        if _in_stdlib_socketpair()
+        else _forbidden_op("connect", address),
+    )
+    monkeypatch.setattr(
+        socket.socket,
+        "connect_ex",
+        lambda self, address: real_connect_ex(self, address)
+        if _in_stdlib_socketpair()
+        else _forbidden_op("connect_ex", address),
+    )
+    monkeypatch.setattr(
+        socket.socket,
+        "bind",
+        lambda self, address: real_bind(self, address)
+        if _in_stdlib_socketpair()
+        else _forbidden_op("bind", address),
+    )
+    monkeypatch.setattr(
+        socket.socket,
+        "sendto",
+        lambda self, data, *args: _forbidden_op("sendto", args[-1] if args else None),
+    )
+    yield
+    with violations_lock:
+        recorded = list(violations)
+    if recorded:
+        pytest.fail("Forbidden network socket attempts in spec test:\n" + "\n".join(recorded))
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_gamestate_handles(monkeypatch):
+    """Close any unclosed GameState durability writer threads and playthrough log FDs after each test."""
+    import weakref
+    from vnflight import bridge as bridge_mod
+
+    constructed: weakref.WeakSet = weakref.WeakSet()
+    orig_init = bridge_mod.GameState.__init__
+
+    def _tracked_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        constructed.add(self)
+
+    monkeypatch.setattr(bridge_mod.GameState, "__init__", _tracked_init)
+    try:
+        yield
+    finally:
+        for gs in list(constructed):
+            try:
+                dur = getattr(gs, "_durability", None)
+                if dur is not None:
+                    dur.close()
+            except Exception:
+                pass
+            try:
+                close_log = getattr(gs, "_close_log", None)
+                if callable(close_log):
+                    close_log()
+            except Exception:
+                pass
+

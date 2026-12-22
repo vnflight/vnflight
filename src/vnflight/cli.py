@@ -1133,53 +1133,13 @@ def _restore_delivered_ledger(session: BridgeClient, client_state: Any, state_ke
         payload = getter(state_key)
     except Exception:
         return
-    if not isinstance(payload, dict):
-        return
-    ownership: set[tuple[Optional[int], int, int]] = set()
-    for item in payload.get("ownership") or []:
-        try:
-            gen, action_id, seq = item
-            key = (
-                None if gen is None else int(gen),
-                int(action_id),
-                int(seq),
-            )
-        except (TypeError, ValueError):
-            continue
-        # Negative source-only positions identify retired receipts. Zero
-        # cannot distinguish two different corrections to one action.
-        if key[1] > 0 and key[2] != 0:
-            ownership.add(key)
-    if not ownership:
-        return
-    generation = payload.get("reset_generation")
-    if generation is not None:
-        try:
-            session._action_delivery_reset_generation = int(generation)
-        except (TypeError, ValueError):
-            pass
-    session._delivered_action_event_ownership = ownership
-    session._delivered_action_events = {
-        (action_id, seq) for _gen, action_id, seq in ownership
-    }
+    session.restore_delivered_ledger(payload)
 
 
 def _persist_delivered_ledger(session: BridgeClient, client_state: Any, state_key: str) -> None:
-    ownership = getattr(session, "_delivered_action_event_ownership", None) or set()
-    generation = getattr(session, "_action_delivery_reset_generation", None)
-    payload = {
-        "reset_generation": generation,
-        "ownership": sorted(
-            [
-                [None if g is None else int(g), int(a), int(s)]
-                for g, a, s in ownership if s != 0
-            ],
-            key=lambda item: (-1 if item[0] is None else item[0], item[1], item[2]),
-        ),
-    }
     setter = getattr(client_state, "set_delivered_action_events", None)
     if setter is not None:  # absent only on a minimal test double
-        setter(state_key, payload)
+        setter(state_key, session.delivered_ledger_checkpoint())
 
 
 def _client_state_deferred_events(client_state: Any, state_key: str) -> list:

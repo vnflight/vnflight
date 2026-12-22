@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 
 from .credentials import CredentialRole, session_lock, write_private_document
+from .delivery_ownership import validate_ownership_tuples
 from .overlay_presentation import OverlayPresentationState
 from .presented_table import check_shown_decision, restore_shown_decision, shown_decision_snapshot
 
@@ -124,8 +125,9 @@ class ReaderContinuation:
             return attached
         for name, value in fields.items():
             setattr(client, name, value)
-        client._delivered_action_event_ownership = ownership
-        client._delivered_action_events = {(a, s) for _, a, s in ownership}
+        client.install_delivered_ownership(ownership)
+        if callable(getattr(client, 'restore_text_follows', None)):
+            client.restore_text_follows(saved.get('text_follows') or [])
         # Paired with the restored instance: the first read below clears the
         # presented table if the game instance or timeline has since changed.
         restore_shown_decision(client, shown)
@@ -175,6 +177,8 @@ class ReaderContinuation:
         saved = dict(version=1, binding=binding,
                      client={k: getattr(client, k, None) for k in _CLIENT_FIELDS},
                      ownership=list(client._delivered_action_event_ownership),
+                     text_follows=(client.text_follows_checkpoint()
+                                   if callable(getattr(client, 'text_follows_checkpoint', None)) else []),
                      shown_decision=shown_decision_snapshot(client),
                      overlay=_overlay_snapshot(ctx.overlay),
                      # The image checkpoint this reading position belongs to.
@@ -328,10 +332,9 @@ def _read_checkpoint(checkpoint):
     shown = saved['shown_decision']
     check_shown_decision(shown)
     overlay = _restore_overlay(saved['overlay'])
-    ownership = {tuple(key) for key in saved['ownership']}
-    if any(len(k) != 3 or (k[0] is not None and type(k[0]) is not int)
-           or type(k[1]) is not int or k[1] <= 0 or type(k[2]) is not int for k in ownership):
-        raise ValueError('Invalid delivery checkpoint')
+    ownership = validate_ownership_tuples(saved['ownership'])
+    if not isinstance(saved.get('text_follows', []), list):
+        raise ValueError('Invalid text_follows checkpoint')
     for name in ('_instance_reset_generation', '_action_delivery_reset_generation',
                  '_reset_gap_cursor', '_reset_gap_held_min', '_reset_read_held_min', '_abandoned_story_floor'):
         if fields.get(name) is not None and type(fields[name]) is not int:

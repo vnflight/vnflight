@@ -606,10 +606,12 @@ def restrict_private_file(path):
 
 
 @contextmanager
-def _session_file_lock(path, timeout: float = 5.0, *, create=True):
+def _session_file_lock(path, timeout: float = 5.0, *, create=True, clock=None, sleep=None):
     """One OS lock; mutation callers coordinate its lifetime through admission."""
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError("Invalid session lock timeout")
+    now_fn = time.monotonic if clock is None else clock
+    sleep_fn = time.sleep if sleep is None else sleep
     path = Path(path)
     if create:
         _session_private_directory(path.parent)
@@ -626,7 +628,7 @@ def _session_file_lock(path, timeout: float = 5.0, *, create=True):
             raise CredentialError('Unverified credential lock')
         if os.name != "nt":
             os.fchmod(fd, 0o600)
-        deadline = time.monotonic() + timeout
+        deadline = now_fn() + timeout
         while True:
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
@@ -642,10 +644,10 @@ def _session_file_lock(path, timeout: float = 5.0, *, create=True):
                 import errno
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
-                remaining = deadline - time.monotonic()
+                remaining = deadline - now_fn()
                 if remaining <= 0:
                     raise SessionLockTimeout("Credential session is busy") from None
-                time.sleep(min(0.05, remaining))
+                sleep_fn(min(0.05, remaining))
         # Windows byte-range locks can cover an empty file. Initialize only
         # after acquisition: another opener may have locked byte zero since
         # our size check, making an otherwise harmless marker write fail.
@@ -676,37 +678,39 @@ def _session_file_lock(path, timeout: float = 5.0, *, create=True):
 
 
 @contextmanager
-def session_lock(path, timeout: float = 5.0, *, create=True):
+def session_lock(path, timeout: float = 5.0, *, create=True, clock=None, sleep=None):
     """Wait without holding an unopened writer's place on a disposable inode."""
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError('Invalid session lock timeout')
+    now_fn = time.monotonic if clock is None else clock
+    sleep_fn = time.sleep if sleep is None else sleep
     path = Path(path)
     if path.name == '.credential-admission':
         raise CredentialError('Reserved credential coordination path')
     if not create:
         # Only read-only Windows callers use this path. Keep external reads
         # non-creating; an open reader also prevents Windows unlinking its lock.
-        with _session_file_lock(path, timeout, create=False):
+        with _session_file_lock(path, timeout, create=False, clock=clock, sleep=sleep):
             yield
         return
     gate = path.parent / '.credential-admission'
-    deadline = time.monotonic() + timeout
+    deadline = now_fn() + timeout
     while True:
         lease = None
         entered = False
         try:
-            with _session_file_lock(gate, max(0, deadline - time.monotonic())):
-                lease = _session_file_lock(path, 0)
+            with _session_file_lock(gate, max(0, deadline - now_fn()), clock=clock, sleep=sleep):
+                lease = _session_file_lock(path, 0, clock=clock, sleep=sleep)
                 lease.__enter__()
                 entered = True
             break
         except SessionLockTimeout:
             if entered:
                 lease.__exit__(None, None, None)
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now_fn()
             if remaining <= 0:
                 raise SessionLockTimeout('Credential session is busy') from None
-            time.sleep(min(.05, remaining))
+            sleep_fn(min(.05, remaining))
         except BaseException:
             if entered:
                 lease.__exit__(None, None, None)
@@ -762,9 +766,9 @@ def _session_sync_directory(path):
         os.close(fd)
 
 
-def _session_cleanup_temporaries(path: Path):
+def _session_cleanup_temporaries(path: Path, *, now_wall=None):
     """Under this session's lock, remove only old regular files of its writer format."""
-    cutoff = time.time() - 300
+    cutoff = (time.time() if now_wall is None else now_wall) - 300
     prefix = path.name + "."
     with os.scandir(path.parent) as entries:
         for entry in entries:
@@ -787,10 +791,24 @@ def _session_cleanup_temporaries(path: Path):
                 pass
 
 
-def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeout=5.0) -> dict:
+def _replace_private_file(temporary, target, *, sleep=None, retry=True, replace_fn=None):
+    sleep_fn = time.sleep if sleep is None else sleep
+    do_replace = os.replace if replace_fn is None else replace_fn
+    for attempt in range(5):
+        try:
+            do_replace(temporary, target)
+            return
+        except PermissionError:
+            if not retry or attempt == 4:
+                raise
+            sleep_fn(0.05 * (attempt + 1))
+
+
+def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeout=5.0,
+                   clock=None, wall_clock=None, sleep=None) -> dict:
     """Locked read-modify-write; initial is for an explicitly provisioned missing file."""
     path = Path(path)
-    with session_lock(path, timeout):
+    with session_lock(path, timeout, clock=clock, sleep=sleep):
         try:
             try:
                 value = validate_session(_read_private_json_unlocked(path))
@@ -812,7 +830,8 @@ def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeou
             raise SessionFormatError("Cannot replace a session's bridge binding")
         if value["principal"] != original_principal:
             raise SessionFormatError("Cannot replace a session's principal")
-        _session_cleanup_temporaries(path)
+        now_wall = None if wall_clock is None else wall_clock()
+        _session_cleanup_temporaries(path, now_wall=now_wall)
         fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
@@ -821,14 +840,7 @@ def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeou
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            for attempt in range(5):
-                try:
-                    os.replace(temporary, path)
-                    break
-                except PermissionError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.05 * (attempt + 1))
+            _replace_private_file(temporary, path, sleep=sleep)
             # A directory-sync error is an ambiguous durable outcome, not a reason
             # to retry a rename that has already consumed the temporary file.
             _session_sync_directory(path.parent)
@@ -840,7 +852,7 @@ def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeou
         return value
 
 
-def write_private_document(path, document, *, lock_path=None):
+def write_private_document(path, document, *, lock_path=None, clock=None, wall_clock=None, sleep=None):
     """Atomic protected write for typed operator credentials and bridge ownership.
 
     Callers validate their separate document schemas. Session mutations must use
@@ -849,8 +861,9 @@ def write_private_document(path, document, *, lock_path=None):
     path = Path(path).absolute()
     guard = Path(lock_path or path).absolute()
     held = os.path.normcase(str(guard.resolve())) in getattr(_session_held_locks, 'paths', set())
-    with (nullcontext() if held else session_lock(guard)):
-        _session_cleanup_temporaries(path)
+    with (nullcontext() if held else session_lock(guard, clock=clock, sleep=sleep)):
+        now_wall = None if wall_clock is None else wall_clock()
+        _session_cleanup_temporaries(path, now_wall=now_wall)
         fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -858,14 +871,7 @@ def write_private_document(path, document, *, lock_path=None):
                 json.dump(document, stream, ensure_ascii=True)
                 stream.flush()
                 os.fsync(stream.fileno())
-            for attempt in range(5):
-                try:
-                    os.replace(temporary, path)
-                    break
-                except PermissionError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(.05 * (attempt + 1))
+            _replace_private_file(temporary, path, sleep=sleep)
             _session_sync_directory(path.parent)
         finally:
             if os.path.exists(temporary):

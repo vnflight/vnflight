@@ -41,11 +41,12 @@ from .delivery_ownership import (
     _VISIBLE_STORY_EVENT_TYPES,
     _DECISION_EVENT_TYPES,
     _PREFETCH_BOOKKEEPING_EVENT_TYPES,
+    retired_receipt_delivery_key,
     row_shown_in_story_order,
 )
 from .lifecycle import has_actionable_screen_buttons, classify_lifecycle, item_is_disabled
 from .format import ENDING_ROW_TYPE, LIFECYCLE_ROW_TYPES, keep_reader_wording
-from .settle import screen_signature
+from .action_surface import screen_signature
 from .shim_schema import (
     transport_health,
     retryable_write_refusal,
@@ -3141,8 +3142,8 @@ class BridgeClient(ActionDeliveryOwnership):
                         # positions 0, 1, ... to -1, -2, ... so zero is never
                         # mistaken for a missing position across CLI restarts.
                         if not key[1] and event.get("type") == "command_result":
-                            source_seq = event.get("_source_seq")
-                            if key[0] <= 0 or type(source_seq) is not int or source_seq < 0:
+                            retired_key = retired_receipt_delivery_key(event)
+                            if retired_key is None:
                                 # No lasting claim. While this drain defers its
                                 # ack, repeated polls can return the same row.
                                 cursor = latest.get("delivery_cursor")
@@ -3153,7 +3154,7 @@ class BridgeClient(ActionDeliveryOwnership):
                                     unpositioned[index] = event
                                 events.append(event)
                                 continue
-                            key = (key[0], -1 - source_seq)
+                            key = retired_key
                         if key in prefetched_keys:
                             continue
                         if self._action_event_was_delivered(
@@ -6432,59 +6433,32 @@ class BridgeClient(ActionDeliveryOwnership):
 
     def text_follows_hold(self, game_state: Any, story_rows: Any = (), *,
                           now: float | None = None) -> float:
-        """Seconds a reply may still wait for this surface's text (act_settle).
-
-        *story_rows* are rows read with or after *game_state*: a story row
-        stamped after it is the text arriving, which releases the hold.
-        """
-        from .act_settle import text_follows_marker, text_follows_release, text_follows_remaining
-        marker = text_follows_marker(game_state)
-        if marker is None:
-            return 0.0
+        """Seconds a reply may still wait for this surface's text (act_settle)."""
+        from .act_settle import text_follows_hold_for_state
         seen = self.__dict__.setdefault("_text_follows_seen", {})
-        if marker["seq"] is not None and any(
-                isinstance(row, dict) and row.get("type") in _TEXT_FOLLOWS_STORY_TYPES
-                and type(row.get("_seq")) is int and row["_seq"] > marker["seq"]
-                for row in story_rows or ()):
-            text_follows_release(marker, seen)
-        return text_follows_remaining(marker, seen, time.monotonic() if now is None else now)
+        return text_follows_hold_for_state(
+            seen, game_state, story_rows,
+            now=time.monotonic() if now is None else now,
+        )
 
     def text_follows_checkpoint(self) -> list:
-        """The held surfaces, for a process-spanning session (the CLI).
-
-        Rows of [shim instance, interaction serial, first seen as wall time,
-        or None once released]: the hold's monotonic clock does not outlive
-        the process, so the next one converts it back (restore_text_follows).
-        """
-        now_mono, now_wall = time.monotonic(), time.time()
-        rows = []
-        for key, first in (self.__dict__.get("_text_follows_seen") or {}).items():
-            if len(key) != 2:
-                continue
-            released = first == float("-inf")
-            rows.append([key[0], key[1], None if released else now_wall - (now_mono - first)])
-        return rows
+        """The held surfaces, for a process-spanning session (CLI or MCP restart)."""
+        from .act_settle import text_follows_checkpoint_rows
+        return text_follows_checkpoint_rows(
+            self.__dict__.get("_text_follows_seen"),
+            now_mono=time.monotonic(),
+            now_wall=time.time(),
+        )
 
     def restore_text_follows(self, rows: Any) -> None:
         """Restore held surfaces saved by text_follows_checkpoint."""
-        from .act_settle import _TEXT_FOLLOWS_REMEMBERED, text_follows_note
-        import math
-        if not isinstance(rows, list):
-            return
-        now_mono, now_wall = time.monotonic(), time.time()
-        seen = self.__dict__.setdefault("_text_follows_seen", {})
-        for row in rows[-_TEXT_FOLLOWS_REMEMBERED:]:
-            if (not isinstance(row, list) or len(row) != 3 or not isinstance(row[0], str)
-                    or not (row[1] is None or type(row[1]) is int)):
-                continue
-            first = row[2]
-            if first is None:
-                text_follows_note(seen, (row[0], row[1]), float("-inf"))
-            elif (type(first) in (int, float) and math.isfinite(first)
-                  and float(first) <= now_wall):
-                # A start time in the future (the wall clock went back) or
-                # not a finite number is no evidence of when it was seen.
-                text_follows_note(seen, (row[0], row[1]), now_mono - (now_wall - float(first)))
+        from .act_settle import restore_text_follows_rows
+        restore_text_follows_rows(
+            self.__dict__.setdefault("_text_follows_seen", {}),
+            rows,
+            now_mono=time.monotonic(),
+            now_wall=time.time(),
+        )
 
     def _remember_actionable_state(self, raw):
         """Cache what a full state read observed. A read never moves the

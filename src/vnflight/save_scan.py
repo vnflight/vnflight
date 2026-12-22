@@ -254,14 +254,17 @@ def iter_save_files(path: Path, recursive: bool = False, *, _cancelled=None,
 _LINK_REPARSE_TAGS = (0xA0000003, 0xA000000C)
 
 
-def bounded_save_scan(root: Path, recursive: bool = False) -> dict[str, Any]:
+def bounded_save_scan(root: Path, recursive: bool = False, *, timeout: float | None = None,
+                      clock=None) -> dict[str, Any]:
     """Bound the MCP response and admit at most one filesystem scan per process.
 
     OS reads cannot be cancelled safely by Python threads. A timed-out worker
     stops at its next cancellation point; until then further scans fail busy.
     The daemon owns no writes and cannot keep MCP shutdown waiting for a disk.
     """
-    deadline = time.monotonic() + MCP_SAVE_SCAN_TIMEOUT
+    now_fn = time.monotonic if clock is None else clock
+    budget = MCP_SAVE_SCAN_TIMEOUT if timeout is None else timeout
+    deadline = now_fn() + budget
     base = {"path": str(root), "recursive": recursive}
     # Reject remote shares and device namespaces before any filesystem I/O.
     if str(root).replace("\\", "/").startswith(("//", "/??/")):
@@ -300,7 +303,7 @@ def bounded_save_scan(root: Path, recursive: bool = False) -> dict[str, Any]:
         capacity.release()
         raise
     try:
-        return replies.get(timeout=max(0.0, deadline - time.monotonic()))
+        return replies.get(timeout=max(0.0, deadline - now_fn()))
     except queue.Empty:
         cancelled.set()
         return dict(base, error="save_scan_timed_out", incomplete=True,

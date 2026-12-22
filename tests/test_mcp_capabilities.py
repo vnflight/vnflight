@@ -924,7 +924,12 @@ def test_start_owned_bridge_package_mode_uses_bridge_module(monkeypatch, tmp_pat
         admin_token="-leading-dash",
     )
 
-    assert cmd[0] == sys.executable
+    expected_exe = (
+        sys._base_executable
+        if (os.name == "nt" and sys.implementation.name == "cpython" and sys.prefix != sys.base_prefix)
+        else sys.executable
+    )
+    assert cmd[0] == expected_exe
     assert cmd[1:3] == ["-m", "vnflight.bridge"]
     assert "--token=-leading-dash" not in cmd
     assert "--token" not in cmd
@@ -950,7 +955,12 @@ def test_start_owned_bridge_single_file_mode_reinvokes_artifact(
         admin_token="-leading-dash",
     )
 
-    assert cmd[:3] == [sys.executable, str(artifact), "bridge"]
+    expected_exe = (
+        sys._base_executable
+        if (os.name == "nt" and sys.implementation.name == "cpython" and sys.prefix != sys.base_prefix)
+        else sys.executable
+    )
+    assert cmd[:3] == [expected_exe, str(artifact), "bridge"]
     assert "--port" in cmd and "9999" in cmd
     assert "--token=-leading-dash" not in cmd
     assert "--token" not in cmd

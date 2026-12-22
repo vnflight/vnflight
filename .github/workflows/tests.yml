@@ -20,6 +20,7 @@ jobs:
         shard: [0, 1, 2, 3]
     env:
       PYTHONIOENCODING: utf-8
+      HYPOTHESIS_PROFILE: ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

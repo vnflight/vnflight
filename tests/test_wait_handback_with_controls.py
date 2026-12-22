@@ -11,13 +11,14 @@ import time
 
 import pytest
 
-from vnflight import handlers
+from vnflight import handlers, settle
 from scripted_game import _travel_rows, call, game, running_bridge  # noqa: F401
 
 
 @pytest.mark.parametrize("controls", [True, False])
 def test_the_story_window_hint_is_left_out_when_controls_are_shown(game, monkeypatch, controls):  # noqa: F811
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
+    monkeypatch.setattr(settle, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     g = game("handback-%s" % controls)
     g.ev("narration", text="A fork.")
     g.menu("m1", ["Left", "Right"])
@@ -60,6 +61,7 @@ def test_only_a_selectable_game_control_suppresses_the_hand_back(game, monkeypat
     category is answered by label (absent from the numbered controls) and
     is a decision."""
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
+    monkeypatch.setattr(settle, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     g = game("handback-%s" % case)
     g.ev("narration", text="A fork.")
     g.menu("m1", ["Left", "Right"])
@@ -95,6 +97,7 @@ def test_the_answered_menu_in_the_act_prefix_does_not_disarm_the_story_window(ga
     # Make the window due at the first line. Keep that frame stable:
     # another line during the final read would correctly hide its controls.
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+    monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("answer-prefix")
     g.menu("intro", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]
@@ -142,6 +145,7 @@ def test_the_answered_menu_in_the_act_prefix_does_not_disarm_the_story_window(ga
 def test_story_window_at_a_new_button_reads_its_late_caption(game, monkeypatch, redraw, ordinary):
     if not ordinary:
         monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+        monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("caption-tail")
     g.menu("intro", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]
@@ -203,6 +207,7 @@ def test_a_settling_action_with_only_navigation_never_promises_choices(game, mon
     from test_button_passage import panel, AFM
     if route == "act":
         monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+        monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("navigation-during-story")
     g.menu("a", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]
@@ -251,6 +256,7 @@ def test_settling_note_names_only_real_choices_if_an_older_action_is_active(game
 
 def test_plain_wait_on_an_applied_action_gives_one_continuation_after_story(game, monkeypatch):
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+    monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("plain-continuation")
     g.menu("a", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]

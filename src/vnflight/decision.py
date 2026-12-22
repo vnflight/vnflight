@@ -5,6 +5,18 @@ import json
 
 
 BINDING_FIELDS = frozenset({"binding_revision", "binding_support"})
+DECISION_TIMELINE_FIELDS = (
+    "instance_id", "reset_generation", "epoch", "timeline_serial", "shim_instance",
+)
+DECISION_IDENTITY_FIELDS = DECISION_TIMELINE_FIELDS + ("interaction_owner",)
+
+
+def is_story_choice_row(row) -> bool:
+    """True for a story-menu choice row (never a screen/button ChoiceReturn row)."""
+    return bool(
+        row.get("source") == "choice"
+        or (not row.get("source") and row.get("type") == "choice")
+    )
 
 
 def choice_surface_matches_request(pending, screen):
@@ -103,8 +115,8 @@ class DecisionRef:
     @classmethod
     def from_binding(cls, binding, *, target=None, numbered=False):
         binding = binding or {}
-        return cls(tuple(binding.get(k) for k in (
-            "instance_id", "reset_generation", "epoch", "timeline_serial", "shim_instance")),
+        return cls(
+            tuple(binding.get(k) for k in DECISION_TIMELINE_FIELDS),
             binding.get("request_id"), binding.get("surface"), target, numbered,
             binding.get("target_occurrences"), binding.get("interaction_owner"))
 
@@ -149,8 +161,7 @@ def decision_change(ref, current, *, interactions=(), dispatched=False,
             # row's historical binding is checked once that row is selected.
             return (None if presentation_only or ref.occurrences == live.occurrences
                     else "occurrences")
-    is_choice = (ref.target.get("source") == "choice"
-                 or (not ref.target.get("source") and ref.target.get("type") == "choice"))
+    is_choice = is_story_choice_row(ref.target)
     if is_choice:
         if ref.request_id != live.request_id:
             return "request"

@@ -12,6 +12,7 @@ future poll-scheduling change from quietly rewriting when an act is done.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -34,14 +35,21 @@ STORY_COMPOSITION_SECONDS = 3.0
 STORY_IDLE_SECONDS = 20.0
 
 
+def _real_number(value: Any) -> float | None:
+    """Convert non-boolean int/float values, rejecting NaN while preserving +/-inf for clamping."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or math.isnan(value):
+        return None
+    return float(value)
+
+
 def _seconds_from_env(name, default, low, high):
     try:
-        value = float(os.environ.get(name, default))
+        parsed = _real_number(float(os.environ.get(name, default)))
     except ValueError:
         return default
-    if value != value:  # NaN
+    if parsed is None:
         return default
-    return min(high, max(low, value))
+    return min(high, max(low, parsed))
 
 
 CALL_BUDGET_SECONDS = _seconds_from_env("VNFLIGHT_CALL_SECONDS", 300.0, 60.0, 600.0)
@@ -56,18 +64,18 @@ _ACT_STORY_HANDBACK_SECONDS = _seconds_from_env(
 
 def clamp_story_window(value) -> float | None:
     """A configured story window in seconds, within the call budget; None if invalid."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    num = _real_number(value)
+    if num is None:
         return None
-    return min(STORY_WINDOW_LIMITS[1], max(STORY_WINDOW_LIMITS[0], float(value)))
+    return min(STORY_WINDOW_LIMITS[1], max(STORY_WINDOW_LIMITS[0], num))
 
 
 def story_handback_seconds(budget: float | None, window: float | None = None) -> float:
     """Effective cap. The calling transport may impose an earlier deadline."""
     window = _ACT_STORY_HANDBACK_SECONDS if window is None else window
     floor = min(window, STORY_IDLE_SECONDS)
-    if not isinstance(budget, (int, float)) or budget != budget:
-        return floor
-    return max(floor, min(window, float(budget)))
+    num = _real_number(budget)
+    return floor if num is None else max(floor, min(window, num))
 
 
 # Text that follows its decision surface. A game adapter may declare a
@@ -85,30 +93,46 @@ TEXT_FOLLOWS_MAX_SECONDS = 5.0
 _TEXT_FOLLOWS_REMEMBERED = 32
 
 
+def _is_nvl_choice_preview_row(row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    actions = row.get("action_names")
+    return (
+        row.get("source") == "button"
+        and row.get("screen") == "nvl"
+        and row.get("type") == "choice"
+        and isinstance(actions, (list, tuple))
+        and len(actions) > 1
+        and "ChoiceReturn" in actions
+    )
+
+
+def _is_nvl_choice_preview(game_state: dict) -> bool:
+    """NVL can draw a composite ChoiceReturn button before the menu callback
+    publishes its question and request ID."""
+    rows = game_state.get("interactions")
+    return (
+        not game_state.get("choice_request_id")
+        and not game_state.get("publication_refused")
+        and type(game_state.get("interaction_serial")) is int
+        and isinstance(rows, (list, tuple))
+        and any(_is_nvl_choice_preview_row(row) for row in rows)
+    )
+
+
 def text_follows_marker(game_state: Any) -> dict | None:
     """The shim text hold or the native NVL preview before menu publication."""
     if not isinstance(game_state, dict):
         return None
-    seconds = game_state.get("_text_follows")
-    # NVL can draw a composite ChoiceReturn button before the menu callback
-    # publishes its question and request ID. This is a preview, unlike a
-    # game's own map of Return/Jump buttons.
-    rows = game_state.get("interactions")
-    if (seconds is None and not game_state.get("choice_request_id")
-            and not game_state.get("publication_refused")
-            and type(game_state.get("interaction_serial")) is int
-            and isinstance(rows, (list, tuple))
-            and any(isinstance(row, dict) and row.get("source") == "button"
-                    and row.get("screen") == "nvl" and row.get("type") == "choice"
-                    and isinstance(row.get("action_names"), (list, tuple))
-                    and len(row["action_names"]) > 1 and "ChoiceReturn" in row["action_names"]
-                    for row in rows)):
-        seconds = TEXT_FOLLOWS_MAX_SECONDS
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds > 0:
+    raw_seconds = game_state.get("_text_follows")
+    if raw_seconds is None and _is_nvl_choice_preview(game_state):
+        raw_seconds = TEXT_FOLLOWS_MAX_SECONDS
+    seconds = _real_number(raw_seconds)
+    if seconds is None or seconds <= 0:
         return None
     seq = game_state.get("_seq")
     return {
-        "seconds": min(float(seconds), TEXT_FOLLOWS_MAX_SECONDS),
+        "seconds": min(seconds, TEXT_FOLLOWS_MAX_SECONDS),
         "key": [str(game_state.get("_shim_instance") or ""), game_state.get("interaction_serial")],
         "seq": seq if type(seq) is int else None,
     }
@@ -144,6 +168,71 @@ def text_follows_note(seen: dict, key: tuple, first_seen: float) -> None:
     seen[key] = first_seen
     while len(seen) > _TEXT_FOLLOWS_REMEMBERED:
         seen.pop(next(iter(seen)))
+
+
+# Story event types whose arrival after a marked game_state releases its hold.
+TEXT_FOLLOWS_STORY_TYPES = frozenset({"dialogue", "narration", "screen_text", "notification"})
+
+
+def text_follows_hold_for_state(
+    seen: dict,
+    game_state: Any,
+    story_rows: Any = (),
+    *,
+    now: float,
+) -> float:
+    """Seconds a reply may still wait for *game_state*'s trailing text."""
+    marker = text_follows_marker(game_state)
+    if marker is None:
+        return 0.0
+    marker_seq = marker["seq"]
+    if marker_seq is not None and any(
+        isinstance(row, dict)
+        and row.get("type") in TEXT_FOLLOWS_STORY_TYPES
+        and type(row.get("_seq")) is int
+        and row["_seq"] > marker_seq
+        for row in story_rows or ()
+    ):
+        text_follows_release(marker, seen)
+    return text_follows_remaining(marker, seen, now)
+
+
+def text_follows_checkpoint_rows(
+    seen: dict | None,
+    *,
+    now_mono: float,
+    now_wall: float,
+) -> list:
+    """Serialize held surfaces to wall-clock start times (or None once released)."""
+    rows = []
+    for key, first in (seen or {}).items():
+        if len(key) != 2:
+            continue
+        released = first == float("-inf")
+        rows.append([key[0], key[1], None if released else now_wall - (now_mono - first)])
+    return rows
+
+
+def restore_text_follows_rows(
+    seen: dict,
+    rows: Any,
+    *,
+    now_mono: float,
+    now_wall: float,
+) -> None:
+    """Restore held surfaces serialized by ``text_follows_checkpoint_rows``."""
+    if not isinstance(rows, list):
+        return
+    for row in rows[-_TEXT_FOLLOWS_REMEMBERED:]:
+        if (not isinstance(row, list) or len(row) != 3 or not isinstance(row[0], str)
+                or not (row[1] is None or type(row[1]) is int)):
+            continue
+        first = row[2]
+        if first is None:
+            text_follows_note(seen, (row[0], row[1]), float("-inf"))
+        elif (type(first) in (int, float) and math.isfinite(first)
+              and float(first) <= now_wall):
+            text_follows_note(seen, (row[0], row[1]), now_mono - (now_wall - float(first)))
 
 
 _ACT_SETTLE_POLL_CHUNK_SECONDS = 5.0

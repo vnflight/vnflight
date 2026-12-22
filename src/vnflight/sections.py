@@ -210,12 +210,15 @@ def _find_section(known: dict, name: str):
 
 def display_names(headers) -> dict:
     """A header's display name: its short name when no other header shares it."""
-    headers = list(headers)
-    counts = {}
-    for header in headers:
-        counts[_section_key(short_name(header))] = counts.get(_section_key(short_name(header)), 0) + 1
-    return {header: short_name(header) if counts[_section_key(short_name(header))] == 1 else header
-            for header in headers}
+    resolved = [(header, short_name(header)) for header in headers]
+    counts: dict[str, int] = {}
+    for _header, short in resolved:
+        key = _section_key(short)
+        counts[key] = counts.get(key, 0) + 1
+    return {
+        header: (short if counts[_section_key(short)] == 1 else header)
+        for header, short in resolved
+    }
 
 
 def _is_open(view_open: dict, header: str, collapse: str) -> bool:

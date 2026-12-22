@@ -60,14 +60,61 @@ def row_shown_in_story_order(event) -> bool:
     return row_rendered_for_reader(event)
 
 
-def _event_seq(event: dict | None) -> int:
-    if not isinstance(event, dict):
-        return 0
+def _int_coord(value: object) -> int:
     try:
-        return int(event.get("_seq", 0) or 0)
-    except (TypeError, ValueError):
+        return int(value or 0)
+    except (AttributeError, TypeError, ValueError):
         return 0
 
+
+def _event_seq(event: dict | None) -> int:
+    return _int_coord(event.get("_seq", 0)) if isinstance(event, dict) else 0
+
+
+def _action_event_key(event: object) -> tuple[int, int]:
+    if not isinstance(event, dict):
+        return (0, 0)
+    return (_int_coord(event.get("action_id", 0)), _int_coord(event.get("_seq", 0)))
+
+
+def _ownership_sort_key(item: tuple[int | None, int, int]) -> tuple[int, int, int]:
+    return (-1 if item[0] is None else item[0], item[1], item[2])
+
+
+def retired_receipt_delivery_key(event: object) -> tuple[int, int] | None:
+    """Durable negative outbox coordinate for a retired command_result receipt.
+
+    Retired receipts bypass the live stream (``_seq == 0``). Mapping nonnegative
+    outbox ``_source_seq`` values ``0, 1, ...`` to ``-1, -2, ...`` keeps position
+    zero distinct from an unpositioned correction across CLI restarts. Returns
+    ``None`` when the receipt lacks a valid outbox position and must not claim
+    permanent ownership.
+    """
+    if not isinstance(event, dict):
+        return None
+    action_id = _int_coord(event.get("action_id", 0))
+    source_seq = event.get("_source_seq")
+    if action_id <= 0 or type(source_seq) is not int or source_seq < 0:
+        return None
+    return (action_id, -1 - source_seq)
+
+
+
+def validate_ownership_tuples(raw: object) -> set[tuple[int | None, int, int]]:
+    """Strictly validate serialized [reset_generation, action_id, seq] triples."""
+    if not isinstance(raw, list):
+        raise ValueError("Invalid delivery checkpoint")
+    ownership: set[tuple[int | None, int, int]] = set()
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise ValueError("Invalid delivery checkpoint")
+        gen, action_id, seq = item
+        if ((gen is not None and type(gen) is not int)
+                or type(action_id) is not int or action_id <= 0
+                or type(seq) is not int or seq == 0):
+            raise ValueError("Invalid delivery checkpoint")
+        ownership.add((gen, action_id, seq))
+    return ownership
 
 
 class ActionDeliveryOwnership:
@@ -134,20 +181,14 @@ class ActionDeliveryOwnership:
         covers a narration row emitted immediately before its successor menu
         without absorbing operator traffic or another game source.
         """
-        try:
-            owned_action_id = int(action_id or 0)
-        except (TypeError, ValueError):
-            owned_action_id = 0
+        owned_action_id = _int_coord(action_id)
         if owned_action_id <= 0 and not include_unowned:
             return []
         claimed = []
         remaining = []
         crossed_foreign_boundary = False
         for event in list(getattr(self, "_prefetched_events", []) or []):
-            try:
-                event_action_id = int(event.get("action_id", 0) or 0)
-            except (AttributeError, TypeError, ValueError):
-                event_action_id = 0
+            event_action_id = _int_coord(event.get("action_id", 0)) if isinstance(event, dict) else 0
             event_in_source_interval = False
             if (
                 event_action_id == 0
@@ -213,10 +254,7 @@ class ActionDeliveryOwnership:
             return [], False
         if upper <= 0:
             return [], False
-        try:
-            allowed_action_id = int(ordinary_action_id or 0)
-        except (TypeError, ValueError):
-            allowed_action_id = 0
+        allowed_action_id = _int_coord(ordinary_action_id)
 
         prefetched = list(getattr(self, "_prefetched_events", []) or [])
         claim_indexes = []
@@ -321,20 +359,57 @@ class ActionDeliveryOwnership:
 
     def _trim_action_event_delivery_ownership(self) -> None:
         ownership = self._delivered_action_event_ownership
-        overflow = len(ownership) - self._MAX_DELIVERED_ACTION_EVENTS
-        if overflow > 0:
-            ordered = sorted(
-                ownership,
-                key=lambda item: (
-                    -1 if item[0] is None else item[0], item[1], item[2],
-                ),
-            )
-            for owned in ordered[:overflow]:
+        limit = getattr(self, "_MAX_DELIVERED_ACTION_EVENTS", 4096)
+        if len(ownership) > limit:
+            for owned in sorted(ownership, key=_ownership_sort_key)[:len(ownership) - limit]:
                 ownership.discard(owned)
         self._delivered_action_events = {
             (action_id, seq)
             for _generation, action_id, seq in ownership
         }
+
+    def delivered_ledger_checkpoint(self) -> dict:
+        """Serialize generation-qualified occurrence ownership for CLI checkpoints."""
+        ownership = getattr(self, "_delivered_action_event_ownership", None) or set()
+        return {
+            "reset_generation": getattr(self, "_action_delivery_reset_generation", None),
+            "ownership": [
+                [None if g is None else int(g), int(a), int(s)]
+                for g, a, s in sorted(ownership, key=_ownership_sort_key)
+                if s != 0
+            ],
+        }
+
+    def restore_delivered_ledger(self, payload: object) -> None:
+        """Restore serialized occurrence ownership, dropping zero/malformed coordinates."""
+        if not isinstance(payload, dict):
+            return
+        ownership: set[tuple[int | None, int, int]] = set()
+        for item in payload.get("ownership") or []:
+            try:
+                gen, action_id, seq = item
+                key = (None if gen is None else int(gen), int(action_id), int(seq))
+            except (TypeError, ValueError):
+                continue
+            if key[1] > 0 and key[2] != 0:
+                ownership.add(key)
+        if not ownership:
+            return
+        generation = payload.get("reset_generation")
+        if generation is not None:
+            try:
+                self._action_delivery_reset_generation = int(generation)
+            except (TypeError, ValueError):
+                pass
+        self._delivered_action_event_ownership = ownership
+        self._trim_action_event_delivery_ownership()
+
+    def install_delivered_ownership(
+        self, ownership: set[tuple[int | None, int, int]],
+    ) -> None:
+        """Install a pre-validated ownership set and synchronize the pair index."""
+        self._delivered_action_event_ownership = set(ownership)
+        self._trim_action_event_delivery_ownership()
 
     def _record_delivered_action_events(
         self, keys, *, reset_generation: object = None,
@@ -361,13 +436,7 @@ class ActionDeliveryOwnership:
         claimed = []
         claimed_keys = []
         for event in events:
-            try:
-                key = (
-                    int(event.get("action_id", 0) or 0),
-                    int(event.get("_seq", 0) or 0),
-                )
-            except (AttributeError, TypeError, ValueError):
-                key = (0, 0)
+            key = _action_event_key(event)
             if key[0] > 0 and key[1] > 0:
                 if self._action_event_was_delivered(
                     key, reset_generation=reset_generation,

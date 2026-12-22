@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext, ExitStack
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -110,122 +111,101 @@ from .action_surface import (
 )
 from .overlay import align_row_provenance, passive_rows_delta
 from .reset_policy import RESET_FIELDS, RESET_POLICY
+from .slot_transactions import (
+    ACTION_EVENT_TYPES,
+    ACTION_OUTCOME_EVENT_TYPES,
+    ACTION_TRAILING_EVENT_TYPES,
+    ACT_PROCESS_CLOCK_FIELDS,
+    ACT_RESULT_ENVELOPE_KEYS,
+    FAILED_RECEIPT_FIELDS,
+    GenerationFence,
+    MAX_REWIND_LANDINGS,
+    REWIND_LANDING_ROWS,
+    SUPERSEDING_COMMANDS,
+    TOMBSTONE_KEYS,
+    abandon_rewind_landing,
+    act_receipt_mode,
+    act_record_delivery,
+    admission_hold_expiry,
+    apply_drag_receipt_record,
+    bridge_expiry_deadline,
+    build_transaction_view,
+    capture_rewind_landing,
+    check_post_settle_attribution,
+    click_render_failure,
+    click_render_unconfirmed,
+    command_replay_args,
+    command_replay_signature,
+    compact_transaction_record,
+    copy_failed_receipt_fields,
+    copy_receipt_error,
+    decide_act_receipt,
+    dispatch_exit_error,
+    drag_receipt_matches,
+    fail_click_observation_record,
+    fail_drag_observation_record,
+    finalize_transaction_if_quiet,
+    is_final_act_receipt,
+    keep_rewind_landing,
+    mark_settled_window,
+    receipt_position,
+    release_idle_admission_record,
+    retire_act_record,
+    revoke_released_admission_record,
+    sanitize_act_invocation,
+    settle_transaction_record,
+    shim_heartbeat_alive,
+    touch_transaction,
+    transaction_holds_admission,
+    transaction_pending,
+    transaction_settle_grace,
+    transaction_without_process_clocks,
+)
+from .slot_admission import (
+    ADMISSION_DEADLINE_UNSET,
+    act_payload_signature,
+    build_decision_binding,
+    command_replay_window_matches,
+    decide_act_admission_candidate,
+    decide_act_admission_commit,
+    decide_act_admission_preflight,
+    decide_command_observation,
+    decide_command_submission,
+    decide_expired_queued_commands,
+    decide_finalize_act_dispatch,
+    decide_head_command_lease,
+    decide_settle_observation,
+    decide_stale_expiries,
+    decide_stale_head_acts,
+    decide_supersede_for_command,
+    decide_transaction_event,
+    held_line_successor,
+    is_act_decision_current,
+    prepare_act_envelope,
+    trim_command_admissions,
+    validate_command_observation_envelope,
+    withdraw_held_line_record,
+)
 
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
 
-_ACT_PROCESS_CLOCK_FIELDS = frozenset({
-    'last_event_at', 'settle_observed_at', 'settle_observed_first_at',
-    'applied_elapsed_at', 'dispatched_at', 'reserved_at',
-    'decision_deadline',
-})
+_ACT_PROCESS_CLOCK_FIELDS = ACT_PROCESS_CLOCK_FIELDS
 _DECISION_DEADLINE_UNSET = object()
 
 
 def _bridge_expiry_deadline(expires):
     """Translate an optional wire epoch exactly once on process admission."""
-    if expires is None:
-        return None
-    now = time.monotonic()
-    try:
-        if type(expires) in (int, float) and math.isfinite(expires):
-            return now + max(0.0, expires - time.time())
-    except OverflowError:
-        pass  # JSON integers need not fit a clock value.
-    return now  # Invalid expiry cannot grant a live decision.
+    return bridge_expiry_deadline(expires, now_mono=time.monotonic(), now_wall=time.time())
 
 
-def _act_record_delivery(record):
-    """Did this act reach the game? A stored answer wins; older records derive it."""
-    if record.get("delivery"):
-        return record["delivery"]
-    state = record.get("transaction_state")
-    if state == "rejected":
-        return DELIVERY_NOT_SENT
-    if state in ("applied", "settled"):
-        return DELIVERY_SENT
-    if record.get("dispatched"):
-        # Served to the shim's poll; its receipt has not arrived.
-        return DELIVERY_UNKNOWN
-    return DELIVERY_NOT_SENT if state == "failed" else DELIVERY_QUEUED
-
-
-def _copy_receipt_error(record, event):
-    """A shim receipt's error and its CLI wording travel together."""
-    record["error"] = event.get("error") or event.get("message")
-    if isinstance(event.get("error_cli"), str) and event.get("error"):
-        record["error_cli"] = event["error_cli"]
-    else:
-        record.pop("error_cli", None)
-
-
-def _transaction_without_process_clocks(record):
-    """Elapsed clocks belong to this process, never to a journal or reply."""
-    return {key: value for key, value in record.items() if key not in _ACT_PROCESS_CLOCK_FIELDS}
-
-
-def _command_replay_signature(command):
-    """A nonce's payload identity: the command without its nonce.
-
-    A load keeps its original selector even if the engine later reports
-    a different physical slot.
-    """
-    command = {key: value for key, value in command.items() if key != "nonce"}
-    if "args" in command:
-        command["args"] = _command_replay_args(command.get("name"), command["args"])
-    return json.dumps(command, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
-
-
-def _command_replay_args(name, args):
-    from .save_names import load_retry_args
-    if name == "load":
-        return load_retry_args(args) or args
-    return args
-
-
-class GenerationFence:
-    """One frozen generation write and its not-yet-published transition.
-
-    A failed fsync may leave the complete record on disk. Until this exact
-    record is synced, neither the old generation nor the new one admits work.
-    The slot writer retries it; a successful unrelated write cannot release it.
-    """
-    def matches_reset(self, request_id, source):
-        # A shim occurrence and an unscoped operator reset both lack a
-        # client request ID. Only the same source can resume a staged reset.
-        return (self.kind == "reset" and self.record.get("reset_request_id") == request_id
-                and self.source == source)
-
-    def __init__(self, generation, next_action_id, *, snapshots=(), changes=None,
-                 load_event=None, source=None, request_id=None, issued_against=None):
-        self.record = dict(reset_generation=generation, next_action_id=next_action_id,
-                           terminal_snapshots=copy.deepcopy(snapshots), timestamp=time.time(),
-                           reset_request_id=request_id, reset_issued_against=issued_against)
-        self.changes = changes
-        self.kind = 'reset' if changes is not None else 'load'
-        self.load_event = copy.deepcopy(load_event)
-        self.source = copy.deepcopy(source)
-        self.completion = []
-        self.started = time.monotonic()
-        self.failed = False
-        self.durable = False
-        self.state = 'pending_write'
-        self.publication_error = None
-        self.publication_failures = 0
-
-    def note_result(self, error=None):
-        """Storage contention retries indefinitely; publication faults are bounded."""
-        if error is None or isinstance(error, Busy) or operation_error_class(error) == 'storage':
-            self.publication_error = None
-            self.publication_failures = 0
-            return
-        self.publication_failures += 1
-        self.publication_error = type(error).__name__
-        if operation_error_class(error) == 'permanent' or self.publication_failures >= 3:
-            self.state = 'faulted'
-            diagnostic('[bridge] Generation publication failed; bridge restart required (' + self.publication_error + ')')
+_act_record_delivery = act_record_delivery
+_copy_receipt_error = copy_receipt_error
+_transaction_without_process_clocks = transaction_without_process_clocks
+_command_replay_signature = command_replay_signature
+_command_replay_args = command_replay_args
 
 
 _UNSUPPORTED_LEGACY_ACTION = (
@@ -583,17 +563,7 @@ class GameState:
 
     # Transport envelope of an act command_result — everything else in the
     # event is the shim's resolution metadata and belongs on the record.
-    _ACT_RESULT_ENVELOPE_KEYS = frozenset({
-        "type", "command", "success", "nonce", "_seq", "timestamp",
-        "action_id", "error", "request_fingerprint",
-        # The acceptance-time source boundary anchors the client's claim
-        # window; the result's own transport position must not replace it.
-        "_source_id", "_source_seq", "_source_ts", "_shim_instance", "_source_lane",
-        "_applied_source_id", "_applied_source_seq",
-        "click_render_floor", "choice_render_floor", "drag_render_floor", "settled_by",
-        # Bridge-owned receipt bookkeeping.
-        "receipt_position", "late_outcome_confirmed", "retired_reason",
-    }) | _ACT_PROCESS_CLOCK_FIELDS
+    _ACT_RESULT_ENVELOPE_KEYS = ACT_RESULT_ENVELOPE_KEYS
 
     # -- act transaction lifecycle tuning ------------------------------------
     # Quiet period after the last observed story event before an applied
@@ -682,55 +652,10 @@ class GameState:
     _missing_journal_record_log_lock = threading.Lock()
 
     # A tombstone keeps identities, terminal state and the drain boundary.
-    _TOMBSTONE_KEYS = frozenset({
-        "action_nonce", "action_id", "slot_id", "reset_generation",
-        "submitted_target", "request_fingerprint", "transaction_state", "resolved_as",
-        "resolved_label", "label", "screen", "interaction_type",
-        "request_id", "interaction_id", "accepted_at", "applied_at", "accepted_event_seq",
-        "settled_by", "error", "error_cli", "ended", "revision", "compacted",
-        "event_count", "events_truncated", "events_offloaded",
-        "events_journalled", "offloaded", "invocation",
-        "navigation_entered", "dispatched", "payload_signature", "outcome_unconfirmed",
-        "reason", "retired_reason", "late_outcome_confirmed", "success",
-        "click_executed", "execution_applied", "observation_unconfirmed",
-        "retry_safe", "observation_reason", "delivery",
-        "mutation_may_have_applied", "target_hovered", "receipt_position",
-        "click_render_pending", "story_entry",
-    }) | ADJUSTMENT_RESULT_FIELDS | DRAG_RESULT_FIELDS | EXTERNAL_LINK_RESULT_FIELDS | TIMER_RESULT_FIELDS
+    _TOMBSTONE_KEYS = TOMBSTONE_KEYS
 
-    @staticmethod
-    def _sanitize_act_invocation(value: Any) -> dict[str, Any] | None:
-        """Bound diagnostic MCP provenance without affecting act admission."""
-        if not isinstance(value, dict):
-            return None
-        server_id = value.get("server_instance_id")
-        call_id = value.get("call_id")
-        if not isinstance(server_id, str) or not isinstance(call_id, str):
-            return None
-        server_id = server_id[:128]
-        call_id = call_id[:128]
-        if not server_id or not call_id:
-            return None
-        attempt_kind = value.get("attempt_kind")
-        if attempt_kind not in {
-            "initial", "transport_retry", "resync_retry",
-        }:
-            attempt_kind = "unknown"
-        original_target = value.get("original_target")
-        if not isinstance(original_target, (str, int, float, bool, type(None))):
-            original_target = None
-        if isinstance(original_target, str):
-            original_target = original_target[:512]
-        return {
-            "server_instance_id": server_id,
-            "call_id": call_id,
-            "original_target": original_target,
-            "attempt_kind": attempt_kind,
-        }
-
-    @staticmethod
-    def _transaction_pending(state: str) -> bool:
-        return state in {"acceptance_unknown", "accepted", "applied"}
+    _sanitize_act_invocation = staticmethod(sanitize_act_invocation)
+    _transaction_pending = staticmethod(transaction_pending)
 
     @staticmethod
     def _action_screen_signature(screen: dict | None) -> str:
@@ -1445,38 +1370,15 @@ class GameState:
         self._mark_transaction_events_journalled(persisted_events)
         return True
 
-    @staticmethod
-    def _touch_transaction_locked(record: dict[str, Any]) -> None:
-        record["revision"] = int(record.get("revision", 0) or 0) + 1
+    _touch_transaction_locked = staticmethod(touch_transaction)
 
     def _retire_act_locked(
         self, record: dict[str, Any], state: str, *, reason: str | None = None,
         error: str | None = None, delivery: str | None = None, **fields: Any,
     ) -> dict[str, Any]:
-        """Move an act transaction to a terminal state; the one owner of that move.
-
-        Sets the state, the reason and error when given, and ``delivery``:
-        whether the act reached the game. A caller that knows (a shim receipt)
-        passes it; otherwise an undispatched act was never sent and a
-        dispatched one without a receipt is unknown. Bumps the revision and
-        returns the receipt snapshot the caller persists to the transaction
-        journal, as before. Admission bookkeeping (the active nonce, the
-        settle window) stays with the caller.
-        """
-        delivery = delivery or (DELIVERY_SENT if state == "settled" else _act_record_delivery(
-            dict(record, transaction_state=state)))
-        record["transaction_state"] = state
-        record["delivery"] = delivery
-        if delivery == DELIVERY_NOT_SENT:
-            record["execution_applied"] = False  # Never reached the game.
-        if reason is not None:
-            record["reason"] = reason
-        if error is not None:
-            record["error"] = error
-            record.pop("error_cli", None)  # The bridge's own wording.
-        record.update(fields)
-        self._touch_transaction_locked(record)
-        return dict(record)
+        return retire_act_record(
+            record, state, reason=reason, error=error, delivery=delivery, **fields,
+        )
 
     def _mark_transaction_events_journalled(
         self, persisted: list[tuple[str, str]],
@@ -2236,145 +2138,38 @@ class GameState:
     def _transaction_view_locked(
         self, record: dict[str, Any], *, deduplicated: bool = False,
     ) -> dict[str, Any]:
-        state = str(record.get("transaction_state", "accepted"))
-        view = {
-            key: value for key, value in record.items()
-            if key not in _ACT_PROCESS_CLOCK_FIELDS and key not in {
-                "events", "drain_index", "settle_observed", "command",
-                "invocation", "payload_signature",
-                "initial_request_signature",
-                "initial_request_content_signature", "initial_screen_signature",
-                "initial_screen_choice_content_signature", "initial_button_content_signature",
-                "initial_interaction_serial", "click_render_floor", "choice_render_floor", "drag_render_floor",
-                "settle_observed_at", "settle_observed_by",
-                "settle_observed_first_at", "revision",
-                "dispatched", "dispatched_at", "reserved_at",
-                "last_event_at", "events_journalled",
-                # Internal admission bookkeeping.  These names are NOT the
-                # contract: clients (and handlers.py's resolution-copy loop,
-                # which promotes every non-bookkeeping key to the act result)
-                # read the documented pair below instead.
-                "gate_released", "gate_released_by", "gate_released_at",
-            }
-        }
-        view["pending"] = self._transaction_pending(state)
-        view["delivery"] = _act_record_delivery(record)
-        view["ok"] = state not in {"failed", "rejected"}
-        view["success"] = view["ok"]
-        if state == "accepted" and record.get("reason") == "shim_result_unconfirmed":
-            view.update(ok=False, success=False, outcome_unconfirmed=True,
-                        recovery_required=True, retry_safe=False,
-                        error="The shim has not confirmed execution. Do not submit another act. "
-                              "Recover suspended delivery and wait on this nonce; if the game is unresponsive, "
-                              "ask the game owner to stop and relaunch it.")
-        if record.get("gate_released"):
-            # Documented contract: "this transaction is still applied and
-            # pending, AND the bridge will admit another act for this slot."
-            # Present only while admission is open — absent means closed, so a
-            # caller never has to infer admission from timestamps or from the
-            # transaction state alone.
-            view["admission_open"] = True
-            view["released_by"] = record.get("gate_released_by")
-        if deduplicated:
-            view["deduplicated"] = True
-        return view
+        return build_transaction_view(record, deduplicated=deduplicated)
 
-    # Story-ish events that a scoped drain must deliver.  Mirrors handle_wait's
-    # own base_types: screen_text is Roadwarden/overlay story text and used to
-    # vanish from action-scoped waits entirely.
-    _ACTION_EVENT_TYPES = frozenset({
-        "narration", "dialogue", "say", "scene", "show", "hide",
-        "screen_text", "screen_content", "notification", "timed_choice_elapsed", "choice_resolved", "choice_withdrawn", "input_resolved",
-        "command_result", "observation_started", "observation_progress",
-        "choice_request",
-        "input_request", "auto_skipped", "progress_change",
-        "stats_update", "inventory_update", "left_to_title", "ending",
-        "process_exiting", "process_gone", "gameplay_confirmed",
-        # A Start/load screen action can cross a lifecycle boundary before its
-        # trailing story settles. These inherit only an ACTIVE action; they
-        # are intentionally absent from the post-settle trailing set below,
-        # so native load/rollback/start callbacks remain unowned.
-        "game_started", "game_resumed",
-    })
-    # The subset whose arrival with no active action may still be attributed to
-    # the JUST-settled action (trailing output), and which extends the
-    # settle-quiet window.
-    _ACTION_TRAILING_EVENT_TYPES = frozenset({
-        "narration", "dialogue", "say", "scene", "show", "hide",
-        "screen_text", "screen_content", "notification", "auto_skipped", "progress_change", "stats_update",
-        "inventory_update", "gameplay_confirmed",
-    })
-    # Attributed events that constitute an OBSERVED OUTCOME of an applied act:
-    # state the game produced BECAUSE of it.  Two properties matter.
-    #
-    # * ``command_result`` is deliberately excluded.  It is the shim saying "I
-    #   ran your click", not the game saying "and here is what happened" — the
-    #   July act-stall saga's phantom ``ok: True`` is exactly the failure an
-    #   ack-shaped boundary resurrects.  An act whose only attributed event is
-    #   a command_result has produced no evidence of an effect and keeps its
-    #   two-tier idle budget, unchanged.
-    # * The test is BROAD on purpose, and is NOT the actionable-surface
-    #   projection used for cancellation.  Those answer different questions:
-    #   cancellation asks "can my queued act still resolve against this
-    #   surface?" (so stats and context are rightly excluded), while settle
-    #   asks "did anything at all happen because of my act?" — for which a
-    #   stats delta under an identically re-rendered menu is a complete answer.
-    _ACTION_OUTCOME_EVENT_TYPES = _ACTION_EVENT_TYPES - {
-        "command_result", "observation_started", "observation_progress",
-    }
-    # Core commands that explicitly start a new game-side causal chain.
-    # Extension commands are observational unless their result opts in with
-    # ``causal_boundary: true``; command names alone cannot tell whether a mod
-    # handler merely reports diagnostics or advances story state.
-    _SUPERSEDING_COMMANDS = frozenset({
-        "advance", "back", "backward", "forward", "load", "next", "quit",
-        "replay", "rewind", "rollback", "start", "step", "story_back",
-        "story_forward",
-    })
+    _ACTION_EVENT_TYPES = ACTION_EVENT_TYPES
+    _ACTION_TRAILING_EVENT_TYPES = ACTION_TRAILING_EVENT_TYPES
+    _ACTION_OUTCOME_EVENT_TYPES = ACTION_OUTCOME_EVENT_TYPES
+    _SUPERSEDING_COMMANDS = SUPERSEDING_COMMANDS
 
     def _mark_settled_locked(self, nonce: str | None, settled_at: float | None = None) -> None:
-        """Open (or close) the bounded post-settle attribution window.
-
-        ``settled_at`` is when the act became eligible to settle. A quiet
-        settle is noticed lazily (on the next event or read); measuring the
-        window from that moment would hand the first unrelated event after an
-        idle gap, and those after it, to the old act.
-        """
-        self._last_settled_action_nonce = nonce
-        if nonce is None:
-            self._last_settled_at = None
-        else:
-            now = time.monotonic()
-            self._last_settled_at = now if settled_at is None else min(now, settled_at)
-        self._post_settle_events = 0
+        (
+            self._last_settled_action_nonce,
+            self._last_settled_at,
+            self._post_settle_events,
+        ) = mark_settled_window(nonce, settled_at, now_mono=time.monotonic())
 
     def _post_settle_attribution_nonce_locked(self) -> str | None:
-        """The just-settled action, while its trailing output still belongs to it.
-
-        Bounded in BOTH time and event count.  Without this, story events with
-        no active action fell back to the last settled nonce forever: unrelated
-        narration was tagged with a stale action_id and served by that
-        transaction's scoped drain.
-        """
-        nonce = self._last_settled_action_nonce
-        if nonce is None:
-            return None
-        if (
-            self._post_settle_events >= self._ACTION_POST_SETTLE_MAX_EVENTS
-            or self._last_settled_at is None
-            or time.monotonic() - self._last_settled_at > self._ACTION_POST_SETTLE_GRACE
-        ):
-            self._mark_settled_locked(None)
-            return None
-        self._post_settle_events += 1
-        return nonce
+        (
+            attributed,
+            self._last_settled_action_nonce,
+            self._last_settled_at,
+            self._post_settle_events,
+        ) = check_post_settle_attribution(
+            self._last_settled_action_nonce,
+            self._last_settled_at,
+            self._post_settle_events,
+            now_mono=time.monotonic(),
+            max_events=self._ACTION_POST_SETTLE_MAX_EVENTS,
+            grace=self._ACTION_POST_SETTLE_GRACE,
+        )
+        return attributed
 
     def _dispatch_exit_error_locked(self) -> str | None:
-        if self._process_knowledge == "gone":
-            return "The game exited before this action could be sent."
-        if self._process_knowledge == "exiting":
-            return "The game is exiting. This action was cancelled before dispatch."
-        return None
+        return dispatch_exit_error(self._process_knowledge)
 
     def _fail_stale_queued_acts_locked(self) -> list[dict[str, Any]]:
         """Cancel every accepted act whose target changed before dispatch.
@@ -2419,23 +2214,7 @@ class GameState:
     def _revoke_released_admission_locked(
         self, record: dict[str, Any],
     ) -> bool:
-        """Close a provisional idle gate.  Deliberately cancels nothing.
-
-        An earlier version cancelled queued successors from here, so any attributed
-        event did it.  Resumed output IS proof this transaction is alive —
-        closing admission again is right — but it is no proof at all that a
-        successor's target went away, and narration under a stable menu killed
-        still-valid acts.  ``_cancel_stale_queued_acts_locked`` owns that
-        decision now, on the actionable surface alone.
-        """
-        if not record.get("gate_released"):
-            return False
-        record.pop("gate_released", None)
-        record.pop("gate_released_by", None)
-        record.pop("gate_released_at", None)
-        record["last_event_at"] = time.monotonic()
-        self._touch_transaction_locked(record)
-        return True
+        return revoke_released_admission_record(record, now_mono=time.monotonic())
 
     def _cancel_stale_queued_acts_locked(self) -> list[dict[str, Any]]:
         """The actionable surface changed: cancel what can no longer resolve.
@@ -2498,923 +2277,275 @@ class GameState:
         self._persist_transaction_snapshot(snapshot)
         return True
 
-    @staticmethod
-    def _is_final_act_receipt(event: dict) -> bool:
-        """An act's command_result that reports its outcome (not pending)."""
-        return (event.get("type") == "command_result" and event.get("command") == "act"
-                and type(event.get("success")) is bool and not event.get("execution_pending"))
-
-    @staticmethod
-    def _receipt_position(event: dict) -> list | None:
-        """A receipt's source position: its shim instance and outbox sequence."""
-        source, position = event.get("_shim_instance"), event.get("_source_seq")
-        return [source, position] if isinstance(source, str) and type(position) is int else None
+    _is_final_act_receipt = staticmethod(is_final_act_receipt)
+    _receipt_position = staticmethod(receipt_position)
 
     def _act_receipt_mode_locked(self, record, event: dict, *, retired_instance: bool) -> str | None:
-        """How an act receipt applies to its transaction: "live", "late" or not at all.
-
-        live: the current instance's receipt for an act of the current
-        generation; the act can still settle from what the game shows next.
-        late: the act's timeline is gone (a reset or supersession retired it
-        as unconfirmed, or a replaced instance sends the receipt), so only a
-        final receipt applies and its outcome is final. Both accept a later
-        failure that corrects a recorded success (a menu click that opened,
-        then failed on return), including an observation that fails while
-        the click's frame is still pending. A receipt at a position already
-        applied is a repeat and changes nothing.
-        """
-        if (record is None or not record.get("dispatched")
-                or event.get("type") != "command_result" or event.get("command") != "act"):
-            return None
-        position = self._receipt_position(event)
-        prior = record.get("receipt_position")
-        if (position is not None and isinstance(prior, list) and len(prior) == 2
-                and type(prior[1]) is int and prior[0] == position[0] and position[1] <= prior[1]):
-            return None
-        state = record.get("transaction_state")
-        correction = (event.get("success") is False and state in ("applied", "settled")
-                      and event.get("nonce") == record.get("action_nonce")
-                      and not (state == "settled" and event.get("observation_unconfirmed") is True
-                               and record.get("click_render_pending") is not True))
-        current = (not retired_instance
-                   and int(record.get("reset_generation", -1)) == self.reset_generation)
-        if current and (state == "accepted" or correction):
-            return "live"
-        if not self._is_final_act_receipt(event):
-            return None
-        if state == "failed" and record.get("outcome_unconfirmed"):
-            return "late"
-        if (state == "failed" and record.get("observation_reason") == "timeline_retired"
-                and event.get("success") is False):
-            # The bridge failed the act's observation when its timeline was
-            # retired; the shim's own report of that observation refines it.
-            return "late"
-        if retired_instance and (state == "accepted" or correction):
-            return "late"
-        return None
+        return act_receipt_mode(
+            record,
+            event,
+            retired_instance=retired_instance,
+            current_generation=self.reset_generation,
+        )
 
     def _apply_act_receipt_locked(self, record: dict, event: dict, *, late: bool) -> dict:
-        """Apply an admitted act receipt to its transaction; return its snapshot.
+        """Apply an admitted act receipt using ``decide_act_receipt``.
 
-        One rule for the current instance and a replaced one. A late receipt
-        only differs in what its timeline can no longer give: no later frame
-        can settle it, so a success settles at once, and it carries the late
-        markers (late_outcome_confirmed, retired_reason).
+        ``_retire_request_ended_by_story_entry_locked`` runs before capturing
+        the baseline screen signatures when a deferred receipt completes, and
+        ``_observe_transaction_settle_locked`` runs after ``applied_at``,
+        ``applied_elapsed_at``, and ``touch_transaction`` are recorded.
         """
-        nonce = event.get("nonce")
-        position = self._receipt_position(event)
-        if position is not None:
-            record["receipt_position"] = position
+        decision = decide_act_receipt(
+            record,
+            event,
+            late=late,
+            active_action_nonce=self._active_action_nonce,
+            now_wall=time.time(),
+            now_mono=time.monotonic(),
+            shim_instance=self._shim_transport.instance,
+            shim_timeline_serial=self._shim_timeline_serial,
+        )
+        if decision.stamped_action_id is not None:
+            event["action_id"] = decision.stamped_action_id
+        record.clear()
+        record.update(decision.record)
         self.pending_commands[:] = [
-            queued for queued in self.pending_commands
-            if not (queued.get("nonce") == nonce and queued.get("name") == "act")
+            queued
+            for queued in self.pending_commands
+            if not (queued.get("nonce") == decision.dequeue_act_nonce and queued.get("name") == "act")
         ]
-        if record.get("reason") == "shim_result_unconfirmed":
-            record.pop("reason", None)
-        # The shim's own receipt: the act reached the game, even
-        # when the shim reports that it did not execute.
-        record["delivery"] = DELIVERY_SENT
-        if late:
-            return self._apply_late_act_receipt_locked(record, event)
-        source_id, source_seq = event.get("_source_id"), event.get("_source_seq")
-        if record.get("operation") == "drag":
-            self._apply_drag_result_locked(record, event)
-        elif event.get("success") is False:
-            record["execution_pending"] = False
-            self._copy_failed_receipt_fields(record, event)
-            if self._active_action_nonce == nonce:
-                self._active_action_nonce = None
-            self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT,
-                reason=event.get("reason") or None)
-        else:
-            had_pending_receipt = bool(record.get("execution_pending"))
-            record["transaction_state"] = "accepted" if event.get("execution_pending") else "applied"
-            if not event.get("execution_pending") and record.get("execution_pending"):
-                if any(e.get("type") in self._ACTION_OUTCOME_EVENT_TYPES
-                       for e in record.get("events", [])):
-                    record["settle_observed"] = True
-                    record["settle_observed_by"] = "execution_completed_after_output"
-                    record["settle_observed_at"] = record["settle_observed_first_at"] = time.monotonic()
-            if (event.get("navigation_entered") is True
-                    and record["transaction_state"] == "applied"
-                    and (not record.get("settle_observed")
-                         or record.get("settle_observed_by") == "attributed_state_change")):
-                # The shim sends this receipt only once the entered
-                # menu is showing, so it is the boundary itself.
-                # The menu's first frame may reach the bridge
-                # before or after it; either order settles.
-                record["settle_observed"] = True
-                record["settle_observed_by"] = "navigation_entered"
-                record["settle_observed_at"] = time.monotonic()
-                record.setdefault("settle_observed_first_at", record["settle_observed_at"])
-            # Spec criterion 8: the applied event adds the ACTUAL
-            # resolution.  Copy every payload key the shim reported
-            # (resolved_as, interaction_type, wait_after_action,
-            # label, screen, index, plus anything a mod adds)
-            # rather than a whitelist that silently drops the
-            # fields post-act routing needs.
-            for key, value in event.items():
-                if key in self._ACT_RESULT_ENVELOPE_KEYS:
-                    continue
-                record[key] = value
-            if event.get("external_link_returned") and event.get("opened") is False:
-                record["settled_by"] = "external_link_returned"
-                self._settle_transaction_locked(record)
-            self._retire_request_ended_by_story_entry_locked(
-                record, event)
-            if record["transaction_state"] == "applied" and had_pending_receipt:
-                # The act announced itself (execution_pending) and
-                # then ran after a highlight delay. The outbox is
-                # ordered, so screen changes seen during that
-                # delay (a HUD tick) are the baseline, not the
-                # outcome.
-                record["initial_screen_signature"] = self._action_screen_signature(
-                    self.current_game_state)
-                record["initial_screen_choice_content_signature"] = (
-                    self._choice_screen_content_signature(self.current_game_state))
-                record["initial_button_content_signature"] = (
-                    enabled_button_content_signature(self.current_game_state))
-                record["initial_interaction_serial"] = (
-                    self.current_game_state or {}).get("interaction_serial")
-                if (source_id == event.get("_shim_instance") == self._shim_transport.instance
-                        and event.get("_source_lane") == "story"
-                        and type(source_seq) is int
-                        and event.get("timeline_serial") == self._shim_timeline_serial):
-                    if event.get("click_executed") is True:
-                        record["click_render_floor"] = (source_id, source_seq, self._shim_timeline_serial)
-                    elif record.get("resolved_as") == "choice":
-                        record["choice_render_floor"] = (source_id, source_seq, self._shim_timeline_serial)
-            elif (record["transaction_state"] == "applied"
-                  and self._active_action_nonce == nonce):
-                # No announced delay: a successor REQUEST already
-                # present (a lost receipt replayed after the
-                # outcome) is this act's outcome. Check it now,
-                # since it will not arrive again. A changed screen
-                # alone is not enough here: a HUD re-render can
-                # differ from the acceptance baseline too.
-                self._observe_transaction_settle_locked(
-                    pending=self.pending_request)
-        if (record.get("transaction_state") in {"applied", "settled"}
-                and isinstance(source_id, str) and type(source_seq) is int):
-            record["_applied_source_id"], record["_applied_source_seq"] = source_id, source_seq
-        record["applied_at"] = time.time()
-        record["applied_elapsed_at"] = time.monotonic()
-        self._touch_transaction_locked(record)
+        self._active_action_nonce = decision.next_active_nonce
+        if decision.settled_nonce is not None:
+            self._mark_settled_locked(decision.settled_nonce, None)
+        if decision.retire_story_entry:
+            self._retire_request_ended_by_story_entry_locked(record, event)
+        if decision.capture_initial_screen:
+            record["initial_screen_signature"] = self._action_screen_signature(
+                self.current_game_state
+            )
+            record["initial_screen_choice_content_signature"] = (
+                self._choice_screen_content_signature(self.current_game_state)
+            )
+            record["initial_button_content_signature"] = enabled_button_content_signature(
+                self.current_game_state
+            )
+            record["initial_interaction_serial"] = (self.current_game_state or {}).get(
+                "interaction_serial"
+            )
+        if decision.observe_pending_settle:
+            self._observe_transaction_settle_locked(pending=self.pending_request)
         return dict(record)
 
-    def _apply_late_act_receipt_locked(self, record: dict, event: dict) -> dict:
-        """A final receipt whose timeline is gone: its outcome is final."""
-        if record.get("transaction_state") == "accepted" and self._active_action_nonce == event.get("nonce"):
-            # Still open (its instance was replaced before a reset): nothing
-            # can settle it any more. An already retired act's admission
-            # bookkeeping stays as its retirement left it.
-            self._active_action_nonce = None
-        # Correct the outcome without reopening drained history (including
-        # disk spills).
-        event["action_id"] = record["action_id"]
-        if not record.get("compacted"):
-            record.setdefault("events", []).append(dict(event))
-        # A second late receipt keeps the reason the first one retired.
-        record.setdefault("retired_reason", record.get("reason"))
-        record["execution_pending"] = False
-        for key, value in event.items():
-            if key not in self._ACT_RESULT_ENVELOPE_KEYS:
-                record[key] = value
-        record["success"] = event["success"]
-        if event["success"]:
-            record.pop("error", None)
-            record.pop("error_cli", None)
-        else:
-            _copy_receipt_error(record, event)
-        # The shim can itself report an uncertain outcome (a click that may
-        # have taken effect, or a failed click whose hover already ran): that
-        # receipt keeps the act unconfirmed, as action_outcome reads it.
-        uncertain = (event.get("outcome_unconfirmed") is True
-                     or (event["success"] is False and event.get("mutation_may_have_applied") is True))
-        record["outcome_unconfirmed"] = uncertain
-        self._retire_act_locked(
-            record, "settled" if event["success"] else "failed",
-            reason=event.get("reason") or "outcome_confirmed_after_supersession",
-            delivery=DELIVERY_SENT, applied_at=time.time(), applied_elapsed_at=time.monotonic())
-        if record.get("operation") == "drag" and event["success"]:
-            # A late release cannot prove a render in a retired timeline.
-            self._fail_drag_observation_locked(record, "timeline_retired")
-        elif event["success"] and self._click_render_unconfirmed(record):
-            # The click ran, but no frame of a retired timeline can show its
-            # result (the live bridge fails it the same way when none comes).
-            self._fail_click_observation_locked(record, "timeline_retired")
-        record["late_outcome_confirmed"] = not (uncertain or record.get("observation_unconfirmed") is True)
-        return dict(record)
-
-    _FAILED_RECEIPT_FIELDS = ("binding_validation", "binding_counts", "target_hovered", "click_executed",
-                              "execution_applied", "observation_unconfirmed", "retry_safe",
-                              "outcome_unconfirmed", "mutation_may_have_applied",
-                              "click_render_pending", "observation_reason",
-                              *ADJUSTMENT_RESULT_FIELDS, *TIMER_RESULT_FIELDS)
-
-    @classmethod
-    def _copy_failed_receipt_fields(cls, record: dict, event: dict) -> None:
-        for key in cls._FAILED_RECEIPT_FIELDS:
-            if key in event:
-                record[key] = event[key]
-        _copy_receipt_error(record, event)
+    _FAILED_RECEIPT_FIELDS = FAILED_RECEIPT_FIELDS
+    _copy_failed_receipt_fields = staticmethod(copy_failed_receipt_fields)
 
     def _record_transaction_event_locked(
         self, event: dict[str, Any], *, receipt_mode: Any = False,
     ) -> tuple[str | None, bool]:
-        event_type = event.get("type")
-        if event_type not in self._ACTION_EVENT_TYPES or event.get("late_delivery"):
-            # A late row happened before the current action, not because of it.
+        decision = decide_transaction_event(
+            event,
+            act_transactions=self._act_transactions,
+            active_action_nonce=self._active_action_nonce,
+            last_settled_nonce=self._last_settled_action_nonce,
+            last_settled_at=self._last_settled_at,
+            post_settle_events=self._post_settle_events,
+            post_settle_max_events=self._ACTION_POST_SETTLE_MAX_EVENTS,
+            post_settle_grace=self._ACTION_POST_SETTLE_GRACE,
+            current_generation=self.reset_generation,
+            now_mono=time.monotonic(),
+            receipt_mode=receipt_mode,
+            action_event_types=self._ACTION_EVENT_TYPES,
+            trailing_event_types=self._ACTION_TRAILING_EVENT_TYPES,
+            outcome_event_types=self._ACTION_OUTCOME_EVENT_TYPES,
+            copy_events=False,
+        )
+        if decision.post_settle_window is not None:
+            (
+                self._last_settled_action_nonce,
+                self._last_settled_at,
+                self._post_settle_events,
+            ) = decision.post_settle_window
+        if decision.ignored_reason is not None:
+            event["ignored_reason"] = decision.ignored_reason
             return None, False
-        if event_type == "screen_content" and not event.get(
-            "passive_overlay_snapshot"
-        ):
+        if decision.updated_record is None or decision.attributed_nonce is None:
             return None, False
-        if event_type == "command_result":
-            # Only the shim result for the transactional act belongs to this
-            # transaction. Results from later commands carry their own nonce
-            # and must not refresh the active act's attribution window.
-            if event.get("command") != "act":
-                return None, False
-            nonce = event.get("nonce")
-        else:
-            nonce = self._active_action_nonce
-            if nonce is None and event_type in self._ACTION_TRAILING_EVENT_TYPES:
-                nonce = self._post_settle_attribution_nonce_locked()
-        record = self._act_transactions.get(nonce or "")
-        if not record or record.get("transaction_state") in {"failed", "rejected"}:
-            return None, False
-        receipt = event_type == "command_result" and event.get("command") == "act"
-        if receipt and not record.get("dispatched"):
-            event["ignored_reason"] = "act_not_dispatched"
-            return None, False
-        if receipt_mode is False:
-            receipt_mode = (self._act_receipt_mode_locked(record, event, retired_instance=False)
-                            if receipt else None)
-        if receipt and receipt_mode != "live":
-            # The one receipt rule decides; a row it would not apply is not
-            # the transaction's either.
-            event["ignored_reason"] = "act_result_already_recorded"
-            return None, False
-        if record.get("compacted"):
-            return None, False
-        if (
-            not receipt
-            and record.get("transaction_state") == "settled"
-            and nonce != self._last_settled_action_nonce
-        ):
-            return None, False
-        event["action_id"] = record["action_id"]
-        events = record.setdefault("events", [])
-        events.append(dict(event))
-        # The idle release was provisional and this event disproves it, so
-        # admission closes again.  It does NOT cancel a queued successor:
-        # story resuming says nothing about whether the successor's TARGET
-        # survived.  If the actionable surface really moved, the caller's own
-        # surface-delta check cancels it a few lines later.
-        gate_revoked = self._revoke_released_admission_locked(record)
-        # The applied-idle TTL's clock, shared by BOTH expiry tiers.  Any event
-        # attributed to this transaction is proof of life and resets it, so a
-        # long story cannot be force-settled while it is still playing,
-        # whatever the shim heartbeat says (see _ACTION_APPLIED_IDLE_TTL).
-        record["last_event_at"] = time.monotonic()
-        if event_type in self._ACTION_OUTCOME_EVENT_TYPES:
-            if (
-                not record.get("settle_observed")
-                and record.get("transaction_state") == "applied"
-                and record.get("operation") != "drag"
-            ):
-                # THE OUTCOME BOUNDARY.  Until this existed, the only boundaries
-                # were a NEW pending request id and a DIFFERING screen signature
-                # — neither of which a menu toggle produces, because it
-                # re-renders the identical surface under the same request.  The
-                # live overnight Roadwarden session wedged on exactly that: an
-                # act that reported "Food: hungry -> full" via an attributed
-                # stats_update sat applied-and-unreleased for the full 120 s
-                # live-shim tier, rejecting every follow-up act with
-                # ``action_in_flight`` (34 of them in 2,073 acts).  Requiring
-                # ``applied`` keeps this strictly POST-outcome: output that
-                # arrives before the shim has acknowledged running the command
-                # cannot be that command's effect.
-                record["settle_observed"] = True
-                record["settle_observed_by"] = "attributed_state_change"
-                record.setdefault("settle_observed_first_at", time.monotonic())
-            if record.get("settle_observed"):
-                # The settle GRACE clock, not the settle itself: every further
-                # attributed state event pushes the boundary out again, so a
-                # story still landing can never be cut short by the act that
-                # started it.  This discipline is applied to
-                # every state-bearing type rather than a narration subset —
-                # a stats/inventory burst is proof of life just as much as a
-                # spoken line.
-                record["settle_observed_at"] = time.monotonic()
-        return str(nonce), gate_revoked
+        event["action_id"] = decision.stamped_action_id
+        target = self._act_transactions[decision.attributed_nonce]
+        existing_events = target.get("events")
+        events_list = (
+            existing_events
+            if isinstance(existing_events, list)
+            else list(existing_events or ())
+        )
+        if decision.appended_event is not None:
+            events_list.append(decision.appended_event)
+        target.clear()
+        target.update(decision.updated_record)
+        target["events"] = events_list
+        return decision.attributed_nonce, decision.gate_revoked
 
     def _supersede_active_transaction_for_command_locked(
         self, event: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """End prior-act attribution before another command's effects land.
-
-        The shim reports a queued Back/rewind/load/custom command before the
-        resulting show/hide/stats events. Merely leaving that command_result
-        unscoped is insufficient: while ``_active_action_nonce`` remains set,
-        those later effects are still assigned to the older act and can close
-        its admission gate indefinitely. A successful state-changing command
-        establishes a new causal boundary. Failed and observational commands
-        do not, because no new game-side effects are expected from them.
-        """
-        if (
-            event.get("type") != "command_result"
-            or event.get("command") in (None, "act")
-            or event.get("success") is not True
-            or (
-                event.get("command") not in self._SUPERSEDING_COMMANDS
-                and event.get("causal_boundary") is not True
-            )
-        ):
-            return None
-        record = self._act_transactions.get(self._active_action_nonce or "")
-        if record is None or record.get("transaction_state") != "applied":
-            # The opportunistic quiet-finalizer runs before this method and
-            # may already have moved the act into its trailing attribution
-            # window. The new command is still an explicit causal break.
+        active_nonce = self._active_action_nonce
+        record = self._act_transactions.get(active_nonce) if active_nonce else None
+        decision = decide_supersede_for_command(
+            event,
+            record,
+            superseding_commands=self._SUPERSEDING_COMMANDS,
+        )
+        if decision.settle_record is not None:
+            target = self._act_transactions[str(active_nonce)]
+            target.clear()
+            target.update(decision.settle_record)
+            self._settle_transaction_locked(target)
             self._mark_settled_locked(None)
-            return None
-        record["settled_by"] = "superseded_by_command"
-        record["superseding_command"] = str(event.get("command"))
-        self._settle_transaction_locked(record)
-        # This is an explicit causal break, not a normal story boundary. The
-        # bounded trailing window opened by _settle_transaction_locked would
-        # otherwise attribute the new command's first show/hide event back to
-        # the old act and recreate the bug one branch later.
-        self._mark_settled_locked(None)
-        return dict(record)
+            return dict(target)
+        if decision.clear_settled_window:
+            self._mark_settled_locked(None)
+        return None
 
     def _observe_transaction_settle_locked(
         self, *, pending: dict | None = None, ended: bool = False,
         screen: dict | None = None,
     ) -> dict[str, Any] | None:
         nonce = self._active_action_nonce
-        record = self._act_transactions.get(nonce or "")
+        record = self._act_transactions.get(nonce) if nonce else None
         if not record:
             return None
-        if record.get("operation") == "drag":
-            # Neither a movement frame, a HUD update nor removal of the owner
-            # establishes native release. Only the nonce-owned terminal frame
-            # below can settle this operation.
-            return None
-        if not ended and record.get("transaction_state") != "applied":
-            # Before the shim confirms it ran the act (the highlight delay,
-            # or before any receipt), a new request id or a HUD re-render is
-            # not this act's outcome. Settling on it returned the pre-click
-            # screen and reopened admission early.
-            return None
-        render_floor = record.get("click_render_floor") or record.get("choice_render_floor")
-        if screen is not None and render_floor is not None:
-            source, sequence, timeline = render_floor
-            if (screen.get("_source_id") != source
-                    or screen.get("_source_lane") != "story"
-                    or screen.get("timeline_serial") != timeline
-                    or type(screen.get("_source_seq")) is not int
-                    or screen["_source_seq"] <= sequence):
-                return None  # A late pre-click scrape is not an outcome.
-        self._withdraw_held_line_settle_locked(record, screen)
-        # An automatic frame is transient even when it opens a modal,
-        # advances the interaction serial or returns from a custom screen.
-        if not ended and not pending and (screen or {}).get("_auto_advancing"):
-            return None
-        pending_id = (pending or {}).get("id")
-        pending_boundary = bool(
-            pending_id
-            and pending_id != record.get("initial_request_id")
+        decision = decide_settle_observation(
+            record,
+            pending=pending,
+            slot_pending_request=self.pending_request,
+            ended=ended,
+            screen=screen,
+            screen_signature=self._action_screen_signature(screen),
+            pending_content_signature=self._actionable_request_content_signature(pending),
+            choice_content_signature=self._choice_screen_content_signature(screen),
+            now_mono=time.monotonic(),
         )
-        screen_boundary = bool(
-            screen is not None
-            and self._action_screen_signature(screen)
-            != record.get("initial_screen_signature")
-        )
-        # Resolving a Ren'Py choice necessarily removes its old menu before
-        # the following dialogue and successor menu render. That transient
-        # screen difference is not an end-of-act boundary: treating it as one
-        # applies the short structural grace and can settle/compact the
-        # transaction before the successor choice_request arrives. Screen
-        # controls still use screen changes as their authoritative boundary.
-        interaction_type = record.get("interaction_type")
-        choice_resolution = (
-            interaction_type == "choice"
-            if interaction_type
-            else record.get("resolved_as") == "choice"
-        )
-        custom_screen_choice = bool(
-            choice_resolution
-            and record.get("resolved_as") == "button"
-        )
-        rendered_successor = bool(
-            choice_resolution and screen is not None and render_floor is not None
-            and self.pending_request and self.pending_request.get("type") == "choice_request"
-            and self.pending_request.get("id")
-            and self.pending_request["id"] != record.get("initial_request_id")
-            and screen.get("choice_request_id") == self.pending_request["id"]
-        )
-        if rendered_successor:
-            # Equal text is normal in looping question menus. The occurrence
-            # plus its owned frame after execution proves a fresh decision;
-            # a reissued request alone still goes through the content guard.
-            pending = self.pending_request
-            pending_boundary = True
-            record["settled_by"] = "choice_request_successor"
-        if choice_resolution and pending_boundary and not rendered_successor:
-            # Ren'Py may register the consumed menu again while executing the
-            # selected branch. Its request id is new, but its controls still
-            # describe the decision this act already answered. Treating that
-            # transient registration as the successor boundary returns the
-            # old menu beside new story text and makes the caller's next
-            # numeric act stale. Identity still matters for admission; here,
-            # at settlement, actionable content tells us whether the game has
-            # actually reached a new decision.
-            pending_content = self._actionable_request_content_signature(
-                pending
-            )
-            if (
-                pending_content
-                and pending_content
-                == record.get("initial_request_content_signature")
-            ):
-                pending_boundary = False
-        if choice_resolution and not (pending_boundary or ended):
-            # A custom call-screen Return is classified as a choice by the
-            # interaction, but resolves as a button and has no Ren'Py pending
-            # request. Its distinct actionable successor screen is therefore
-            # the structural boundary. Keep ignoring the transient blank
-            # frame that ordinary and custom choices both pass through.
-            initial_choice_content = record.get(
-                "initial_screen_choice_content_signature")
-            choice_content = self._choice_screen_content_signature(screen)
-            # Return() also closes ordinary dialogs. Its successor can be a
-            # minigame with plain buttons, not another story-choice menu.
-            # Preserve unset annotations: ordinary dialogs often have none.
-            # Both unknown and explicitly non-story Returns need a genuinely
-            # new actionable row in the ordered post-click frame. Merely
-            # removing old choices to expose persistent HUD is not evidence.
-            ui_return = bool(
-                custom_screen_choice
-                and record.get("wait_after_action") is not True
-                and record.get("story_entry") is not True
-                and record.get("click_executed") is True
-            )
-            completed_ui_return = bool(
-                ui_return
-                and screen_boundary
-                and record.get("click_render_floor") is not None
-                and has_new_actionable_button(screen,
-                    record.get("initial_button_content_signature"))
-            )
-            completed_story_choice = bool(
-                not ui_return
-                and custom_screen_choice
-                and screen_boundary
-                and initial_choice_content
-                and choice_content
-                and choice_content != initial_choice_content
-            )
-            # A native menu may return to an adapter-classified map instead
-            # or a title instead of another request. Both need an actionable
-            # frame ordered after the execution receipt.
-            completed_native_choice = bool(
-                record.get("resolved_as") == "choice"
-                and screen_boundary
-                # A native pick that ran reports click_executed. Both
-                # receipt shapes have passed the same ordering fence above.
-                and render_floor is not None
-                # A drawn title is itself the next decision, even if all
-                # its buttons are navigation. A bare menu tag is not proof.
-                and ((screen.get("title_showing") is True
-                      and not self.pending_request
-                      and any(row["screen"] != "quick_menu" and row["type"] != "info"
-                              for row in enabled_button_content(screen)))
-                     or has_new_actionable_choice_button(screen,
-                         record.get("initial_screen_signature"),
-                         record.get("initial_request_signature")))
-            )
-            if completed_native_choice:
-                record["settled_by"] = "native_choice_screen_successor"
-            if not (completed_ui_return or completed_story_choice or completed_native_choice):
-                screen_boundary = False
-        if (not (pending_boundary or ended)
-                and (not screen_boundary or not record.get("settled_by"))
-                and record.get("click_render_floor") is not None
-                and is_interaction_successor(record.get("initial_interaction_serial"), screen)):
-            # The click's ordered frame is a new interaction awaiting screens:
-            # the click ended the interaction it answered. Named even when the
-            # screen also changed (new text, same controls): the host takes
-            # it as the act's successor decision.
-            screen_boundary = True
-            record["settled_by"] = "interaction_successor"
-        if (not (pending_boundary or screen_boundary or ended)
-                and self._held_line_successor(record, screen)):
-            # Owner decision: a delivered line the game now waits
-            # on IS the act's successor; a player reads it and clicks.
-            screen_boundary = True
-            record["settled_by"] = "held_line_successor"
-        if not (pending_boundary or screen_boundary or ended):
-            return None
-        record.pop("held_line_frame", None)
-        if record.get("settled_by") == "held_line_successor":
-            record["held_line_frame"] = (screen.get("interaction_serial"), screen.get("_source_seq"))
-        if (
-            not record.get("settle_observed")
-            or record.get("settle_observed_by") == "attributed_state_change"
-        ):
-            # Structural evidence is authoritative. A choice/input request is
-            # first recorded as an attributed event, so it may have installed
-            # the weaker inferred marker a few lines earlier; replace that
-            # marker here so new requests/screens/endings retain the short
-            # structural grace.
-            record["settle_observed"] = True
-            record["settle_observed_at"] = time.monotonic()
-            # The admission hold's anchor is the FIRST outcome this act was
-            # seen to produce, whichever kind of evidence supplied it.  An
-            # upgrade from the inferred marker to a structural one shortens
-            # the grace; it does not restart the clock.
-            record.setdefault(
-                "settle_observed_first_at", record["settle_observed_at"])
-            record.pop("settle_observed_by", None)
-        if pending is not None:
-            record["settled_pending"] = dict(pending)
-        if screen is not None:
-            record["settled_screen"] = dict(screen)
-        if ended:
-            record["ended"] = True
-        self._touch_transaction_locked(record)
-        return record
+        if decision.record is not None:
+            record.clear()
+            record.update(decision.record)
+        return record if decision.matched else None
 
     def _withdraw_held_line_settle_locked(
         self, record: dict[str, Any] | None, screen: dict | None,
     ) -> None:
-        """A later frame shows the game left the held line by itself.
+        updated = withdraw_held_line_record(record, screen, now_mono=time.monotonic())
+        if updated is not None and record is not None:
+            record.clear()
+            record.update(updated)
 
-        Any newer frame of the act counts, with or without controls: a later
-        interaction that is not itself a held line (a game timer the shim did
-        not see ended the line, say) proves the game was not waiting on it.
-        The act goes on to its next boundary under the inferred grace, as
-        before the line. Agent cost: such an act returns at that boundary.
-        """
-        frame = (record or {}).get("held_line_frame")
-        if (frame is None or not isinstance(screen, dict)
-                or record.get("settled_by") != "held_line_successor"
-                or record.get("transaction_state") != "applied"
-                or screen.get("interaction_serial") == frame[0]
-                or type(screen.get("_source_seq")) is not int or type(frame[1]) is not int
-                or screen["_source_seq"] <= frame[1]
-                or screen.get("_source_id") != (record.get("settled_screen") or {}).get("_source_id")
-                or self._held_line_successor(record, screen)):
-            return
-        for key in ("settled_by", "settled_screen", "held_line_frame"):
-            record.pop(key, None)
-        record["settle_observed_by"] = "attributed_state_change"
-        record["settle_observed_at"] = time.monotonic()
-
-    @staticmethod
-    def _held_line_successor(record: dict[str, Any], screen: dict | None) -> bool:
-        """The act's ordered frame is a new interaction holding a line it said.
-
-        Only when neither auto-advance nor the player's native AFM plays the
-        line, no pause reason holds it, and the shim reports the drawn line or
-        untimed pause ends only on a click (line_awaits_click): the game then
-        waits for a click there. Otherwise it moves by itself ({nw}, {w=N}, a
-        timed pause, a drawn game timer, a menu's frame), and the
-        inferred-choice grace still covers the branch.
-        """
-        if not isinstance(screen, dict):
-            return False
-        if (not line_awaits_click(screen.get("playback_status"))
-                or screen.get("_auto_advancing")):
-            return False
-        serial, initial = screen.get("interaction_serial"), record.get("initial_interaction_serial")
-        if type(serial) is not int or type(initial) is not int or serial == initial:
-            return False
-        if screen.get("awaited_screens") or screen.get("choice_request_id"):
-            return False
-        lines = [event.get("_source_seq") for event in record.get("events") or ()
-                 if event.get("type") in ("narration", "dialogue", "say", "nvl")
-                 and type(event.get("_source_seq")) is int]
-        return bool(lines) and type(screen.get("_source_seq")) is int and screen["_source_seq"] > max(lines)
+    _held_line_successor = staticmethod(held_line_successor)
 
     def _transaction_settle_grace(self, record: dict[str, Any]) -> float:
-        """How much quiet this record's observed boundary needs to settle."""
-        if record.get("settle_observed_by") != "attributed_state_change":
-            # A native ChoiceReturn can draw as a button before the menu
-            # publishes its prompt and owns the numbers. Give that preview
-            # up to four seconds, ending immediately on the request. Custom
-            # topic buttons keep their usual short settle.
-            if (record.get("settled_by") == "native_choice_screen_successor"
-                    and not record.get("settled_pending") and not record.get("ended")
-                    and any(row.get("source") == "button" and row.get("type") == "choice"
-                            and "ChoiceReturn" in (row.get("action_names") or ())
-                            for row in (record.get("settled_screen") or {}).get("interactions") or ()
-                            if isinstance(row, dict))):
-                return 4.0
-            return self._ACTION_SETTLE_GRACE
-        interaction_type = record.get("interaction_type")
-        choice_resolution = (
-            interaction_type == "choice"
-            if interaction_type
-            else record.get("resolved_as") == "choice"
+        return transaction_settle_grace(
+            record,
+            structural_grace=self._ACTION_SETTLE_GRACE,
+            choice_attributed_grace=self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+            attributed_grace=self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
         )
-        if choice_resolution:
-            return self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE
-        return self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE
 
     def _admission_hold_expiry_locked(
         self, record: dict[str, Any],
     ) -> float | None:
-        """When an applied record stops holding the one-act-in-flight gate.
-
-        ``None`` means "indefinitely, for now": the act's own outcome has
-        never been observed, so anything that arrives next may BE that
-        outcome, and a successor dispatched here would steal it.  Only the
-        idle tiers may step over that record.
-
-        Once an outcome HAS been observed, the hold is the trailing-attribution
-        window for that kind of evidence (the same grace the settle path uses)
-        measured from the FIRST observation — never refreshed by the rows that
-        follow it.  That distinction is the whole fix: ``settle_observed_at``
-        is deliberately pushed forward by every attributed row so a burst can
-        never be settled mid-playback, and reusing it for admission turned
-        "protect five seconds of delayed output" into "hold admission for the
-        whole story".  A test run measured that as an `action_in_flight`
-        rejection issued to an act whose blocker had applied ~45 s earlier and
-        was merely still narrating; it is the long-story form of an earlier
-        Roadwarden wedge (34 rejections in 2,073 acts under an identically
-        re-rendered menu).
-
-        After the grace has run from the first outcome, output that is STILL
-        arriving is not delayed output — it is continuous output, and the
-        bridge already has a rule for that: it belongs to this transaction
-        until the successor is DISPATCHED (``consume_command`` settles the
-        prior as ``superseded_by_next_act`` at that instant), which is strictly
-        later than admission.  Nothing is dropped either way: the record keeps
-        its events, its scoped drain stays replayable by nonce, and the same
-        rows remain on the ordinary lane.
-        """
-        if not record.get("settle_observed"):
-            return None
-        observed_first_at = record.get("settle_observed_first_at")
-        if not isinstance(observed_first_at, (int, float)):
-            observed_first_at = record.get("settle_observed_at")
-        if not isinstance(observed_first_at, (int, float)):
-            return None
-        return float(observed_first_at) + self._transaction_settle_grace(record)
+        return admission_hold_expiry(
+            record,
+            structural_grace=self._ACTION_SETTLE_GRACE,
+            choice_attributed_grace=self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+            attributed_grace=self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+        )
 
     def _transaction_holds_admission_locked(
         self, record: dict[str, Any],
     ) -> bool:
-        """Does *record* still occupy the one-act-in-flight gate?
+        return transaction_holds_admission(
+            record,
+            now_mono=time.monotonic(),
+            structural_grace=self._ACTION_SETTLE_GRACE,
+            choice_attributed_grace=self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+            attributed_grace=self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+        )
 
-        Three tiers, narrowest first:
-
-        * ``accepted`` — the click has NOT run.  A second act here is a
-          genuine double-act: two clicks queued against one rendered menu,
-          the first of which consumes it.  Always blocks.
-        * ``applied`` with no observed outcome — the click ran but produced
-          nothing yet.  Blocks until an idle tier releases it.
-        * ``applied`` with an observed outcome — blocks only for the
-          trailing-attribution grace after the FIRST observation.  See
-          ``_admission_hold_expiry_locked``.
-        """
-        state = record.get("transaction_state")
-        if state == "accepted":
-            return True
-        if state != "applied":
-            return False
-        if record.get("gate_released"):
-            return False
-        hold_until = self._admission_hold_expiry_locked(record)
-        if hold_until is None:
-            return True
-        return time.monotonic() < hold_until
-
-    @staticmethod
-    def _click_render_unconfirmed(record: dict) -> bool:
-        """A button click ran and its rendered result is still unobserved.
-
-        Only a frame after the click can confirm it; once its timeline ends
-        (timeout, retired instance, reset, slot free) the click is
-        unconfirmed, never applied.
-        """
-        return (record.get("click_render_pending") is True
-                and record.get("click_executed") is True
-                and record.get("resolved_as") == "button"
-                and record.get("interaction_type") != "choice"
-                and record.get("story_entry") is not True
-                and not record.get("settle_observed"))
-
-    @staticmethod
-    def _click_render_failure(record: dict, reason: str) -> dict:
-        """The fields that end an unobserved click's observation."""
-        if record.get("operation") == "adjust":
-            record.update(readback_status="unavailable", readback_reason=reason)
-            record.pop("observed_value", None)
-        return dict(
-            reason="click_render_unconfirmed",
-            error="The click ran, but its result was not observed directly. Do not repeat "
-                  "it; read the story that follows.",
-            execution_pending=False, click_render_pending=False, click_executed=True,
-            execution_applied=True, observation_unconfirmed=True, retry_safe=False,
-            observation_reason=reason)
+    _click_render_unconfirmed = staticmethod(click_render_unconfirmed)
+    _click_render_failure = staticmethod(click_render_failure)
 
     def _fail_click_observation_locked(self, record: dict, reason: str) -> None:
         if self._active_action_nonce == record.get("action_nonce"):
             self._active_action_nonce = None
-        fields = self._click_render_failure(record, reason)
-        self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT, **fields)
+        fail_click_observation_record(record, reason)
 
     def _fail_drag_observation_locked(self, record: dict, reason: str) -> None:
-        record.pop("final_position", None)
-        record.pop("click_executed", None)
         if self._active_action_nonce == record.get("action_nonce"):
             self._active_action_nonce = None
-        self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT,
-            reason="drag_render_unconfirmed",
-            error="The drag result could not be confirmed. Read state before acting again; do not repeat this gesture.",
-            execution_pending=False, drag_render_pending=False, observation_unconfirmed=True,
-            retry_safe=False, outcome="observation_unconfirmed",
-            observation_reason=reason, readback_status="unavailable", readback_reason=reason)
+        fail_drag_observation_record(record, reason)
 
     def _drag_receipt_matches_locked(self, record: dict, event: dict) -> bool:
-        if (event.get("operation") != "drag" or event.get("resolved_as") != "input"
-                or event.get("interaction_type") != "drag" or drag_result_error(event)):
-            return False
-        if any(event.get(key) != record.get(key) for key in ("source_control_id", "target_control_id")):
-            return False
-        phase, previous = event.get("drag_phase"), record.get("drag_phase", "admitted")
-        if phase not in DRAG_PHASES or DRAG_PHASES.index(phase) < DRAG_PHASES.index(previous):
-            return False
-        if any(record.get(key) is True and event.get(key) is False for key in (
-                "input_started", "press_delivered", "movement_observed", "release_delivered",
-                "execution_applied", "gesture_completed")):
-            return False
-        if ("initial_position" in record and "initial_position" in event
-                and record["initial_position"] != event["initial_position"]):
-            return False
-        previous_callbacks = record.get("callback_observations") or []
-        if "callback_observations" in event and event["callback_observations"][:len(previous_callbacks)] != previous_callbacks:
-            return False
-        return True
+        return drag_receipt_matches(record, event)
 
     def _apply_drag_result_locked(self, record: dict, event: dict) -> None:
-        # Admission fixed both endpoint IDs. The guard above checked them;
-        # receipts cannot replace requested identity or receipt provenance.
-        for key in (*DRAG_RESULT_FIELDS, *EXTERNAL_LINK_RESULT_FIELDS, "execution_pending",
-                    "outcome_unconfirmed", "observation_unconfirmed", "reason", "error"):
-            if key in event:
-                record[key] = copy.deepcopy(event[key])
-        record.pop("click_executed", None)
-        record.update(resolved_as="input", interaction_type="drag", retry_safe=False)
-        if event.get("success") is False:
+        if apply_drag_receipt_record(record, event, now_wall=time.time(), now_mono=time.monotonic()):
             if self._active_action_nonce == record.get("action_nonce"):
                 self._active_action_nonce = None
-            # A refusal is retry safe only if the shim proved no input/effect.
-            _copy_receipt_error(record, event)
-            self._retire_act_locked(record, "failed", delivery=DELIVERY_SENT,
-                execution_pending=False, drag_render_pending=False,
-                retry_safe=event.get("retry_safe") is True)
-            return
-        if event.get("execution_pending"):
-            record["transaction_state"] = "accepted"
-        else:
-            record.update(transaction_state="applied", execution_pending=False,
-                drag_render_pending=True, applied_at=time.time(), applied_elapsed_at=time.monotonic())
-            # Completion authority begins at this terminal receipt, never at
-            # admission, a posted phase or a partial native acknowledgment.
-            record["drag_render_floor"] = (event["_source_id"], event["_source_seq"], event["timeline_serial"])
-            for key in ("settle_observed", "settle_observed_at", "settle_observed_by", "settle_observed_first_at"):
-                record.pop(key, None)
-        self._touch_transaction_locked(record)
 
     def _finalize_transaction_if_quiet_locked(
         self, record: dict[str, Any],
     ) -> bool:
-        """Settle at a boundary, or release admission after idle uncertainty.
-
-        Two independent releases, and both are needed:
-
-        * **Observed boundary** — a new request, a differing screen, a game
-          end, or (since the toggle fix) any attributed state-bearing event
-          after apply marked ``settle_observed``. Structural boundaries settle
-          after ``_ACTION_SETTLE_GRACE`` of quiet. An inferred attributed-
-          output boundary waits for the full post-settle attribution window,
-          preventing a successor from stealing delayed output. The boundary
-          only SUPPLIES evidence where an identical re-render produced none.
-        * **Idle gate release, two tiers** — no boundary was ever observed and nothing
-          has been attributed to the transaction for a while.  How long "a
-          while" is depends on the shim's command-poll heartbeat, which
-          MULTIPLIES the budget rather than vetoing expiry:
-
-          - stale or absent heartbeat (a dead or never-started game): release
-            after ``_ACTION_APPLIED_IDLE_TTL``, ``gate_released_by:
-            "abandoned_shim"``;
-          - live heartbeat (something is still polling, so a quiet cutscene or
-            user-paced screen is plausible): expire after
-            ``_ACTION_APPLIED_IDLE_TTL * _ACTION_LIVE_SHIM_IDLE_MULTIPLIER``,
-            ``gate_released_by: "idle_ttl_live_shim"``.
-
-          A live heartbeat must not be a hard conjunct: the shim stamps it from
-          its BACKGROUND POLL thread, which survives a hung Ren'Py main loop,
-          and an act that re-renders an identical surface produces neither a
-          new pending request nor a differing screen — so "wait for the
-          heartbeat to die" is a wedge that never resolves while the process
-          lives.  Elapsed time since *apply* remains no evidence at all: a
-          live story resets the clock on every line and is never truncated.
-          Either tier releases admission for another act but leaves the
-          transaction applied/pending. Resumed output revokes the release;
-          dispatching a newly accepted act settles the old record as
-          ``superseded_after_idle`` before activating the new nonce.
-
-        """
-        if record.get("transaction_state") != "applied":
-            return False
-        now = time.monotonic()
-        if record.get("operation") == "drag" and not record.get("settle_observed"):
-            if now - float(record.get("applied_elapsed_at", now)) >= self._CLICK_RENDER_OBSERVATION_TIMEOUT:
-                self._fail_drag_observation_locked(record, "render_observation_timeout")
-                return True
-            return False
-        if (self._click_render_unconfirmed(record)
-                and record.get("click_render_floor") is not None
-                and now - float(record.get("applied_elapsed_at", now)) >= self._CLICK_RENDER_OBSERVATION_TIMEOUT):
-            self._fail_click_observation_locked(record, "render_observation_timeout")
-            return True
-        if record.get("settle_observed"):
-            observed_at = float(record.get("settle_observed_at", now))
-            grace = self._transaction_settle_grace(record)
-            if now - observed_at < grace:
-                return False
-            self._settle_transaction_locked(record, settled_at=observed_at + grace)
-            return True
-        elif record.get("gate_released"):
-            # Admission and completion are deliberately separate. Continued
-            # silence cannot establish a story boundary.
-            return False
-        return self._release_idle_admission_locked(record, now)
+        changed, action, settled_at = finalize_transaction_if_quiet(
+            record,
+            now_mono=time.monotonic(),
+            now_wall=time.time(),
+            click_timeout=self._CLICK_RENDER_OBSERVATION_TIMEOUT,
+            structural_grace=self._ACTION_SETTLE_GRACE,
+            choice_attributed_grace=self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+            attributed_grace=self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+            shim_seen_at=self._last_shim_command_poll_at,
+            idle_ttl=self._ACTION_APPLIED_IDLE_TTL,
+            live_multiplier=self._ACTION_LIVE_SHIM_IDLE_MULTIPLIER,
+        )
+        if action in ("failed_drag", "failed_click"):
+            if self._active_action_nonce == record.get("action_nonce"):
+                self._active_action_nonce = None
+        elif action == "settled":
+            nonce = record.get("action_nonce")
+            if self._active_action_nonce == nonce:
+                self._active_action_nonce = None
+            self._mark_settled_locked(nonce, settled_at)
+        return changed
 
     def _shim_heartbeat_alive_locked(self, now: float) -> bool:
-        """Whether the shim's command poll was seen within the base idle TTL.
-
-        Never polled (``None``) is the MOST abandoned state, not an exemption.
-        A poll at elapsed origin zero is a real heartbeat.
-        """
-        shim_seen_at = self._last_shim_command_poll_at
-        return (
-            shim_seen_at is not None
-            and now - shim_seen_at < self._ACTION_APPLIED_IDLE_TTL
+        return shim_heartbeat_alive(
+            self._last_shim_command_poll_at,
+            now_mono=now,
+            idle_ttl=self._ACTION_APPLIED_IDLE_TTL,
         )
 
     def _release_idle_admission_locked(
         self, record: dict[str, Any], now: float,
     ) -> bool:
-        """Open the admission gate for a record whose settle was never seen."""
-        idle_since = float(record.get("last_event_at", record.get("applied_elapsed_at", now)))
-        idle_for = now - idle_since
-        if idle_for < self._ACTION_APPLIED_IDLE_TTL:
-            return False
-        if self._shim_heartbeat_alive_locked(now):
-            if idle_for < (
-                self._ACTION_APPLIED_IDLE_TTL
-                * self._ACTION_LIVE_SHIM_IDLE_MULTIPLIER
-            ):
-                return False
-            record["gate_released_by"] = "idle_ttl_live_shim"
-        else:
-            record["gate_released_by"] = "abandoned_shim"
-        record["gate_released"] = True
-        record["gate_released_at"] = time.time()
-        self._touch_transaction_locked(record)
-        return True
+        return release_idle_admission_record(
+            record,
+            now_mono=now,
+            now_wall=time.time(),
+            shim_alive=self._shim_heartbeat_alive_locked(now),
+            idle_ttl=self._ACTION_APPLIED_IDLE_TTL,
+            live_multiplier=self._ACTION_LIVE_SHIM_IDLE_MULTIPLIER,
+        )
 
     def _settle_transaction_locked(
         self, record: dict[str, Any], settled_at: float | None = None,
     ) -> None:
-        """Move a record to ``settled`` and close its admission bookkeeping.
-
-        Events are untouched: settling is not discarding, and the scoped drain
-        (plus the registry's spill rules) works on the record exactly as it
-        does for a boundary settle.
-        """
-        if record.get("operation") == "drag":
-            if (record.get("drag_render_pending") is not False or not record.get("settle_observed")
-                    or record.get("gesture_completed") is not True):
-                self._fail_drag_observation_locked(record, "completion_observation_superseded")
-                return
-            record["settled_by"] = "drag_render_completed"
-        record.pop("gate_released", None)
-        record.pop("gate_released_by", None)
-        record.pop("gate_released_at", None)
         nonce = record.get("action_nonce")
-        if self._active_action_nonce == nonce:
-            self._active_action_nonce = None
-        self._mark_settled_locked(nonce, settled_at)
-        self._retire_act_locked(record, "settled", delivery=DELIVERY_SENT)
+        if settle_transaction_record(record):
+            if self._active_action_nonce == nonce:
+                self._active_action_nonce = None
+            self._mark_settled_locked(nonce, settled_at)
+        else:
+            if self._active_action_nonce == nonce:
+                self._active_action_nonce = None
 
     def _finalize_active_transaction_if_quiet_locked(self) -> dict[str, Any] | None:
         """Advance the active transaction at a boundary or idle gate.
@@ -3458,30 +2589,7 @@ class GameState:
         return reaped
 
     def _compact_transaction_locked(self, record: dict[str, Any]) -> bool:
-        """Collapse a settled, fully drained transaction to a tombstone.
-
-        The tombstone keeps identities, terminal state and the drain boundary
-        so a late retry still deduplicates against the original transaction.
-        Its events are dropped: the raw stream remains in the playthrough
-        JSONL — the transaction journal is an index, not the archive.
-        """
-        if record.get("compacted"):
-            return False
-        if record.get("transaction_state") not in {"settled", "failed", "rejected"}:
-            return False
-        total = self._transaction_event_total(record)
-        if int(record.get("drain_index", 0) or 0) < total:
-            return False  # undrained output must stay recoverable by nonce
-        record["event_count"] = int(
-            record.get("events_truncated", 0) or 0) + total
-        for key in list(record.keys()):
-            if key not in self._TOMBSTONE_KEYS:
-                del record[key]
-        record["events"] = []
-        record["drain_index"] = 0
-        record["compacted"] = True
-        self._touch_transaction_locked(record)
-        return True
+        return compact_transaction_record(record, total_events=self._transaction_event_total(record))
 
     def _evict_transactions_locked(self) -> None:
         """Bound the registry by SPILLING to the journal, never by deleting.
@@ -5005,83 +4113,29 @@ class GameState:
                 occurrences[key] = self._target_occurrences[key]
         self._target_occurrences = occurrences
 
-    _MAX_REWIND_LANDINGS = 32
-    _REWIND_LANDING_ROWS = 64
+    _MAX_REWIND_LANDINGS = MAX_REWIND_LANDINGS
+    _REWIND_LANDING_ROWS = REWIND_LANDING_ROWS
 
     def _capture_rewind_landing_locked(self, event: dict) -> None:
-        """Keep an agent rewind's landing on its command, once, as shown.
-
-        The landing starts at the rolled-back notice the shim tags with the
-        rewind's command nonce and ends at the first frame: a frame held for
-        that same command completes it; any other frame (the hold already
-        released), another notice or a lifecycle boundary abandons it. An
-        applied rewind whose notice is not the next one is abandoned too.
-        An abandoned landing is recorded as such, so a reply waiting for it
-        stops at once. The record never changes after that, whatever the
-        game does next.
-        """
-        etype = event.get("type")
-        nonce = event.get("rewind_nonce")
-        if etype == "command_result":
-            receipt_nonce = event.get("nonce")
-            if (event.get("command") == "rewind" and event.get("success") is True
-                    and not event.get("execution_pending") and isinstance(receipt_nonce, str)
-                    and receipt_nonce and receipt_nonce not in self._rewind_landings
-                    and (self._rewind_capture or {}).get("nonce") != receipt_nonce):
-                # The game runs the rollback right after this receipt.
-                self._abandon_rewind_landing_locked(self._rewind_awaiting)
-                self._rewind_awaiting = receipt_nonce
-        elif etype == "game_resumed" and event.get("reason") == "rollback" and isinstance(nonce, str) and nonce:
-            if self._rewind_awaiting != nonce:
-                self._abandon_rewind_landing_locked(self._rewind_awaiting)
-            self._rewind_awaiting = None
-            if self._rewind_capture is not None:
-                self._abandon_rewind_landing_locked(self._rewind_capture["nonce"])
-            self._rewind_capture = dict(nonce=nonce, rows=[dict(event)])
-            return
-        elif etype in ("game_resumed", "game_started", "left_to_title", "game_ended", "load_ready"):
-            # Another notice (a player's own rollback included) or a
-            # lifecycle boundary: neither landing is coming.
-            self._abandon_rewind_landing_locked(self._rewind_awaiting)
-            self._rewind_awaiting = None
-            if self._rewind_capture is not None:
-                self._abandon_rewind_landing_locked(self._rewind_capture["nonce"])
-            self._rewind_capture = None
-            return
-        capture = self._rewind_capture
-        if capture is None:
-            return
-        if etype == "game_state":
-            notice_serial = capture["rows"][0].get("timeline_serial")
-            if (type(notice_serial) is int and type(event.get("timeline_serial")) is int
-                    and event["timeline_serial"] < notice_serial):
-                return  # A frame from before the rollback, published late.
-            self._rewind_capture = None
-            status = event.get("playback_status")
-            if (isinstance(status, dict) and status.get("rewind_nonce") == capture["nonce"]
-                    and status.get("pause_reason") in ("held_for_advance", "fixed_rollback")):
-                self._keep_rewind_landing_locked(capture["nonce"], dict(
-                    rows=capture["rows"], status=dict(status), frame_seq=event.get("_seq"),
-                    truncated=bool(capture.get("truncated")),
-                    pending_type=(self.pending_request or {}).get("type")))
-            else:
-                self._abandon_rewind_landing_locked(capture["nonce"])
-            return
-        if len(capture["rows"]) < self._REWIND_LANDING_ROWS:
-            capture["rows"].append(dict(event))
-        else:
-            capture["truncated"] = True  # The rest is read by the next wait.
+        self._rewind_awaiting, self._rewind_capture = capture_rewind_landing(
+            self._rewind_landings,
+            self._rewind_awaiting,
+            self._rewind_capture,
+            event,
+            pending_type=(self.pending_request or {}).get("type"),
+            max_landings=self._MAX_REWIND_LANDINGS,
+            max_rows=self._REWIND_LANDING_ROWS,
+        )
 
     def _keep_rewind_landing_locked(self, nonce: str, record: dict) -> None:
-        self._rewind_landings[nonce] = record
-        self._rewind_landings.move_to_end(nonce)
-        while len(self._rewind_landings) > self._MAX_REWIND_LANDINGS:
-            self._rewind_landings.popitem(last=False)
+        keep_rewind_landing(
+            self._rewind_landings, nonce, record, max_landings=self._MAX_REWIND_LANDINGS,
+        )
 
     def _abandon_rewind_landing_locked(self, nonce: str | None) -> None:
-        """No landing will be kept for this rewind: say so, once."""
-        if isinstance(nonce, str) and nonce and nonce not in self._rewind_landings:
-            self._keep_rewind_landing_locked(nonce, dict(abandoned=True))
+        abandon_rewind_landing(
+            self._rewind_landings, nonce, max_landings=self._MAX_REWIND_LANDINGS,
+        )
 
     def rewind_landing(self, nonce: str) -> dict | None:
         """The landing kept for this rewind command, or None."""
@@ -5290,7 +4344,7 @@ class GameState:
                         raise TransactionJournalError("Transaction journal backlog prevents load boundary")
                     with self._lock:
                         self._generation_fence = GenerationFence(generation, self._next_action_id,
-                            load_event=event)
+                            load_event=event, now_wall=time.time(), now_mono=time.monotonic())
                     if not self._write_generation_fence():
                         raise TransactionJournalError("Could not persist load generation barrier")
                     # Both HTTP and direct calls retain the complete transition.
@@ -6432,270 +5486,104 @@ class GameState:
         return nonce in self._act_transactions or nonce in self._offloaded_transaction_nonces
 
     def _command_replay_window_matches_locked(self, command: dict) -> bool:
-        """Absence is proof while all admissions after the first send survive.
+        return command_replay_window_matches(
+            command,
+            instance_id=self.instance_id,
+            reset_generation=self.reset_generation,
+            replay_floor=self._command_replay_floor,
+            replay_epoch=self._command_replay_epoch,
+        )
 
-        The wire's replay epoch is an admission position. Evicting an older
-        identity cannot invalidate a later sender's proof; forgetting an
-        admission after that position must invalidate it. A retry never
-        refreshes its original instance, generation or position.
-        """
-        return (command.get('instance_id') == self.instance_id
-                and type(command.get('reset_generation')) is int
-                and command['reset_generation'] == self.reset_generation
-                and type(command.get('command_replay_epoch')) is int
-                and self._command_replay_floor <= command['command_replay_epoch']
-                    <= self._command_replay_epoch)
-
-    def _submit_command_serialized(self, command: dict, *, ack: dict | None = None) -> tuple[bool, str]:
-        """
-        External client submits a game command (start, save, load, rollback, quit).
-        Returns (success, message).
-
-        Commands are queued FIFO (bounded).  When the queue is full the
-        submission is REJECTED so the caller knows the command was not
-        accepted — the old behaviour overwrote the previous command,
-        whose caller had already received a success response.
-        """
+    def _submit_command_serialized(
+        self,
+        command: dict,
+        *,
+        ack: dict | None = None,
+        effective_nonce_out: list[str | None] | None = None,
+    ) -> tuple[bool, str]:
         with self._lock:
-            if 'nonce' in command and (not isinstance(command['nonce'], str) or not command['nonce'].strip()):
-                if ack is not None:
-                    ack.update(reason='invalid_command_nonce', accepted=False,
-                               delivery=DELIVERY_NOT_SENT, execution_applied=False)
-                return False, 'Command nonce must be a nonempty string when supplied.'
             cmd_name = command.get("name", "")
-            if cmd_name == 'act':
-                return False, 'Act requires transactional submission with a nonce and reset_generation.'
-            if not cmd_name:
-                return False, "Missing 'name' field in command."
-            if cmd_name == "back" and (not isinstance(command.get("nonce"), str) or not command["nonce"]):
-                return False, "Back requires a command nonce."
-            if cmd_name not in {"load", "back"} and not command.get("nonce"):
-                command = dict(command, nonce=secrets.token_hex(16))
-            def reject_load(reason: str, message: str) -> tuple[bool, str]:
-                if ack is not None:
-                    ack.update(reason=reason, command_nonce=command.get("nonce"), retry_safe=False,
-                               delivery=DELIVERY_NOT_SENT, accepted=False)
-                    if reason != "load_already_applied":
-                        ack["execution_applied"] = False
-                return False, message
-
-            def reject_superseded_load(nonce: str) -> tuple[bool, str]:
-                # The invalidation record says whether the load was ever
-                # handed to the shim; the ack carries that evidence.
-                result = load_superseded_result(nonce, self._restoration_invalidations.values())
-                if ack is not None:
-                    ack.update({key: result[key] for key in (
-                        "reason", "command_nonce", "retry_safe", "mutation_may_have_applied",
-                        "outcome_unconfirmed", "delivery", "execution_applied") if key in result})
-                return False, result["error"]
-
-            if cmd_name == "load":
-                if not isinstance(command.get("nonce"), str) or not command["nonce"]:
-                    return reject_load("missing_nonce", "Load requires a command nonce.")
-                if not isinstance(command.get("instance_id"), str) or not command["instance_id"]:
-                    return reject_load("missing_instance", "Load requires a game instance identity.")
-                if type(command.get("reset_generation")) is not int:
-                    return reject_load("missing_generation", "Load requires an integer reset generation.")
-            # Idempotency: a command carrying a nonce we already accepted is a
-            # transport-timeout replay (the first POST enqueued fine but its
-            # HTTP response was lost, so the client re-sent the SAME logical
-            # command).  Return the ORIGINAL success ack without enqueuing
-            # again — enqueuing a duplicate would double-apply the act once the
-            # shim polls.  Nonce-less commands skip this entirely.
-            nonce = command.get("nonce")
-            if nonce:
-                if self._command_nonce_conflict_locked(cmd_name, nonce):
-                    if ack is not None:
-                        ack.update(reason='nonce_family_mismatch', command_nonce=nonce, retry_safe=False,
-                                   delivery=DELIVERY_NOT_SENT, execution_applied=False, accepted=False)
-                    return False, 'Command nonce was already used for an action transaction.'
-                prior_record = self._recent_command_nonces.get(nonce)
-                if prior_record is not None:
-                    self._recent_command_nonces.move_to_end(nonce)
-                    if (cmd_name == "back" and prior_record.get("back_identity")
-                            != (self.instance_id, self.reset_generation, self._back_epoch)):
-                        if ack is not None:
-                            # This replay adds nothing; the original admission
-                            # may have run before the timeline moved on.
-                            ack.update(reason="back_timeline_superseded", command_nonce=nonce,
-                                       accepted=False, retry_safe=False, outcome_unconfirmed=True,
-                                       mutation_may_have_applied=True)
-                        return False, "Back command belongs to a superseded game timeline."
-                    signature = _command_replay_signature(command)
-                    if signature != prior_record.get("signature"):
-                        if cmd_name == "load":
-                            return reject_load("load_retry_payload_mismatch", "Load nonce was already used for another command or argument set.")
-                        if ack is not None:
-                            # The nonce's original payload was admitted and may have run.
-                            ack.update(reason="command_retry_payload_mismatch", command_nonce=nonce,
-                                       accepted=False, retry_safe=False, outcome_unconfirmed=True,
-                                       mutation_may_have_applied=True)
-                        return False, (
-                            "Command nonce was already used for a different "
-                            "command or argument set."
-                        )
-                    if prior_record.get("cancelled_result"):
-                        if cmd_name == "load":
-                            cancelled = prior_record["cancelled_result"]
-                            rejected = reject_load(
-                                "load_superseded_before_dispatch" if cancelled.get("delivery") == DELIVERY_NOT_SENT
-                                else "load_superseded", cancelled["error"])
-                            if ack is not None:
-                                # Keep the retired receipt's dispatch evidence.
-                                ack.update({key: cancelled[key] for key in (
-                                    "retry_safe", "mutation_may_have_applied", "outcome_unconfirmed",
-                                    "delivery", "execution_applied") if key in cancelled})
-                            return rejected
-                        # Return the original admission plus its retained
-                        # terminal receipt; never create another queue entry.
-                        return tuple(prior_record["result"])
-                    prior = tuple(prior_record["result"])
-                    if cmd_name == 'load' and ack is not None:
-                        ack['start_seq'] = prior_record.get('start_seq')
-                    if self._generation_fence is not None or self._slot_phase != SlotLifecycle.OPEN:
-                        # No recovery requeue across a pending timeline change.
-                        return prior
-                    if cmd_name == "load":
-                        # Native load advances the generation. Its original
-                        # nonce remains observable but cannot execute anew.
-                        if any(record.get("command_nonce") == nonce for record in self._restoration_invalidations.values()):
-                            return reject_superseded_load(nonce)
-                        if (any(record.get("command_nonce") == nonce for record in self._load_applied_receipts.values())
-                                or (self.restoration and self.restoration.get("command_nonce") == nonce)):
-                            return prior
-                        if (command["instance_id"] != self.instance_id
-                                or command["reset_generation"] != self.reset_generation):
-                            # The shim can reset the bridge before publishing
-                            # its successful load receipt/begin. That epoch
-                            # edge alone proves neither failure nor safe replay.
-                            # Keep the accepted nonce observable without putting
-                            # another execution onto the new timeline.
-                            return prior
-                    if isinstance(self._delivered_command_result_nonces.get(nonce), dict):
-                        # Load supersession must win over its older receipt.
-                        # Otherwise retained evidence never needs re-execution.
-                        return prior
-                    if any(
-                        queued.get("nonce") == nonce
-                        for queued in self.pending_commands
-                    ):
-                        return prior
-                    # Generic commands stay leased until a receipt or timeline
-                    # retirement removes them. Absence from this queue is never
-                    # permission to execute again: the shim's cache can expire.
-                    return prior
-            if ('command_replay_epoch' in command
-                    and not self._command_replay_window_matches_locked(command)):
-                if ack is not None:
-                    ack.update(reason='command_replay_window_expired', command_nonce=nonce,
-                               outcome_unconfirmed=True, mutation_may_have_applied=True,
-                               confirmed=False, pending=False, retry_safe=False)
-                return False, 'Original command replay window expired; inspect state before deciding what to do next.'
-            if self.lifecycle == SlotLifecycle.CLOSED:
-                if ack is not None:
-                    ack.update(reason="slot_closed", accepted=False, retry_safe=False,
-                               delivery=DELIVERY_NOT_SENT, execution_applied=False)
-                return False, 'Slot is closed.'
-            self._admit_request_locked('/command', command)
-            if self._stream_closed_locked():
-                if ack is not None:
-                    ack.update(reason='stream_closed', accepted=False, retry_safe=False,
-                               delivery=DELIVERY_NOT_SENT, execution_applied=False,
-                               mutation_may_have_applied=False)
-                return False, self._STREAM_CLOSED_MESSAGE
-            if cmd_name in {"input", "advance", "choose"} and self._restoration_pending_locked():
-                if ack is not None:
-                    ack.update(reason="load_presentation_pending", accepted=False, retry_safe=True,
-                               delivery=DELIVERY_NOT_SENT, execution_applied=False)
-                return False, "Loaded presentation is not ready."
-            if cmd_name == "load":
-                # Validate and enqueue under the same state/admission locks;
-                # the client's preflight alone cannot prevent a reset race.
-                if command["instance_id"] != self.instance_id:
-                    return reject_load("stale_game_instance", "Game instance changed before load submission.")
-                if command["reset_generation"] != self.reset_generation:
-                    return reject_load("stale_generation", "Game timeline changed before load submission.")
-                if any(record.get("command_nonce") == nonce for record in self._restoration_invalidations.values()):
-                    return reject_superseded_load(nonce)
-                if (any(record.get("command_nonce") == nonce for record in self._load_applied_receipts.values())
-                        or (self.restoration and self.restoration.get("command_nonce") == nonce)):
-                    return reject_load("load_already_applied", "Load has retained execution evidence; observe the existing restoration.")
-            if self._retained_command_result_locked(nonce) is not None:
-                # A delayed receipt can arrive after both bounded caches expired.
-                # It proves an outcome, but cannot validate a new retry payload.
-                if ack is not None:
-                    ack.update(reason="command_retry_identity_unavailable",
-                               command_nonce=nonce, retry_safe=False,
-                               outcome_unconfirmed=True, mutation_may_have_applied=True)
-                return False, ("Command retry payload cannot be verified because its command "
-                               "identity is no longer retained. Inspect state before a new command.")
-            if len(self.pending_commands) >= self._MAX_PENDING_COMMANDS:
-                queued = [c.get("name", "?") for c in self.pending_commands]
-                # A full queue is retryable — do NOT record the nonce, so a
-                # later retry with the same nonce can still enqueue once the
-                # shim drains the backlog.
-                if ack is not None:
-                    ack.update(reason="queue_full", accepted=False, retry_safe=True,
-                               delivery=DELIVERY_NOT_SENT, execution_applied=False)
-                return (
-                    False,
-                    "Command queue is full ({} pending: {}). The game is not "
-                    "consuming commands; retry once it catches up.".format(
-                        len(queued), ", ".join(queued)
-                    ),
+            generated_nonce: str | None = None
+            if "nonce" in command:
+                raw_nonce = command.get("nonce")
+                valid_nonce = (
+                    raw_nonce if isinstance(raw_nonce, str) and raw_nonce.strip() else None
                 )
-            self.pending_commands.append(command)
-            result = (True, f"Command '{cmd_name}' submitted.")
-            if nonce:
-                self._command_replay_epoch += 1
-                signature = _command_replay_signature(command)
-                self._recent_command_nonces[nonce] = {
-                    "signature": signature,
-                    "result": result,
-                    "dispatched": False,
-                    "admission": self._command_replay_epoch,
-                    "queued_at": time.monotonic(),
-                    "queued_behind": len(self.pending_commands) > 1,
-                }
-                if cmd_name == 'load':
-                    # A later observer must distinguish retained history from
-                    # boundaries that followed this original admission.
-                    from .save_names import load_retry_args
-                    identity = load_retry_args(command.get("args"))
-                    if "slot" in identity:
-                        # Keep slot as the display fallback until the native
-                        # receipt supplies the actual filename.
-                        identity["requested_slot"] = identity["slot"]
-                    elif identity:
-                        identity["load_latest"] = True
-                    self._recent_command_nonces[nonce].update(
-                        start_seq=self.event_counter, load_identity=identity)
-                    if ack is not None:
-                        ack['start_seq'] = self.event_counter
-                if cmd_name == "back":
-                    self._recent_command_nonces[nonce]["back_identity"] = (
-                        self.instance_id, self.reset_generation, self._back_epoch)
+            elif isinstance(cmd_name, str) and cmd_name and cmd_name not in {"act", "load", "back"}:
+                generated_nonce = secrets.token_hex(16)
+                valid_nonce = generated_nonce
+            else:
+                valid_nonce = None
+            decision = decide_command_submission(
+                command,
+                nonce_conflict=(
+                    self._command_nonce_conflict_locked(cmd_name, valid_nonce)
+                    if valid_nonce and cmd_name and cmd_name != "act"
+                    else False
+                ),
+                prior_record=self._recent_command_nonces.get(valid_nonce) if valid_nonce else None,
+                has_retained_result=(
+                    self._retained_command_result_locked(valid_nonce) is not None
+                    if valid_nonce
+                    else False
+                ),
+                instance_id=self.instance_id,
+                reset_generation=self.reset_generation,
+                back_epoch=self._back_epoch,
+                replay_floor=self._command_replay_floor,
+                replay_epoch=self._command_replay_epoch,
+                slot_lifecycle=self.lifecycle,
+                slot_phase=self._slot_phase,
+                has_generation_fence=self._generation_fence is not None,
+                stream_closed=self._stream_closed_locked(),
+                stream_closed_message=self._STREAM_CLOSED_MESSAGE,
+                restoration_pending=self._restoration_pending_locked(),
+                active_restoration_nonce=(
+                    self.restoration.get("command_nonce") if self.restoration else None
+                ),
+                restoration_invalidations=tuple(self._restoration_invalidations.values()),
+                load_applied_nonces={
+                    str(rec.get("command_nonce"))
+                    for rec in self._load_applied_receipts.values()
+                    if rec.get("command_nonce")
+                },
+                pending_command_names=[c.get("name", "?") for c in self.pending_commands],
+                max_pending_commands=self._MAX_PENDING_COMMANDS,
+                event_counter=self.event_counter,
+                now_mono=time.monotonic(),
+                generated_nonce=generated_nonce,
+            )
+            if decision.touch_prior_nonce:
+                self._recent_command_nonces.move_to_end(decision.touch_prior_nonce)
+            if decision.raise_error is not None:
+                raise decision.raise_error
+            if ack is not None and decision.ack_updates:
+                ack.update(decision.ack_updates)
+            if decision.enqueue_command is not None:
+                self.pending_commands.append(decision.enqueue_command)
+            if decision.next_replay_epoch is not None:
+                self._command_replay_epoch = decision.next_replay_epoch
+            if decision.new_nonce_record is not None:
+                new_nonce, nonce_rec = decision.new_nonce_record
+                self._recent_command_nonces[new_nonce] = nonce_rec
                 self._trim_command_admissions_locked()
-            return result
+            if effective_nonce_out is not None:
+                effective_nonce_out.append(valid_nonce)
+            return decision.ok, decision.message
 
     def _trim_command_admissions_locked(self) -> None:
-        if len(self._recent_command_nonces) <= self._MAX_COMMAND_NONCES:
-            return
-        pinned = {item.get("nonce") for item in self.pending_commands}
-        pinned.update(self._delivered_command_result_nonces)
-        # A load handoff can outlive both its queue lease and its receipt,
-        # including across its preliminary reset. Bound its own window.
-        pending_loads = [key for key, record in self._recent_command_nonces.items()
-                         if record.get("execution_pending") and "load_identity" in record]
-        pinned.update(pending_loads[-self._MAX_COMMAND_RESULT_NONCES:])
-        for key in list(self._recent_command_nonces):
-            if len(self._recent_command_nonces) <= self._MAX_COMMAND_NONCES:
-                break
-            if key not in pinned:
-                forgotten = self._recent_command_nonces.pop(key)
-                self._command_replay_floor = max(
-                    self._command_replay_floor,
-                    forgotten.get("admission", self._command_replay_epoch))
+        evicted, new_floor = trim_command_admissions(
+            self._recent_command_nonces,
+            max_nonces=self._MAX_COMMAND_NONCES,
+            max_result_nonces=self._MAX_COMMAND_RESULT_NONCES,
+            pending_nonces={item.get("nonce") for item in self.pending_commands},
+            delivered_nonces=set(self._delivered_command_result_nonces),
+            replay_floor=self._command_replay_floor,
+            replay_epoch=self._command_replay_epoch,
+        )
+        for key in evicted:
+            self._recent_command_nonces.pop(key, None)
+        self._command_replay_floor = new_floor
 
     def submit_command_with_ack(
         self, command: dict, *, observe_only: bool = False,
@@ -6719,17 +5607,19 @@ class GameState:
         ):
             with self._act_submit_lock:
                 ack = {}
+                nonce_box: list[str | None] = []
                 success, message = self._submit_command_serialized(
-                    command, ack=ack)
+                    command, ack=ack, effective_nonce_out=nonce_box)
+                eff_nonce = nonce_box[0] if nonce_box else command.get("nonce")
                 with self._lock:
-                    receipt = self._retained_command_result_locked(command.get("nonce"))
+                    receipt = self._retained_command_result_locked(eff_nonce)
                     if success and isinstance(receipt, dict):
                         ack["command_result"] = self._command_result_view_locked(dict(receipt))
-                    elif (success and command.get('nonce') in self._recent_command_nonces
-                          and not any(item.get('nonce') == command.get('nonce')
+                    elif (success and eff_nonce in self._recent_command_nonces
+                          and not any(item.get('nonce') == eff_nonce
                                               for item in self.pending_commands)):
                         return False, "The accepted command's outcome is unavailable; it will not execute again. Inspect state before deciding what to do next.", {
-                            'reason': 'command_result_unavailable', 'command_nonce': command.get('nonce'),
+                            'reason': 'command_result_unavailable', 'command_nonce': eff_nonce,
                             'outcome_unconfirmed': True, 'mutation_may_have_applied': True,
                             'confirmed': False, 'pending': False, 'retry_safe': False}
             return success, message, ack
@@ -6764,108 +5654,50 @@ class GameState:
             return name if isinstance(name, str) and name != "act" else None
 
     def observe_command_result(self, command: dict) -> tuple[bool, str, dict[str, Any]]:
-        """A retry is a read, even after all bounded identity evidence expires.
-
-        Omitted args request the outcome by identity. Supplied args must match
-        the accepted payload; a receipt alone cannot prove that payload.
-        Nothing here changes a lease, retention order or the command queue.
-        """
-        name, nonce = command.get('name'), command.get('nonce')
-        if (not isinstance(name, str) or not name or name == 'act'
-                or not isinstance(nonce, str) or not nonce.strip()
-                or set(command) - {'name', 'nonce', 'args', 'instance_id',
-                                  'reset_generation', 'command_replay_epoch'}
-                or ('args' in command and not isinstance(command['args'], dict))):
+        if not validate_command_observation_envelope(command):
             return False, 'Receipt observation requires a command name and nonce.', {}
-
-        def unknown(reason):
-            return False, ('The original command outcome cannot be verified. '
-                           'It will not execute again; inspect state before deciding what to do next.'), dict(
-                reason=reason, command_nonce=nonce, outcome_unconfirmed=True,
-                mutation_may_have_applied=True, confirmed=False, pending=False,
-                retry_safe=False, submission_attempted=False)
-
+        nonce = command['nonce']
         with self._lock:
-            if self._command_nonce_conflict_locked(name, nonce):
-                return False, 'Command nonce was already used for an action transaction.', dict(
-                    reason='nonce_family_mismatch', command_nonce=nonce, retry_safe=False)
-            prior = self._recent_command_nonces.get(nonce)
             receipt = self._retained_command_result_locked(nonce)
-            load_identity = {}
-            if prior is not None:
-                accepted = json.loads(prior['signature'])
-                if (accepted.get('name') != name or ('args' in command
-                        and json.dumps(accepted.get('args') or {}, sort_keys=True, ensure_ascii=False, default=str)
-                        != json.dumps(_command_replay_args(name, command['args']), sort_keys=True,
-                                      ensure_ascii=False, default=str))):
-                    return False, 'Command nonce was already used for a different command or argument set.', dict(
-                        reason='command_retry_payload_mismatch', command_nonce=nonce, retry_safe=False)
-                if name == 'load':
-                    # Payload proof for a stateless observer, not an envelope
-                    # it may resubmit with fresh admission pins.
-                    load_identity = dict(command_args=accepted.get('args') or {},
-                                         instance_id=accepted.get('instance_id'),
-                                         start_generation=accepted.get('reset_generation'),
-                                         start_seq=prior.get('start_seq'))
-            elif receipt is None and 'command_replay_epoch' in command:
-                if self._command_replay_window_matches_locked(command):
-                    return False, 'Command was not received; resend the original envelope with the same nonce.', dict(
-                        reason='command_not_received', command_nonce=nonce,
-                        accepted=False, mutation_may_have_applied=False,
-                        outcome_unconfirmed=False, confirmed=True, pending=False,
-                        retry_safe=True, submission_attempted=False)
-                return unknown('command_replay_window_expired')
-            elif 'args' in command:
-                return unknown('save_retry_identity_unavailable' if name == 'save'
-                               else 'command_retry_identity_unavailable')
-            if isinstance(receipt, dict):
-                if receipt.get('command') != name:
-                    return False, 'Command nonce was already used for a different command or argument set.', dict(
-                        reason='command_retry_payload_mismatch', command_nonce=nonce, retry_safe=False)
-                landing = self._rewind_landings.get(nonce) if name == 'rewind' else None
-                return True, 'Retained command result.', dict(
-                    command_result=self._command_result_view_locked(dict(receipt)), **load_identity,
-                    **({'rewind_landing': copy.deepcopy(landing)} if landing is not None else {}))
-            # A native load can reset the bridge between handoff and its
-            # final result. The reset clears the queue and provisional receipt
-            # while the original admission still owns the transfer.
-            # A native success awaiting game_resumed can also outlive both
-            # generic caches. Its restoration evidence still owns the nonce.
-            load_in_flight = name == 'load' and (
-                (prior and prior.get('execution_pending'))
-                or (self.restoration and self.restoration.get('command_nonce') == nonce
-                    and not (self.restoration.get('ready') and self.restoration.get('applied')))
-                or any(row.get('command_nonce') == nonce for row in self._load_applied_receipts.values()))
-            if load_in_flight or (prior is not None and any(
-                    item.get('nonce') == nonce for item in self.pending_commands)):
-                return True, 'Original command is still pending.', dict(command_nonce=nonce, pending=True,
-                                                                        **load_identity)
-            return unknown('command_result_unavailable' if prior is not None
-                           else 'command_retry_identity_unavailable')
+            decision = decide_command_observation(
+                command,
+                nonce_conflict=self._command_nonce_conflict_locked(command['name'], nonce),
+                prior=self._recent_command_nonces.get(nonce),
+                receipt=receipt,
+                rewind_landing=self._rewind_landings.get(nonce),
+                restoration=self.restoration,
+                load_applied_nonces={
+                    str(row.get('command_nonce'))
+                    for row in self._load_applied_receipts.values()
+                    if row.get('command_nonce')
+                },
+                pending_command_nonces={
+                    str(item.get('nonce'))
+                    for item in self.pending_commands
+                    if item.get('nonce')
+                },
+                instance_id=self.instance_id,
+                reset_generation=self.reset_generation,
+                replay_floor=self._command_replay_floor,
+                replay_epoch=self._command_replay_epoch,
+            )
+            ack = dict(decision.ack)
+            if decision.attach_receipt_view:
+                ack['command_result'] = self._command_result_view_locked(dict(receipt))
+            return decision.ok, decision.message, ack
 
-    @staticmethod
-    def _act_payload_signature(command):
-        payload = {key: value for key, value in command.items()
-                   if key not in ("nonce", "_invocation", "decision_expires_at")}
-        return hashlib.sha256(json.dumps(payload, sort_keys=True,
-            ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")).hexdigest()
+    _act_payload_signature = staticmethod(act_payload_signature)
 
     def _accept_act_transaction(
         self, command: dict, nonce: str,
     ) -> tuple[bool, str, dict[str, Any]]:
-        fingerprint = command.get("request_fingerprint")
-        if fingerprint is not None and (not isinstance(fingerprint, str)
-                or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None):
-            return False, "Invalid original action request fingerprint.", {
-                "action_nonce": nonce, "transaction_state": "rejected",
-                "pending": False, "reason": "invalid_payload"}
+        prep = prepare_act_envelope(command, nonce)
+        if not prep.valid:
+            return False, prep.error_message, dict(prep.rejection_ack or {})
+        assert prep.shim_command is not None
+        shim_command = prep.shim_command
+        payload_signature = prep.payload_signature
         lifecycle_snapshots: list[dict[str, Any]] = []
-        invocation = self._sanitize_act_invocation(
-            command.get("_invocation"))
-        shim_command = dict(command, args=dict(command.get("args") or {}))
-        shim_command.pop("_invocation", None)
-        payload_signature = self._act_payload_signature(shim_command)
-        # Refuse new work without reading or flushing unrelated journal work.
         with self._lock:
             if self._command_nonce_conflict_locked('act', nonce):
                 return False, 'Action nonce was already used for another command.', dict(
@@ -6875,11 +5707,6 @@ class GameState:
                 return False, 'Slot is closed.', dict(action_nonce=nonce,
                     transaction_state='rejected', pending=False, reason='slot_closed')
             self._admit_request_locked('/command', command)
-        # Deduplication must survive the registry bound: a retry of a nonce
-        # whose record was spilled to the journal has to return the ORIGINAL
-        # transaction, not mint a second action_id and apply the choice twice.
-        # This is a set-membership check for every ordinary act; only a real
-        # spilled-nonce retry pays for the journal read.
         try:
             self._rehydrate_transaction_from_journal(nonce)
         except TransactionJournalError:
@@ -6889,11 +5716,6 @@ class GameState:
                 "pending": True,
                 "reason": "storage_error",
             }
-        # A prior attempt may have made a terminal correction in memory after
-        # its durable acceptance (for example, a stale-surface rejection) but
-        # failed to append that correction. Do not deduplicate against memory
-        # until disk has caught up, or a restart could still apply an action
-        # whose retry was told it had failed.
         with self._lock:
             replay_is_durable = (nonce in self._act_transactions
                                  and nonce not in self._transaction_snapshot_backlog)
@@ -6915,80 +5737,36 @@ class GameState:
             }
         with self._lock:
             prior = self._act_transactions.get(nonce)
-            if prior is not None:
-                prior_signature = prior.get("payload_signature")
-                if prior_signature is None and isinstance(prior.get("command"), dict):
-                    prior_signature = self._act_payload_signature(prior["command"])
-                if prior_signature != payload_signature:
-                    return False, "Action nonce was already used for a different action.", {
-                        "action_nonce": nonce, "transaction_state": "rejected",
-                        "pending": False, "reason": "act_retry_payload_mismatch",
-                    }
-                prior_view = self._transaction_view_locked(
-                    prior, deduplicated=True)
-                if prior.get("transaction_state") in {"failed", "rejected"}:
-                    return False, str(
-                        prior.get("error") or "Action was not accepted."
-                    ), prior_view
-                return True, "Action already accepted.", prior_view
-            if self.lifecycle == SlotLifecycle.CLOSED:
-                return False, 'Slot is closed.', dict(action_nonce=nonce,
-                    transaction_state='rejected', pending=False, reason='slot_closed')
-            self._admit_request_locked('/command', command)
-            if self._stream_closed_locked():
-                return False, self._STREAM_CLOSED_MESSAGE, dict(action_nonce=nonce,
-                    transaction_state='rejected', pending=False, reason='stream_closed')
-            # An exact retry is an outcome lookup, not new admission. The
-            # generation guard applies only after nonce-first deduplication.
-            if supplied_generation != self.reset_generation:
-                return False, "Stale reset generation.", {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "stale_generation",
-                    "reset_generation": supplied_generation,
-                    "current_reset_generation": self.reset_generation,
-                }
-            if (command.get("instance_id") is not None
-                    and command["instance_id"] != self.instance_id):
-                return False, "Game instance changed before submission.", {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "stale_game_instance",
-                }
-            decision = command.get("args", {}).get("decision")
-            decision_deadline = _bridge_expiry_deadline(command.get('decision_expires_at'))
-            if decision_deadline is None:
-                # A queued act never waits forever, even from a client that
-                # sent no expiry.
-                decision_deadline = time.monotonic() + self._QUEUED_COMMAND_MAX_AGE
-            if isinstance(decision, dict) and not isinstance(decision.get("target_occurrences"), dict):
-                return False, 'The decision is missing its occurrence evidence. Read state again.', {
-                    'action_nonce': nonce, 'transaction_state': 'rejected',
-                    'pending': False, 'reason': 'invalid_decision',
-                }
-            if not self._act_decision_current_locked(command, deadline=decision_deadline):
-                return False, 'The decision changed before submission.', {
-                    'action_nonce': nonce, 'transaction_state': 'rejected',
-                    'pending': False, 'reason': 'timeline_superseded',
-                }
-            if self._restoration_pending_locked():
-                return False, "Loaded presentation is not ready.", {
-                    "action_nonce": nonce, "transaction_state": "rejected",
-                    "pending": False, "reason": "load_not_ready",
-                }
-            # Never block on a transaction that only LOOKS in flight: settle
-            # what has gone quiet, and expire leases the shim never answered.
+            preflight = decide_act_admission_preflight(
+                command,
+                nonce=nonce,
+                payload_signature=payload_signature,
+                supplied_generation=supplied_generation,
+                prior=prior,
+                slot_lifecycle=self.lifecycle,
+                stream_closed=self._stream_closed_locked(),
+                stream_closed_message=self._STREAM_CLOSED_MESSAGE,
+                instance_id=self.instance_id,
+                reset_generation=self.reset_generation,
+                restoration_pending=self._restoration_pending_locked(),
+                queued_max_age=self._QUEUED_COMMAND_MAX_AGE,
+                now_mono=time.monotonic(),
+                now_wall=time.time(),
+                current_game_state=self.current_game_state if prior is None else None,
+                pending_request=self.pending_request if prior is None else None,
+                interactions=self._decision_interactions_locked() if prior is None else (),
+                current_binding=self._decision_binding_locked() if prior is None else None,
+            )
+            if preflight.raise_error is not None:
+                raise preflight.raise_error
+            if preflight.outcome == "return":
+                return preflight.ok, preflight.message, dict(preflight.ack)
+            decision_deadline = preflight.decision_deadline
             finalized = self._finalize_active_transaction_if_quiet_locked()
             if finalized is not None:
                 lifecycle_snapshots.append(finalized)
             lifecycle_snapshots.extend(self._expire_stale_transactions_locked())
 
-        # Lifecycle transitions performed while deciding whether the channel
-        # is free must be durable even when this submission is later rejected
-        # (for example because the legacy command queue is full). Keep failed
-        # snapshots for the next submission attempt.
         for lifecycle_snapshot in lifecycle_snapshots:
             if not self._persist_transaction_snapshot(lifecycle_snapshot):
                 return False, "Could not durably record prior action state.", {
@@ -7006,175 +5784,49 @@ class GameState:
             }
 
         with self._lock:
-            # Reset/free and every command submission share _act_submit_lock,
-            # but event ingestion can still settle a transaction while the
-            # journal write runs. Re-read authoritative state before building
-            # and persisting the new acceptance.
-            if self.lifecycle == SlotLifecycle.CLOSED:
-                return False, "Slot is closed.", {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "slot_closed",
-                }
-            if supplied_generation != self.reset_generation:
-                return False, "Stale reset generation.", {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "stale_generation",
-                    "reset_generation": supplied_generation,
-                    "current_reset_generation": self.reset_generation,
-                }
-            prior = self._act_transactions.get(nonce)
-            if prior is not None:
-                prior_signature = prior.get("payload_signature")
-                if prior_signature is None and isinstance(prior.get("command"), dict):
-                    prior_signature = self._act_payload_signature(prior["command"])
-                if prior_signature != payload_signature:
-                    return False, "Action nonce was already used for a different action.", {
-                        "action_nonce": nonce, "transaction_state": "rejected",
-                        "pending": False, "reason": "act_retry_payload_mismatch",
-                    }
-                prior_view = self._transaction_view_locked(
-                    prior, deduplicated=True)
-                if prior.get("transaction_state") in {"failed", "rejected"}:
-                    return False, str(
-                        prior.get("error") or "Action was not accepted."
-                    ), prior_view
-                return True, "Action already accepted.", prior_view
-            if not self._act_decision_current_locked(command, deadline=decision_deadline):
-                return False, 'The decision changed before submission.', {
-                    'action_nonce': nonce, 'transaction_state': 'rejected',
-                    'pending': False, 'reason': 'timeline_superseded',
-                }
-            in_flight = next((
-                record for record in self._act_transactions.values()
-                if int(record.get("reset_generation", -1)) == self.reset_generation
-                and self._transaction_holds_admission_locked(record)
-            ), None)
-            if in_flight is not None:
-                retry_after = None
-                if in_flight.get("transaction_state") == "applied":
-                    hold_until = self._admission_hold_expiry_locked(in_flight)
-                    if hold_until is not None:
-                        retry_after = max(0.0, hold_until - time.monotonic())
-                blocked_unconfirmed = in_flight.get("reason") == "shim_result_unconfirmed"
-                message = ("Prior action outcome is unconfirmed. Recover delivery and wait on its nonce, "
-                           "or ask the game owner to stop and relaunch if unresponsive. Do not repeat the action."
-                           if blocked_unconfirmed else "Another action is still in flight.")
-                return False, message, {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "action_recovery_required" if blocked_unconfirmed else "action_in_flight",
-                    **({"recovery_required": True, "retry_safe": False} if blocked_unconfirmed else {}),
-                    "blocking_action_id": in_flight.get("action_id"),
-                    "blocking_transaction_state": in_flight.get(
-                        "transaction_state"),
-                    # When the blocker is applied and its outcome has been
-                    # observed, the bridge knows EXACTLY when it stops holding
-                    # the gate.  Saying so lets the client come back at that
-                    # instant instead of polling blind (and lets it stop
-                    # polling a blocker that cannot open inside its budget).
-                    # Absent when the answer is "not on a clock" — an accepted
-                    # act, or an applied one that has produced nothing yet.
-                    **({"admission_retry_after": round(retry_after, 3)}
-                       if retry_after is not None else {}),
-                    # The blocker's nonce, so a client can POLL it (GET
-                    # /transaction is keyed by nonce and nothing else) instead
-                    # of re-POSTing the whole act to discover whether the
-                    # channel freed up.  Nothing is recorded under the REJECTED
-                    # nonce here: the rejection is synthesized, never stored
-                    # and never journalled, so this exact submission stays
-                    # replayable and idempotent.
-                    "blocking_action_nonce": in_flight.get("action_nonce"),
-                }
-            # Capture every live transaction this admission steps over, and
-            # the interaction surface the decision relies on.  Event ingestion
-            # continues while acceptance is written off-lock, so all of it must
-            # still be authoritative at commit.
-            admitted_over = [
-                str(other.get("action_nonce") or "")
-                for other in self._act_transactions.values()
-                if other.get("transaction_state") == "applied"
-                and int(other.get("reset_generation", -1)) == self.reset_generation
-            ]
-            if len(self.pending_commands) >= self._MAX_PENDING_COMMANDS:
-                return False, "Command queue is full; retry once the game catches up.", {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "queue_full",
-                }
-            args = command.get("args") or {}
-            if shim_command["args"].get("decision") is None:
-                shim_command["args"]["decision"] = self._decision_binding_locked()
-            # Samples and requests share the story source counter but many
-            # never enter the transcript. Anchor against all ingested rows.
-            positions = list(self._delivered_source_events)
-            source = self._shim_transport.instance or (positions[-1][0] if positions else None)
-            sequence = max([seq for sid, seq in positions if sid == source]
-                           + [self._shim_transport.positions.get('story', 0)])
-            source_position = (source, sequence) if source and sequence else None
-            record = {
-                "action_nonce": nonce,
-                "action_id": self._next_action_id,
-                "slot_id": self.slot_id,
-                "reset_generation": self.reset_generation,
-                "submitted_target": args.get("index", args.get("label")),
-                **({"request_fingerprint": fingerprint} if fingerprint is not None else {}),
-                "transaction_state": "accepted",
-                "initial_request_id": (self.pending_request or {}).get("id"),
-                "initial_request_signature": self._action_request_signature(
-                    self.pending_request
-                ),
-                "initial_request_content_signature": (
-                    self._actionable_request_content_signature(
-                        self.pending_request
-                    )
-                ),
-                "events": [],
-                "drain_index": 0,
-                "accepted_at": time.time(),
-                "accepted_event_seq": self.event_counter,
-                "decision_deadline": decision_deadline,
-                "command": dict(shim_command),
-                "payload_signature": payload_signature,
-                **({"invocation": invocation} if invocation else {}),
-                "initial_screen_signature": self._action_screen_signature(
-                    self.current_game_state
-                ),
-                "initial_screen_choice_content_signature": (
-                    self._choice_screen_content_signature(
-                        self.current_game_state)
-                ),
-                "initial_button_content_signature": enabled_button_content_signature(
-                    self.current_game_state),
-                "initial_interaction_serial": (self.current_game_state or {}).get("interaction_serial"),
-                "revision": 1,
-            }
-            if args.get("operation") == "drag":
-                endpoints = drag_request_endpoints(args, self._decision_interactions_locked())
-                if endpoints is None:
-                    return False, "Drag endpoints changed before submission.", {
-                        "action_nonce": nonce, "transaction_state": "rejected", "pending": False,
-                        "reason": "timeline_superseded"}
-                record.update(operation="drag", resolved_as="input", interaction_type="drag",
-                    source_control_id=endpoints[0]["control_id"], target_control_id=endpoints[1]["control_id"],
-                    drag_phase="admitted", execution_pending=True, retry_safe=False)
-            if source_position is not None:
-                record["_source_id"], record["_source_seq"] = source_position
+            candidate = decide_act_admission_candidate(
+                command,
+                shim_command=shim_command,
+                nonce=nonce,
+                slot_id=self.slot_id,
+                fingerprint=prep.fingerprint,
+                invocation=prep.invocation,
+                payload_signature=payload_signature,
+                supplied_generation=supplied_generation,
+                decision_deadline=decision_deadline,
+                act_transactions=self._act_transactions,
+                slot_lifecycle=self.lifecycle,
+                reset_generation=self.reset_generation,
+                pending_commands_count=len(self.pending_commands),
+                max_pending_commands=self._MAX_PENDING_COMMANDS,
+                pending_request=self.pending_request,
+                current_game_state=self.current_game_state,
+                interactions=self._decision_interactions_locked(),
+                current_binding=self._decision_binding_locked(),
+                initial_request_signature=self._action_request_signature(self.pending_request),
+                initial_request_content_signature=self._actionable_request_content_signature(self.pending_request),
+                initial_screen_signature=self._action_screen_signature(self.current_game_state),
+                initial_screen_choice_content_signature=self._choice_screen_content_signature(self.current_game_state),
+                delivered_source_positions=list(self._delivered_source_events),
+                shim_instance=self._shim_transport.instance,
+                story_lane_position=self._shim_transport.positions.get('story', 0),
+                next_action_id=self._next_action_id,
+                event_counter=self.event_counter,
+                now_wall=time.time(),
+                now_mono=time.monotonic(),
+                structural_grace=self._ACTION_SETTLE_GRACE,
+                choice_attributed_grace=self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+                attributed_grace=self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+            )
+            if candidate.record is None or candidate.shim_command is None:
+                return candidate.ok, candidate.message, dict(candidate.ack)
+            record = candidate.record
+            shim_command = candidate.shim_command
+            admitted_over = candidate.admitted_over
             self._next_action_id += 1
             snapshot = dict(record)
-        # Acceptance must be on disk before either the shim or a retry can
-        # observe this transaction. A persisted-but-not-yet-queued record is
-        # safe after a crash: reconstruction queues it exactly once.  The write
-        # happens with the state lock RELEASED — _act_submit_lock still makes
-        # this a critical section, so no second act can interleave.
+
         if not self._persist_transaction(snapshot):
-            # A failed sync can leave a complete acceptance record that
-            # recovery will queue. Only the original nonce may be retried.
             return False, "Could not confirm action acceptance. Retry the same action_nonce.", {
                 "action_nonce": nonce,
                 "transaction_state": "acceptance_unknown",
@@ -7182,66 +5834,37 @@ class GameState:
                 "reason": "persistence_error",
             }
         with self._lock:
-            if self.lifecycle == SlotLifecycle.CLOSED:
-                return False, "Slot is closed.", {
-                    "action_nonce": nonce,
-                    "transaction_state": "rejected",
-                    "pending": False,
-                    "reason": "slot_closed",
-                }
-            current_request_id = (self.pending_request or {}).get("id")
-            current_request_signature = self._action_request_signature(
-                self.pending_request
+            commit_dec = decide_act_admission_commit(
+                record,
+                shim_command=shim_command,
+                nonce=nonce,
+                admitted_over=admitted_over,
+                decision_deadline=decision_deadline,
+                act_transactions=self._act_transactions,
+                slot_lifecycle=self.lifecycle,
+                current_request_id=(self.pending_request or {}).get("id"),
+                current_request_signature=self._action_request_signature(self.pending_request),
+                current_screen_signature=self._action_screen_signature(self.current_game_state),
+                exit_error=self._dispatch_exit_error_locked(),
+                now_mono=time.monotonic(),
+                now_wall=time.time(),
+                current_game_state=self.current_game_state,
+                pending_request=self.pending_request,
+                interactions=self._decision_interactions_locked(),
+                current_binding=self._decision_binding_locked(),
+                structural_grace=self._ACTION_SETTLE_GRACE,
+                choice_attributed_grace=self._ACTION_CHOICE_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
+                attributed_grace=self._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE,
             )
-            current_screen_signature = self._action_screen_signature(
-                self.current_game_state
-            )
-            # Re-run the SAME admission predicate on every prior we stepped
-            # over.  An idle release is provisional — resumed output revokes
-            # it, and (if that output is the act's first observed outcome) it
-            # opens a fresh trailing-attribution hold — so a prior that is
-            # blocking again must fail this acceptance rather than interleave
-            # with it.  An outcome-grace release, by contrast, is anchored to
-            # a fixed instant and cannot flap.
-            release_still_valid = not any(
-                (
-                    (prior_record := self._act_transactions.get(
-                        prior_nonce
-                    )) is not None
-                    and self._transaction_holds_admission_locked(prior_record)
-                )
-                for prior_nonce in admitted_over
-            )
-            surface_still_valid = (
-                self._act_decision_current_locked(shim_command, deadline=decision_deadline)
-                and current_request_id == record.get("initial_request_id")
-                and current_request_signature
-                == record.get("initial_request_signature")
-                and current_screen_signature
-                == record.get("initial_screen_signature")
-            )
-            exit_error = self._dispatch_exit_error_locked()
-            if exit_error or not release_still_valid or not surface_still_valid:
-                # Never queued for the shim: authoritative non-execution.
-                self._retire_act_locked(record, "failed",
-                    reason="admission_revoked_before_dispatch" if exit_error else "stale_surface",
-                    delivery=DELIVERY_NOT_SENT, error=exit_error or (
-                        "The interaction changed while the action was being "
-                        "accepted; inspect the current state and act again."
-                    ))
-                self._act_transactions[nonce] = record
-                self._evict_transactions_locked()
-                rejected_snapshot = dict(record)
-                ack = self._transaction_view_locked(record)
-            else:
-                rejected_snapshot = None
-                self._act_transactions[nonce] = record
-                self._evict_transactions_locked()
-                self.pending_commands.append(shim_command)
-                ack = self._transaction_view_locked(record)
-        # The accepted snapshot is already durable. If the surface changed in
-        # that window, its terminal rejection must be durable before the
-        # caller can safely retry with a new nonce.
+            if commit_dec.record is None:
+                return commit_dec.ok, commit_dec.message, dict(commit_dec.ack)
+            committed_record = commit_dec.record
+            self._act_transactions[nonce] = committed_record
+            self._evict_transactions_locked()
+            if commit_dec.shim_command is not None:
+                self.pending_commands.append(commit_dec.shim_command)
+            rejected_snapshot = commit_dec.rejected_snapshot
+            ack = dict(commit_dec.ack)
         if rejected_snapshot is not None:
             if not self._persist_transaction_snapshot(rejected_snapshot):
                 return False, "Could not durably reject stale action.", {
@@ -7250,215 +5873,105 @@ class GameState:
                     "pending": True,
                     "reason": "persistence_error",
                 }
-            return False, str(record["error"]), ack
-        return True, "Command 'act' submitted.", ack
+            return False, commit_dec.message, ack
+        return True, commit_dec.message, ack
 
     def _expire_stale_transactions_locked(self) -> list[dict[str, Any]]:
-        """Release every transaction that can no longer make progress.
-
-        Two bounds, applied together from the same opportunistic sites
-        (``consume_command``, ``get_action_transaction``, the next acceptance):
-
-        * **Lease warning.** ``consume_command`` retains a dispatched act so
-          a lost response cannot lose it. Missing evidence is flagged after
-          the TTL, but does not prove failure or release admission. A late
-          native receipt can still establish its outcome.
-        * **Applied idle gate.** An applied record whose settle was never
-          observed is swept by ``_reap_idle_applied_transactions_locked`` so it
-          cannot hold the one-in-flight guard forever.  What releases it is
-          SILENCE — no event attributed to the transaction — never elapsed
-          time since apply, which a long story would trip while still
-          playing.  The silence budget is two-tier: ``_ACTION_APPLIED_IDLE_TTL``
-          when the shim's command-poll heartbeat is stale or absent, and that
-          TTL times ``_ACTION_LIVE_SHIM_IDLE_MULTIPLIER`` when the heartbeat is
-          live (a quiet cutscene deserves more rope, but not infinite rope —
-          the poll thread outlives a hung main loop).
-        """
         if transport_health(self._transport_status_locked())["blocks_commands"]:
             return []
         expired: list[dict[str, Any]] = self._reap_idle_applied_transactions_locked()
         now = time.monotonic()
-        overdue = []
-        for nonce, record in self._act_transactions.items():
-            if record.get("transaction_state") != "accepted":
-                continue
-            if not record.get("dispatched"):
-                # Still queued. Past its decision deadline it can never run:
-                # consume_command retires it only at the head, so an earlier
-                # command that never gets a receipt kept it, and the
-                # one-in-flight gate, forever.
-                # Undispatched acts hold no lease, so an expired one is retired
-                # wherever it sits, the head included.
-                deadline = record.get("decision_deadline")
-                if deadline is not None and not now < deadline:
-                    overdue.append(nonce)
-                continue
-            dispatched_at = float(record.get("dispatched_at", 0) or 0)
-            if now - dispatched_at < self._ACTION_LEASE_TTL:
-                continue
-            if record.get("reason") == "shim_result_unconfirmed":
-                continue
-            # Dispatch is not revocable: a slow shim may already hold this
-            # command. Keep its nonce and admission until evidence arrives.
-            record["reason"] = "shim_result_unconfirmed"
-            self._touch_transaction_locked(record)
-            expired.append(dict(record))
-        if overdue:
+        sweep = decide_stale_expiries(
+            self._act_transactions,
+            self.pending_commands,
+            self._recent_command_nonces,
+            now_mono=now,
+            lease_ttl=self._ACTION_LEASE_TTL,
+            queued_max_age=self._QUEUED_COMMAND_MAX_AGE,
+        )
+        for nonce, updated in sweep.unconfirmed_act_updates:
+            target = self._act_transactions[nonce]
+            target.clear()
+            target.update(updated)
+            expired.append(dict(updated))
+        if sweep.overdue_act_nonces:
             self.pending_commands[:] = [
-                command for command in self.pending_commands
-                if not (command.get("name") == "act" and str(command.get("nonce")) in overdue)]
-            for nonce in overdue:
-                expired.append(self._retire_act_locked(
-                    self._act_transactions[nonce], "failed",
-                    reason="decision_expired_before_dispatch", delivery=DELIVERY_NOT_SENT,
-                    outcome_unconfirmed=False, error=(
-                        "This action was not applied: the decision it targeted expired while an earlier "
-                        "command was still waiting for its result. Re-read the state before acting again.")))
-        self._expire_queued_commands_locked(now)
+                cmd for cmd in self.pending_commands
+                if not (cmd.get("name") == "act" and str(cmd.get("nonce")) in sweep.overdue_act_nonces)
+            ]
+            for nonce, retired in sweep.overdue_act_retirements:
+                target = self._act_transactions[nonce]
+                target.clear()
+                target.update(retired)
+                expired.append(dict(retired))
+        self._apply_retired_queued_commands_locked(sweep.retired_command_receipts)
         return expired
 
     _QUEUED_COMMAND_MAX_AGE = 300.0
 
-    def _expire_queued_commands_locked(self, now: float) -> None:
-        """Retire generic commands that waited too long behind an unanswered head.
-
-        A dispatched command keeps its lease until a receipt or a timeline
-        change, so one lost receipt (a save, say) held every later save,
-        back or advance undispatched until the 8-slot queue refused new
-        work. A follower that was never dispatched
-        cannot have run: it is retired with a not-applied receipt.
-        """
-        retired = []
-        for index, command in enumerate(self.pending_commands):
-            if command.get("name") in ("act", "load"):
-                continue
-            accepted = self._recent_command_nonces.get(command.get("nonce"))
-            # A head receipt may promote an overdue follower just before
-            # this sweep. Keep its original age limit until first dispatch.
-            if index == 0 and not (accepted and accepted.get("queued_behind")):
-                continue
-            if (accepted is None or accepted.get("dispatched") or accepted.get("cancelled_result")
-                    or now - float(accepted.get("queued_at", now)) < self._QUEUED_COMMAND_MAX_AGE):
-                continue
-            receipt = dict(type="command_result", command=command.get("name"), nonce=command.get("nonce"),
-                success=False, confirmed=True, pending=False, execution_pending=False,
-                command_retired=True, reason="queue_expired_before_dispatch",
-                delivery=DELIVERY_NOT_SENT, execution_applied=False,
-                outcome_unconfirmed=False, mutation_may_have_applied=False, retry_safe=True,
-                error="Command not applied: it waited too long behind an earlier command whose "
-                      "result never arrived. Read state; transport recovery can retry the earlier one.")
-            accepted["cancelled_result"] = receipt
-            retired.append(receipt)
+    def _apply_retired_queued_commands_locked(self, retired: Sequence[dict[str, Any]]) -> None:
         if not retired:
             return
         gone = {receipt["nonce"] for receipt in retired}
+        for receipt in retired:
+            accepted = self._recent_command_nonces.get(receipt["nonce"])
+            if accepted is not None:
+                accepted["cancelled_result"] = receipt
         self.pending_commands[:] = [cmd for cmd in self.pending_commands if cmd.get("nonce") not in gone]
         for receipt in retired:
             self.event_counter += 1
             receipt["_seq"] = self.event_counter
             self.transcript.append(receipt)
-            # The playthrough log is the durable history: no _seq hole.
             self._log_event(receipt)
             self._delivered_command_result_nonces[receipt["nonce"]] = dict(receipt)
         while len(self._delivered_command_result_nonces) > self._MAX_COMMAND_RESULT_NONCES:
             self._delivered_command_result_nonces.popitem(last=False)
 
+    def _expire_queued_commands_locked(self, now: float) -> None:
+        retired = decide_expired_queued_commands(
+            self.pending_commands,
+            self._recent_command_nonces,
+            now_mono=now,
+            queued_max_age=self._QUEUED_COMMAND_MAX_AGE,
+        )
+        self._apply_retired_queued_commands_locked(retired)
+
     def _decision_binding_locked(self) -> dict:
-        """Identity of the decision a caller is allowed to act on."""
-        # Keep revisions in publication and queued-change detection, but do
-        # not make an unrelated rebuilt HUD action retire every numbered row.
-        # The selected fingerprint/occurrence still owns its full binding.
-        fields = self._ACTIONABLE_ITEM_FIELDS - BINDING_FIELDS
-        # Only rows a presentation can number belong to its digest; hidden
-        # quick-menu chrome or an information pop-up closing on its own timer
-        # must not retire an unchanged numbered menu.
-        # Each source's rows are classified by that source's interactions.
-        def presented(value):
-            return project_presented_actionable_items(
-                value, item_fields=fields,
-                interactions=(self.current_game_state or {}).get("interactions"))
-        def request_surface(request):
-            def presented_request(value):
-                return project_presented_actionable_items(
-                    value, item_fields=fields, interactions=(request or {}).get("interactions"))
-            return actionable_request_surface(
-                request, item_fields=fields,
-                target_fields=self._ACTIONABLE_REQUEST_TARGET_FIELDS,
-                project_items=presented_request)
-        presentation = "{}\x1f{}".format(
-            actionable_screen_signature(self.current_game_state, item_fields=fields,
-                project_items=presented),
-            actionable_request_signature(self.pending_request, item_fields=fields,
-                target_fields=self._ACTIONABLE_REQUEST_TARGET_FIELDS,
-                project_request=request_surface))
-        return {
-            "instance_id": self.instance_id,
-            "reset_generation": self.reset_generation,
-            "epoch": self._back_epoch,
-            "request_id": request_decision_id(self.pending_request),
-            "timeline_serial": self._shim_timeline_serial,
-            "shim_instance": self._shim_transport.instance,
-            "interaction_owner": self._shim_interaction_owner,
-            "target_occurrences": dict(self._target_occurrences),
-            "surface": hashlib.sha256(presentation.encode("utf-8", "backslashreplace")).hexdigest(),
-            # Diagnostics only: lets a refused numbered act name what changed.
-            "surface_rows": decision_surface_rows(
-                self.current_game_state,
-                request_surface(self.pending_request) if self.pending_request else {},
-                presented),
-        }
+        return build_decision_binding(
+            current_game_state=self.current_game_state,
+            pending_request=self.pending_request,
+            instance_id=self.instance_id,
+            reset_generation=self.reset_generation,
+            back_epoch=self._back_epoch,
+            shim_timeline_serial=self._shim_timeline_serial,
+            shim_instance=self._shim_transport.instance,
+            shim_interaction_owner=self._shim_interaction_owner,
+            target_occurrences=self._target_occurrences,
+            actionable_item_fields=self._ACTIONABLE_ITEM_FIELDS,
+            request_target_fields=self._ACTIONABLE_REQUEST_TARGET_FIELDS,
+        )
 
     def _act_decision_current_locked(self, command: dict, *, dispatched=False, require_binding=False,
                                      deadline=_DECISION_DEADLINE_UNSET) -> bool:
-        binding = (command.get("args") or {}).get("decision")
-        if not dispatched:
-            if deadline is _DECISION_DEADLINE_UNSET:
-                record = self._act_transactions.get(command.get('nonce'))
-                deadline = (record.get('decision_deadline') if record is not None else
-                            _bridge_expiry_deadline(command.get('decision_expires_at')))
-            if deadline is not None and not time.monotonic() < deadline:
-                return False
-        args = command.get("args") or {}
-        # A raw index resolves against the shim's live interaction list.
-        # An explicitly retired, empty menu has no row for it to select.
-        if (not dispatched and args.get("index") is not None and "id" not in args
-                and (self.current_game_state or {}).get("ended_choice_request_id")
-                and not self.pending_request and not self._decision_interactions_locked()):
-            return False
-        if binding is None:
-            return not require_binding and args.get("operation") != "drag"
-        interactions = self._decision_interactions_locked()
-        current = self._decision_binding_locked()
-        if args.get("operation") == "drag" and not dispatched:
-            if drag_request_endpoints(args, interactions) is None:
-                return False
-        targets = ("expected_interaction", "expected_target_interaction") if args.get("operation") == "drag" else ("expected_interaction",)
-        return all(decision_still_valid(
-            DecisionRef.from_binding(binding, target=args.get(target),
-                numbered=args.get("decision_kind") == "numbered"), current,
-            interactions=interactions, dispatched=dispatched) for target in targets)
+        stored_record = self._act_transactions.get(command.get('nonce'))
+        return is_act_decision_current(
+            command,
+            dispatched=dispatched,
+            require_binding=require_binding,
+            deadline=ADMISSION_DEADLINE_UNSET if deadline is _DECISION_DEADLINE_UNSET else deadline,
+            stored_record_deadline=stored_record.get('decision_deadline') if stored_record is not None else None,
+            now_mono=time.monotonic(),
+            now_wall=time.time(),
+            current_game_state=self.current_game_state,
+            pending_request=self.pending_request,
+            interactions=self._decision_interactions_locked(),
+            current_binding=self._decision_binding_locked() if (command.get("args") or {}).get("decision") is not None else None,
+        )
 
     def consume_command(self, *, defer_handoff=False) -> dict | None:
-        """
-        Ren'Py mod consumes the oldest pending command.
-
-        Commands are LEASED rather than popped: the shim dedups by nonce
-        and replays its cached command_result, so a lost response on either
-        side loses neither the action nor its result.  The lease is bounded on
-        dispatch — it is not re-served within ``_ACTION_LEASE_RESERVE_DELAY``
-        while the shim is presumably still executing it. A receipt, not an
-        elapsed timeout, releases the command.
-
-        Ordering stays strict FIFO: a lease blocks the commands behind it.
-        ``act`` mutates game state, and a ``save``/``load`` reordered ahead of
-        a pending act would snapshot or restore the wrong moment.
-
-        This is the hot poll path: no disk I/O happens under the state lock.
-        HTTP defers the act handoff until the prepared lease is durable. A
-        failed wait must not settle the preceding act or redirect its output.
-        """
         pending_snapshots: list[dict[str, Any]] = []
         command = None
+        dispatch_reserved_at = None
         with self._lock:
             if self._slot_phase != SlotLifecycle.OPEN or self._generation_fence is not None:
                 return None
@@ -7468,95 +5981,58 @@ class GameState:
             if self._durability.current is not None:
                 self._durability.reserve()
             pending_snapshots.extend(self._expire_stale_transactions_locked())
-            # The queue is an ordering index, not authority to execute. Loads,
-            # recovery and receipts can retire a record independently of this
-            # list; never let such an entry run or block the next command.
-            while self.pending_commands:
-                queued = self.pending_commands[0]
-                if queued.get("name") != "act":
-                    break
-                record = self._act_transactions.get(queued.get("nonce"))
-                if (record is not None
-                        and record.get("transaction_state") == "accepted"
-                        and record.get("reset_generation") == self.reset_generation
-                        and self._act_decision_current_locked(queued, dispatched=bool(record.get("dispatched")), require_binding=True)):
-                    break
-                self.pending_commands.pop(0)
-                if record is not None and record.get("transaction_state") == "accepted":
-                    pending_snapshots.append(self._retire_act_locked(
-                        record, "failed", reason="timeline_superseded",
-                        outcome_unconfirmed=bool(record.get("dispatched")), error=(
-                            "The timeline changed before this action's outcome was confirmed."
-                            if record.get("dispatched") else
-                            "The timeline changed before this action was dispatched."
-                        )))
-            if not self.pending_commands or not self._command_durable_locked(self.pending_commands[0]):
-                command = None
-            else:
-                command = self.pending_commands[0]
-                nonce = command.get("nonce")
-                if command.get("name") == "act" and nonce in self._act_transactions:
-                    record = self._act_transactions[nonce]
-                    now = self._lease_stamp_locked()
-                    if record.get("dispatched"):
-                        # reserved_at tracks the last actual SERVE (the
-                        # re-serve delay); dispatched_at tracks the lease TTL.
-                        # Both are process-local elapsed times, not epochs.
-                        # They differ after a bridge restart, where the
-                        # reconstructed lease must be servable immediately.
-                        reserved_at = record.get("reserved_at")
-                        if reserved_at is not None and now - reserved_at < self._ACTION_LEASE_RESERVE_DELAY:
-                            # Already handed to the shim moments ago; re-serving
-                            # it on every poll made the shim's result cache the
-                            # only thing preventing double execution.
-                            command = None
-                        else:
-                            record["_dispatch_previously_possible"] = True
-                            record["reserved_at"] = now
-                    else:
-                        record["_dispatch_previously_possible"] = False
-                        record["dispatched"] = True
-                        record["dispatched_at"] = now
-                        record["reserved_at"] = now
-                        self._touch_transaction_locked(record)
-                        pending_snapshots.append(dict(record))
-                    if command is not None:
-                        dispatch_reserved_at = record["reserved_at"]
+            if self.pending_commands and self.pending_commands[0].get("name") == "act":
+                pop_count, retired_acts = decide_stale_head_acts(
+                    self.pending_commands,
+                    self._act_transactions,
+                    reset_generation=self.reset_generation,
+                    now_mono=time.monotonic(),
+                    now_wall=time.time(),
+                    current_game_state=self.current_game_state,
+                    pending_request=self.pending_request,
+                    interactions=self._decision_interactions_locked(),
+                    current_binding=self._decision_binding_locked(),
+                )
+                if pop_count:
+                    del self.pending_commands[:pop_count]
+                for stale_nonce, retired_rec in retired_acts:
+                    target = self._act_transactions[stale_nonce]
+                    target.clear()
+                    target.update(retired_rec)
+                    pending_snapshots.append(dict(retired_rec))
+            if self.pending_commands and self._command_durable_locked(self.pending_commands[0]):
+                head = self.pending_commands[0]
+                head_nonce = head.get("nonce")
+                lease = decide_head_command_lease(
+                    head,
+                    act_record=self._act_transactions.get(head_nonce) if head.get("name") == "act" else None,
+                    accepted_command_record=self._recent_command_nonces.get(head_nonce),
+                    now_mono=time.monotonic(),
+                    last_lease_stamp=self._last_lease_stamp,
+                    reserve_delay=self._ACTION_LEASE_RESERVE_DELAY,
+                    instance_id=self.instance_id,
+                    reset_generation=self.reset_generation,
+                    back_epoch=self._back_epoch,
+                    back_dispatch_serial=self._back_dispatch_serial,
+                )
+                self._last_lease_stamp = lease.next_last_lease_stamp
+                self._back_dispatch_serial = lease.next_back_dispatch_serial
+                if lease.pop_untracked:
+                    self.pending_commands.pop(0)
+                    command = lease.served_command
                 else:
-                    accepted = self._recent_command_nonces.get(nonce)
-                    if accepted is None:
-                        command = self.pending_commands.pop(0)
-                    elif (command.get("name") == "back" and accepted.get("back_identity")
-                          != (self.instance_id, self.reset_generation, self._back_epoch)):
-                        # A back for an earlier screen is never served, so it
-                        # is never marked dispatched (checked before the lease).
-                        command = None
-                    else:
-                        now = self._lease_stamp_locked()
-                        reserved = accepted.get("reserved_at")
-                        if reserved is not None and now - reserved < self._ACTION_LEASE_RESERVE_DELAY:
-                            command = None
-                        else:
-                            accepted["_dispatch_previously_possible"] = bool(accepted.get("dispatched"))
-                            accepted["reserved_at"] = now
-                            accepted["dispatched"] = True
-                if command is not None and command.get("name") == "load":
-                    accepted = self._recent_command_nonces.get(command.get("nonce"))
-                    if accepted is not None:
-                        accepted["dispatched"] = True
-                if command is not None and command.get("name") == "back":
-                    accepted = self._recent_command_nonces.get(command.get("nonce"))
-                    identity = accepted.get("back_identity") if accepted else None
-                    if identity != (self.instance_id, self.reset_generation, self._back_epoch):
-                        command = None
-                    else:
-                        if accepted.get("back_serial") is None:
-                            self._back_dispatch_serial += 1
-                            accepted["back_serial"] = self._back_dispatch_serial
-                        accepted["dispatched"] = True
-                        command = dict(command, instance_id=identity[0], reset_generation=identity[1])
-        # Durability with the state lock released — this path runs several
-        # times a second and must never block on disk (act-stall saga).
+                    if lease.updated_act_record is not None and head_nonce in self._act_transactions:
+                        target_act = self._act_transactions[head_nonce]
+                        target_act.clear()
+                        target_act.update(lease.updated_act_record)
+                        if lease.persist_act_snapshot:
+                            pending_snapshots.append(dict(lease.updated_act_record))
+                    if lease.updated_command_record is not None and head_nonce in self._recent_command_nonces:
+                        target_cmd = self._recent_command_nonces[head_nonce]
+                        target_cmd.clear()
+                        target_cmd.update(lease.updated_command_record)
+                    command = lease.served_command
+                    dispatch_reserved_at = lease.dispatch_reserved_at
         for snapshot in pending_snapshots:
             self._persist_transaction_snapshot(snapshot)
         if command is not None and command.get("name") == "act" and not defer_handoff:
@@ -7567,47 +6043,36 @@ class GameState:
         return command
 
     def _lease_stamp_locked(self):
-        """Monotonic time that is unique per serve.
-
-        ``reserved_at`` doubles as the lease identity checked by
-        finalize/release. A coarse clock (about 16 ms on some Windows
-        Pythons) can repeat a value for two serves, letting a stale release
-        drop the newer lease, so each stamp is strictly above the last one.
-        """
         stamp = max(time.monotonic(), self._last_lease_stamp + 1e-6)
         self._last_lease_stamp = stamp
         return stamp
 
     def finalize_act_dispatch(self, nonce, reserved_at):
-        """Hand output to a prepared act only when its command can be served.
-
-        The write-ahead dispatch remains conservative across crashes: it can
-        mean delivery was possible. Live HTTP callers reach this point only
-        after that write succeeds, and do not wait on another write afterwards.
-        Prior settlement snapshots use the normal durable-read watermark.
-        """
         snapshots = []
         with self._lock:
-            record = self._act_transactions.get(nonce)
-            if (self._slot_phase != SlotLifecycle.OPEN or self._generation_fence is not None
-                    or record is None or record.get('transaction_state') != 'accepted'
-                    or record.get('reset_generation') != self.reset_generation
-                    or record.get('reserved_at') != reserved_at or not record.get('dispatched')
-                    or not self.pending_commands or self.pending_commands[0].get('nonce') != nonce
-                    or not self._act_decision_current_locked(self.pending_commands[0],
-                        dispatched=bool(record.get('_dispatch_previously_possible')), require_binding=True)):
+            has_head = bool(self.pending_commands and self.pending_commands[0].get("nonce") == nonce)
+            ok, priors = decide_finalize_act_dispatch(
+                nonce,
+                reserved_at,
+                slot_phase=self._slot_phase,
+                has_generation_fence=self._generation_fence is not None,
+                act_transactions=self._act_transactions,
+                pending_commands=self.pending_commands,
+                reset_generation=self.reset_generation,
+                now_mono=time.monotonic(),
+                now_wall=time.time(),
+                current_game_state=self.current_game_state if has_head else None,
+                pending_request=self.pending_request if has_head else None,
+                interactions=self._decision_interactions_locked() if has_head else (),
+                current_binding=self._decision_binding_locked() if has_head else None,
+            )
+            if not ok:
                 return False
-            # Recovery may retain an earlier applied record beside the new
-            # write-ahead dispatch. Close every earlier live act, not just the
-            # active pointer reconstructed from the newest dispatched snapshot.
-            for prior in self._act_transactions.values():
-                if (prior.get('action_id', 0) < record.get('action_id', 0)
-                        and prior.get('transaction_state') in {'accepted', 'applied'}):
-                    prior['settled_by'] = ('superseded_after_idle'
-                        if prior.get('gate_released') or prior.get('gate_released_at')
-                        else 'superseded_by_next_act')
-                    self._settle_transaction_locked(prior)
-                    snapshots.append(dict(prior))
+            for prior_nonce, settled_by in priors:
+                prior = self._act_transactions[prior_nonce]
+                prior['settled_by'] = settled_by
+                self._settle_transaction_locked(prior)
+                snapshots.append(dict(prior))
             self._mark_settled_locked(None)
             self._active_action_nonce = nonce
         for snapshot in snapshots:
@@ -8168,7 +6633,8 @@ class GameState:
             with self._lock:
                 self._generation_fence = GenerationFence(changes['reset_generation'],
                     self._next_action_id, snapshots=snapshots, changes=changes, source=source,
-                    request_id=request_id, issued_against=issued_against)
+                    request_id=request_id, issued_against=issued_against,
+                    now_wall=time.time(), now_mono=time.monotonic())
                 # Closure belongs to sealing. The retained fence independently
                 # pauses work and returns retryable replies while storage heals.
                 self._slot_phase = SlotLifecycle.OPEN
@@ -11344,7 +9810,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 else:
                     status = 400
                 # A retired command's outcome cannot be read again: not a
-                # repairable rejection beside retry_safe=False (R1-3).
+                # repairable rejection beside retry_safe=False.
                 self._respond_json({"error": message, **ack}, status=status,
                     error_reason="command_storage_unavailable" if ack.get("reason") in {
                         "persistence_error", "storage_error"}

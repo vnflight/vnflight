@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 
-from .credentials import is_path_link
+from .credentials import _replace_private_file, is_path_link
 from .jsonl_store import JsonlStore
 from .process_ownership import owned_process_state, pid_state, process_lifetime_state
 
@@ -31,21 +31,24 @@ def _expired_audit(row, now):
     return not row['pending'] and now - _abandoned_at(row) > AUDIT_RETENTION_SECONDS
 
 
-def _retained(records):
+def _retained(records, *, now=None):
     """Pending obligations stay. A finished record (an abandonment audit, or
     a verified exit) stays for the audit period, so a stop that saw the
     obligation pending can still tell verified from abandoned or lost."""
-    now = time.time()
+    if now is None:
+        now = time.time()
     return {key: row for key, row in records.items()
             if row['pending'] or not _expired_audit(row, now)}
 
 
 class CleanupObligations:
-    def __init__(self, directory):
+    def __init__(self, directory, *, wall_clock=None, sleep=None):
         self.path = Path(directory) / 'cleanup_obligations.json'
         self.lock = threading.RLock()
         self.records = {}
         self.bridge_id = None
+        self._wall_clock = wall_clock
+        self._sleep = sleep
         try:
             if is_path_link(self.path) or self.path.stat().st_size > _MAX_STORE_BYTES:
                 raise ValueError('Invalid cleanup obligation store')
@@ -72,10 +75,12 @@ class CleanupObligations:
                              if not row['pending'] and key not in keep),
                             key=lambda key: (bool(records[key].get('abandoned')), _abandoned_at(records[key])))
         while len(payload) > _MAX_STORE_BYTES and disposable:
-            size = len(payload)
+            first = disposable.pop(0)
+            size = len(payload) - len(json.dumps({first: records.pop(first)}))
             while disposable and size > _MAX_STORE_BYTES:
                 # The row's text and its ", " separator.
-                size -= len(json.dumps({disposable[0]: records.pop(disposable.pop(0))}))
+                nxt = disposable.pop(0)
+                size -= len(json.dumps({nxt: records.pop(nxt)}))
             payload = json.dumps(dict(version=1, records=records))
         if len(payload) > _MAX_STORE_BYTES:
             raise OSError('Cleanup obligation capacity reached')
@@ -91,14 +96,7 @@ class CleanupObligations:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 stream.write(payload)
                 JsonlStore.sync(stream)
-            for attempt in range(5):
-                try:
-                    os.replace(temporary, self.path)
-                    break
-                except PermissionError:
-                    if os.name != "nt" or attempt == 4:
-                        raise
-                    time.sleep(0.05 * (attempt + 1))
+            _replace_private_file(temporary, self.path, sleep=self._sleep, retry=(os.name == "nt"), replace_fn=os.replace)
         finally:
             Path(temporary).unlink(missing_ok=True)
         self.records = records
@@ -124,7 +122,8 @@ class CleanupObligations:
                           pid=pid, observation=copy.deepcopy(process), lifetime=copy.deepcopy(lifetime))
             if basis is not None:
                 record['basis'] = basis
-            records = _retained(self.records)
+            now_wall = time.time() if self._wall_clock is None else self._wall_clock()
+            records = _retained(self.records, now=now_wall)
             # An abandonment audit yields to a pending obligation, oldest
             # first; pending obligations are never dropped.
             audits = sorted((key for key, row in records.items() if not row['pending']),
@@ -169,13 +168,13 @@ class CleanupObligations:
             verified = owner_release or abandon or state in ('dead', 'mismatch')
             if live or state == 'alive' or not verified:
                 raise ValueError('Process exit remains unverified')
+            now = time.time() if self._wall_clock is None else self._wall_clock()
             updated = dict(record, pending=False)
             if not abandon:
-                updated['verified_at'] = time.time()
+                updated['verified_at'] = now
             if abandon:
-                updated['abandoned'] = dict(at=time.time(), last_observation=record.get('observation'),
+                updated['abandoned'] = dict(at=now, last_observation=record.get('observation'),
                     reason='operator abandoned unverified cleanup; game may still be running')
-            now = time.time()
             kept = {key: row for key, row in self.records.items() if not _expired_audit(row, now)}
             self._save(dict(kept, **{identity: updated}), keep=(identity,))
             return copy.deepcopy(updated)

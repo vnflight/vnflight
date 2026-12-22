@@ -50,7 +50,7 @@ def test_screen_input_confirmation_survives_mcp_and_cli_text(next_step, capsys):
 
 
 @pytest.mark.parametrize("mode", ["afm", "external"])
-def test_restored_line_is_a_decision_not_a_full_wait_timeout(running_bridge, mode, monkeypatch):
+def test_restored_line_is_a_decision_not_a_full_wait_timeout(running_bridge, mode, monkeypatch, simulated_host_time):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
     # This fixture's shim runs no commands, so a wait's release of the hold
     # could only time out; the release has its own tests (test_rollback_landing).
@@ -82,9 +82,9 @@ def test_restored_line_is_a_decision_not_a_full_wait_timeout(running_bridge, mod
     tick(fixture, {}, force=False)
     # Both the first delivery and an idle second wait must stop at this line.
     for _ in range(2):
-        started = time.monotonic()
+        started = simulated_host_time.monotonic()
         result = handlers.handle_tool(ctx, "wait", {"timeout": 8})
-        assert time.monotonic() - started < 3
+        assert simulated_host_time.monotonic() - started < 3
         assert "advance()" in result["pacing_guidance"], result
         assert "call wait()" not in result.get("warning", "")
     result = handlers.handle_tool(ctx, "state", {"brief": False})

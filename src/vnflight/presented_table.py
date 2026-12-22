@@ -852,7 +852,7 @@ def sections_table(ctx, fresh: dict, shown: dict, unshown: list) -> dict | None:
     shown_decision = presented.decision
     current = presentation_decision(data)
     same = (isinstance(shown_decision, dict) and isinstance(current, dict)
-            and decision_still_valid(DecisionRef.from_binding(shown_decision, numbered=True),
+            and decision_still_valid(DecisionRef.from_binding(shown_decision),
                                      current, presentation_only=True))
     rows = presented_controls(data, fresh)
     # A numbered control row carries no category of its own: give it its
@@ -1042,8 +1042,17 @@ def forget_shown_decision(client) -> None:
 
 # --- Auto-retry equivalence ---------------------------------------------------
 
-_DECISION_IDENTITY_FIELDS = ("instance_id", "reset_generation", "epoch", "timeline_serial",
-                             "shim_instance", "interaction_owner")
+from .decision import DECISION_IDENTITY_FIELDS
+
+_DECISION_IDENTITY_FIELDS = DECISION_IDENTITY_FIELDS
+
+
+def _same_decision_identity(shown: object, current: object) -> bool:
+    return (
+        isinstance(shown, dict)
+        and isinstance(current, dict)
+        and all(shown.get(key) == current.get(key) for key in DECISION_IDENTITY_FIELDS)
+    )
 
 
 def decisions_equivalent(shown: object, current: object) -> bool:
@@ -1054,19 +1063,16 @@ def decisions_equivalent(shown: object, current: object) -> bool:
     tables_equivalent; the bounded diagnostic surface_rows are never a
     correctness proof (two swapped rows past their bound would compare equal).
     """
-    if not isinstance(shown, dict) or not isinstance(current, dict):
-        return False
-    if any(shown.get(key) != current.get(key) for key in _DECISION_IDENTITY_FIELDS):
-        return False
-    return shown.get("target_occurrences") == current.get("target_occurrences")
+    return (
+        _same_decision_identity(shown, current)
+        and shown.get("target_occurrences") == current.get("target_occurrences")
+    )
 
 
 def shown_target_current(shown: dict, current: object, row: dict) -> bool:
     """The live row is the same occurrence the shown decision held."""
     from .decision import decision_target_key
-    if not isinstance(current, dict):
-        return False
-    if any(shown.get(key) != current.get(key) for key in _DECISION_IDENTITY_FIELDS):
+    if not _same_decision_identity(shown, current):
         return False
     if ((row.get("source") == "choice" or row.get("_request_only"))
             and shown.get("request_id") != current.get("request_id")):

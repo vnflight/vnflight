@@ -7,93 +7,18 @@ from hypothesis import given, settings, strategies as st
 from test_shim_static import load_shim_functions
 
 
-class Container:
-    def __init__(self, *children):
-        self.children = list(children)
-        self.child = children[-1] if children else None
-
-
-class Text:
-    def __init__(self, text): self.text = [text]
-
-
-class Button(Container):
-    def __init__(self, label, action=None, sensitive=True):
-        super().__init__(Text(label))
-        self.action, self.sensitive = action, sensitive
-        self.style = NS(child=None, alt=None, activate_sound=None)
-    def is_sensitive(self): return self.sensitive
-
-
-class ShowIf(Container):
-    def __init__(self, condition, *children):
-        super().__init__(*children)
-        self.condition, self.show_child = condition, True
-
-
-class Return:
-    def __init__(self, value): self.value = value
-    def __call__(self): return self.value
-    def __eq__(self, other):
-        return type(self) is type(other) and self.__dict__ == other.__dict__
-
-
-class ChoiceReturn(Return):
-    def get_sensitive(self): return True
-
-
-def shim():
-    return load_shim_functions('_vnf_walk_screen', '_vnf_button_subtree',
-        '_vnf_button_label', '_vnf_collect_button_actions', '_vnf_menu_rendered_buttons',
-        '_vnf_actable_scraped_choice_labels', '_vnf_action_transform_dedup_choice_button',
-        '_vnf_normalize_focus_label', namespace=dict(
-            vnf_player=NS(debug=False), _vnf_substitute=lambda value: value,
-            _vnf_action_label_hint=lambda action: '',
-            renpy=NS(store=NS(Return=Return), ui=NS(ChoiceReturn=ChoiceReturn),
-                     text=NS(extras=NS(filter_text_tags=lambda text, **kw:text)),
-                     exports=NS(is_sensitive=lambda action:True, get_screen=lambda name:None, play=lambda sound:None,
-                                in_fixed_rollback=lambda:False))))
-
-
-def scrape(ns, tree):
-    data = dict(texts=[], choices=[], value_map={}, buttons=[])
-    ns['_vnf_walk_screen'](tree, data)
-    return data
-
-
-class NativeScreen(Container):
-    """Native ScreenDisplayable-shaped root, retaining the tested widget paths."""
-    def __init__(self, *children, modal=False, transient=False):
-        super().__init__(*children)
-        self.layer, self.tag = 'screens', None
-        self.modal, self.transient, self.phase = modal, transient, 1
-        self.screen, self.scope = NS(sensitive=True), {}
-        self.copied_from = None
-
-
-def native_screen_roots(ns, pairs):
-    """Opt in to real ordered discovery; do not stub locator/reachability logic."""
-    ns['_vnf_screen_input_snapshot'].__globals__['_vnf_is_renpy6'] = False
-    renpy = ns['renpy']
-    if not hasattr(renpy, 'config'):
-        renpy.config = NS()
-    renpy.config.layers, renpy.config.top_layers = ['screens'], []
-    renpy.python = NS(py_eval=lambda expression, **kwargs: expression)
-    if not hasattr(renpy, 'display'):
-        renpy.display = NS()
-    renpy.display.screen = NS(ScreenDisplayable=NativeScreen, OLD=4, HIDE=3)
-    from native_screen_context import install_native_screen_context
-    install_native_screen_context(ns)
-
-    def scene_lists():
-        entries = []
-        for tag, root in pairs():
-            assert isinstance(root, NativeScreen)
-            root.tag = tag
-            entries.append(NS(tag=tag, displayable=root, zorder=0))
-        return NS(layers={'screens': entries})
-
-    renpy.exports.scene_lists = scene_lists
+from shim_spec_helpers import (
+    Button,
+    ChoiceReturn,
+    Container,
+    NativeScreen,
+    Return,
+    ShowIf,
+    Text,
+    native_screen_roots,
+    scrape,
+    shim,
+)
 
 
 def native_screens(ns, pairs):

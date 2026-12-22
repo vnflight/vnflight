@@ -39,7 +39,7 @@ def test_reader_critical_shapes_are_rejected_before_storage(provisioned_bridge,f
     assert provisioned_bridge.get('/'+str(slot)+'/state')[0]==200
 
 
-@settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
 @given(field=st.sampled_from(['choices', 'full_items', 'interactions', 'screen_buttons']),
        value=st.one_of(st.integers(), st.booleans(), st.none(), st.text(), st.dictionaries(st.text(), st.integers())))
 def test_rejected_request_never_poisoned_slot(provisioned_bridge, field, value):

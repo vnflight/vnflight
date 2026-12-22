@@ -1642,7 +1642,7 @@ def _has_actionable_buttons(data: dict) -> bool:
     return isinstance(buttons, list) and has_actionable_screen_buttons(dict(buttons=buttons))
 
 
-def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict:
+def _attach_playback_status(result: dict, data: dict, fmt: str = "text", *, wall_clock: Any = None) -> dict:
     """Keep observed pacing separate from requested configuration and story."""
     if data.get("unread_story"):
         result["unread_story"] = True
@@ -1658,7 +1658,8 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text") -> dict
                 and isinstance(timed.get("remaining"), (int, float))):
             # A running timer (released, or real time) keeps counting down
             # after the game published this sample; say what is left now.
-            timed["remaining"] = round(max(0.0, min(float(timed["remaining"]), until - time.time())), 1)
+            now_wall = time.time() if wall_clock is None else wall_clock()
+            timed["remaining"] = round(max(0.0, min(float(timed["remaining"]), until - now_wall)), 1)
         result["timed_choice"] = timed
         duration = ("a repeating game timer" if timed.get("countdown") else
                     "several game timers" if timed.get("remaining") is None else

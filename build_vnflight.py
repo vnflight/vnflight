@@ -128,7 +128,6 @@ MODULE_ORDER = [
     "lifecycle.py", # Shared lifecycle/state classification.
     "delivery_ownership.py", # Cross-lane action occurrence ownership.
     "call_scope.py",         # Cooperative MCP observation cancellation.
-    "settle.py",    # Shared settling/signature helpers.
     "overlay.py",   # Shared passive-overlay differencing policy.
     "overlay_ledger.py", # Passive-overlay occurrence ownership policy.
     "render_text.py", # Game text cannot introduce terminal/response structure.
@@ -144,6 +143,8 @@ MODULE_ORDER = [
     "visual_history.py", # Experimental bounded rendered frames, separate from story.
     "archive_retention.py", # Retired observations and owned journal retention.
     "diagnostics.py",   # Non-blocking bridge diagnostic output.
+    "slot_transactions.py", # Clock-injected per-slot act transaction, receipt, fence & rewind kernel.
+    "slot_admission.py",    # Zero-callback per-slot admission, command-replay, queue-lease & settle kernel.
     "drag_history.py", # Indexed replay evidence, committed before drag submission.
     "presented_table.py", # What a reply delivered: its numbered table, evidence and persisted form.
     "client.py",    # BridgeClient — HTTP bridge communication.
@@ -153,6 +154,8 @@ MODULE_ORDER = [
     "input_contract.py", # Public input privacy and completion projections.
     "format.py",
     "sections.py", # Collapsible screen sections in act replies.
+    "settle.py",   # Zero-callback post-action settle observer, signatures & story handback policy.
+    "act_resolution.py", # Zero-callback act target preflight, numeric/label/drag resolution & binding policy.
     "info.py",     # The info tool: read-only game information blocks.
     "overlay_presentation.py", # Stateful overlay/screen-text presentation ledger.
     "reader_continuation.py", # MCP narration/delivery position across process restarts.

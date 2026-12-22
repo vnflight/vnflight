@@ -95,3 +95,17 @@ def test_index_preserves_first_breadth_first_function_match():
     module, functions = shim._fixture_source_index(source, "example.rpy")
     assert functions["probe"] is shim.function_node(module, "probe")
     assert functions["probe"].body[0].value.value == "first top-level"
+
+
+def test_prelude_compiles_once_across_distinct_function_selections():
+    shim.load_shim_functions("_vnf_text")
+    prelude_misses = shim._support_prelude_code.cache_info().misses
+    ns_a = shim.load_shim_functions("_vnf_cmd_act")
+    ns_b = shim.load_shim_functions("_vnf_cmd_save")
+    ns_c = shim.load_shim_functions("_vnf_push_game_state")
+    assert shim._support_prelude_code.cache_info().misses == prelude_misses
+    assert ns_a["_vnf_cmd_act"].__globals__ is ns_a
+    assert ns_b["_vnf_cmd_save"].__globals__ is ns_b
+    assert ns_c["_vnf_push_game_state"].__globals__ is ns_c
+    assert ns_a["_vnf_runtime"] is not ns_b["_vnf_runtime"]
+    assert ns_b["_vnf_runtime"] is not ns_c["_vnf_runtime"]

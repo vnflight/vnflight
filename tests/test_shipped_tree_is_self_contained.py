@@ -3,6 +3,7 @@
 Local integration tests belong in the enclosing workspace, not this repo.
 This guard runs in standalone clones as well as the development workspace.
 """
+import ast
 import os
 import re
 import subprocess
@@ -46,15 +47,14 @@ _TMP = re.compile(r"\btmp_path\b|\btmpdir\b|\btmp_path_factory\b")
 _SELF = os.path.basename(__file__)
 
 
-def _shipped_modules() -> list[str]:
-    """Test modules a `git archive` export ships: export-ignored ones are left
-    out. Inside an exported tree (no git checkout) every module is shipped."""
+def _python_export_split() -> tuple[list[str], set[str]]:
+    """Return (shipped_py_files, excluded_module_stems) under tests/."""
     names = sorted(
         n for n in os.listdir(_TESTS)
-        if n.startswith("test_") and n.endswith(".py") and n != _SELF
+        if n.endswith(".py") and n != _SELF
     )
     if not os.path.exists(os.path.join(_ROOT, ".git")):
-        return names
+        return names, set()
     # Send paths through stdin so collection cannot outgrow the Windows
     # command line. NUL separation keeps Git from quoting unusual names.
     result = subprocess.run(
@@ -64,7 +64,23 @@ def _shipped_modules() -> list[str]:
     fields = result.stdout.split("\0")
     ignored = {path.rsplit("/", 1)[-1]
                for path, value in zip(fields[::3], fields[2::3]) if value == "set"}
-    return [n for n in names if n not in ignored]
+    shipped = [n for n in names if n not in ignored]
+    excluded_stems = {os.path.splitext(n)[0] for n in ignored}
+    archive_dir = os.path.join(_TESTS, "archive")
+    if os.path.isdir(archive_dir):
+        excluded_stems.update(
+            os.path.splitext(n)[0]
+            for n in os.listdir(archive_dir)
+            if n.endswith(".py")
+        )
+    return shipped, excluded_stems
+
+
+def _shipped_modules() -> list[str]:
+    """Test modules a `git archive` export ships: export-ignored ones are left
+    out. Inside an exported tree (no git checkout) every module is shipped."""
+    shipped, _ = _python_export_split()
+    return [n for n in shipped if n.startswith("test_")]
 
 
 def _temporary_names(lines) -> set[str]:
@@ -113,4 +129,79 @@ def test_shipped_module_references_only_shipped_content(module):
                              and _DIAGNOSTICS_JOIN.search(line))):
                 continue
             hits.append(f"{module}:{lineno}: {why}: {stripped[:100]}")
+    assert not hits, "\n".join(hits)
+
+
+_IMPORT_EXCEPTIONS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+
+
+def _catches_import_error(try_node: ast.Try) -> bool:
+    for handler in try_node.handlers:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name) and handler.type.id in _IMPORT_EXCEPTIONS:
+            return True
+        if isinstance(handler.type, ast.Tuple) and any(
+            isinstance(elt, ast.Name) and elt.id in _IMPORT_EXCEPTIONS
+            for elt in handler.type.elts
+        ):
+            return True
+    return False
+
+
+def _imported_local_stems(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        out = []
+        for alias in node.names:
+            parts = alias.name.split(".")
+            out.append(parts[1] if parts[0] == "tests" and len(parts) > 1 else parts[0])
+        return out
+    if isinstance(node, ast.ImportFrom):
+        parts = node.module.split(".") if node.module else []
+        if node.level == 0:
+            if parts and parts[0] == "tests":
+                return [parts[1]] if len(parts) > 1 else [a.name for a in node.names]
+            return [parts[0]] if parts else []
+        if node.level == 1:
+            return [parts[0]] if parts else [a.name for a in node.names]
+    return []
+
+
+def _find_unguarded_excluded_imports(node: ast.AST, excluded: set[str], guarded: bool = False) -> list[tuple[int, str]]:
+    hits: list[tuple[int, str]] = []
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        guarded = False
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        if not guarded:
+            for stem in _imported_local_stems(node):
+                if stem in excluded:
+                    hits.append((node.lineno, stem))
+        return hits
+    if isinstance(node, ast.Try):
+        body_guarded = guarded or _catches_import_error(node)
+        for child in node.body:
+            hits.extend(_find_unguarded_excluded_imports(child, excluded, body_guarded))
+        for handler in node.handlers:
+            hits.extend(_find_unguarded_excluded_imports(handler, excluded, guarded))
+        for child in node.orelse:
+            hits.extend(_find_unguarded_excluded_imports(child, excluded, guarded))
+        for child in node.finalbody:
+            hits.extend(_find_unguarded_excluded_imports(child, excluded, guarded))
+        return hits
+    for child in ast.iter_child_nodes(node):
+        hits.extend(_find_unguarded_excluded_imports(child, excluded, guarded))
+    return hits
+
+
+def test_shipped_python_files_do_not_import_export_ignored_helpers():
+    shipped_py, excluded_stems = _python_export_split()
+    if not excluded_stems:
+        return
+    hits = []
+    for filename in shipped_py:
+        path = os.path.join(_TESTS, filename)
+        with open(path, encoding="utf-8-sig") as f:
+            tree = ast.parse(f.read(), filename=filename)
+        for lineno, stem in _find_unguarded_excluded_imports(tree, excluded_stems):
+            hits.append(f"{filename}:{lineno}: imports export-ignored tests/{stem}.py")
     assert not hits, "\n".join(hits)

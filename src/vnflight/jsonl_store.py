@@ -72,17 +72,19 @@ class JsonlStore:
                 pass  # A reader may still hold it; a future startup can retry.
 
     @staticmethod
-    def publish(source, target):
+    def publish(source, target, *, clock=None, sleep=None):
         """Bounded retry for Windows readers that did not share DELETE access."""
-        deadline = time.monotonic() + .75
+        now_fn = time.monotonic if clock is None else clock
+        sleep_fn = time.sleep if sleep is None else sleep
+        deadline = now_fn() + .75
         while True:
             try:
                 os.replace(source, target)
                 return
             except OSError as exc:
-                if getattr(exc, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
+                if getattr(exc, 'winerror', None) not in (5, 32) or now_fn() >= deadline:
                     raise
-                time.sleep(.05)
+                sleep_fn(.05)
 
     def repair_tail(self, stream=None):
         if stream is None:

@@ -3,8 +3,7 @@ import ast
 import collections
 import copy
 from types import SimpleNamespace as NS
-from test_autoskip_handover import pipeline
-from test_visible_action_scrape import Container,Text,Button,Return
+from shim_spec_helpers import Button, Container, Return, Text, handover_pipeline as pipeline
 from test_shim_static import shim_nodes,_character_callback_env,_FakeSayNode,_FakeCharacter
 from vnflight.client import BridgeClient
 from vnflight.format import build_state_data,format_state_text,build_wait_data,format_wait_text,format_event

@@ -1,5 +1,6 @@
 """Fuzzy labels retain the decision shown to the caller across live rereads."""
 import copy
+import time
 
 import pytest
 
@@ -208,7 +209,12 @@ def test_raw_http_decision_requires_occurrence_evidence(running_bridge, binding,
     command = dict(name='act', args=args, nonce='occurrence-check',
                    reset_generation=before['reset_generation'], instance_id=before['instance_id'],
                    command_replay_epoch=before['command_replay_epoch'])
-    code, response = ctx.client._post('/command', command)
+    for _ in range(50):
+        code, response = ctx.client._post('/command', command)
+        # A slow disk may ask for a retry of the same request.
+        if response.get('reason') != 'event_journal_unavailable':
+            break
+        time.sleep(0.1)
     accepted = binding == 'full' and not retired
     assert (code == 200) is accepted, (code, response)
     assert bool(state.consume_command()) is accepted
@@ -235,18 +241,17 @@ def test_occurrence_requirement_does_not_retire_a_dispatched_lease(running_bridg
 
 
 @pytest.mark.parametrize('read_first', [False, True])
-def test_numbered_act_at_a_text_prompt_names_input_at_once(running_bridge, read_first):
+def test_numbered_act_at_a_text_prompt_names_input_at_once(running_bridge, read_first, simulated_host_time):
     # `act 1` at INPUT REQUIRED used to wait 8 s and then say
     # "nothing is numbered right now (narration in progress ...)".
-    import time
     state, ctx = context(running_bridge)
     state.push_event(dict(type='context', context='in_game'))
     state.set_pending_request(dict(type='input_request', id='name', prompt='What is your name?'))
     if read_first:
         handlers.handle_tool(ctx, 'state', {})
-    started = time.monotonic()
+    started = simulated_host_time.monotonic()
     result = handlers.handle_tool(ctx, 'act', {'target': '1'})
-    assert time.monotonic() - started < 3, result
+    assert simulated_host_time.monotonic() - started < 3, result
     assert not result.get('ok') and result['reason'] == 'input_requested', result
     assert 'What is your name?' in result['error'] and 'input' in result['error']
     assert 'narration' not in result['error']

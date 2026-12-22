@@ -19,7 +19,7 @@ NAVIGATION = {'type': 'screen_content', 'screens': ['navigation'], 'texts': [],
 
 @pytest.mark.parametrize('auto_advancing', [False, True])
 def test_a_wait_keeps_waiting_while_the_sole_option_is_auto_advancing(
-        provisioned_bridge, auto_advancing):
+        provisioned_bridge, auto_advancing, simulated_host_time):
     fx = provisioned_bridge
     slot = _assign_slot(fx)
     base = '/' + str(slot)
@@ -30,10 +30,17 @@ def test_a_wait_keeps_waiting_while_the_sole_option_is_auto_advancing(
     assert fx.post(base + '/event', {'type': 'auto_skipped', 'label': 'I ride on.'})[0] == 200
     client = fx.clients[slot]
     poll = client.poll
-    client.poll = lambda timeout=5.0, **kwargs: poll(timeout=min(timeout, .1), **kwargs)
-    started = time.monotonic()
+
+    def stepped_poll(timeout=5.0, **kwargs):
+        events = poll(timeout=0, **kwargs)
+        if not events:
+            simulated_host_time.sleep(min(timeout, .1))
+        return events
+
+    client.poll = stepped_poll
+    started = simulated_host_time.monotonic()
     waited = client.wait(timeout=3.0)
-    elapsed = time.monotonic() - started
+    elapsed = simulated_host_time.monotonic() - started
     if auto_advancing:
         # Held to the deadline: the navigation bar is not the decision.
         assert waited.stop_reason != 'decision'

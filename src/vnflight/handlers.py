@@ -24,7 +24,7 @@ from .render_text import display_number, render_game_label, render_game_text
 from .delivery_ownership import (_VISIBLE_STORY_EVENT_TYPES, _DECISION_EVENT_TYPES,
                                  _PREFETCH_BOOKKEEPING_EVENT_TYPES, ActionDeliveryOwnership,
                                  row_shown_in_story_order)
-from .decision import DecisionRef, decision_still_valid
+from .decision import DecisionRef, decision_interactions, decision_still_valid
 from .save_names import _save_slot_from_display_name
 from .action_outcome import _session_ended_text
 from .action_surface import auto_reading_line, playback_in_progress, line_awaits_click, line_held_by_playback, playback_shortcut, request_decision_id, selectable_row
@@ -170,19 +170,120 @@ from .presentation_lane import (
     run_public_tool,
 )
 from .settle import (
+    STORY_READ,
+    StoryWindow,
+    WaitStoryHandback,
+    _ActSettleObserver,
+    _SKIP_SAMPLE,
+    _STORY_TRANSITION_DRAIN_CHUNK_SECONDS,
+    _SUCCESSOR_DECISION_CATEGORIES,
+    _SUCCESSOR_SETTLED_BY,
+    _action_surface_changed,
+    _auto_advance_off,
+    _automatic_passage_frame,
+    _before_first_line,
+    _button_action_is_story_entry,
+    _button_decision_successor,
+    _button_runs_start_action,
+    _call_with_timeout,
+    _clamp_chunk_to_handback,
+    _click_render_receipt_completed,
+    _completed_image_click,
+    _decision_button_labels,
+    _delivered_rollback_hold,
+    _float_param,
+    _has_actionable_rendered_state,
+    _has_game_menu_controls,
+    _is_story_decision_button,
+    _line_awaits_click,
+    _line_held_for_click,
+    _meaningful_rendered_output,
+    _only_menu_shortcut,
+    _owned_passage_continues,
+    _pending_auto_advancing,
+    _playback_status,
+    _rendered_button_labels,
+    _rendered_buttons_repeat_pre_choices,
+    _rendered_choice_labels,
+    _rendered_game_controls,
+    _rendered_has_map_buttons,
+    _rendered_has_script_story,
+    _rendered_has_story_text,
+    _rendered_new_controls,
+    _rendered_numbered_controls,
+    _rendered_successor_controls,
+    _rendered_surface_left_pre_act_screen,
+    _rendered_text_follows,
+    _story_tail_has_boundary,
+    _story_transition_drain_deadline,
+    _story_transition_idle_deadline,
+    _story_transition_wait_params,
+    _visible_output_signature,
+    build_initial_action_wait_plan,
     button_labels,
+    clamp_followup_timeout,
+    classify_final_button_state_probe,
+    classify_post_verdict_followups,
+    classify_scoped_wait_outcome,
     is_single_enter_screen,
     poll_preserving_events,
     rendered_action_surface_signature,
     rendered_ended,
     rendered_state_signature,
     screen_signature,
+    should_adopt_button_probe_render,
     wait_for_stable_change,
+    wait_reached_stop,
+)
+from .act_resolution import (
+    ResolvedActPlan,
+    _act_sameness,
+    _act_target_mode,
+    _act_target_mode_error,
+    _add_choice_candidate,
+    _all_options_disabled_hint,
+    _ambiguous_act_candidate_desc,
+    _ambiguous_act_target_refusal,
+    _available_navigation_hint,
+    _button_label_for_rendered_index,
+    _choice_candidate_key,
+    _choice_label_for_rendered_index,
+    _coerce_bool,
+    _control_operation_refusal,
+    _describe_decision_change,
+    _digit_target_refusal,
+    _disabled_options_state,
+    _game_menu_page_note,
+    _hidden_behind_panel_refusal_text,
+    _hidden_choice_labels,
+    _information_stem_refusal,
+    _label_only_match,
+    _modal_overlay_hidden_label_refusal,
+    _nothing_actionable_before_act,
+    _nothing_numbered_refusal,
+    _numbered_buttons_beside,
+    _numbered_choice_labels,
+    _numbered_choices_unchanged,
+    _numbered_screen_choice,
+    _open_panel_note,
+    _pending_choice_items,
+    _seen_numbered_follow,
+    _shown_partial_target,
+    _target_looks_like_auto_continue,
+    _target_was_visible_before_act,
+    _target_was_visible_in_snapshot,
+    apply_resolved_act_plan,
+    decide_numeric_act_binding,
+    detect_timeline_start_action,
+    parse_initial_act_selector,
+    resolve_drag_endpoints,
+    resolve_label_act_target,
+    resolve_numeric_act_target,
+    validate_pre_act_state_read,
 )
 
 
 _TRANSIENT_ACT_RECOVERY_WAIT_CAP = 10
-_STORY_TRANSITION_DRAIN_CHUNK_SECONDS = 8.0
 
 # Transaction metadata is ADDITIVE (spec criterion 4): the wait formatter owns
 # the agent-facing envelope.  Only these scalar identity fields are promoted to
@@ -596,22 +697,6 @@ class HandlerContext:
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-def _coerce_bool(value: Any, default: bool = False) -> bool:
-    """Coerce a tool param to bool, tolerating string forms.
-
-    Boolean MCP/JSON params sometimes arrive as strings ("false", "0").
-    A bare truthiness test treats any non-empty string as True, which
-    silently flips ``wait:false`` back into waiting — so normalize the
-    common falsy spellings explicitly.
-    """
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() not in ("false", "0", "no", "off", "")
-    return bool(value)
-
 
 def _reconcile_applied_timeline_jump(
     ctx: HandlerContext, *, detach_slot: bool = False,
@@ -804,97 +889,6 @@ def _observe_timeline_boundaries(
         preserve_client_action_nonces=boundary_owner_nonces,
     )
     ctx.overlay.transcript_rescued_seqs.update(rescued)
-
-
-def _call_with_timeout(method: Callable, timeout: float):
-    """Pass a bounded timeout when the client method supports that contract."""
-    try:
-        parameters = inspect.signature(method).parameters.values()
-        supports_timeout = any(
-            parameter.name == "timeout"
-            or parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
-    except (TypeError, ValueError):
-        supports_timeout = True
-    if supports_timeout:
-        return method(timeout=max(0.0, timeout))
-    return method()
-
-
-
-
-def _choice_candidate_key(item: Any) -> tuple[str, str, str]:
-    if isinstance(item, dict):
-        label = str(item.get("label") or item.get("caption") or "")
-        annotation = str(item.get("annotation") or "")
-        choice_id = str(item.get("id") or "")
-        return label, annotation, choice_id
-    return str(item), "", ""
-
-
-def _add_choice_candidate(items: list, seen: dict, item: Any) -> None:
-    key = _choice_candidate_key(item)
-    if not key[0]:
-        return
-    if key in seen:
-        return
-    has_alias_data = bool(key[1] or key[2])
-    plain_key = (key[0], "", "")
-    if has_alias_data and plain_key in seen:
-        idx = seen.pop(plain_key)
-        items[idx] = item
-        seen[key] = idx
-        return
-    if not has_alias_data:
-        for existing in seen:
-            if existing[0] == key[0] and (existing[1] or existing[2]):
-                return
-    items.append(item)
-    seen[key] = len(items) - 1
-
-
-def _pending_choice_items(state: dict) -> list:
-    pending = (state or {}).get("pending_request") or {}
-    items = []
-    seen = {}
-    for item in pending.get("full_items") or []:
-        if not isinstance(item, dict):
-            continue
-        if _is_suppressed_pending_choice(item):
-            continue
-        if item.get("is_caption") or item.get("caption") or item.get("is_disabled") or item.get("disabled"):
-            continue
-        label = item.get("label")
-        if label:
-            _add_choice_candidate(items, seen, item)
-    for choice in pending.get("choices") or []:
-        if _is_suppressed_pending_choice(choice) or (isinstance(choice, dict) and any(choice.get(k) for k in ("caption", "is_caption", "disabled", "is_disabled"))):
-            continue
-        _add_choice_candidate(items, seen, choice)
-    try:
-        rendered_pending = build_state_data(state).get("pending") or {}
-        for choice in rendered_pending.get("choices") or []:
-            if isinstance(choice, dict) and (
-                    choice.get("is_caption") or choice.get("caption")
-                    or choice.get("is_disabled") or choice.get("disabled")
-                    or _is_suppressed_pending_choice(choice)):
-                continue
-            _add_choice_candidate(items, seen, choice)
-    except Exception:
-        pass
-    for itr in ((state or {}).get("game_state") or {}).get("interactions", []):
-        if not isinstance(itr, dict) or itr.get("type") != "choice" or itr.get("disabled") or itr.get("caption"):
-            continue
-        label = itr.get("display_label") or itr.get("label")
-        if not label:
-            continue
-        candidate = {"label": label}
-        for key in ("annotation", "id", "index"):
-            if itr.get(key) is not None:
-                candidate[key] = itr[key]
-        _add_choice_candidate(items, seen, candidate)
-    return items
 
 
 def _button_labels(screen: dict | None) -> list[str]:
@@ -1154,180 +1148,21 @@ def _ensure_withheld_decision_hint(rendered: dict) -> None:
     rendered["warning"] = _withheld_decision_hint()
 
 
-class _StoryWindow:
-    """Track story arrivals separately from screen and status refreshes."""
-
-    def __init__(self, since, seconds, idle_seconds):
-        self.started = since
-        self.seconds = seconds
-        self.idle_seconds = idle_seconds
-        self.last_activity = time.monotonic()
-        self.last_story = None
-        self._screen_lines = {}
-        self._panels = {}
-
-    def new_story(self, event):
-        """Clock evidence only. Always deliver the original, unfiltered batch."""
-        if event.get("late_delivery"):
-            return False
-        if event.get("type") not in ("screen_text", "screen_content"):
-            # Repeated dialogue is still story.
-            return True
-        # Both event kinds can echo the same panel. Only new lines on it
-        # extend the read. A clock or count changing in place is
-        # not another line. Keep this history across nested reads.
-        # A terminal panel carries the bridge's exact added rows. Its
-        # cumulative snapshot can contain entirely old story.
-        texts = event.get("passive_overlay_delta", event.get("texts"))
-        if not isinstance(texts, (list, tuple)):
-            texts = (event.get("text"),)
-        panel = event.get("overlay_texts")
-        fresh = False
-        if isinstance(panel, (list, tuple)) and "passive_overlay_delta" in event:
-            # Even identical lines can be distinct occurrences. Count
-            # actual additions, but not a counter replacing its own row.
-            owner = tuple(str(tag) for tag in event.get("overlay_screens") or event.get("screens") or ())
-            previous = self._panels.get(owner, ())
-            retained = len(panel) - len(texts)
-            # Rolling logs drop the oldest rows as they append new ones.
-            # Require actual movement, not an unchanged heading over a ticker.
-            scrolled = (0 < retained < len(previous)
-                        and previous[-retained:] == tuple(panel[:retained])
-                        and previous[:retained] != previous[-retained:])
-            fresh = (len(panel) > len(previous) or scrolled) and any(
-                str(line or "").strip() for line in texts)
-            if owner not in self._panels and len(self._panels) >= 32:
-                self._panels.pop(next(iter(self._panels)))
-            self._panels[owner] = tuple(panel)
-        for line in texts:
-            text = str(line or "").strip()
-            if text:
-                key = re.sub(r"\d+", "#", text)
-                if key not in self._screen_lines:
-                    if len(self._screen_lines) >= 1024:
-                        self._screen_lines.pop(next(iter(self._screen_lines)))
-                    self._screen_lines[key] = None
-                    fresh = True
-        return fresh
-
-    def observe(self, now):
-        if self.started is None:
-            self.started = now
-        self.last_story = self.last_activity = now
-
-    def idle_remaining(self, now):
-        return max(0.0, self.last_activity + self.idle_seconds - now)
-
-    def idle(self, now):
-        return self.idle_seconds is not None and not self.idle_remaining(now)
-
-    def capped(self, now):
-        return self.started is not None and now - self.started >= self.seconds
-
-    @property
-    def deadline(self):
-        return min(self.started + self.seconds, self.last_activity + self.idle_seconds)
+_STORY_READ = STORY_READ
 
 
-# One clock per public call, including ordinary reads nested inside a scoped
-# read. A concurrent call on the same client must never extend this clock.
-_STORY_READ = ContextVar("story_read", default=None)
+class _StoryWindow(StoryWindow):
+    def __init__(self, since, seconds, idle_seconds, *, now=None):
+        super().__init__(
+            since, seconds, idle_seconds,
+            now=now, clock=lambda: time.monotonic(),
+        )
 
 
-class _WaitStoryHandback:
-    """Deliver batches to the caller first, then test story and decision boundaries."""
-
-    _STORY_EVENT_TYPES = (
-        "narration", "dialogue", "notification", "auto_skipped", "screen_text",
-        "screen_content",
-    )
-    caption_probe: str | None = None
-
-    def caption_received(self, pending):
-        if not self.caption_probe:
-            return False
-        # A long passage can publish its old question and a stat update
-        # while the lone button still has its provisional binding. Keep
-        # reading through those rows within the original caption budget.
-        if not self._armed or (self.caption_probe == "first" and self._saw_story):
-            return True
-        return bool(isinstance(pending, dict) and pending.get("id")
-                    and pending["id"] not in self._answered_requests and not pending.get("_auto_advancing"))
-
-    _DECISION_EVENT_TYPES = (
-        "choice_request", "input_request", "left_to_title",
-        "process_exiting", "process_gone", "reservation_ended",
-    )
-    def __init__(
-        self,
-        inner,
-        *,
-        seconds: float,
-        armed: bool,
-        since: float | None = None,
-        idle_seconds: float | None = None,
-        answered_requests: tuple = (),
-    ) -> None:
-        self._answered_requests = answered_requests
-        self._inner = inner
-        self._armed = armed
-        self.window = _STORY_READ.get() or _StoryWindow(since, seconds, idle_seconds)
-        self._saw_story = False
-        self.idle_fired = False
-        self.fired = False
-
-    def poll_budget(self, remaining):
-        if self.caption_probe:
-            return remaining
-        if self._armed and self.window.idle_seconds is not None:
-            until = self.window.deadline if self._saw_story else (
-                self.window.last_activity + self.window.idle_seconds)
-            return min(remaining, max(.1, until - time.monotonic()))
-        return remaining
-
-    def __call__(self, batch):
-        if self._inner is not None:
-            inner_verdict = self._inner(batch)
-            if inner_verdict:
-                return inner_verdict
-        if not self._armed:
-            return None
-        now = time.monotonic()
-        spent = {row.get("request_id") or row.get("id") for row in batch or ()
-                 if isinstance(row, dict) and row.get("type") in (
-                     "choice_resolved", "choice_withdrawn", "request_resolved", "input_resolved")}
-        for event in batch or ():
-            if not isinstance(event, dict):
-                continue
-            event_type = event.get("type")
-            if event_type in ("choice_request", "input_request") and any(
-                key and (key in self._answered_requests or key in spent)
-                for key in (event.get("id"), event.get("logical_request_id"))
-            ):
-                # A snapshot can present a prompt before its stream row.
-                # The answer already consumed that decision.
-                continue
-            if event_type in self._DECISION_EVENT_TYPES and not event.get("_auto_advancing"):
-                # A decision or an ending ends the wait on its own terms.
-                self._armed = False
-                return None
-            if event_type in self._STORY_EVENT_TYPES:
-                if not self.window.new_story(event):
-                    continue
-                self._saw_story = True
-                self.window.observe(now)
-        if self.caption_probe:
-            # The client checks caption_received after delivering the batch.
-            # The probe has its own short bound, even at the idle edge.
-            return None
-        if self.window.idle(now):
-            self.idle_fired = self.window.last_story is None
-            self.fired = not self.idle_fired
-            return True
-        if not self.window.capped(now) or not self._saw_story:
-            return None
-        self.fired = True
-        return True
+class _WaitStoryHandback(WaitStoryHandback):
+    def __init__(self, inner, **kwargs):
+        kwargs.setdefault("clock", lambda: time.monotonic())
+        super().__init__(inner, **kwargs)
 
 
 def _timeout_argument_error(params):
@@ -2858,49 +2693,6 @@ def _suppress_resolved_synthetic_choice(
     clear_presentation(data)
 
 
-def _is_story_decision_button(btn: object, categories: tuple = ("choices", "topics")) -> bool:
-    """An enabled screen button that offers a story decision (choices, topics).
-
-    The one rule for "the game presented a new decision as buttons", shared by
-    the input alarm, the auto-taken record and the act's successor
-    (which also counts a shop panel). Navigation, items and info stay
-    on screen across decisions, so they prove nothing.
-    """
-    from .format import _button_category_value, _categorize_button
-    return (isinstance(btn, dict) and not btn.get("disabled") and btn.get("enabled", True) is not False
-            and (_button_category_value(btn) or _categorize_button(btn)) in categories)
-
-
-# An act's successor may be drawn as these buttons (6394a73 added the shop).
-_SUCCESSOR_DECISION_CATEGORIES = ("choices", "topics", "shop")
-
-
-def _decision_button_labels(rendered: dict | None) -> frozenset:
-    """The labels of the decision buttons *rendered* draws."""
-    data = rendered.get("_data") if isinstance(rendered, dict) else None
-    buttons = data.get("buttons") if isinstance(data, dict) else None
-    return frozenset(
-        _normalize_label(str(btn.get("label") or ""))
-        for btn in (buttons if isinstance(buttons, list) else ())
-        if _is_story_decision_button(btn, _SUCCESSOR_DECISION_CATEGORIES))
-
-
-def _button_decision_successor(rendered: dict | None, pre_rendered: dict | None,
-                               pre_left: bool = False) -> bool:
-    """Does *rendered* draw a new decision as buttons, not the pre-click one?
-
-    An act's successor need not be a choice request: Roadwarden draws topics
-    and shops as screen buttons a few seconds after the click (10 of 10
-    "No choice yet" act results rejected them and left the agent a wait()).
-    A panel equal to the pre-click one is a stale shell only while it never
-    left: once the settle saw it go (*pre_left*, e.g. an auto-taken
-    interlude), the same repeatable topics or unchanged shop are the
-    successor.
-    """
-    shown = _decision_button_labels(rendered)
-    return bool(shown) and (pre_left or shown != _decision_button_labels(pre_rendered))
-
-
 def _auto_taken_labels(ctx: HandlerContext, data: dict) -> set:
     """This response's auto-taken labels, added to the session's record."""
     kept = getattr(ctx, "_auto_taken_labels", None)
@@ -4070,476 +3862,6 @@ def _active_overlay_snapshot_replaces_previous(
     )
 
 
-def _float_param(
-    params: dict,
-    *keys: str,
-    default: float,
-) -> float:
-    for key in keys:
-        if key not in params:
-            continue
-        try:
-            return float(params[key])
-        except (TypeError, ValueError):
-            return default
-    return default
-
-
-def _story_transition_drain_deadline(
-        params: dict, default: float = STORY_CAP_SECONDS) -> float:
-    followup_timeout = params.get("timeout", default)
-    try:
-        followup_timeout = float(followup_timeout)
-    except (TypeError, ValueError):
-        followup_timeout = default
-    hard_cap = _float_param(
-        params,
-        "_story_transition_hard_timeout",
-        "story_transition_hard_timeout",
-        default=STORY_CAP_SECONDS,
-    )
-    deadline = time.monotonic() + min(
-        max(0.1, followup_timeout),
-        max(0.1, hard_cap),
-    )
-    result_deadline = params.get("_result_deadline")
-    if isinstance(result_deadline, (int, float)):
-        deadline = min(deadline, float(result_deadline))
-    return deadline
-
-
-def _story_transition_idle_deadline(params: dict, hard_deadline: float) -> float:
-    idle_seconds = _float_param(
-        params,
-        "_story_transition_idle_timeout",
-        "story_transition_idle_timeout",
-        default=WAIT_IDLE_SECONDS,
-    )
-    if idle_seconds <= 0:
-        return hard_deadline
-    window = _STORY_READ.get()
-    return min(hard_deadline, window.deadline if window else time.monotonic() + idle_seconds)
-
-
-def _story_transition_wait_params(
-    params: dict,
-    hard_deadline: float,
-    idle_deadline: float,
-) -> dict:
-    remaining = min(hard_deadline, idle_deadline) - time.monotonic()
-    followup_params = {
-        "timeout": min(
-            _STORY_TRANSITION_DRAIN_CHUNK_SECONDS,
-            max(0.1, remaining),
-        ),
-        "_min_wait": 1,
-    }
-    if isinstance(params.get("_result_deadline"), (int, float)):
-        followup_params["_result_deadline"] = params["_result_deadline"]
-    if "format" in params:
-        followup_params["format"] = params["format"]
-    if params.get("_ordinary_only"):
-        followup_params["_ordinary_only"] = True
-        if params.get("_ordinary_action_id") is not None:
-            followup_params["_ordinary_action_id"] = params[
-                "_ordinary_action_id"]
-    return followup_params
-
-
-def _clamp_chunk_to_handback(followup_params: dict, settle: Any) -> None:
-    """Never let a drain's poll chunk overshoot the story hand-back.
-
-    The drains consult the verdict once per chunk, and their chunk is eight
-    seconds.  Without this the hand-back could only be NOTICED up to a chunk
-    late, which is the second half of a test run's "20 s constant, ~32 s
-    observed": the loop that owns the bound polls in short chunks, but the
-    drains that run before it do not.
-    """
-    if getattr(settle, "quiet_poll", False):
-        # A wait does not return early on a title or a called screen, so an
-        # eight-second chunk was eight seconds of silence after the game was
-        # already waiting.
-        followup_params["timeout"] = min(
-            followup_params.get("timeout", _STORY_TRANSITION_DRAIN_CHUNK_SECONDS),
-            _ACT_SETTLE_QUIET_SECONDS,
-        )
-    handback_at = getattr(settle, "story_handback_at", None) if settle else None
-    if handback_at is None:
-        return
-    followup_params["timeout"] = min(
-        followup_params.get("timeout", _STORY_TRANSITION_DRAIN_CHUNK_SECONDS),
-        max(0.1, handback_at - time.monotonic()),
-    )
-
-# ---------------------------------------------------------------------------
-# One act-settle policy
-# ---------------------------------------------------------------------------
-# handle_act accreted five independent notions of "the act is done": the
-# bridge's structural settle on the scoped receipt, a 3/5/8-second post-action
-# timer, the story-entry drain, the decision/story-gap drains, and the overlay
-# closure fence.  Each was added for a real defect seen in testing and none of them could
-# see the others, so an overlay toggle could satisfy four of them and still
-# wait out the caller's entire budget (130/854 acts at exactly
-# 60.0 s).  Everything below answers that one question from NAMED EVIDENCE:
-#
-#   E1 bridge_settled      the act's scoped receipt is settled -- the bridge
-#                          observed a structural outcome boundary (new request
-#                          id, changed screen signature, or game end) plus its
-#                          settle grace of quiet.
-#   E2 post_action_sample  a game_state sample provably taken AFTER the act
-#                          (shim source coordinates, or the bridge's event
-#                          counter).  This is what the 3/5/8-second timers were
-#                          standing in for before events carried provenance.
-#   E3 decision            a new pending request (id != the acted request id).
-#   E4 surface_changed     the rendered decision/controls/screen identity
-#                          (rendered_action_surface_signature) != the pre-act snapshot.
-#   E5 story_flowing       displayable output within the last QUIET seconds.
-#   E6 terminal            game ended / title screen.
-#
-#   DONE            E1 and (E3 or E4 or E6)
-#   DONE            E1 and E2 and not E5      (quiet after a post-action
-#                                              sample: nothing more is coming)
-#   STORY_HANDBACK  E1 and E5 continuously for 20 s with no E3
-#   CONTINUE        otherwise, while the act still expects an outcome
-#
-# The verdict is a pure function of an evidence record; _ActSettleObserver is
-# the only thing that talks to the bridge, and the drains consult the verdict
-# rather than running their own independent exits.
-
-# Bridge settle kinds that prove a new interaction is awaiting input.
-_SUCCESSOR_SETTLED_BY = frozenset({
-    "interaction_successor", "native_choice_screen_successor", "choice_request_successor"})
-
-
-class _ActSettleObserver:
-    """Collects the evidence the act-settle policy runs on.
-
-    One instance per act.  It owns the only bridge read the policy needs (the
-    post-action game_state sample) and the only cross-round state (when story
-    was last seen, how long E1 and E5 have held together).
-    """
-
-    # Never sample the bridge faster than this while waiting for E2.
-    _SAMPLE_INTERVAL_SECONDS = 0.5
-
-    def __init__(
-        self,
-        ctx: "HandlerContext",
-        *,
-        pre_surface_sig: tuple | None,
-        story_entry: bool,
-        rescrape_expected: bool,
-        acted_request_id: str | None = None,
-        pre_pending_id: str | None = None,
-        pre_act_seq: int | None = None,
-        allow_empty_probe: bool = False,
-        allow_derived_terminal: bool = False,
-        issued_at: float | None = None,
-        handback_seconds: float | None = None,
-        pre_rendered: dict | None = None,
-    ) -> None:
-        self._ctx = ctx
-        self._handback_seconds = handback_seconds
-        # The pre-click render, for decisions drawn as buttons; and whether a
-        # judged render showed its decision buttons gone (an actionable frame
-        # without that panel), which makes the same panel's return a successor.
-        self._pre_rendered = pre_rendered
-        self.pre_surface_left = False
-        # The story hand-back's anchor: WHEN THE ACT WAS ISSUED, so the bound
-        # is wall time the caller can size against.  Defaults to now for
-        # callers with no act behind them (tests, direct use).
-        self._issued_at = (
-            float(issued_at) if isinstance(issued_at, (int, float))
-            else time.monotonic()
-        )
-        self._pre_surface_sig = pre_surface_sig
-        # An act inside the game menu: its pages' own controls are the
-        # surface there (a Confirm answered No returns to the page).
-        self.pre_game_menu = (
-            (((pre_rendered or {}).get("_data") or {}).get("_lifecycle") or {}).get("context")
-            == "game_menu")
-        self._story_entry = bool(story_entry)
-        self._rescrape_expected = bool(rescrape_expected)
-        self._stale_request_ids = {
-            request_id
-            for request_id in (acted_request_id, pre_pending_id)
-            if request_id
-        }
-        # The last game_state seq observed BEFORE submission.  Anything beyond
-        # it is a sample the bridge published after we read, which combined
-        # with E1 is the weaker of the two proofs and the fallback when the
-        # shim stamped no source coordinates.
-        self._admission_seq = (
-            pre_act_seq if type(pre_act_seq) is int and pre_act_seq > 0
-            else None
-        )
-        self._source_id: str | None = None
-        self._source_seq: int | None = None
-        self._allow_derived_terminal = bool(allow_derived_terminal)
-        self._empty_probe_rounds = 2 if allow_empty_probe else 0
-        self._settled = False
-        self._navigation_completed = False
-        self._applied = False
-        self._pre_gameplay_since: float | None = None
-        self._post_action_sample = False
-        self._last_sample_at = 0.0
-        self._story_seen_at: float | None = None
-        self._story_signature: tuple | None = None
-        # When this act's own script story (dialogue/narration) last changed;
-        # a later frame without story is still the same pause.
-        self._script_story_at: float | None = None
-        self._script_story_signature: str | None = None
-        self._settled_story_since: float | None = None
-        self.verdict = _ACT_SETTLE_CONTINUE
-        self.positive = False
-        self.story_handback = False
-        self._output_seen = False
-        self._successor_settled = False
-
-    # -- inputs ---------------------------------------------------------
-
-    def note_transaction(self, transaction: Any) -> None:
-        """Record the scoped receipt's settle state and acceptance stamp."""
-        if not isinstance(transaction, dict):
-            return
-        state = transaction.get("transaction_state")
-        if state == "settled":
-            self._settled = True
-            self._navigation_completed = navigation_receipt_completed(transaction)
-            # The bridge proved the click's ordered frame is a NEW interaction
-            # awaiting input with a control: that is the act's successor
-            # decision, even when it repeats the answered screen's labels,
-            # once a reply renders that control (evidence()).
-            self._successor_settled = transaction.get("settled_by") in _SUCCESSOR_SETTLED_BY
-        if state in {"applied", "settled"} or transaction.get("admission_open"):
-            # E1': the shim ran the click. The bridge only calls it settled
-            # after its own post-action
-            # quiet, so this is strictly earlier than E1 -- and it is the only
-            # receipt evidence available while a story burst is running.
-            self._applied = True
-        source_id = transaction.get("_applied_source_id", transaction.get("_source_id"))
-        source_seq = transaction.get("_applied_source_seq", transaction.get("_source_seq"))
-        if (
-            isinstance(source_id, str)
-            and source_id
-            and type(source_seq) is int
-        ):
-            # Acceptance and execution have separate positions. A sample
-            # during a highlight delay is not evidence after execution.
-            if (self._source_id, self._source_seq) != (source_id, source_seq):
-                self._post_action_sample = False
-                self._last_sample_at = 0.0
-            self._source_id = source_id
-            self._source_seq = source_seq
-
-    def note_empty_probe(self, produced_output: bool) -> None:
-        """Bound the 'the action has not published anything yet' window."""
-        if produced_output:
-            self._empty_probe_rounds = 0
-        elif self._empty_probe_rounds:
-            self._empty_probe_rounds -= 1
-
-    @property
-    def anchored(self) -> bool:
-        """True when E2 can be decided at all."""
-        return bool(
-            (self._source_id is not None and type(self._source_seq) is int)
-            or type(self._admission_seq) is int
-        )
-
-    # -- evidence -------------------------------------------------------
-
-    def _sample_is_post_action(self, now: float) -> bool:
-        if self._post_action_sample or not self.anchored:
-            return self._post_action_sample
-        if now - self._last_sample_at < self._SAMPLE_INTERVAL_SECONDS:
-            return False
-        self._last_sample_at = now
-        try:
-            sample = _call_with_timeout(self._ctx.client.game_state, 1.0)
-        except Exception:
-            sample = None
-        if _post_action_sample_is_after(
-            sample,
-            source_id=self._source_id,
-            source_seq=self._source_seq,
-            admission_seq=self._admission_seq,
-        ):
-            self._post_action_sample = True
-        return self._post_action_sample
-
-    def _pre_gameplay(self, now: float) -> bool:
-        """Is the run still in the bridge's own pre-gameplay lull?
-
-        Read from the ``gameplay_seen`` flag every ``/state`` read already
-        carries, so this costs no extra bridge traffic.  Bounded: a run that
-        never publishes gameplay must not hold an act open past
-        ``_ACT_PRE_GAMEPLAY_WAIT_SECONDS``.
-        """
-        if getattr(self._ctx.client, "_last_gameplay_seen", None) is not False:
-            self._pre_gameplay_since = None
-            return False
-        if self._pre_gameplay_since is None:
-            self._pre_gameplay_since = now
-        return now - self._pre_gameplay_since < _ACT_PRE_GAMEPLAY_WAIT_SECONDS
-
-    def evidence(
-        self, rendered: Any, *, now: float | None = None,
-    ) -> _ActSettleEvidence:
-        now = time.monotonic() if now is None else now
-        rendered = rendered if isinstance(rendered, dict) else {}
-        # E5 is "displayable output ARRIVED recently", never "the render I am
-        # holding contains story".  Judging the same render twice must not
-        # refresh the clock, or a single narration line would keep the act
-        # open forever.
-        if _rendered_has_story_text(rendered):
-            story_signature = (
-                rendered.get("text") or "",
-                tuple(repr(item) for item in (rendered.get("story") or [])),
-                rendered.get("screen_text") or "",
-            )
-            if story_signature != self._story_signature:
-                self._story_signature = story_signature
-                self._story_seen_at = now
-        story_flowing = bool(
-            self._story_seen_at is not None
-            and now - self._story_seen_at <= _ACT_SETTLE_QUIET_SECONDS
-        )
-        pending_id = _pending_request_id(rendered)
-        # A sole option the game takes by itself is not the act's decision:
-        # the act reads on to what follows the take.
-        auto_advancing = _pending_auto_advancing(rendered)
-        if (not self.pre_surface_left and _has_actionable_rendered_state(rendered)
-                and _decision_button_labels(rendered) != _decision_button_labels(self._pre_rendered)):
-            self.pre_surface_left = True
-        evidence = _ActSettleEvidence(
-            bridge_settled=self._settled,
-            navigation_completed=self._navigation_completed,
-            post_action_sample=self._sample_is_post_action(now),
-            # One rule for an automatic option: while the game takes a sole
-            # option by itself, nothing on screen (a changed button panel
-            # included) is the act's decision.
-            decision=not auto_advancing and (
-                (bool(rendered.get("pending")) and (
-                    not pending_id or pending_id not in self._stale_request_ids))
-                or _button_decision_successor(rendered, self._pre_rendered, self.pre_surface_left)
-                # The bridge's successor counts once its controls reach this
-                # reply: a scoped read can return the passage before the menu
-                # Same labels as the answered menu still count.
-                or (self._successor_settled
-                    and pending_id not in self._stale_request_ids
-                    and _rendered_successor_controls(rendered))),
-            auto_advancing=auto_advancing,
-            surface_changed=_rendered_surface_left_pre_act_screen(
-                rendered, self._pre_surface_sig, game_menu=self.pre_game_menu),
-            story_flowing=story_flowing,
-            terminal=bool(
-                rendered_ended(rendered)
-                or rendered.get("_title_boundary")
-            ),
-            story_boundary=_story_tail_has_boundary(
-                rendered,
-                allow_derived_terminal=self._allow_derived_terminal,
-            ),
-            action_applied=self._applied or self._settled,
-            pending_surface=bool(rendered.get("pending")),
-            pre_gameplay=self._pre_gameplay(now),
-            story_entry=self._story_entry,
-            rescrape_expected=self._rescrape_expected,
-            empty_probe_pending=self._empty_probe_rounds > 0,
-        )
-        evidence.text_follows = _rendered_text_follows(self._ctx.client, rendered, now)
-        # The act's own story went quiet with nothing to answer: a pause
-        # inside the act, not its end (ACT_STORY_PAUSE_SECONDS).
-        # Timed from the last NEW script line only: screen text that keeps
-        # changing (a terminal's ticking readout) must not extend the pause.
-        if _rendered_has_script_story(rendered):
-            # Screen text is folded into the story list as narration too.
-            script = repr([item for item in (rendered.get("_data") or {}).get("story") or ()
-                           if isinstance(item, dict) and item.get("type") in ("dialogue", "narration")
-                           and item.get("source") != "screen_text"])
-            if script != self._script_story_signature:
-                self._script_story_signature = script
-                self._script_story_at = now
-        evidence.story_pausing = bool(
-            evidence.action_applied
-            and (not story_flowing or _automatic_passage_frame(rendered))
-            and self._script_story_at is not None
-            and now - self._script_story_at <= ACT_STORY_PAUSE_SECONDS
-            and not (evidence.decision or evidence.terminal or evidence.story_boundary
-                     or evidence.pending_surface or _rendered_game_controls(rendered)
-                     or _rendered_new_controls(rendered, self._pre_rendered)
-                     # A line held for a click ends it even on a frame
-                     # that does not repeat the line itself.
-                     or _line_awaits_click(rendered))
-        )
-        if evidence.action_applied and evidence.story_flowing:
-            if self._settled_story_since is None:
-                # Only "is the clock running" -- E1' (the applied receipt, not
-                # E1: the bridge cannot settle while the burst this rule
-                # exists for is still emitting) together with E5.  How much
-                # time has passed is measured from the ACT's issue below, so
-                # the receipt's own scoped drain cannot be added on top of the
-                # constant (hand-backs at ~32 s against 20).
-                self._settled_story_since = self._story_seen_at or now
-        else:
-            self._settled_story_since = None
-        if self._settled_story_since is not None:
-            evidence.settled_story_seconds = now - self._issued_at
-        evidence.handback_seconds = self._handback_seconds
-        return evidence
-
-    def judge(self, rendered: Any, *, now: float | None = None) -> str:
-        """Evaluate the policy against the currently rendered output."""
-        evidence = self.evidence(rendered, now=now)
-        if isinstance(rendered, dict) and _meaningful_rendered_output(rendered):
-            self._output_seen = True
-        positive = _act_settle_positive_verdict(evidence)
-        self.positive = positive is not None
-        self.verdict = _act_settle_verdict(evidence)
-        if self.verdict == _ACT_SETTLE_STORY_HANDBACK:
-            self.story_handback = True
-        return self.verdict
-
-    @property
-    def story_handback_at(self) -> float | None:
-        """When the story handback becomes due, if E1' and E5 hold now."""
-        if self._settled_story_since is None:
-            return None
-        return self._issued_at + (_ACT_STORY_HANDBACK_SECONDS if self._handback_seconds is None
-                                  else self._handback_seconds)
-
-    @property
-    def quiet_poll(self) -> bool:
-        """May the next poll be one quiet window instead of a whole chunk?
-
-        Once the bridge has settled the act (E1) and the act has shown
-        output, the next verdict needs only one more quiet window. An act
-        that has shown nothing yet keeps its long chunks: its first
-        presentation may take seconds.
-        """
-        return self._settled and self._output_seen
-
-    @property
-    def handback_clock_running(self) -> bool:
-        """Is the act accumulating handback time right now?
-
-        The settle loop polls in short chunks while this holds, so the
-        handback lands near its own constant instead of a chunk boundary.
-        """
-        return self._settled_story_since is not None
-
-    @property
-    def preempts(self) -> bool:
-        """May the last verdict cut a story drain short?
-
-        Only positive evidence may: a drain already knows when it expects
-        nothing more, so letting "not awaiting" stop it would just move its
-        own stop condition somewhere less tested.
-        """
-        return self.positive and self.verdict != _ACT_SETTLE_CONTINUE
-
-
 def _act_interrupt_requested(ctx: HandlerContext) -> bool:
     return bool(cancellation_requested() or ctx._presentation_lane_preempt.is_set()
                 or (ctx.hooks.on_event and ctx.hooks.on_event([])))
@@ -4594,6 +3916,54 @@ def _stop_failed_or_preempted_act(ctx: HandlerContext, result: dict) -> bool:
     return _stop_bridge_unreachable_act(ctx, result)
 
 
+def _judge_act_settle(
+    ctx: HandlerContext,
+    settle: Any,
+    rendered: Any,
+    params: dict | None = None,
+) -> Any:
+    """Drive post-action game_state sampling at the handler I/O boundary before judging."""
+    needs_sample = getattr(settle, "needs_post_action_sample", None)
+    if not callable(needs_sample):
+        return settle.judge(rendered)
+    now = time.monotonic()
+    client = getattr(ctx, "client", None)
+    gameplay_seen = getattr(client, "_last_gameplay_seen", None)
+    if needs_sample(now):
+        budget = 1.0
+        if isinstance(params, dict) and "_result_deadline" in params:
+            budget = float(params["_result_deadline"]) - now
+            if budget <= 0.0:
+                return settle.judge(
+                    rendered,
+                    now=now,
+                    sampled_game_state=_SKIP_SAMPLE,
+                    gameplay_seen=gameplay_seen,
+                    pre_gameplay_wait_seconds=_ACT_PRE_GAMEPLAY_WAIT_SECONDS,
+                )
+            budget = min(1.0, budget)
+        game_state_fn = getattr(client, "game_state", None)
+        sample = None
+        if callable(game_state_fn):
+            try:
+                sample = _call_with_timeout(game_state_fn, budget)
+            except Exception:
+                sample = None
+        return settle.judge(
+            rendered,
+            now=now,
+            sampled_game_state=sample,
+            gameplay_seen=gameplay_seen,
+            pre_gameplay_wait_seconds=_ACT_PRE_GAMEPLAY_WAIT_SECONDS,
+        )
+    return settle.judge(
+        rendered,
+        now=now,
+        gameplay_seen=gameplay_seen,
+        pre_gameplay_wait_seconds=_ACT_PRE_GAMEPLAY_WAIT_SECONDS,
+    )
+
+
 def _settle_act_until_verdict(
     ctx: HandlerContext,
     result: dict,
@@ -4612,7 +3982,7 @@ def _settle_act_until_verdict(
     if current.get("_interrupted"):
         result["_interrupted"] = True
         return current
-    if settle.judge(current) != _ACT_SETTLE_CONTINUE:
+    if _judge_act_settle(ctx, settle, current, params) != _ACT_SETTLE_CONTINUE:
         return current
     deadline = _act_settle_deadline(params)
     # The same quiet exit a caller's wait() has: the deadline is now the full
@@ -4682,7 +4052,7 @@ def _settle_act_until_verdict(
         text = str(followup_result.get("text") or "").strip()
         if story or (text and text != "(no new events)"):
             last_output = time.monotonic()
-        if settle.judge(current) != _ACT_SETTLE_CONTINUE:
+        if _judge_act_settle(ctx, settle, current, params) != _ACT_SETTLE_CONTINUE:
             break
         # handle_wait can answer instantly on a quiet bridge; keep the loop
         # off a hot spin without extending the caller's budget.
@@ -4711,8 +4081,8 @@ def _drain_story_entry_wait_after_action(
     ):
         return wait_result
 
-    deadline = _story_transition_drain_deadline(params)
-    idle_deadline = _story_transition_idle_deadline(params, deadline)
+    deadline = _story_transition_drain_deadline(params, now=time.monotonic())
+    idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
     current = wait_result
     current_sig = _visible_output_signature(current)
     while time.monotonic() < deadline and time.monotonic() < idle_deadline:
@@ -4720,8 +4090,9 @@ def _drain_story_entry_wait_after_action(
             params,
             deadline,
             idle_deadline,
+            now=time.monotonic(),
         )
-        _clamp_chunk_to_handback(followup_params, settle)
+        _clamp_chunk_to_handback(followup_params, settle, now=time.monotonic())
         followup_result = handle_wait(ctx, followup_params)
         if followup_result.get("_interrupted"):
             _merge_newer_render(result, followup_result, keep_story=True)
@@ -4741,286 +4112,16 @@ def _drain_story_entry_wait_after_action(
                 current = followup_result
                 current_sig = followup_sig
             if adopted or _STORY_READ.get() is not None:
-                idle_deadline = _story_transition_idle_deadline(params, deadline)
+                idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
             if followup_actionable and not _rendered_has_story_text(followup_result):
                 break
-        # Non-meaningful transition batches can sit between story lines and
-        # the final actionable end screen; keep draining until the bounded
-        # idle window expires or the hard story-entry cap is reached.
         if followup_actionable and not _rendered_has_story_text(followup_result):
             break
         if settle is not None:
-            settle.judge(current)
+            _judge_act_settle(ctx, settle, current, params)
             if settle.preempts:
                 break
     return current
-
-
-
-
-def _delivered_rollback_hold(rendered: dict) -> bool:
-    data = rendered.get("_data") or {}
-    status = _playback_status(rendered)
-    return (isinstance(status, dict) and status.get("pause_reason") == "held_for_advance"
-            and any(row.get("type") == "game_resumed" and row.get("reason") == "rollback"
-                    for row in rendered.get("lifecycle") or data.get("lifecycle") or ()))
-
-
-def _story_tail_has_boundary(
-    rendered: dict,
-    *,
-    allow_derived_terminal: bool = False,
-) -> bool:
-    """True when a story-tail drain reached a real presentation boundary."""
-    if (
-        rendered_ended(rendered)
-        or rendered.get("_title_boundary")
-        or rendered.get("_foreign_action_boundary")
-        or _delivered_rollback_hold(rendered)
-    ):
-        return True
-    # A modal panel's navigation is its decision; elsewhere an unnumbered
-    # HUD row (info, compact navigation) persists across lines and is none.
-    data = rendered.get("_data") or {}
-    modal = bool(data.get("_overlay_active") or data.get("_modal_overlay_screens"))
-    if _line_held_for_click(rendered):
-        return True
-    if modal:
-        return _has_actionable_rendered_state(rendered)
-    if _pending_auto_advancing(rendered):
-        return False
-    return _rendered_numbered_controls(rendered) or _rendered_game_controls(rendered, compact_only=True)
-
-
-def wait_reached_stop(result: dict) -> bool:
-    """Did this wait() reply reach a point a looping caller stops at?
-
-    A decision (pending request or buttons), a closed stream, an error, a
-    return to the title, or a stop the wait loop recorded that more waiting
-    cannot pass: a line held for a click or for advance (held_line, also a
-    restored line after rewind or load), a decision, the game's end, an
-    interrupt. Only idle, deadline and story_window returns go on. The CLI
-    wait loop uses it; an MCP wait returns once anyway.
-    """
-    return bool(result.get("_ended_by") in ("held_line", "decision", "game_ended", "interrupted")
-                or any(result.get(key) for key in
-                       ("pending", "buttons", "stream_closed", "error", "_title_boundary")))
-
-
-def _automatic_passage_frame(rendered: dict) -> bool:
-    """An advancing line, including a redraw beside a lone menu shortcut."""
-    status = _playback_status(rendered)
-    if auto_reading_line(status):
-        return True
-    # During a page redraw Ren'Py briefly clears line_awaits_click before
-    # auto-forward starts timing the next line. A new menu, pause or called
-    # screen still ends the passage. Check the actual action, not the label.
-    return (isinstance(status, dict) and status.get("line_awaits_click") is False
-            and bool(status.get("native_afm_enabled")) and playback_in_progress(status)
-            and _only_menu_shortcut(rendered))
-
-
-def _owned_passage_continues(rendered: dict) -> bool:
-    if _automatic_passage_frame(rendered):
-        return True
-    # Between say statements the shim can be advancing with no line on
-    # screen. Require script evidence from the owned read in that gap.
-    status = _playback_status(rendered)
-    return (isinstance(status, dict) and status.get("auto_advance_requested")
-            and status.get("line_awaits_click") is False and playback_in_progress(status)
-            and _rendered_has_script_story(rendered))
-
-
-def _only_menu_shortcut(rendered: dict, *, include_navigation=False, toolbar=False) -> bool:
-    data = rendered.get("_data") or {}
-    if any(data.get(k) for k in ("_live_prompt_screens", "_overlay_active",
-                                 "_modal_overlay_screens", "timed_choice", "pending")):
-        return False
-    rows = [r for r in data.get("_interactions") or () if isinstance(r, dict) and selectable_row(r)]
-    if toolbar:
-        return bool(rows) and all(row.get("source") == "button" and playback_shortcut(row) for row in rows)
-    return (len(rows) == 1 and rows[0].get("source") == "button"
-            and not rows[0].get("modal") and rows[0].get("action_names") == ["ShowMenu"]
-            and (rows[0].get("screen") == "_focus_list"
-                 or (include_navigation and rows[0].get("type") == "nav")))
-
-
-def _completed_image_click(transaction: dict, result: dict) -> bool:
-    label = (transaction.get("resolved_label") or transaction.get("label")
-             or result.get("resolved_label") or result.get("label"))
-    return (transaction.get("resolved_as") == "button"
-            and transaction.get("transaction_state") == "settled"
-            and transaction.get("click_executed") is True
-            and str(label).startswith("[image button, "))
-
-
-def _before_first_line(rendered: dict) -> bool:
-    # Between a map closing and the first say, native AFM may not have
-    # started. The lone ShowMenu shortcut is still only navigation.
-    return (_only_menu_shortcut(rendered, include_navigation=True)
-            and not _story_tail_has_boundary(rendered)
-            and not _rendered_has_story_text(rendered)
-            and not any(rendered.get(key) for key in ("error", "pending", "_outage_reported", "unread_story")))
-
-
-def _rendered_game_controls(rendered: dict, *, compact_only: bool = False) -> bool:
-    """Does the reply list buttons beyond persistent navigation and HUD info?
-
-    A compact game category (a map's destinations, a week menu) is answered
-    by label: it is the game's decision, though unnumbered. One rule for an
-    act's story hand-back and a wait's "nothing new" note.
-    """
-    data = rendered.get("_data") or {}
-    from .format import categorize_buttons_indexed, get_category_meta, has_selectable_prompt_button
-    if "buttons" not in data:
-        return not compact_only and bool(rendered.get("buttons"))
-    enabled = [row for row in data.get("buttons") or ()
-               if isinstance(row, dict) and selectable_row(row)]
-    if not enabled:
-        return False
-    if not compact_only and has_selectable_prompt_button(dict(data, buttons=enabled)):
-        return True
-    try:
-        categories = set(categorize_buttons_indexed(enabled))
-        if compact_only or auto_reading_line(_playback_status(rendered)):
-            # An unowned compact sidebar beside an actively advancing say
-            # line is not the next map. An awaited panel is still a decision.
-            meta, _ = get_category_meta(data.get("_button_categories"))
-            game = categories - {"navigation", "info"}
-            compact = {cat for cat in game if cat in meta and meta[cat][2]}
-            if (compact and compact == game and auto_reading_line(_playback_status(rendered))
-                    and not has_selectable_prompt_button(dict(data, buttons=enabled))):
-                return False
-            if compact_only:
-                return bool(compact)
-    except Exception:
-        return not compact_only
-    if not categories or categories - {"navigation", "info"}:
-        return True
-    if len(enabled) == 1:
-        if enabled[0].get("screen") == "_focus_list" and _automatic_passage_frame(rendered):
-            return False
-        # A game's own toolbar can carry the same ShowMenu shortcut.
-        # Keep a lone Return or an awaited control as a real answer.
-        if (_rendered_has_script_story(rendered)
-                and _only_menu_shortcut(rendered, include_navigation=True)):
-            return False
-    # A splash or notice can offer a single navigation action, without
-    # a modal flag. Exclude persistent quick controls and passive labels.
-    return (len(enabled) == 1 and enabled[0].get("screen") not in (None, "", "quick_menu", "hud")
-            and bool(enabled[0].get("label")) and "navigation" in categories)
-
-
-def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:
-    """Does *rendered* offer something to operate that the pre-act screen did not?
-
-    An operable input control (bar, slider, drag, text field) or an enabled
-    button whose label the pre-act screen did not show. Navigation and HUD
-    buttons (a quick menu that appears once story plays) do not count,
-    unless one is the screen's only button: a called screen's lone
-    "Continue". Buttons present before the act do not count either.
-    """
-    def parts(render):
-        if not isinstance(render, dict):
-            return [], []
-        data = render.get("_data") if isinstance(render.get("_data"), dict) else {}
-        buttons = list(render.get("buttons") or []) + list(data.get("buttons") or [])
-        controls = list(render.get("input_controls") or []) + list(data.get("input_controls") or [])
-        return [b for b in buttons if isinstance(b, dict)], controls
-
-    buttons, controls = parts(rendered)
-    if any(isinstance(row, dict) and row.get("operations") for row in controls):
-        return True
-    enabled = [b for b in buttons if b.get("label") and selectable_row(b)]
-    labels = {_normalize_label(str(b["label"])) for b in enabled}
-    categories = {}
-    try:
-        from .format import categorize_buttons_indexed
-        for category, rows in categorize_buttons_indexed(enabled).items():
-            for row in rows:
-                categories[_normalize_label(str(row.get("label") or ""))] = category
-    except Exception:
-        pass
-    before = {_normalize_label(str(b.get("label") or "")) for b in parts(pre_rendered)[0] if selectable_row(b)}
-    for b in enabled:
-        label = _normalize_label(str(b["label"]))
-        if label in before:
-            continue
-        category = b.get("_category") or categories.get(label)
-        # Ren'Py's quick menu is chrome even with one button enabled; a lone
-        # navigation button elsewhere is a called screen's own answer.
-        if category in ("navigation", "info") and (
-                len(labels) > 1 or b.get("screen") == "quick_menu"
-                or (b.get("screen") == "_focus_list" and _automatic_passage_frame(rendered))):
-            continue
-        return True
-    return False
-
-
-def _rendered_text_follows(client: Any, rendered: dict, now: float | None = None) -> bool:
-    """Is this reply's surface one whose declared text is still on its way?
-
-    The marker comes from the game_state the reply was composed from; the
-    client keeps the hold's clock, shared with its wait loop, so the bound
-    is counted once per surface (act_settle.TEXT_FOLLOWS_MAX_SECONDS).
-    """
-    data = rendered.get("_data") or {}
-    marker = rendered.get("_text_follows") or data.get("_text_follows")
-    if not isinstance(marker, dict) or rendered_ended(rendered):
-        return False
-    state = getattr(client, "__dict__", None)
-    if not isinstance(state, dict):
-        return False
-    from .act_settle import text_follows_remaining
-    seen = state.setdefault("_text_follows_seen", {})
-    return text_follows_remaining(marker, seen, time.monotonic() if now is None else now) > 0
-
-
-def _pending_auto_advancing(rendered: dict) -> bool:
-    """Is a sole option the game takes by itself what this reply shows?
-
-    Either the rendered pending carries the flag, or (with no request
-    published at all) the game state does, beside the game's own controls.
-    """
-    data = rendered.get("_data") or {}
-    raw = data.get("_pending_raw") or rendered.get("_pending_raw")
-    if isinstance(raw, dict) and raw.get("type") == "choice_request":
-        # A current published request supersedes a request-less preview.
-        # Only the request's own resolver can still be taking its choice.
-        return raw.get("_auto_advancing") is True and bool(rendered.get("pending") or data.get("pending"))
-    if rendered.get("_sole_option_auto_advancing") is True or data.get("_sole_option_auto_advancing") is True:
-        return True
-    return bool(rendered.get("pending") or data.get("pending")) and (
-        isinstance(raw, dict) and raw.get("_auto_advancing") is True)
-
-
-def _playback_status(rendered: dict) -> object:
-    return rendered.get("playback_status") or (rendered.get("_data") or {}).get("playback_status")
-
-
-def _auto_advance_off(rendered: dict) -> bool:
-    """Is dialogue paused by the player's own setting (no other pause reason)?
-
-    Native AFM on plays the line too (line_held_by_playback, the bridge's rule).
-    """
-    return line_held_by_playback(_playback_status(rendered))
-
-
-def _line_awaits_click(rendered: dict) -> bool:
-    """The game waits for a click on what it drew (the bridge's rule)."""
-    return line_awaits_click(_playback_status(rendered))
-
-
-def _line_held_for_click(rendered: dict) -> bool:
-    """Delivered story the game now waits on: auto-advance is off.
-
-    Owner decision: a human sees the line and clicks, so the
-    line is a boundary, and the way on is advance, not wait. A {nw} line,
-    a timed pause, a drawn game timer or a menu's frame is not held; an
-    untimed pause is (line_awaits_click).
-    """
-    return (_line_awaits_click(rendered) and _rendered_has_story_text(rendered)
-            and not rendered.get("pending") and not (rendered.get("_data") or {}).get("pending"))
 
 
 def _advance_hint() -> str:
@@ -5034,12 +4135,7 @@ def _drain_story_gap_after_choice_action(
     wait_result: dict,
     settle: "_ActSettleObserver | None" = None,
 ) -> dict:
-    """Continue after story-only action transitions until a decision appears.
-
-    Subordinate to the settle policy in the same way as the story-entry drain:
-    with *settle* supplied, the verdict may end this loop before its own idle
-    or hard cap does.
-    """
+    """Continue after story-only action transitions until a decision appears."""
     allow_empty_start = bool(params.get("_allow_empty_story_tail"))
     allow_derived_terminal = bool(
         params.get("_allow_derived_terminal_tail"))
@@ -5053,8 +4149,8 @@ def _drain_story_gap_after_choice_action(
     ):
         return wait_result
 
-    deadline = _story_transition_drain_deadline(params)
-    idle_deadline = _story_transition_idle_deadline(params, deadline)
+    deadline = _story_transition_drain_deadline(params, now=time.monotonic())
+    idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
     current = wait_result
     current_sig = _visible_output_signature(current)
     empty_probe_rounds = 2 if (
@@ -5065,8 +4161,9 @@ def _drain_story_gap_after_choice_action(
             params,
             deadline,
             idle_deadline,
+            now=time.monotonic(),
         )
-        _clamp_chunk_to_handback(followup_params, settle)
+        _clamp_chunk_to_handback(followup_params, settle, now=time.monotonic())
         followup_result = handle_wait(ctx, followup_params)
         if followup_result.get("_interrupted"):
             _merge_newer_render(result, followup_result, keep_story=True)
@@ -5086,17 +4183,13 @@ def _drain_story_gap_after_choice_action(
             current = followup_result
             current_sig = followup_sig
         if adopted or _STORY_READ.get() is not None:
-            idle_deadline = _story_transition_idle_deadline(params, deadline)
+            idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
         if empty_probe_rounds:
             if _meaningful_rendered_output(followup_result) or followup_boundary:
                 empty_probe_rounds = 0
             else:
                 empty_probe_rounds -= 1
                 if empty_probe_rounds == 0:
-                    # Two ordinary wait chunks give an action up to sixteen
-                    # seconds to publish its first presentation. Repeated
-                    # immediate empty responses must not spin through the
-                    # entire story-transition idle window.
                     break
         if settle is not None:
             settle.note_empty_probe(
@@ -5106,7 +4199,7 @@ def _drain_story_gap_after_choice_action(
         if followup_boundary:
             break
         if settle is not None:
-            settle.judge(current)
+            _judge_act_settle(ctx, settle, current, params)
             if settle.preempts:
                 break
     return current
@@ -5680,61 +4773,7 @@ def _button_action_is_screen_only(result: dict) -> bool:
     return any(str(action).startswith("Hide screen=") for action in action_strs)
 
 
-def _button_runs_start_action(result: dict, pre_rendered: dict | None, *,
-                              button_context: bool = False, target: object = None,
-                              actions: frozenset = frozenset({"Start"})) -> bool:
-    """Does the clicked button run Ren'Py's Start(), whatever its label says?
-
-    The label list below only knows the common English wordings; a game's
-    "Start game" or "Begin" ran as navigation and handed back the opening's
-    first line. The title-screen hint reads the same action name. *actions*
-    names the actions asked about (_STORY_ENTRY_ACTIONS adds a load).
-    """
-    # A receipt still in flight carries neither resolution nor label yet; the
-    # act's own button context and requested target stand in for them.
-    resolved = result.get("resolved_as")
-    if resolved != "button" and not (resolved is None and button_context):
-        return False
-    if any(str(a) in actions for a in (result.get("actions") or result.get("action_names") or ())):
-        return True
-    label = str(result.get("label") or result.get("matched")
-                or (target if isinstance(target, str) else "") or "").strip()
-    if not label or not isinstance(pre_rendered, dict):
-        return False
-    # The rendered buttons keep only labels; the interaction rows beside them
-    # keep each control's action names.
-    data = pre_rendered.get("_data") if isinstance(pre_rendered.get("_data"), dict) else {}
-    rows = [row for key in ("buttons", "_interactions")
-            for row in list(pre_rendered.get(key) or []) + list(data.get(key) or [])
-            if isinstance(row, dict)]
-    # Compared as act's target matching does ("start game" names "Start Game").
-    wanted = _normalize_label(label)
-    return any(_normalize_label(str(row.get("display_label") or row.get("label") or "")) == wanted
-               and any(str(a) in actions for a in (row.get("action_names") or row.get("actions") or ()))
-               for row in rows)
-
-
-# Buttons whose click runs script into the story: Start(), and a load (the
-# Yes of the game's own load prompt, a slot on its load page) whose reply
-# reads the loaded story as Start's reads the opening.
 _STORY_ENTRY_ACTIONS = frozenset({"Start", "FileLoad"})
-
-
-def _button_action_is_story_entry(result: dict) -> bool:
-    """True for Start-like buttons whose click runs script.
-
-    ``wait_after_action`` is deliberately NOT read here.  That flag means "the
-    UI rebuilds after this click, re-scrape the frame" (the Echoes mod sets it
-    on the KIT/LOG/MAP panel toggles); reading it as "this is a Start-like
-    story entry" is what made a panel toggle sit in the story-entry drain for
-    the caller's whole budget -- in one test run, 130/854 acts at exactly 60.0 s.  It
-    now feeds E2's expectation in the settle policy instead, and a mod that
-    really means "this enters story flow" says so with ``_story_entry``.
-    """
-    if result.get("story_entry") or result.get("_story_entry"):
-        return True
-    label = str(result.get("label") or result.get("matched") or "").strip().lower()
-    return label in _STORY_ENTRY_LABELS
 
 
 # Shim refusals for a target that is not on the screen when the act runs.
@@ -5760,48 +4799,6 @@ def _act_failure_reason_is(result: dict, *reasons: str) -> bool:
 
 def _transient_act_error(result: dict) -> bool:
     return _act_failure_reason_is(result, *_ACT_TARGET_MISSING_PROSE)
-
-
-def _numbered_choice_labels(choices: Any) -> list[str]:
-    """Normalized labels of the numbered (non-caption/disabled) choices."""
-    labels: list[str] = []
-    for choice in choices or []:
-        if isinstance(choice, dict):
-            if (
-                choice.get("is_caption")
-                or choice.get("caption")
-                or choice.get("is_disabled")
-                or choice.get("disabled")
-            ):
-                continue
-            label = choice.get("label") or choice.get("caption")
-        else:
-            label = choice
-        label = str(label or "").strip()
-        if label:
-            labels.append(_normalize_label(label))
-    return labels
-
-
-def _numbered_choices_unchanged(
-    read_choices: Any,
-    pre_rendered: dict | None,
-) -> bool:
-    """True when the current numbered choices match what the caller last saw.
-
-    Used only after explicit reissue provenance confirms that a resync rotated
-    the request id. It then verifies the numbered options still match what the
-    caller rendered (client.last_choices, captured before this act refreshed
-    state).
-    """
-    prev = _numbered_choice_labels(read_choices)
-    if not prev:
-        # No record of what the caller saw (e.g. the CLI does not persist
-        # last_choices across invocations) — fail closed, keep strict drift
-        # refusal.
-        return False
-    curr = _rendered_choice_labels(pre_rendered)
-    return bool(curr) and prev == curr
 
 
 def _call_transactional_act(
@@ -5862,27 +4859,8 @@ def _act_invocation_from_params(
     }
 
 
-def _meaningful_rendered_output(rendered: dict) -> bool:
-    if rendered.get("status"):
-        return True
-    if rendered.get("story"):
-        return True
-    text = str(rendered.get("text") or "").strip()
-    if text and text != "(no new events)":
-        return True
-    if rendered.get("screen_text"):
-        return True
-    if _has_actionable_rendered_state(rendered):
-        return True
-    return False
 
 
-def _rendered_has_story_text(rendered: dict) -> bool:
-    text = str(rendered.get("text") or "").strip()
-    if rendered.get("story"):
-        return True
-    return bool(text and text != "(no new events)") or bool(
-        rendered.get("screen_text"))
 
 
 # Private marker on an act result: its rendered text still carries the game's
@@ -5949,343 +4927,32 @@ def _is_co_terminal_older_story_snapshot(
     return sum(len(line.strip()) for line in new_lines[-overlap:]) >= 120
 
 
-def _rendered_has_script_story(rendered: dict | None) -> bool:
-    """True when rendered output carries the game's own say/narration lines.
-
-    ``_rendered_has_story_text`` also answers True for screen scrapes: modal
-    and overlay text arrives as ``screen_text`` events that build_wait_data()
-    folds into the story list, and that scrape CAN be a stale echo of the
-    pre-action screen.  Dialogue/narration events come from the script itself
-    (the same lines the transcript keeps), so they are always new output the
-    action produced and must never be dropped by a settle/re-fetch pass.
-    """
-    story = ((rendered or {}).get("_data") or {}).get("story")
-    if not isinstance(story, list):
-        return False
-    return any(
-        isinstance(item, dict)
-        and item.get("type") in ("dialogue", "narration")
-        and item.get("source") != "screen_text"
-        and str(item.get("text") or "").strip()
-        for item in story
-    )
 
 
-def _visible_output_signature(rendered: dict | None) -> tuple:
-    rendered = rendered or {}
-    return (
-        rendered.get("text") or "",
-        tuple(repr(item) for item in (rendered.get("story") or [])),
-        rendered.get("screen_text") or "",
-        rendered.get("pending") or "",
-        rendered.get("buttons") or "",
-        rendered.get("brief") or "",
-        rendered.get("status") or "",
-        rendered.get("_footer") or "",
-        bool(rendered.get("stream_closed")),
-    )
 
 
-def _action_surface_changed(
-    rendered: dict | None,
-    pre_surface_sig: tuple | None,
-    *,
-    game_menu: bool = False,
-) -> bool:
-    """The one rule for "the rendered state shows an action landed".
-
-    Only the decision, the controls and the screen identity count
-    (rendered_action_surface_signature).  Text, brief, status and footer do not: a
-    ticking screen, or the same state re-published after a bridge respawn,
-    changes those while nothing was clicked.  Inside the game menu
-    (`game_menu`) its page controls are output too: the page a Confirm
-    returns to brings no new text of its own.
-    """
-    if not isinstance(rendered, dict) or pre_surface_sig is None:
-        return False
-    if not (_meaningful_rendered_output(rendered)
-            or (game_menu and _has_game_menu_controls(rendered))):
-        return False
-    return rendered_action_surface_signature(rendered) != pre_surface_sig
 
 
-def _rendered_surface_left_pre_act_screen(
-    rendered: dict | None,
-    pre_surface_sig: tuple | None,
-    *,
-    game_menu: bool = False,
-) -> bool:
-    """True when *rendered* is a NEW actionable surface, not the pre-act one.
-
-    Screen/overlay transitions (a panel toggle, a modal close, a map switch)
-    produce no story text and no new choice request: their whole observable
-    outcome is that a different set of controls is now on screen.  The
-    story-entry drain below has no other stopping condition, so without this
-    an overlay act waits out the caller's entire budget even though the
-    successor surface arrived in the first hundred milliseconds (in one test
-    run, 130/854 acts at exactly 60.0 s).
-
-    The test is deliberately a DELTA against the pre-act rendered snapshot,
-    never "something is on screen": returning the surface the act was aimed at
-    would re-present a consumed menu as though it were the successor, which is
-    the numeric-act staleness this drain exists to prevent.
-
-    For an act taken inside the game menu (`game_menu`), the menu screen's
-    own controls are an actionable surface too: a Confirm answered No goes
-    back to the page it covered.
-    """
-    if not isinstance(rendered, dict):
-        return False
-    if not (_has_actionable_rendered_state(rendered)
-            or (game_menu and _has_game_menu_controls(rendered))):
-        return False
-    return _action_surface_changed(rendered, pre_surface_sig, game_menu=game_menu)
 
 
-def _has_game_menu_controls(rendered: dict | None) -> bool:
-    """The game menu's own page controls (the `menu` screen) are rendered."""
-    return any(isinstance(button, dict) and button.get("screen") == "menu" and not button.get("disabled")
-               for button in (((rendered or {}).get("_data") or {}).get("buttons") or ()))
 
 
-def _rendered_choice_labels(rendered: dict | None) -> list[str]:
-    data = (rendered or {}).get("_data") or {}
-    pending = data.get("pending") or {}
-    labels: list[str] = []
-    if isinstance(pending, dict):
-        for choice in pending.get("choices") or []:
-            if isinstance(choice, dict):
-                label = choice.get("label")
-            else:
-                label = choice
-            label = str(label or "").strip()
-            if label:
-                labels.append(_normalize_label(label))
-    if labels:
-        return labels
-    raw = data.get("_pending_raw") or {}
-    for choice in raw.get("choices") or []:
-        if isinstance(choice, dict):
-            label = choice.get("label") or choice.get("caption")
-        else:
-            label = choice
-        label = str(label or "").strip()
-        if label:
-            labels.append(_normalize_label(label))
-    return labels
 
 
-def _rendered_button_labels(rendered: dict | None) -> list[str]:
-    data = (rendered or {}).get("_data") or {}
-    labels: list[str] = []
-    for button in data.get("buttons") or []:
-        if isinstance(button, dict):
-            label = button.get("label")
-        else:
-            label = button
-        label = str(label or "").strip()
-        if label:
-            labels.append(_normalize_label(label))
-    return labels
 
 
-def _hidden_behind_panel_refusal_text(target: str | None, panel: str, *, game_menu: bool = False) -> str:
-    """Shared wording for both arms of the modal-panel refusal.
-
-    The two arms used to disagree with each other AND with the
-    ``overlay_note``/system-prompt phrase agents were told to expect
-    ("Underlying menu hidden behind <panel>"): the known-choice arm said
-    "belongs to the menu hidden behind X. Close the panel first, then act
-    on the menu."; the unresolved-button arm said "is not a control on the
-    open X panel, and the surface behind it is hidden..." — neither
-    contained the literal substring the prompt promised. One vocabulary,
-    one helper, used by both arms so they can never drift apart again.
-    """
-    recovery = ("Use Return or {} to close the panel, or act on another visible menu control.".format(
-                    tool_ref("back"))
-                if game_menu else "Close the panel (act on CLOSE) or use the panel's own buttons.")
-    subject = repr(str(target)) if target is not None else "the underlying menu"
-    return "Did not act — {} is hidden behind {}. {}".format(subject, panel, recovery)
 
 
-def _modal_overlay_hidden_label_refusal(
-    target: str,
-    rendered: dict | None,
-    *,
-    unresolved: bool = False,
-) -> dict | None:
-    """Refuse a label act aimed at a surface an open modal panel is covering.
-
-    A modal panel is presented as the whole surface: the covered choices were
-    reported as hidden, not numbered, so acting on one by name would reach
-    through a panel the player cannot see past. Fail closed and name the
-    panel instead of silently clicking through it.
-
-    Two shapes of covered target, and only the first can be recognised before
-    the ordinary resolution runs:
-
-    * a covered numbered CHOICE, which ``_hidden_menu`` names outright;
-    * a covered BUTTON on the underlying surface — KIT, LOG, a location — of
-      which the panel frame keeps no record at all, because the shim reports
-      only the panel's own controls while it is up.  Nothing here can prove
-      such a target exists, so this arm runs under ``unresolved=True`` ONLY,
-      at the point where the act is already being refused; it renames that
-      refusal, it never creates one.  A test run saw two of these: an agent
-      firing ``act('KIT')`` and ``act('LOG')`` in one batch was told LOG "is
-      not in the rendered choices or controls" when LOG was one CLOSE away.
-
-    Only a proven covered choice is described as hidden. An unresolved
-    target may instead be a panel control that changed after a selection,
-    so that refusal names the current panel without inventing visibility.
-
-    Absent a declared modal overlay — every game that never registers one —
-    this is inert.
-    """
-    data = (rendered or {}).get("_data")
-    if not isinstance(data, dict):
-        return None
-    normalized = _normalize_label(str(target or ""))
-    if not normalized:
-        return None
-    # A panel control that happens to share the covered choice's name is
-    # still visible and still actionable; the panel wins.
-    if normalized in _rendered_button_labels(rendered):
-        return None
-    hidden = data.get("_hidden_menu")
-    if isinstance(hidden, dict):
-        covered = {
-            _normalize_label(str(label))
-            for label in (hidden.get("labels") or [])
-            if str(label).strip()
-        }
-        from .target_matching import match_control_label
-        covered_match, covered_ties, _ = match_control_label(
-            target, [dict(display_label=label) for label in hidden.get("labels") or []])
-        if normalized in covered or (unresolved and (covered_match or covered_ties)):
-            panel = str(hidden.get("panel") or "the panel")
-            if (data.get("_lifecycle") or {}).get("suspended_game_menu_pending"):
-                return refusal("target_hidden_by_panel",
-                               _hidden_behind_panel_refusal_text(target, panel, game_menu=True),
-                               _modal_overlay_hides_target=True)
-            return refusal("target_hidden_by_panel",
-                           _hidden_behind_panel_refusal_text(target, panel),
-                           _modal_overlay_hides_target=True)
-    if not unresolved or not data.get("_modal_overlay_screens"):
-        return None
-    panel = str(
-        data.get("_modal_overlay_panel")
-        or modal_overlay_panel_name(
-            list(data.get("_modal_overlay_screens") or []), None)
-        or "the panel"
-    )
-    return refusal("target_not_visible",
-                   (
-                       "Did not act - {!r} is not among the visible controls in {}. "
-                       "Use a currently shown panel control; close the panel only if "
-                       "you intended to act on the underlying scene."
-                   ).format(target, panel),
-                   _target_not_visible_at_act=True)
 
 
-def _hidden_choice_labels(rendered: dict | None) -> set:
-    """Normalized labels of story choices a modal panel currently covers.
-
-    They remain in the shim's raw interaction list — mods keep choices
-    "always visible" there for the panel's own hidden-menu bookkeeping —
-    even though the player cannot see or act on them while the panel owns
-    the surface.  Excluding them from ``_resolve_label_interaction``'s
-    candidate pool lets a real, visible panel control win instead of a
-    spurious cross-category tie; a target that reaches ONLY one of them
-    still resolves to nothing, and ``_modal_overlay_hidden_label_refusal``
-    names the panel instead of this function inventing a second refusal.
-    """
-    data = (rendered or {}).get("_data")
-    if not isinstance(data, dict):
-        return set()
-    hidden = data.get("_hidden_menu")
-    if not isinstance(hidden, dict):
-        return set()
-    return {
-        _normalize_label(str(label))
-        for label in (hidden.get("labels") or [])
-        if str(label).strip()
-    }
 
 
-def _ambiguous_act_candidate_desc(itr: dict, controls: list | None = None) -> str:
-    """One candidate for an ambiguous-match refusal, as the agent can send it.
-
-    A numbered candidate shows its displayed number; an unnumbered one
-    (compact category, promoted row) its interaction id, which act accepts
-    as a target. Only a candidate with neither shows its label alone.
-    """
-    label = render_game_label(itr.get("display_label") or "")
-    if len(label) > 60:
-        label = label[:57].rstrip() + "..."
-    is_choice = itr.get("source") == "choice" or (not itr.get("source") and itr.get("type") == "choice")
-    # Quoted: a label's own punctuation ("later.") must not run into the
-    # list's separators ("later.. Send ...").
-    label = '"{}"'.format(label)
-    for row in controls or ():
-        if (not isinstance(row, dict) or type(row.get("number")) is not int
-                or (row.get("source") == "choice") != is_choice):
-            continue
-        if (row.get("id") == itr["id"] if itr.get("id") else
-                is_choice and row.get("label") == choice_label_for_display(itr.get("display_label"))):
-            return "{}: {}".format(row["number"], label)
-    if itr.get("id"):
-        return "{} (id {})".format(label, render_game_label(str(itr["id"])))
-    return label
 
 
-def _ambiguous_act_target_refusal(target: object, candidates: list, controls: list | None = None) -> dict:
-    """Refuse a label act that reached more than one interaction.
-
-    Fired when an exact normalized match ties across categories (a story
-    choice AND a button/control share the same rendered text) or a fuzzy
-    match lands on more than one candidate at all.  Fail closed: this
-    never clicks anything, and names every candidate by the number or id
-    the caller can send instead (``controls``: the rows it was shown).
-    """
-    described = "; ".join(
-        _ambiguous_act_candidate_desc(itr, controls)
-        for itr in candidates
-        if isinstance(itr, dict)
-    )
-    return refusal("ambiguous_target",
-                   "Did not act — {!r} matches more than one thing: {}. "
-                   "Send its number or id instead.".format(str(target), described),
-                   _ambiguous_act_target=True)
 
 
-def _nothing_actionable_before_act(pre_rendered: dict | None) -> bool:
-    """True when the pre-act state showed no pending request and no buttons.
-
-    An act that fails in this situation is not a race with a scene advance
-    (there was nothing to act on in the first place), so the transient-error
-    rescue paths must not rewrite it into a quiet success — that is the
-    silent-act-failure family: the CLI printed the just-arrived prompt with
-    exit 0 and runner retry logic never re-submitted the action.
-
-    ``None``/malformed pre-state means "unknown"; callers keep the existing
-    rescue behavior then rather than failing acts on missing telemetry.
-    """
-    if not isinstance(pre_rendered, dict):
-        return False
-    data = pre_rendered.get("_data")
-    if not isinstance(data, dict):
-        return False
-    if data.get("pending"):
-        return False
-    if _rendered_button_labels(pre_rendered):
-        return False
-    return True
 
 
-def _target_looks_like_auto_continue(target: object) -> bool:
-    """Return True for bracketed single-continue labels auto-skip can resolve."""
-    label = str(target or "").strip()
-    return len(label) >= 3 and label.startswith("[") and label.endswith("]")
 
 
 def _fail_act_with_no_pending(result: dict, target: object) -> dict:
@@ -6305,76 +4972,12 @@ def _fail_act_with_no_pending(result: dict, target: object) -> dict:
     return failed
 
 
-def _target_was_visible_before_act(target: object, rendered: dict | None) -> bool:
-    """Return whether a string target matched pre-action visible options."""
-    target_str = str(target or "").strip()
-    if not target_str:
-        return False
-    if target_str.isdigit():
-        return True  # Numbered resolution independently checks the stored table.
-    labels = _rendered_choice_labels(rendered) + _rendered_button_labels(rendered)
-    # One label shown twice (two "close shop" rows) was visible: the act's
-    # resolver refuses the tie itself. Without this the act re-read state
-    # for 1.5 s waiting for a label already there.
-    match = _resolve_label_interaction(target_str, [
-        {"display_label": label} for label in dict.fromkeys(labels)])
-    return match.matched is not None
 
 
-def _target_was_visible_in_snapshot(
-    target: object,
-    snapshot: dict | None,
-) -> bool:
-    """Return whether the caller-bound actionable snapshot exposed a target."""
-    target_str = str(target or "").strip()
-    if not target_str or target_str.isdigit() or not isinstance(snapshot, dict):
-        return False
-    labels: list[str] = []
-    for surface in (snapshot.get("request"), snapshot.get("screen")):
-        if not isinstance(surface, dict):
-            continue
-        for items in surface.values():
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                label = (
-                    item.get("display_label")
-                    or item.get("label")
-                    or item.get("text")
-                )
-                label = str(label or "").strip()
-                if label:
-                    labels.append(label)
-    # The act matcher itself, as _target_was_visible_before_act uses it. One
-    # control is listed under several surfaces; the live read settles ties.
-    match = _resolve_label_interaction(target_str, [
-        {"display_label": label} for label in dict.fromkeys(labels)])
-    return match.matched is not None
 
 
-def _rendered_has_map_buttons(rendered: dict | None) -> bool:
-    data = (rendered or {}).get("_data") or {}
-    for button in data.get("buttons") or []:
-        if not isinstance(button, dict):
-            continue
-        marker = " ".join(
-            str(button.get(key) or "")
-            for key in ("screen", "label", "_category")
-        ).lower()
-        if "map" in marker:
-            return True
-    return False
 
 
-def _rendered_buttons_repeat_pre_choices(
-    rendered: dict | None,
-    pre_rendered: dict | None,
-) -> bool:
-    pre_labels = set(_rendered_choice_labels(pre_rendered))
-    button_labels = set(_rendered_button_labels(rendered))
-    return bool(pre_labels and button_labels and pre_labels <= button_labels)
 
 
 def _recover_failed_act_after_advance(
@@ -7609,189 +6212,18 @@ def _drain_same_pending_after_choice(
         return None
 
 
-def _all_options_disabled_hint(state: str = "other") -> str:
-    """One wording for act, wait and advance on a menu shown entirely disabled.
-
-    *state* is _disabled_options_state's: "other" when another usable
-    control is shown, "none" when nothing on screen can be used.
-    """
-    if state == "none":
-        return "Every listed option is disabled and no other control on screen is usable."
-    return "Every listed option is disabled; use {} on one of the other controls shown.".format(
-        tool_ref("act"))
 
 
-def _disabled_options_state(rendered: dict) -> str | None:
-    """"other"/"none" when the game waits on a menu whose every option is disabled.
-
-    "other" needs a usable control on screen: one the response itself lists,
-    numbered or by label (PresentedSurface, the formatter's own projection:
-    pending actions and the button rows of the sections it rendered).
-    Default-focus chrome (quick save/load, skip) and information rows (a
-    "+1" notice whose only action hides it) do not count. None when an
-    option is enabled or no menu waits.
-    """
-    from .format import PresentedSurface, _button_category_value, _categorize_button
-    from .lifecycle import item_is_default_focus_chrome, item_is_disabled
-    data = rendered.get("_data") or {}
-    pending = data.get("pending") or {}
-    if pending.get("type") != "choice":
-        return None
-    options = [
-        c for c in pending.get("choices") or []
-        if isinstance(c, dict) and not _is_suppressed_pending_choice(c)
-        and not c.get("caption") and not c.get("is_caption")
-    ]
-    if not options or not all(item_is_disabled(c) for c in options):
-        return None
-    # The sections controls_for reads: what this response listed. Projected
-    # rows drop screen/actions; judge chrome and category on the source row.
-    surface = PresentedSurface(data)
-    sources = {row.get("id"): row for row in list(data.get("buttons") or []) + list(pending.get("actions") or [])
-               if isinstance(row, dict) and row.get("id")}
-    shown = []
-    if rendered.get("pending"):
-        for row in (surface.pending or {}).get("actions") or []:
-            source = sources.get(row.get("id"), row)
-            shown.append((_button_category_value(source) or _categorize_button(source), row))
-    if rendered.get("buttons"):
-        cats = rendered.get("_buttons_categorized")
-        shown += [(category, row) for category, rows in surface.buttons.items()
-                  if cats is None or category in cats for row in rows]
-    usable = any(
-        str(b.get("label") or "").strip()
-        and not item_is_disabled(b)
-        and not item_is_default_focus_chrome(sources.get(b.get("id"), b))
-        and category not in (None, "info")
-        for category, b in shown
-    )
-    return "other" if usable else "none"
 
 
-def _has_actionable_rendered_state(rendered: dict) -> bool:
-    """True when rendered state has a real decision, not just quick nav."""
-    data = rendered.get("_data") or {}
-    pending = data.get("pending")
-    if pending:
-        if pending.get("type") != "choice":
-            return True
-        return any(
-            not _is_suppressed_pending_choice(c)
-            and selectable_row(c)
-            for c in pending.get("choices", []))
-    for button in data.get("buttons") or []:
-        if not selectable_row(button):
-            continue
-        screen = button.get("screen", "")
-        if screen not in ("quick_menu", "menu"):
-            return True
-    return False
 
 
-def _rendered_successor_controls(rendered: dict) -> bool:
-    """Does this reply hold a selectable control the reader can act on?
-
-    One rule, the formatter's numbering: a numbered control in the reply,
-    or a decision row it would number (an unchanged panel, same labels as
-    the answered one, is not drawn again, but its rows are returned). A
-    hidden, caption, info, disabled or compact (HUD counter, navigation,
-    map link) row is not one. A pending input or other non-menu request is.
-    """
-    from .format import PresentedSurface, _button_display_label, interaction_is_numbered_control
-    if _rendered_numbered_controls(rendered):
-        return True
-    data = rendered.get("_data") or {}
-    # A row of the reply's own buttons is numbered as the renderer numbers
-    # that button (its category: a HUD counter is info, a map link
-    # navigation), whether or not this reply drew it again. The row is
-    # paired with its button as the renderer pairs them (by id, else by
-    # screen and label), and the button with the surface rows by same_row.
-    buttons = [b for b in data.get("buttons") or () if isinstance(b, dict)]
-    numbered = [row for section, _cat, row in PresentedSurface(data).rows
-                if section == "buttons"] if buttons else []
-
-    def paired_button(row):
-        if not isinstance(row, dict) or row.get("source") != "button":
-            return None
-        if row.get("id") is not None:
-            matches = [b for b in buttons if b.get("id") == row.get("id")]
-        else:
-            key = (row.get("screen", ""), _button_display_label(row))
-            matches = [b for b in buttons if b.get("id") is None
-                       and (b.get("screen", ""), _button_display_label(b)) == key]
-        return matches[0] if len(matches) == 1 else None
-
-    def numbered_control(row):
-        button = paired_button(row)
-        if button is not None:
-            return any(same_row(button, shown) for shown in numbered)
-        return interaction_is_numbered_control(row, data.get("_button_categories"))
-    return any(numbered_control(row) for row in data.get("_decision_interactions") or ())
 
 
-def _rendered_numbered_controls(rendered: dict) -> bool:
-    """Does the reply number a control (or hold a non-menu request)?
-
-    The formatter's numbering: a HUD counter (info) or a compact category
-    (navigation, map links) is shown without a number and decides nothing.
-    """
-    from .format import presented_controls
-    data = rendered.get("_data") or {}
-    pending = data.get("pending")
-    if pending and pending.get("type") != "choice":
-        return True
-    try:
-        return any(row.get("number") is not None for row in presented_controls(data, rendered))
-    except ValueError:
-        return False  # An ambiguous projection proves nothing; read on.
 
 
-def _button_label_for_rendered_index(rendered: dict | None, idx: int | None) -> str | None:
-    """Map an agent-visible button index back to its current label.
-
-    Rendered modal/shop/item screens often sit on top of a stale pending
-    choice request.  In that state, numeric act(N) must follow the visible
-    rendered button list, not pending.full_items from the story behind it.
-    """
-    if idx is None:
-        return None
-    data = (rendered or {}).get("_data") or {}
-    buttons = data.get("buttons") or []
-    label = button_label_for_display_index(
-        buttons,
-        idx,
-        data.get("_button_categories"),
-        display_index_offset=(
-            pending_numbered_choice_count(data.get("pending"))
-            if not data.get("_overlay_active") else 0
-        ),
-    )
-    return label
 
 
-def _choice_label_for_rendered_index(rendered: dict | None, idx: int | None) -> str | None:
-    """Map an agent-visible choice index back to its current label."""
-    if idx is None:
-        return None
-    data = (rendered or {}).get("_data") or {}
-    pending = data.get("pending") or {}
-    if pending.get("type") != "choice":
-        return None
-    choices = pending.get("choices") or []
-    # Match by the agent-visible number (entry.index), not list position:
-    # captions/disabled rows sit in this list with index=None and would
-    # otherwise shift positional lookups off by one.
-    for choice in choices:
-        if not isinstance(choice, dict):
-            continue
-        if _is_suppressed_pending_choice(choice):
-            continue
-        if choice.get("disabled") or choice.get("caption"):
-            continue
-        if choice.get("index") == idx:
-            label = str(choice.get("label", "")).strip()
-            return label or None
-    return None
 
 
 @presentation_wait
@@ -7911,12 +6343,6 @@ def _predicted_act_resolution(
 
 
 
-def _click_render_receipt_completed(transaction: Any) -> bool:
-    return bool(isinstance(transaction, dict)
-        and transaction.get("transaction_state") == "settled"
-        and transaction.get("settled_by") == "click_render_completed"
-        and transaction.get("resolved_as") == "button"
-        and transaction.get("click_executed") is True)
 
 
 @presentation_wait
@@ -8142,47 +6568,20 @@ def _settle_wait_after_action(
     pre_act_seq: int | None = None,
 ) -> None:
     """Wait after an action and replace stale rendered output when needed."""
-    # The observation window is no longer a timer.  "The post-action scrape has
-    # landed" is E2 in the settle policy below -- a game_state sample provably
-    # stamped after this act -- so the old 3/5/8-second min_waits are gone and
-    # only a one-second floor remains, as insurance against mistaking a single
-    # mid-transition frame for the outcome.
-    min_wait = _ACT_POST_ACTION_MIN_WAIT_FLOOR
-    issued_at = params.get("_act_issued_at")
-    if not isinstance(issued_at, (int, float)):
-        issued_at = time.monotonic()
-    issued_at = float(issued_at)
-    remaining = _remaining_act_result_timeout(params)
-    act_deadline = params.get("_result_deadline")
-    if not isinstance(act_deadline, (int, float)):
-        act_deadline = time.monotonic() + remaining
-    handback_seconds = story_handback_seconds(act_deadline - issued_at, _story_window(ctx))
-    wait_params = {
-        "timeout": remaining,
-        "_min_wait": min_wait,
-        "_handback_seconds": handback_seconds,
-        # This drain owns the act's whole observation budget whenever the
-        # receipt cannot settle (a choice into an unbroken burst), so the
-        # story hand-back has to live HERE as well as in the settle loop
-        # below -- otherwise it can only fire on acts whose receipt settled
-        # early, which is exactly the button-only population a test run saw
-        # hand back while every numeric story choice ran to 60 s.
-        "_act_story_handback": True,
-        "_answered_requests": (acted_request_id, pre_pending_id),
-        "_handback_since": issued_at,
-    }
-    if isinstance(params.get("_result_deadline"), (int, float)):
-        wait_params["_result_deadline"] = params["_result_deadline"]
-    if "format" in params:
-        wait_params["format"] = params["format"]
-    if params.get("action_nonce"):
-        wait_params["action_nonce"] = params["action_nonce"]
-        # This wait feeds the stuck-choice recovery below, which needs to know
-        # whether a retry is allowed.  An open admission gate is that answer,
-        # so return on it rather than burning the whole result timeout on a
-        # transaction the bridge is already willing to step over.
-        wait_params["_return_on_admission"] = True
-    wait_result = handle_wait(ctx, wait_params)
+    wait_plan = build_initial_action_wait_plan(
+        params,
+        remaining_timeout=_remaining_act_result_timeout(params),
+        story_window_setting=_story_window(ctx),
+        acted_request_id=acted_request_id,
+        pre_pending_id=pre_pending_id,
+        now=time.monotonic(),
+        handback_seconds_fn=story_handback_seconds,
+    )
+    issued_at = wait_plan.issued_at
+    act_deadline = wait_plan.act_deadline
+    handback_seconds = wait_plan.handback_seconds
+
+    wait_result = handle_wait(ctx, wait_plan.wait_params)
     if wait_result.get("_interrupted") or _stop_failed_or_preempted_act(ctx, result):
         _merge_newer_render(result, wait_result, keep_story=True)
         return
@@ -8193,76 +6592,64 @@ def _settle_wait_after_action(
         or wait_result.get("transaction")
     )
     if scoped_transaction:
-        # Later story-entry waits are ordinary and intentionally omit settled
-        # transaction context. Preserve the scoped receipt now so a later
-        # presentation-only result cannot downgrade the act to "settling".
         _merge_probed_transaction(result, scoped_transaction)
-        if scoped_transaction.get("transaction_state") in {"accepted", "acceptance_unknown"}:
-            # Scheduling is not native execution proof. Recovery advances
-            # must not run while the original choice may still be queued.
-            return
-        completed_button = (_click_render_receipt_completed(scoped_transaction)
-                            and not _button_action_is_story_entry(result))
-        # A map can disappear before the first say. Give a navigation-only
-        # redraw one ordinary read, however this image click settled.
-        if (_completed_image_click(scoped_transaction, result)
-                and _before_first_line(wait_result)
-                and not _rendered_text_follows(ctx.client, wait_result)):
-            if _act_interrupt_requested(ctx):
-                result["_interrupted"] = True
-                return
-            grace = _remaining_story_pause(params)
-            if grace > 0.1:
-                probe = handle_wait(ctx, {
-                    "timeout": grace, "_result_deadline": act_deadline,
-                    "_ordinary_only": True, "_ordinary_action_id": scoped_transaction.get("action_id"),
-                    "format": params.get("format", ctx.output_format),
-                })
-                _merge_newer_render(result, probe, keep_story=True, adopt_state=not probe.get("error"))
-                if probe.get("_interrupted") or probe.get("error"):
-                    if probe.get("_interrupted"):
-                        result["_interrupted"] = True
-                    return
-                wait_result = probe
-            if _before_first_line(wait_result):
-                note_wait_again(result, act_story_handback_hint())
-                return
-        if (completed_button
-                # The click's frame can already contain the first script
-                # line. Let the ordinary story drain own the rest, just
-                # as it does after selecting a menu row.
-                and not (_automatic_passage_frame(wait_result)
-                         and _rendered_has_script_story(wait_result)
-                         and not _story_tail_has_boundary(wait_result))
-                # A declared surface's text follows its frame: the settle
-                # below reads on for it, within the hold.
-                and not _rendered_text_follows(ctx.client, wait_result)):
-            # The owned post-click frame already passed bridge quiet
-            # settlement and this scoped drain's observation floor. Its labels
-            # need not differ; do not spend another budget waiting for that.
-            # A story entry (Start, a load) owns what its click starts: the
-            # click's own frame settles before that story arrives.
-            return
-    if (acted_request_id and (wait_result.get("_data") or {}).get("_ended_choice_request_id") == acted_request_id
-            and scoped_transaction and scoped_transaction.get("transaction_state") in ("applied", "settled")
-            and not _rendered_has_story_text(wait_result)):
-        # Our native menu ended, but the game still publishes the pre-click
-        # frame. Further idle reads cannot show a successor until it redraws.
-        note_wait_again(result, "The choice was taken. Call {} for the game's next screen.".format(tool_ref("wait")))
+
+    scoped_decision = classify_scoped_wait_outcome(
+        result=result,
+        wait_result=wait_result,
+        scoped_transaction=scoped_transaction,
+        params=params,
+        acted_request_id=acted_request_id,
+        text_follows=_rendered_text_follows(ctx.client, wait_result, time.monotonic()),
+    )
+    if scoped_decision.outcome == "queued_only":
         return
-    if wait_result.get("story_continues"):
-        # The scoped drain hit the hand-back bound with the story still
-        # arriving.  Everything below this point exists to FIND a successor
-        # surface, which is precisely what is being deferred to the caller's
-        # next wait(); running it would spend the rest of the act budget
-        # undoing the hand-back.
-        #
-        # Safe under the numeric-act contract: handle_wait marks
-        # story_continues only when the composed output carries NO pending
-        # and no ending, so nothing numbered is returned here -- the pre-act
-        # menu is provably consumed (the receipt applied) and no successor is
-        # claimed.  The following wait() binds the next numeric act against a
-        # fresh render.
+    if scoped_decision.outcome == "image_click_check":
+        if _act_interrupt_requested(ctx):
+            result["_interrupted"] = True
+            return
+        grace = _remaining_story_pause(params)
+        if grace > 0.1:
+            probe = handle_wait(
+                ctx,
+                {
+                    "timeout": grace,
+                    "_result_deadline": act_deadline,
+                    "_ordinary_only": True,
+                    "_ordinary_action_id": (scoped_transaction or {}).get("action_id"),
+                    "format": params.get("format", ctx.output_format),
+                },
+            )
+            _merge_newer_render(
+                result, probe, keep_story=True, adopt_state=not probe.get("error")
+            )
+            if probe.get("_interrupted") or probe.get("error"):
+                if probe.get("_interrupted"):
+                    result["_interrupted"] = True
+                return
+            wait_result = probe
+        if _before_first_line(wait_result):
+            note_wait_again(result, act_story_handback_hint())
+            return
+        scoped_decision = classify_scoped_wait_outcome(
+            result=result,
+            wait_result=wait_result,
+            scoped_transaction=scoped_transaction,
+            params=params,
+            acted_request_id=acted_request_id,
+            text_follows=_rendered_text_follows(ctx.client, wait_result, time.monotonic()),
+        )
+    if scoped_decision.outcome == "completed_button":
+        return
+    if scoped_decision.outcome == "ended_choice_needs_wait":
+        note_wait_again(
+            result,
+            "The choice was taken. Call {} for the game's next screen.".format(
+                tool_ref("wait")
+            ),
+        )
+        return
+    if scoped_decision.outcome == "story_continues_handback":
         _mark_act_story_continues(result)
         result.pop("pending", None)
         result.pop("_pending_raw", None)
@@ -8273,100 +6660,81 @@ def _settle_wait_after_action(
             data.pop("_pending_raw", None)
             clear_presentation(data)
         return
-    drain_params = params
-    if (
-        scoped_transaction
-        and scoped_transaction.get("transaction_state") == "settled"
-    ):
-        # Once the scoped receipt settles, presentation may continue on the
-        # ordinary lane. Keep that tail bound to this action and stop at any
-        # newer action's ownership boundary rather than auto-selecting it.
-        drain_params = dict(params)
-        drain_params["_ordinary_only"] = True
-        drain_params["_ordinary_action_id"] = scoped_transaction.get(
-            "action_id")
-        drain_params["_allow_empty_story_tail"] = True
-        drain_params["_allow_derived_terminal_tail"] = True
-    # One settle policy, one observer.  The two story drains below keep their
-    # own entry conditions and caps, but they are now SUBORDINATE: they run
-    # only while the verdict is CONTINUE and stop as soon as it is not.
+
+    drain_params = (
+        scoped_decision.drain_params
+        if scoped_decision.drain_params is not None
+        else params
+    )
     settle = _ActSettleObserver(
         ctx,
         pre_surface_sig=(
             rendered_action_surface_signature(pre_rendered)
-            if pre_rendered is not None else None),
+            if pre_rendered is not None
+            else None
+        ),
         story_entry=_button_action_is_story_entry(result),
         rescrape_expected=bool(result.get("wait_after_action")),
         acted_request_id=acted_request_id,
         pre_pending_id=pre_pending_id,
         pre_act_seq=pre_act_seq,
         allow_empty_probe=bool(drain_params.get("_allow_empty_story_tail")),
-        allow_derived_terminal=bool(
-            drain_params.get("_allow_derived_terminal_tail")),
-        # Anchored to the ACT, not to the moment this observer was built: the
-        # scoped receipt drain above has already spent part of the bound.
+        allow_derived_terminal=bool(drain_params.get("_allow_derived_terminal_tail")),
         issued_at=issued_at,
         handback_seconds=handback_seconds,
         pre_rendered=pre_rendered,
     )
     settle.note_transaction(scoped_transaction)
-    settle.judge(wait_result)
+    _judge_act_settle(ctx, settle, wait_result, drain_params)
     if not settle.preempts:
         wait_result = _drain_story_entry_wait_after_action(
-            ctx,
-            result,
-            drain_params,
-            wait_result,
-            settle,
+            ctx, result, drain_params, wait_result, settle
         )
-        settle.judge(wait_result)
+        _judge_act_settle(ctx, settle, wait_result, drain_params)
     if not settle.preempts:
         wait_result = _drain_story_gap_after_choice_action(
-            ctx,
-            result,
-            drain_params,
-            wait_result,
-            settle,
+            ctx, result, drain_params, wait_result, settle
         )
-    wait_result = _settle_act_until_verdict(
-        ctx, result, drain_params, wait_result, settle)
-    if result.get("transaction_state") in {"failed", "rejected"} or result.get("_bridge_unreachable"):
+    wait_result = _settle_act_until_verdict(ctx, result, drain_params, wait_result, settle)
+    if (
+        result.get("transaction_state") in {"failed", "rejected"}
+        or result.get("_bridge_unreachable")
+    ):
         _merge_newer_render(result, wait_result, keep_story=True)
         return
     if wait_result.get("_interrupted") or _act_interrupt_requested(ctx):
         _merge_newer_render(result, wait_result, keep_story=True)
         result["_interrupted"] = True
         return
-    if settle.story_handback:
-        if _rendered_game_controls(result):
-            # A shortcut beside advancing dialogue is neither a successor
-            # menu nor grounds for "No choice yet". The same clock expired.
-            result["_ended_by"] = "story_window"
-        else:
-            _mark_act_story_continues(result)
-    wait_repeats_pre_action_screen = (
-        not button_context
-        and pre_visible_sig is not None
-        and bool(wait_result.get("buttons"))
-        and not wait_result.get("pending")
-        and not _rendered_has_story_text(wait_result)
-        and (
-            _visible_output_signature(wait_result) == pre_visible_sig
-            or _rendered_buttons_repeat_pre_choices(wait_result, pre_rendered)
+
+    def _classify_followups(current_wait: dict) -> Any:
+        return classify_post_verdict_followups(
+            result=result,
+            wait_result=current_wait,
+            scoped_transaction=scoped_transaction,
+            button_context=button_context,
+            pre_state_sig=pre_state_sig,
+            pre_rendered=pre_rendered,
+            pre_visible_sig=pre_visible_sig,
+            pre_pending_id=pre_pending_id,
+            acted_request_id=acted_request_id,
+            act_deadline=act_deadline,
+            story_handback=settle.story_handback,
+            settle_positive=settle.positive,
+            pre_game_menu=settle.pre_game_menu,
         )
-    )
-    if wait_repeats_pre_action_screen:
-        followup_timeout = params.get("timeout", 8)
-        try:
-            followup_timeout = min(float(followup_timeout), 8.0)
-        except (TypeError, ValueError):
-            followup_timeout = 8
+
+    plan = _classify_followups(wait_result)
+    if plan.story_handback_mode == "story_window":
+        result["_ended_by"] = "story_window"
+    elif plan.story_handback_mode == "story_continues":
+        _mark_act_story_continues(result)
+
+    if plan.repeats_pre_action_screen:
         followup_timeout = _remaining_act_result_timeout(
-            params, followup_timeout)
-        followup_params = {
-            "timeout": followup_timeout,
-            "_min_wait": 1,
-        }
+            params, clamp_followup_timeout(params, 8.0)
+        )
+        followup_params: dict[str, Any] = {"timeout": followup_timeout, "_min_wait": 1}
         if isinstance(params.get("_result_deadline"), (int, float)):
             followup_params["_result_deadline"] = params["_result_deadline"]
         if "format" in params:
@@ -8382,56 +6750,20 @@ def _settle_wait_after_action(
         _merge_newer_render(result, followup_result, keep_story=True, adopt_state=adopted)
         if adopted:
             wait_result = followup_result
+            plan = _classify_followups(wait_result)
 
-    # (The story-entry drain that used to live here -- a second, independent
-    # "is it done yet" loop whose only exits were story or a new choice
-    # request -- is now _settle_act_until_verdict above, run for every act
-    # against the one settle policy.)
-
-    wait_pending_id = _pending_request_id(wait_result)
-    wait_has_same_empty_pending = (
-        wait_pending_id
-        and wait_pending_id == pre_pending_id
-        and not (wait_result.get("text") or wait_result.get("screen_text"))
-    )
-    wait_has_empty_pending_after_choice = (
-        not button_context
-        and bool(wait_result.get("pending"))
-        and not _rendered_has_story_text(wait_result)
-        # An input prompt already asks for an answer. Probing for more
-        # story here costs another idle poll on every menu-to-input act.
-        and ((wait_result.get("_data") or {}).get("_pending_raw") or {}).get("type") != "input_request"
-        # The bridge already proved this no-request-id map is a new ordered
-        # choice surface. No narration is required before presenting it.
-        # Keep the legacy probe for unresolved/reissued native menus.
-        and not (
-            scoped_transaction
-            and scoped_transaction.get("transaction_state") == "settled"
-            and scoped_transaction.get("settled_by") in {
-                "native_choice_screen_successor", "choice_request_successor"}
-            and scoped_transaction.get("action_nonce") == result.get("action_nonce")
-            and (not wait_pending_id or wait_pending_id != pre_pending_id)
-            and settle.positive
-        )
-    )
-    # A map without a request ID still needs the final unread-prefix
-    # check. Spending the entire act budget probing for more story
-    # leaves no way to confirm that its controls can be shown.
-    reserve = STORY_COMPOSITION_SECONDS if not wait_pending_id and isinstance(act_deadline, (int, float)) else 0.0
-    if wait_has_empty_pending_after_choice and (not reserve or act_deadline - time.monotonic() > reserve):
-        followup_timeout = params.get("timeout", 8)
-        try:
-            followup_timeout = min(float(followup_timeout), 30.0)
-        except (TypeError, ValueError):
-            followup_timeout = 8
+    if plan.empty_pending_after_choice and (
+        not plan.empty_pending_reserve
+        or act_deadline - time.monotonic() > plan.empty_pending_reserve
+    ):
         followup_timeout = _remaining_act_result_timeout(
-            params, followup_timeout)
-        followup_params = {
-            "timeout": followup_timeout,
-            "_min_wait": 1,
-        }
+            params, clamp_followup_timeout(params, 30.0)
+        )
+        followup_params = {"timeout": followup_timeout, "_min_wait": 1}
         if isinstance(params.get("_result_deadline"), (int, float)):
-            followup_params["_result_deadline"] = params["_result_deadline"] - reserve
+            followup_params["_result_deadline"] = (
+                params["_result_deadline"] - plan.empty_pending_reserve
+            )
         if "format" in params:
             followup_params["format"] = params["format"]
         followup_result = handle_wait(ctx, followup_params)
@@ -8443,7 +6775,7 @@ def _settle_wait_after_action(
             _meaningful_rendered_output(followup_result)
             and (
                 _rendered_has_story_text(followup_result)
-                or followup_pending_id != wait_pending_id
+                or followup_pending_id != plan.wait_pending_id
                 or _visible_output_signature(followup_result)
                 != _visible_output_signature(wait_result)
             )
@@ -8451,24 +6783,14 @@ def _settle_wait_after_action(
         _merge_newer_render(result, followup_result, keep_story=True, adopt_state=adopted)
         if adopted:
             wait_result = followup_result
-            wait_pending_id = followup_pending_id
-    if (
-        not button_context
-        and pre_pending_id
-        and wait_pending_id == pre_pending_id
-        and not _rendered_has_story_text(wait_result)
-    ):
-        drain_timeout = params.get("timeout", 8)
-        try:
-            drain_timeout = min(float(drain_timeout), 12.0)
-        except (TypeError, ValueError):
-            drain_timeout = 8.0
-        drain_timeout = _remaining_act_result_timeout(params, drain_timeout)
+            plan = _classify_followups(wait_result)
+
+    if plan.same_pending_after_choice_no_story:
+        drain_timeout = _remaining_act_result_timeout(
+            params, clamp_followup_timeout(params, 12.0)
+        )
         drained_result = _drain_same_pending_after_choice(
-            ctx,
-            wait_result,
-            params,
-            timeout=drain_timeout,
+            ctx, wait_result, params, timeout=drain_timeout
         )
         drained_pending_id = _pending_request_id(drained_result)
         adopted = bool(
@@ -8476,201 +6798,95 @@ def _settle_wait_after_action(
             and _meaningful_rendered_output(drained_result)
             and (
                 _rendered_has_story_text(drained_result)
-                or (
-                    drained_pending_id
-                    and drained_pending_id != wait_pending_id
-                )
+                or (drained_pending_id and drained_pending_id != plan.wait_pending_id)
                 or _visible_output_signature(drained_result)
                 != _visible_output_signature(wait_result)
             )
         )
         _merge_newer_render(result, drained_result, keep_story=True, adopt_state=adopted)
         if adopted:
+            assert drained_result is not None
             wait_result = drained_result
-            wait_pending_id = drained_pending_id
-    wait_has_same_pending_after_button = (
-        button_context
-        and wait_pending_id
-        and wait_pending_id == pre_pending_id
-    )
-    button_map_transition = (
-        "map" in str(result.get("screen") or "").lower()
-        or "[map:" in str(result.get("label") or "").lower()
-    )
-    wait_has_changed_buttons_after_button = (
-        button_context
-        and bool(wait_result.get("buttons"))
-        and _visible_output_signature(wait_result) != pre_visible_sig
-    )
-    wait_has_story_output = (
-        # Story rows count in every format (a JSON render has no text).
-        _rendered_has_story_text(wait_result)
-        or bool(wait_result.get("pending"))
-        or wait_has_changed_buttons_after_button
-    )
-    # A declared modal panel IS the settled surface: its rows are the panel's
-    # body and its buttons are the panel's own controls, both read from the
-    # same post-act frame.  "Story text beside buttons and no pending" is the
-    # stale-shell signature everywhere else, but here it is simply what an
-    # open panel looks like, and re-polling for a successor spends up to six
-    # seconds of the act's budget confirming a surface already proven.
-    # So is a game-menu page an act inside the game menu returns to (a
-    # Confirm answered No): its text and controls are the page.
-    wait_shows_modal_panel = bool(
-        (wait_result.get("_data") or {}).get("_modal_overlay_screens")
-        or (settle.pre_game_menu and _has_game_menu_controls(wait_result)))
-    wait_has_stale_button_shell = (
-        button_context
-        and pre_state_sig is not None
-        and bool(wait_result.get("buttons"))
-        and not wait_result.get("pending")
-        and _rendered_has_story_text(wait_result)
-        and not wait_shows_modal_panel
-    )
-    wait_has_unverified_story_pending = (
-        button_context
-        and pre_state_sig is not None
-        and bool(wait_result.get("pending"))
-        and _rendered_has_story_text(wait_result)
-        and (not pre_pending_id or wait_pending_id != pre_pending_id)
-    )
-    wait_has_pending_after_button_overlay = (
-        button_context
-        and pre_state_sig is not None
-        and bool(wait_result.get("pending"))
-        and not pre_pending_id
-    )
-    wait_has_same_pending_after_choice_story = (
-        not button_context
-        and wait_pending_id
-        and wait_pending_id == pre_pending_id
-        and _rendered_has_story_text(wait_result)
-    )
-    # The probes below look for a successor the settle policy could not
-    # prove. A positive verdict already proved it: the bridge settled and a
-    # fresh decision, an ending or a changed surface is on screen. Probing
-    # again only waited out their own timers (6-15 s per act).
-    # A rendered pending the act answered, or a sole option the game takes
-    # by itself, is not proof, whatever else moved.
-    raw_pending = (wait_result.get("_pending_raw")
-                   or (wait_result.get("_data") or {}).get("_pending_raw") or {})
-    settle_proven = settle.positive and not (
-        (wait_pending_id and wait_pending_id in {pre_pending_id, acted_request_id})
-        or (isinstance(raw_pending, dict) and raw_pending.get("_auto_advancing") is True)
-        or _pending_auto_advancing(wait_result))
-    if not settle_proven and (
-        wait_has_stale_button_shell
-        or wait_has_unverified_story_pending
-        or wait_has_pending_after_button_overlay
-        or (
-            button_map_transition
-            and wait_has_same_pending_after_button
-        )
-    ):
+            plan = _classify_followups(wait_result)
+
+    wait_pending_id = plan.wait_pending_id
+    if plan.needs_button_state_probe:
         state_result = _wait_for_rendered_state_change(
-            ctx, pre_state_sig, params,
+            ctx,
+            pre_state_sig,
+            params,
             timeout=_remaining_act_result_timeout(params, 6.0),
-            prefer_actionable=True)
-        state_data = state_result.get("_data") or {}
-        if (
-            (state_data.get("pending")
-             or _button_decision_successor(state_result, pre_rendered, settle.pre_surface_left))
-            and _visible_output_signature(state_result)
-            != _visible_output_signature(wait_result)
+            prefer_actionable=True,
+        )
+        if should_adopt_button_probe_render(
+            state_result,
+            wait_result=wait_result,
+            pre_rendered=pre_rendered,
+            pre_surface_left=settle.pre_surface_left,
         ):
-            # The map guard stops a STALE SCREEN SCRAPE of the old location
-            # being glued onto the destination; script lines bypass it.
             _adopt_settle_render(
-                result, state_result,
-                stale_scrape_risk=bool(
-                    button_map_transition or _rendered_has_map_buttons(pre_rendered)))
+                result, state_result, stale_scrape_risk=plan.stale_scrape_risk
+            )
         followup_candidate = result.get("wait") or wait_result
         followup_pending_id = _pending_request_id(followup_candidate)
         stale_shell_resolved_by_wait = (
-            wait_has_stale_button_shell
-            and wait_has_changed_buttons_after_button
+            plan.wait_has_stale_button_shell
+            and plan.wait_has_changed_buttons_after_button
             and not wait_pending_id
-            and not button_map_transition
+            and not plan.button_map_transition
         )
         stale_pending_ids = {
-            pending_id for pending_id in (
-                pre_pending_id,
-                wait_pending_id,
-            ) if pending_id
+            pid for pid in (pre_pending_id, wait_pending_id) if pid
         }
         if (
-            (pre_was_button_only or button_map_transition)
+            (pre_was_button_only or plan.button_map_transition)
             and (
-                wait_has_stale_button_shell
-                or wait_has_pending_after_button_overlay
-                or wait_has_same_pending_after_button
+                plan.wait_has_stale_button_shell
+                or plan.wait_has_pending_after_button_overlay
+                or plan.wait_has_same_pending_after_button
             )
             and not stale_shell_resolved_by_wait
-            and (
-                not stale_pending_ids
-                or followup_pending_id in stale_pending_ids
-            )
+            and (not stale_pending_ids or followup_pending_id in stale_pending_ids)
         ):
-            followup_timeout = params.get("timeout", 8)
-            try:
-                followup_timeout = min(float(followup_timeout), 8.0)
-            except (TypeError, ValueError):
-                followup_timeout = 8
             followup_timeout = _remaining_act_result_timeout(
-                params, followup_timeout)
+                params, clamp_followup_timeout(params, 8.0)
+            )
             followup_result = None
-            if button_map_transition and wait_has_same_pending_after_button:
+            if plan.button_map_transition and plan.wait_has_same_pending_after_button:
                 followup_result = _drain_stale_pending_followup(
-                    ctx,
-                    followup_candidate,
-                    params,
-                    timeout=followup_timeout,
+                    ctx, followup_candidate, params, timeout=followup_timeout
                 )
             if followup_result is None:
-                followup_params = {
-                    "timeout": followup_timeout,
-                    "_min_wait": 1,
-                }
+                followup_params = {"timeout": followup_timeout, "_min_wait": 1}
                 if isinstance(params.get("_result_deadline"), (int, float)):
-                    followup_params["_result_deadline"] = params[
-                        "_result_deadline"]
+                    followup_params["_result_deadline"] = params["_result_deadline"]
                 if "format" in params:
                     followup_params["format"] = params["format"]
                 followup_result = handle_wait(ctx, followup_params)
-                if followup_result.get("_interrupted") or _stop_failed_or_preempted_act(ctx, result):
+                if followup_result.get("_interrupted") or _stop_failed_or_preempted_act(
+                    ctx, result
+                ):
                     _merge_newer_render(result, followup_result, keep_story=True)
                     return
-            followup_data = followup_result.get("_data") or {}
-            if (
-                (followup_data.get("pending")
-                 or _button_decision_successor(followup_result, pre_rendered, settle.pre_surface_left))
-                and _visible_output_signature(followup_result)
-                != _visible_output_signature(wait_result)
+            if should_adopt_button_probe_render(
+                followup_result,
+                wait_result=wait_result,
+                pre_rendered=pre_rendered,
+                pre_surface_left=settle.pre_surface_left,
             ):
                 _adopt_settle_render(
-                    result, followup_result,
-                    stale_scrape_risk=bool(
-                        button_map_transition or _rendered_has_map_buttons(pre_rendered)))
+                    result, followup_result, stale_scrape_risk=plan.stale_scrape_risk
+                )
             else:
-                # This follow-up wait already CONSUMED the bridge's event
-                # stream.  Rejecting its render because no successor menu has
-                # appeared yet must not take the script lines it drained with
-                # it: an NVL interlude between a console screen and its next
-                # menu is exactly that shape, and it is where a test run lost
-                # the Echoes antenna storm-damage beat.
-                _merge_newer_render(result, followup_result, keep_story=True, adopt_state=False)
-    if wait_has_same_pending_after_choice_story:
-        followup_timeout = params.get("timeout", 8)
-        try:
-            followup_timeout = min(float(followup_timeout), 8.0)
-        except (TypeError, ValueError):
-            followup_timeout = 8
+                _merge_newer_render(
+                    result, followup_result, keep_story=True, adopt_state=False
+                )
+
+    if plan.wait_has_same_pending_after_choice_story:
         followup_timeout = _remaining_act_result_timeout(
-            params, followup_timeout)
-        followup_params = {
-            "timeout": followup_timeout,
-            "_min_wait": 0,
-        }
+            params, clamp_followup_timeout(params, 8.0)
+        )
+        followup_params = {"timeout": followup_timeout, "_min_wait": 0}
         if isinstance(params.get("_result_deadline"), (int, float)):
             followup_params["_result_deadline"] = params["_result_deadline"]
         if "format" in params:
@@ -8682,9 +6898,7 @@ def _settle_wait_after_action(
         followup_pending_id = _pending_request_id(followup_result)
         followup_has_story = _rendered_has_story_text(followup_result)
         followup_replaces_pending = bool(
-            followup_pending_id
-            and wait_pending_id
-            and followup_pending_id != wait_pending_id
+            followup_pending_id and wait_pending_id and followup_pending_id != wait_pending_id
         )
         followup_promoted = bool(
             _meaningful_rendered_output(followup_result)
@@ -8692,62 +6906,49 @@ def _settle_wait_after_action(
             != _visible_output_signature(wait_result)
             and (followup_has_story or followup_replaces_pending)
         )
-        _merge_newer_render(result, followup_result, keep_story=True,
-                            adopt_state=followup_promoted)
+        _merge_newer_render(
+            result, followup_result, keep_story=True, adopt_state=followup_promoted
+        )
         if not followup_promoted and (
-            followup_pending_id == wait_pending_id
-            and acted_request_id == wait_pending_id
+            followup_pending_id == wait_pending_id and acted_request_id == wait_pending_id
         ):
-            # A resolved menu can leave one say pause visible while the
-            # bridge still carries that menu's final snapshot. Waiting alone
-            # cannot move the script, and retrying the choice can target the
-            # successor menu once it appears. Ask Ren'Py to advance the say
-            # interaction instead. A genuinely live same-menu hub refuses
-            # advance, so its intentional request remains untouched. Use the
-            # stable pre-action id: BridgeClient may clear its transient
-            # _acted_request_id after exhausting same-request polling before
-            # this recovery branch runs.
             _advanced_post_choice_story = False
-            # Recovery advances keep their own 60 s bound: the act deadline is
-            # now the whole call budget.
             _advance_deadline = min(_act_settle_deadline(params), time.monotonic() + 60.0)
             _transport_deadline = params.get("_transport_deadline")
             if isinstance(_transport_deadline, (int, float)):
                 _advance_deadline = min(_advance_deadline, float(_transport_deadline))
             for _advance_attempt in range(6):
-                if _stop_failed_or_preempted_act(ctx, result) or time.monotonic() >= _advance_deadline:
+                if (
+                    _stop_failed_or_preempted_act(ctx, result)
+                    or time.monotonic() >= _advance_deadline
+                ):
                     break
                 try:
                     advance_params = dict(params, _transport_deadline=_advance_deadline)
-                    advance_result = _run_transport_bounded_command(ctx, "advance", advance_params)
+                    advance_result = _run_transport_bounded_command(
+                        ctx, "advance", advance_params
+                    )
                 except Exception:
                     advance_result = None
-                if not (
-                    isinstance(advance_result, dict)
-                    and _result_succeeded(advance_result)
-                ):
+                if not (isinstance(advance_result, dict) and _result_succeeded(advance_result)):
                     break
                 _advanced_post_choice_story = True
-                remaining = max(0.0, _advance_deadline - time.monotonic())
-                advance_wait_params = dict(followup_params,
-                    timeout=min(followup_timeout, remaining),
-                    _result_deadline=_advance_deadline)
+                remaining_adv = max(0.0, _advance_deadline - time.monotonic())
+                advance_wait_params = dict(
+                    followup_params,
+                    timeout=min(followup_timeout, remaining_adv),
+                    _result_deadline=_advance_deadline,
+                )
                 advanced_result = handle_wait(ctx, advance_wait_params)
-                if advanced_result.get("_interrupted") or _stop_failed_or_preempted_act(ctx, result):
+                if advanced_result.get("_interrupted") or _stop_failed_or_preempted_act(
+                    ctx, result
+                ):
                     _merge_newer_render(result, advanced_result, keep_story=True)
                     return
-                _merge_newer_render(
-                    result, advanced_result, keep_story=True)
-                advanced_pending_id = _pending_request_id(advanced_result)
-                if advanced_pending_id != wait_pending_id:
+                _merge_newer_render(result, advanced_result, keep_story=True)
+                if _pending_request_id(advanced_result) != wait_pending_id:
                     break
-            if (
-                _advanced_post_choice_story
-                and _pending_request_id(result) == wait_pending_id
-            ):
-                # Never advertise a request that this successful choice has
-                # already answered. Keep its story, but make the caller take
-                # a fresh wait before another number can target a new menu.
+            if _advanced_post_choice_story and _pending_request_id(result) == wait_pending_id:
                 result.pop("pending", None)
                 result.pop("_pending_raw", None)
                 clear_presentation(result)
@@ -8761,22 +6962,17 @@ def _settle_wait_after_action(
                 )
                 result["_stale_pending_suppressed"] = True
                 clear_binding(ctx.client, AWAITING_SUCCESSOR)
-    result_pending_id = _pending_request_id(result)
-    result_still_pre_action_choice = (
+
+    if (
         not button_context
         and pre_state_sig is not None
         and bool(pre_pending_id)
-        and result_pending_id == pre_pending_id
-    )
-    if result_still_pre_action_choice:
+        and _pending_request_id(result) == pre_pending_id
+    ):
         try:
-            followup_timeout = params.get("timeout", 8)
-            try:
-                followup_timeout = min(float(followup_timeout), 30.0)
-            except (TypeError, ValueError):
-                followup_timeout = 8.0
             followup_timeout = _remaining_act_result_timeout(
-                params, followup_timeout)
+                params, clamp_followup_timeout(params, 30.0)
+            )
             state_result = _wait_for_rendered_state_change(
                 ctx,
                 pre_state_sig,
@@ -8795,17 +6991,11 @@ def _settle_wait_after_action(
             state_visible_changed = (
                 _visible_output_signature(state_result) != pre_visible_sig
             )
-            if (
-                _meaningful_rendered_output(state_result)
-                and (state_is_fresh_pending or state_visible_changed)
+            if _meaningful_rendered_output(state_result) and (
+                state_is_fresh_pending or state_visible_changed
             ):
                 _adopt_settle_render(result, state_result, stale_scrape_risk=False)
         if _pending_request_id(result) == pre_pending_id:
-            # The acknowledged choice already consumed this request. If every
-            # drain still sees its stale shell, do not hand the answered menu
-            # back to the caller. Story that arrived beside the stale shell is
-            # preserved, but exact request identity is authoritative: a real
-            # loop re-registers a fresh request id.
             result.pop("pending", None)
             result.pop("_pending_raw", None)
             clear_presentation(result)
@@ -8819,38 +7009,26 @@ def _settle_wait_after_action(
             )
             result["_stale_pending_suppressed"] = True
             clear_binding(ctx.client, AWAITING_SUCCESSOR)
-    stale_wait_ids = {
-        pending_id for pending_id in (
-            pre_pending_id,
-            wait_pending_id,
-        ) if pending_id
-    }
-    result_pending_id = _pending_request_id(result)
-    result_has_fresh_pending = (
-        bool(result.get("pending"))
-        and bool(result_pending_id)
-        and bool(stale_wait_ids)
-        and result_pending_id not in stale_wait_ids
-    )
-    if (
-        button_context
-        and not settle_proven
-        and pre_state_sig is not None
-        and not result_has_fresh_pending
-        and (
-            not wait_has_story_output
-            or wait_has_same_empty_pending
-            or wait_has_same_pending_after_button
-        )
+
+    if classify_final_button_state_probe(
+        result=result,
+        button_context=button_context,
+        settle_proven=plan.settle_proven,
+        pre_state_sig=pre_state_sig,
+        pre_pending_id=pre_pending_id,
+        wait_pending_id=wait_pending_id,
+        wait_has_story_output=plan.wait_has_story_output,
+        wait_has_same_empty_pending=plan.wait_has_same_empty_pending,
+        wait_has_same_pending_after_button=plan.wait_has_same_pending_after_button,
     ):
         state_result = _wait_for_rendered_state_change(
-            ctx, pre_state_sig, params,
+            ctx,
+            pre_state_sig,
+            params,
             timeout=_remaining_act_result_timeout(params, 6.0),
-            prefer_actionable=True)
+            prefer_actionable=True,
+        )
         if _state_signature(state_result) != pre_state_sig:
-            # A button whose first wait showed no story: whatever text the
-            # result holds may be the pre-click scrape, so only script lines
-            # are kept.
             _adopt_settle_render(result, state_result, stale_scrape_risk=True)
 # _post_action_min_wait (3 s plain button / 5 s choice / 8 s wait-after-action
 # or story entry) lived here.  It was a May-2026 stand-in for "the post-action
@@ -9706,927 +7884,302 @@ class _ActCall:
 
 
 def _read_pre_act_surface(ctx: HandlerContext, call: _ActCall) -> dict | None:
-    """Read the surface the act is about to be resolved against.
-
-    Captures both bindings that matter: what the caller last saw, and what the
-    game shows now. Returns a refusal when a declared-modal panel owns the
-    surface, or None to continue.
-    """
+    """Read the surface the act is about to be resolved against."""
     params = call.params
-    call.target_str = str(call.target).strip()
-    # by="number" / by="label" pin the interpretation (a menu "5 / 3 / 1"
-    # labels its rows with numbers); "auto" accepts either and refuses a
-    # digit that is also another row's label.
-    call.by = _act_target_mode(params)
-    looks_numeric = isinstance(call.target, int) or (call.target_str.isascii() and call.target_str.isdigit())
-    call.is_numeric = looks_numeric and call.by != "label"
-    call.idx = int(call.target_str) if call.is_numeric else None
-    call.target_is_interaction_id = False
-    # Coerce once up front: wait may arrive as a string ("false"), which a
-    # bare truthiness test would wrongly read as True. See _coerce_bool.
-    call.do_wait = _coerce_bool(params.get("wait"), ctx.act_wait)
-
-    # The table this client last PRESENTED to its caller (persisted across
-    # CLI invocations, in-memory for MCP), read BEFORE our own state fetch
-    # below: "act N" replies to the numbered list the caller last saw. Its
-    # request id and choices let the staleness guard tell a bare request-id
-    # rotation (same menu re-emitted) from a genuine decision-point change.
-    # An auto-retry carries its own frozen target table (verified equivalent
-    # to the one the agent was shown); it never reads or replaces the
-    # published binding.
-    presented = call.table = read_table(ctx.client, frozen=call.params.get("_retry_presented"))
+    presented = call.table = read_table(ctx.client, frozen=params.get("_retry_presented"))
+    initial_plan = parse_initial_act_selector(
+        target=call.target,
+        params=params,
+        default_wait=ctx.act_wait,
+        operation=call.operation,
+        presented=presented,
+        instance_id=getattr(ctx.client, "instance_id", None),
+        reset_generation=getattr(ctx.client, "_instance_reset_generation", None),
+        last_rendered_epoch=getattr(ctx.client, "last_rendered_epoch", None),
+    )
+    apply_resolved_act_plan(call, initial_plan)
     if getattr(ctx.client, "reservation_ended", False):
         return _reservation_ended_refusal(ctx)
     call.read_request_id = presented.request_id
     call.read_choices = presented.choices
     call.read_actionable_snapshot = presented.snapshot
-    if call.is_numeric or call.operation == "drag":
-        call.expected_decision = presented.decision
-
-    if (call.is_numeric or call.operation == "drag") and getattr(ctx.client, "instance_id", None) is not None:
-        call.expected_epoch = getattr(ctx.client, "last_rendered_epoch", None) or (
-            ctx.client.instance_id, getattr(ctx.client, "_instance_reset_generation", None))
     call.pre_state_result = None
     call.pre_state_sig = None
     try:
-        call.pre_state_result = handle_state(ctx, {
-            "brief": False,
-            "_suppress_details": True,
-            "_result_deadline": call.act_deadline,
-            "_bound_act_preflight": bool(presented and (
-                call.is_numeric or call.operation == "drag")),
-        })
+        call.pre_state_result = handle_state(
+            ctx,
+            {
+                "brief": False,
+                "_suppress_details": True,
+                "_result_deadline": call.act_deadline,
+                "_bound_act_preflight": bool(
+                    presented and (call.is_numeric or call.operation == "drag")
+                ),
+            },
+        )
         call.pre_state_sig = _state_signature(call.pre_state_result)
     except Exception:
-        return refusal("act_state_unavailable",
-                       "Did not act: the current surface could not be verified. Read state and try again.")
+        return refusal(
+            "act_state_unavailable",
+            "Did not act: the current surface could not be verified. Read state and try again.",
+        )
     if (call.pre_state_result or {}).get("reason") == "bridge_unavailable":
-        # Nobody answered: the same refusal state gives, for every operation.
         return _bridge_unavailable_reply(operation=call.operation)
     if (call.pre_state_result or {}).get("reservation_ended"):
-        known = ((call.pre_state_result or {}).get("_data") or {}).get("process") \
-            or (call.pre_state_result or {}).get("process")
+        known = ((call.pre_state_result or {}).get("_data") or {}).get("process") or (
+            call.pre_state_result or {}
+        ).get("process")
         if known in ("exiting", "gone"):
             ctx.client._stream_process = known
         return _reservation_ended_refusal(ctx)
-    read_now = (call.pre_state_result or {}).get("_data") or {}
-    pending_now = read_now.get("pending") or {}
-    if call.is_numeric and call.operation == "act" and pending_now.get("type") == "input" \
-            and not pending_now.get("covered") and not _numbered_buttons_beside(read_now):
-        # A number cannot answer a text prompt; say so now instead of a
-        # numbering refusal (or an 8 s narration wait) that never names
-        # the input command.
-        return refusal("input_requested",
-                       "Did not act: the game is asking for text ({}), and a number cannot "
-                       "answer it. Answer with {}.".format(
-                           str(pending_now.get("prompt") or "a text prompt"),
-                           tool_ref("input_text", "your text", invocation=True)))
-    restoration = read_now.get("_restoration") or {}
-    if restoration.get("restore_id") and not restoration.get("ready"):
-        return refusal("load_presentation_pending",
-                       "Did not act: the restored frame is not ready. Observe the pending load or read state again.")
-    if (call.is_numeric or call.operation == "drag") and not presented:
-        if ((call.pre_state_result or {}).get("_data") or {}).get("unread_story"):
-            return refusal("unread_story",
-                           "Did not act: unread story comes first. Call {} before choosing.".format(tool_ref("wait")))
-        rendered_epoch = getattr(ctx.client, "last_rendered_epoch", None)
-        current_epoch = (getattr(ctx.client, "instance_id", None),
-                         getattr(ctx.client, "_instance_reset_generation", None))
-        if rendered_epoch is not None and tuple(rendered_epoch) != current_epoch:
-            if restoration.get("restore_id") and rendered_epoch and rendered_epoch[0] == current_epoch[0]:
-                return refusal("stale_numbered_surface",
-                               "Did not act: the displayed numbers belong to an earlier game timeline. Read state and choose again.")
-            return refusal("stale_game_instance",
-                           "Did not act: the displayed controls belong to an earlier game timeline. Read state and choose again.")
-        return refusal("numbered_surface_not_presented",
-                       "Did not act: no numbered controls have been presented. Read state and choose again.")
+    preflight_refusal = validate_pre_act_state_read(
+        is_numeric=call.is_numeric,
+        operation=call.operation,
+        presented=presented,
+        pre_state_result=call.pre_state_result,
+        last_rendered_epoch=getattr(ctx.client, "last_rendered_epoch", None),
+        current_epoch=(
+            getattr(ctx.client, "instance_id", None),
+            getattr(ctx.client, "_instance_reset_generation", None),
+        ),
+    )
+    if preflight_refusal is not None:
+        return preflight_refusal
     _timed_out = _act_preflight_timeout_result(params)
     if _timed_out is not None:
         return _timed_out
-    # What this act's own state read just observed (a read cache; the
-    # decision the caller was shown is the table read above).
     call.pre_actionable_snapshot = getattr(
-        ctx.client, "observed_actionable_snapshot", None,
+        ctx.client, "observed_actionable_snapshot", None
     )
     if call.operation == "drag":
-        # A fresh CLI context can observe an already-delivered Start boundary
-        # during this internal read. That clears the mutable client cache, and
-        # composed reads deliberately do not republish the caller's capability.
-        # Compare the earlier displayed pair with this response's own atomic
-        # presentation instead; never replace the earlier read snapshot.
         call.pre_actionable_snapshot = presentation_snapshot(
-            (call.pre_state_result or {}).get("_data") or {})
+            (call.pre_state_result or {}).get("_data") or {}
+        )
     if call.is_numeric or call.operation == "drag":
         call.expected_snapshot = call.pre_actionable_snapshot
     call.pre_pending_id = _pending_request_id(call.pre_state_result)
     call.pre_data = (call.pre_state_result or {}).get("_data") or {}
-    # The surface this act was checked against, for refusal evidence.
     capture = _ACT_REFUSAL_CAPTURE.get()
     if capture is not None:
         capture["preread"] = (call.pre_data, call.pre_state_result or {})
-    call.pre_was_button_only = bool(call.pre_data.get("buttons")) and not call.pre_data.get("pending")
+    call.pre_was_button_only = bool(call.pre_data.get("buttons")) and not call.pre_data.get(
+        "pending"
+    )
     if call.operation == "drag":
-        # Both endpoints are resolved below against this one read; never refresh
-        # one label independently of the other endpoint.
         return None
-
-    # Fail closed before any recovery path: a declared-modal panel owns the
-    # whole surface, so a label belonging to the menu it covers is not
-    # actionable no matter what an older snapshot still remembers seeing.
     if not call.is_numeric:
         _modal_refusal = _modal_overlay_hidden_label_refusal(
-            call.target_str, call.pre_state_result)
+            call.target_str, call.pre_state_result
+        )
         if _modal_refusal is not None:
             return _modal_refusal
-
-    # A screen scrape can briefly omit persistent HUD controls while the
-    # previous state response has already shown one to the caller. Keep the
-    # fail-closed visibility rule, but give the live surface a short bounded
-    # chance to confirm that same named control again. We never act from the
-    # old snapshot alone: if the current scraper does not restore the label,
-    # the ordinary rejection below still wins.
     if (
         not call.is_numeric
         and not _target_was_visible_before_act(call.target_str, call.pre_state_result)
-        and _target_was_visible_in_snapshot(
-            call.target_str, call.read_actionable_snapshot,
-        )
+        and _target_was_visible_in_snapshot(call.target_str, call.read_actionable_snapshot)
     ):
         _visibility_deadline = min(call.act_deadline, time.monotonic() + 1.5)
         while time.monotonic() < _visibility_deadline:
             time.sleep(min(0.05, max(0.0, _visibility_deadline - time.monotonic())))
             try:
-                _candidate = handle_state(ctx, {
-                    "brief": False,
-                    "_suppress_details": True,
-                    "_result_deadline": _visibility_deadline,
-                })
+                _candidate = handle_state(
+                    ctx,
+                    {
+                        "brief": False,
+                        "_suppress_details": True,
+                        "_result_deadline": _visibility_deadline,
+                    },
+                )
             except Exception:
                 break
             if _target_was_visible_before_act(call.target_str, _candidate):
                 call.pre_state_result = _candidate
                 call.pre_state_sig = _state_signature(_candidate)
                 call.pre_pending_id = _pending_request_id(_candidate)
-                call.pre_data = (_candidate.get("_data") or {})
-                call.pre_was_button_only = (
-                    bool(call.pre_data.get("buttons"))
-                    and not call.pre_data.get("pending")
-                )
+                call.pre_data = _candidate.get("_data") or {}
+                call.pre_was_button_only = bool(
+                    call.pre_data.get("buttons")
+                ) and not call.pre_data.get("pending")
                 break
-
-    # Record the possible boundary without retiring anything: visibility,
-    # admission, or native execution can still refuse Start.
-    _timeline_action_label = call.target_str
-    if call.is_numeric:
-        _timeline_action_label = (
-            _button_label_for_rendered_index(call.pre_state_result, call.idx)
-            or _choice_label_for_rendered_index(call.pre_state_result, call.idx)
-            or call.target_str
-        )
-    _pre_lifecycle = call.pre_data.get("_lifecycle") or {}
-    call.starts_timeline = (
-        call.operation == "act"
-        and _pre_lifecycle.get("context") in {"main_menu", "menu"}
-        and (_normalize_label(_timeline_action_label) in {"start", "new game", "newgame"}
-             # Any title button running Start(), whatever its label.
-             or _button_runs_start_action({}, call.pre_state_result, button_context=True,
-                                          target=_timeline_action_label))
+    call.starts_timeline = detect_timeline_start_action(
+        operation=call.operation,
+        is_numeric=call.is_numeric,
+        idx=call.idx,
+        target_str=call.target_str,
+        pre_state_result=call.pre_state_result,
+        pre_data=call.pre_data,
     )
     if call.starts_timeline:
         call.old_timeline_held = tuple(getattr(ctx.client, "_prefetched_events", ()) or ())
-
-
-def _open_panel_note(rendered: dict | None) -> str:
-    """' The Wait panel is open.' while an overlay is up, else ''.
-
-    A refusal names the open panel, which the player sees too; the
-    note costs one short sentence and only while a panel is open.
-    """
-    data = (rendered or {}).get("_data")
-    if not isinstance(data, dict) or not data.get("_overlay_active"):
-        return ""
-    panel = data.get("_overlay_panel")
-    return " The {} panel is open.".format(panel) if panel else " A panel is open."
-
-
-def _control_operation_refusal(control: dict | None, operation: str,
-                               rendered: dict | None = None) -> dict | None:
-    """Operation permission is independent of a control's shared number."""
-    if control is None:
-        # The caller reports visibility first; an absent row has no operations.
-        return None
-    if control.get("caption") or control.get("is_caption"):
-        return refusal("menu_caption", "{!r} is the menu's prompt, not a choice.".format(
-            str(control.get("display_label") or control.get("label") or "")[:80]))
-    if control.get("disabled") or _button_is_disabled(control):
-        note = _open_panel_note(rendered)
-        return refusal("interaction_disabled",
-                       "Interaction is disabled: {!r}{}".format(
-                       str(control.get("display_label") or control.get("label") or control.get("id"))[:80],
-                       ("." + note) if note else ""))
-    operations = (control or {}).get("operations")
-    if operations is None:
-        operations = [] if (control or {}).get("type") in {"bar", "drag"} else ["act"]
-    if operation not in operations:
-        return refusal("unsupported_operation",
-                       "This control does not support {}. Read state and use its listed operations.".format(operation))
     return None
+
+
+
+
 
 
 def _resolve_drag_pair(ctx: HandlerContext, call: _ActCall) -> dict | None:
     """Freeze two presented endpoints against the same current surface."""
-    from .client import interaction_fingerprint
-    from .format import presented_controls
-    def refuse(reason, message):
-        return refusal(reason,
-                       message,
-                       operation="drag",
-                       input_started=False,
-                       release_delivered=False)
-    if (call.expected_epoch is not None and call.expected_epoch != (
-            getattr(ctx.client, "instance_id", None), getattr(ctx.client, "_instance_reset_generation", None))):
-        return refuse("stale_game_instance", "Did not drag: the game timeline changed. Read state again.")
-    if (call.read_actionable_snapshot is None or call.pre_actionable_snapshot is None
-            or call.read_actionable_snapshot != call.pre_actionable_snapshot):
-        return refuse("stale_numbered_surface", "Did not drag: the displayed surface changed. Read state again.")
-    if not decision_still_valid(DecisionRef.from_binding(call.expected_decision, numbered=True),
-            presentation_decision(call.pre_data), presentation_only=True):
-        return refuse("stale_numbered_surface", "Did not drag: the displayed choices changed. Read state again.")
-    shown = call.table.controls or []
-    current = presented_controls(call.pre_data, call.pre_state_result or {})
-    live = call.pre_data.get("_interactions") or []
-    endpoints = []
-    for selector, role in ((call.params["source"], "drag_source"), (call.params["drop_target"], "drop_target")):
-        mode = _act_target_mode(call.params)
-        if mode == "auto":
-            conflict = _digit_target_refusal(selector, call.table.digit_candidates(), "drag")
-            if conflict is not None:
-                return conflict
-        numeric = selector.isascii() and selector.isdigit() and mode != "label"
-        rows = [row for row in shown if
-                (row.get("number") == int(selector) if numeric else
-                 (selector in ((row.get("label"), render_game_label(row.get("label") or ""))
-                               if mode == "label" else
-                               (row.get("id"), row.get("label"), render_game_label(row.get("label") or "")))))]
-        if len(rows) != 1:
-            return refuse("drag_target_ambiguous" if rows else "drag_target_unavailable",
-                          "Did not drag: each endpoint must uniquely name a displayed control.")
-        row = rows[0]
-        now = [item for item in current if item.get("id") == row.get("id")]
-        before = [item for item in (call.table.interactions or []) if item.get("id") == row.get("id")]
-        matched = [item for item in live if item.get("id") == row.get("id")]
-        if (len(now) != 1 or len(before) != 1 or len(matched) != 1
-                or any(now[0].get(k) != row.get(k) for k in ("number", "id", "label", "source"))
-                or interaction_fingerprint(before[0]) != interaction_fingerprint(matched[0])):
-            return refuse("stale_numbered_surface", "Did not drag: an endpoint changed since it was displayed.")
-        endpoint = matched[0]
-        operation_refusal = _control_operation_refusal(endpoint, role)
-        if operation_refusal is not None:
-            return refuse(operation_refusal["reason"], operation_refusal["error"])
-        endpoints.append(endpoint)
-    if endpoints[0]["id"] == endpoints[1]["id"]:
-        return refuse("drag_same_endpoint", "The source and target must be different controls.")
-    call.target_str = endpoints[0]["id"]
-    call.drag_target = endpoints[1]["id"]
-    call.target_is_interaction_id = True
-    call.expected_interaction = interaction_fingerprint(endpoints[0])
-    call.expected_target_interaction = interaction_fingerprint(endpoints[1])
-    call.is_numeric = False
-    call.idx = None
+    client = getattr(ctx, "client", None)
+    plan, drag_refusal = resolve_drag_endpoints(
+        params=call.params,
+        table=call.table,
+        pre_data=call.pre_data,
+        pre_state_result=call.pre_state_result,
+        read_actionable_snapshot=call.read_actionable_snapshot,
+        pre_actionable_snapshot=call.pre_actionable_snapshot,
+        expected_decision=call.expected_decision,
+        expected_epoch=call.expected_epoch,
+        current_epoch=(
+            getattr(client, "instance_id", None),
+            getattr(client, "_instance_reset_generation", None),
+        ),
+        expected_snapshot=call.expected_snapshot,
+        do_wait=call.do_wait,
+    )
+    if drag_refusal is not None:
+        return drag_refusal
+    assert plan is not None
+    apply_resolved_act_plan(call, plan)
     return None
 
 
-def _act_target_mode(params):
-    """by: "auto" (number or label), "number" or "label"; anything else is "auto"
-    only when absent, otherwise refused by the caller's validation."""
-    mode = params.get("by")
-    return mode if mode in ("number", "label") else "auto"
 
 
-def _act_target_mode_error(params, target_keys=("target",)):
-    if "action_nonce" in params and (not isinstance(params["action_nonce"], str)
-                                     or not params["action_nonce"].strip()):
-        return refusal("invalid_arguments", "action_nonce must be a non-empty string when supplied.",
-                       accepted=False, submission_attempted=False)
-    mode = params.get("by")
-    if mode not in (None, "", "auto", "number", "label"):
-        return refusal("invalid_argument", 'by must be "auto", "number" or "label".')
-    if mode == "number":
-        for key in target_keys:
-            value = params.get(key)
-            text = str(value).strip() if value is not None else ""
-            if not (isinstance(value, int) and not isinstance(value, bool)) and not (
-                    text.isascii() and text.isdigit()):
-                return refusal("invalid_target",
-                               'by="number" needs a displayed number; {!r} is not one.'.format(value))
-    return None
 
 
-def _label_only_match(target, interactions, hidden_choice_labels=None):
-    """Match labels without ids: choice ids are digit strings ("1"), so
-    by="label" with "1" must mean the row labelled "1", not the id."""
-    from .format import InteractionMatch
-    originals, pool = {}, []
-    for row in interactions or []:
-        copy = dict(row)
-        copy.pop("id", None)
-        originals[id(copy)] = row
-        pool.append(copy)
-    match = _resolve_label_interaction(target, pool, hidden_choice_labels)
-    back = lambda row: originals.get(id(row), row)
-    return InteractionMatch(matched=back(match.matched) if match.matched else None,
-                            ambiguous=[back(row) for row in match.ambiguous] if match.ambiguous else match.ambiguous,
-                            exact=match.exact)
 
 
-def _digit_target_refusal(target, controls, tool="act"):
-    """Refuse a number (by="auto") that is also another row's label."""
-    from .format import _TEXT_INTERFACE
-    from .target_matching import digit_label_conflicts
-    def by(mode):
-        """The by argument in the reader's syntax."""
-        return 'by="{}"'.format(mode) if _TEXT_INTERFACE[0] == "mcp" else "--by " + mode
-    conflicts = digit_label_conflicts(target, controls or [])
-    if not conflicts:
-        return None
-    numbered = [row for row in controls or [] if row.get("number") == int(target)]
-    if not numbered and all(row.get("number") is None for row in conflicts):
-        message = ("Repeat the {} with {}.".format(tool, by("label")) if len(conflicts) == 1
-                   else "Several controls share that label. Use a unique displayed control ID.")
-        return refusal("ambiguous_digit_target",
-                       "Target {!r} is a label without a displayed number. {}".format(str(target), message),
-                       ambiguous_controls=[{key: row.get(key) for key in ("number", "id", "label")}
-                                           for row in conflicts])
-    alternatives_rows = numbered + conflicts
-    def alternative(row):
-        ways = []
-        if row.get("number") is not None:
-            ways.append("number {} with {}".format(row["number"], by("number")))
-        elif len(conflicts) == 1 and row is conflicts[0]:
-            ways.append("label {!r} with {}".format(row["label"], by("label")))
-        # A digit-only id goes down the same numeric path, so only a real id helps.
-        if row.get("id") is not None and not str(row["id"]).isdigit():
-            ways.append("id {!r}".format(row["id"]))
-        return "{} for {!r}".format(" or ".join(ways) or "no direct form", row.get("label"))
-    alternatives = "; ".join(alternative(row) for row in alternatives_rows)
-    if numbered:
-        why = "is both a number and another control's label, so it does not select either"
-    else:
-        # No row shows that number: say what the digit is.
-        why = "is a control's label, not a displayed number"
-    return refusal("ambiguous_digit_target",
-                   "Target {!r} {}. Repeat the {} with {} or {}: {}.".format(
-                       str(target), why, tool, by("number"), by("label"), alternatives),
-                   ambiguous_controls=[{key: row.get(key) for key in ("number", "id", "label")}
-                                      for row in alternatives_rows])
 
 
-def _describe_decision_change(before: dict | None, after: dict | None) -> str | None:
-    """Name what retired a numbered decision, for the refusal text and logs.
-
-    Slay the Princess refused numbered acts on menus that re-read identical; the
-    digest alone could not say why. Rows and fields come from the bridge's
-    surface_rows fingerprints; identity fields are compared directly.
-    """
-    from .action_surface import describe_surface_change
-    before, after = before or {}, after or {}
-    names = {"request_id": "menu re-registered", "timeline_serial": "timeline",
-             "interaction_owner": "interaction owner", "epoch": "rollback epoch",
-             "instance_id": "game instance", "reset_generation": "slot reset"}
-    parts = [label for key, label in names.items() if before.get(key) != after.get(key)]
-    rows = describe_surface_change(before.get("surface_rows"), after.get("surface_rows"))
-    if rows:
-        parts.append(rows)
-    elif before.get("surface") != after.get("surface") and not parts:
-        parts.append("controls")
-    return "; ".join(parts) or None
 
 
-def _act_sameness() -> str:
-    """How a numbered act proves the screen is the one the agent chose from.
-
-    'seen' (default): what the agent was shown is the same, the chosen row
-    keeps its binding, and the game identity (timeline, owner, request) is
-    unchanged; unprinted rows such as a fading coin pop-up do not gate.
-    'raw': the complete published surface must be unchanged (strict).
-    Owner policy, Nov 2 2026.
-    """
-    value = (os.environ.get("VNFLIGHT_ACT_SAMENESS") or "seen").strip().lower()
-    return "raw" if value == "raw" else "seen"
 
 
-def _numbered_screen_choice(data: dict, control: dict) -> bool:
-    # Screen choices are displayed in the pending list but still target a
-    # native button. They have no menu request to pin an ordinal to.
-    return control.get("source") == "choice" and bool(
-        (data.get("_pending_raw") or {}).get("_screen_choices"))
 
 
-def _seen_numbered_follow(call: _ActCall) -> dict | bool | None:
-    """Prove a number against the shown table; follow its control if it moved.
-
-    Returns None when the raw checks must decide (no presentation recorded,
-    or the game identity itself changed), a refusal when the shown control
-    is gone or now ambiguous, or True with call.seen_number set: the same
-    number when the printed table is unchanged, otherwise the shown
-    control's current number (follow the control, never reinterpret
-    the old number).
-    """
-    from .format import presented_controls
-    current_decision = presentation_decision(call.pre_data)
-    shown = call.table.controls
-    if not isinstance(call.expected_decision, dict) or not isinstance(current_decision, dict) or not shown:
-        return None
-    # Everything but the raw surface digest must still match.
-    same_identity = dict(call.expected_decision, surface=current_decision.get("surface"))
-    if not decision_still_valid(DecisionRef.from_binding(same_identity, numbered=True),
-                                current_decision, presentation_only=True):
-        return None
-    current = presented_controls(call.pre_data, call.pre_state_result or {})
-    if not current:
-        return None
-    def key(row):
-        return (row.get("number"), row.get("label"), row.get("source"), row.get("section"))
-    picked = [row for row in shown if row.get("number") == call.idx]
-    if len(picked) != 1:
-        return None
-    row = picked[0]
-    if [key(item) for item in shown] == [key(item) for item in current]:
-        number = call.idx
-    else:
-        if call.pre_data.get("_prefix_unread"):
-            return None  # the scene moved with story the agent has not read
-        if not row.get("id") and row.get("label") == "[unlabelled choice]":
-            return None
-        found = [now for now in current
-                 if now.get("source") == row.get("source") and now.get("label") == row.get("label")
-                 and (not row.get("id") or now.get("id") == row.get("id"))]
-        if not found:
-            return refusal("stale_numbered_surface",
-                           "Did not act: that choice is no longer on screen.",
-                           _stale_numeric_act=True)
-        if len(found) > 1:
-            return refusal("stale_numbered_surface",
-                           "Did not act: that choice now appears more than once. Choose from the current list.",
-                           _stale_numeric_act=True)
-        number = found[0].get("number")
-    now_row = next((item for item in current if item.get("number") == number), row)
-    # Same binding needs evidence: the row's recorded interaction must match
-    # the current one exactly. Without it, the raw checks decide. Presented
-    # choice rows carry no id and their index is the public number (captions
-    # skipped), so a choice is matched by its label within the pinned request
-    # (as with a coin pop-up).
-    from .client import interaction_fingerprint
-    def recorded(rows, control):
-        is_choice = control.get("source") == "choice"
-        if not control.get("id") and not is_choice:
-            return []
-        def same(it):
-            if control.get("id"):
-                return it.get("id") == control.get("id")
-            # The resolver's own choice-label projection (below).
-            return pending_interaction_label(it) == control.get("label")
-        from .format import _interaction_is_story_choice_candidate
-        screen_choice = _numbered_screen_choice(call.pre_data, control)
-        return [it for it in rows or () if isinstance(it, dict)
-                and same(it) and not it.get("_request_only")
-                and (_interaction_is_story_choice_candidate(it) if screen_choice
-                     else (it.get("source") == "choice") == is_choice)]
-    before = recorded(call.table.interactions, row)
-    after = recorded(call.pre_data.get("_decision_interactions", call.pre_data.get("_interactions")), now_row)
-    if (len(before) != 1 or len(after) != 1
-            or interaction_fingerprint(before[0]) != interaction_fingerprint(after[0])):
-        return None
-    if before[0].get("source") != "choice":
-        # The chosen control's own occurrence, as a label/id act checks it: a
-        # control that disappeared and came back is a new occurrence.
-        # Choices are pinned by their request id.
-        from .decision import decision_target_key
-        key = decision_target_key(before[0])
-        shown_occurrences = call.expected_decision.get("target_occurrences") or {}
-        live_occurrences = current_decision.get("target_occurrences") or {}
-        if key not in shown_occurrences or shown_occurrences[key] != live_occurrences.get(key):
-            return None
-    call.seen_number = number
-    return True
 
 
-def _shown_partial_target(table, matched: dict) -> bool:
-    """Check the printed row as well as the resolver's native fingerprint."""
-    from .format import _interaction_is_story_choice_candidate, _pending_choice_id
-    if (matched.get("source") == "button" and matched.get("id")
-            and _pending_choice_id(matched) is None and _interaction_is_story_choice_candidate(matched)):
-        # Promoted focus-list buttons lose their private id and marker in
-        # the pending list. Modal panels can keep the id. Require positive
-        # delivery evidence and a single visible row in either case.
-        label = pending_interaction_label(matched)
-        return table.delivers(matched) is True and sum(
-            1 for row in table.controls or () if row.get("label") == label
-            and (row.get("id") == matched.get("id")
-                 or (row.get("source") == "choice" and not row.get("id")))) == 1
-    is_choice = matched.get("source") == "choice" or (
-        not matched.get("source") and matched.get("type") == "choice")
-    return any(row.get("id") == matched.get("id")
-               and row.get("label") == choice_label_for_display(matched.get("display_label"))
-               and (row.get("source") == "choice") == is_choice
-               for row in table.controls or ())
 
 
-def _available_navigation_hint(call, interactions):
-    """Suggest enabled navigation labels the agent saw and can still use."""
-    shown = {(row.get("id"), row.get("display_label")) for row in call.table.interactions or ()}
-    labels = [render_game_label(row["display_label"]) for row in interactions
-              if row.get("display_label") and selectable_row(row)
-              and (row.get("id"), row["display_label"]) in shown
-              and (row.get("type") == "nav" or row.get("category") == "navigation")]
-    return " Available navigation includes {}.".format(", ".join(labels[:5])) if labels else ""
 
 
-def _information_stem_refusal(call, matched, interactions):
-    """A word stem in a status sentence does not name a disabled control."""
-    from .action_surface import presentation_information
-    from .target_matching import control_label_key, control_label_match_kind
-    if not presentation_information(matched):
-        return None
-    label = control_label_key(matched.get("display_label") or matched.get("label"), exact=True)
-    target = control_label_key(call.target_str, exact=True)
-    # Preserve the disabled reason for complete words and annotated shop rows.
-    if not target or control_label_match_kind(label, target, True) not in (2, 3):
-        return None
-    hint = _available_navigation_hint(call, interactions)
-    return refusal("target_not_visible",
-                   "Did not act: {!r} is not a visible control.{} Call {} for the current options.".format(
-                       call.target_str, hint, tool_ref("state")), _target_not_visible_at_act=True)
 
 
 def _resolve_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
-    """Map the target onto a concrete control, or refuse.
-
-    A rendered number may name a choice, a numbered button, or a gated
-    class-ability row the shim only resolves by label/id; a label may name a
-    disabled interaction or nothing visible at all. Returns a refusal, or
-    None with the target rewritten in place.
-    """
+    """Map the target onto a concrete control via pure zero-callback resolution."""
     params = call.params
-    if call.is_numeric and call.by == "auto":
-        conflict = _digit_target_refusal(call.target_str, call.table.digit_candidates(), call.operation)
-        if conflict is not None:
-            return conflict
-    if call.is_numeric and _act_sameness() == "seen":
-        followed = _seen_numbered_follow(call)
-        if isinstance(followed, dict):
-            return followed
-        call.seen_mode = followed is True
-    if call.is_numeric and not call.seen_mode and presentation_decision(call.pre_data) is not None:
-        current_decision = presentation_decision(call.pre_data)
-        if not decision_still_valid(
-                DecisionRef.from_binding(call.expected_decision, numbered=True),
-                current_decision, presentation_only=True):
-            change = _describe_decision_change(call.expected_decision, current_decision)
-            return refusal('stale_numbered_surface',
-                           'Did not act: the displayed choices changed. Read state again.',
-                           _stale_numeric_act=True,
-                           # The diff is diagnostics (stale_details.change), not
-                           # agent text (driver view, Nov 2 2026).
-                           stale_details={
-                               'rendered_request_id': call.read_request_id,
-                               'current_request_id': call.pre_pending_id,
-                               'rendered_choices': list(call.read_choices or []),
-                               'current_choices': list((call.pre_data.get('_pending_raw') or {}).get('choices') or []),
-                               'change': change})
-    elif not call.is_numeric:
-        call.expected_decision = presentation_decision(call.pre_data)
-    if (call.is_numeric and not call.seen_mode and call.read_request_id and call.pre_pending_id
-            and call.read_request_id != call.pre_pending_id
-            and call.read_actionable_snapshot is None
-            and (call.read_choices is None or call.read_choices !=
-                 (call.pre_data.get("_pending_raw") or {}).get("choices"))):
-        return refusal("stale_numbered_surface",
-                       "Did not act: the state changed since you last looked. Read state and choose again.",
-                       _stale_numeric_act=True,
-                       stale_details={"rendered_request_id": call.read_request_id,
-                                      "current_request_id": call.pre_pending_id,
-                                      "rendered_choices": list(call.read_choices or []),
-                                      "current_choices": list((call.pre_data.get("_pending_raw") or {}).get("choices") or [])})
-    if (call.is_numeric and not call.seen_mode and call.read_actionable_snapshot is not None
-            and call.pre_actionable_snapshot is not None
-            and call.read_actionable_snapshot != call.pre_actionable_snapshot):
-        return refusal("stale_numbered_surface",
-                       "Did not act: the state changed since you last looked. Read state and choose again.",
-                       _stale_numeric_act=True,
-                       stale_details={"rendered_request_id": call.read_request_id,
-                                      "current_request_id": call.pre_pending_id,
-                                      "rendered_choices": list(call.read_choices or []),
-                                      "current_choices": list((call.pre_data.get("_pending_raw") or {}).get("choices") or [])})
-    if (call.expected_epoch is not None and call.expected_epoch != (
-            getattr(ctx.client, "instance_id", None),
-            getattr(ctx.client, "_instance_reset_generation", None))):
-        return refusal("stale_game_instance",
-                       "Did not act: the game timeline changed since you last looked. Read state and choose again.",
-                       _stale_numeric_act=True)
+    client = getattr(ctx, "client", None)
+    current_epoch = (
+        getattr(client, "instance_id", None),
+        getattr(client, "_instance_reset_generation", None),
+    )
+    do_wait = getattr(call, "do_wait", True)
+    starts_timeline = getattr(call, "starts_timeline", False)
     if call.is_numeric:
-        from .format import presented_controls
-        current = presented_controls(call.pre_data, call.pre_state_result or {})
-        if not current:
-            # Story that raced a numeric act may still be returned, but this
-            # path cannot dispatch any control or credit the requested act.
-            return _bind_numeric_act_target(ctx, call) or {
-                "ok": False, "execution_applied": False, "delivery": DELIVERY_NOT_SENT, "error": "Did not act: nothing is numbered. Read state again."}
-        # Older persisted checkpoints have no projection. Real clients must
-        # refresh instead of reconstructing what a previous caller saw.
-        shown = call.table.controls
-        if shown is None:
-            return {"ok": False, "reason": "numbered_surface_not_presented",
-                    "error": "Read state again before choosing a number."}
-        matches = [row for row in shown if row.get("number") == call.idx]
-        if not matches:
-            from .presented_table import closed_section_refusal
-            closed = call.table.closed_entry(number=call.idx)
-            if closed is not None:
-                return closed_section_refusal(closed, str(call.idx))
-        if len(matches) != 1:
-            return {"ok": False, "error": "Index {} is out of range: {} option(s) displayed; disabled controls have no number. Read state again.".format(call.idx, len(shown))}
-        row = matches[0]
-        number_now = call.seen_number if call.seen_mode else call.idx
-        now = [r for r in current if r.get("number") == number_now]
-        # A choice is pinned by its request (checked above) and matched by
-        # label; its per-request id is not presented identity. The request
-        # lists {id, label} rows, the later screen scrape plain labels, so the
-        # same menu read across the scrape differs only there.
-        fields = ("label", "source") if row.get("source") == "choice" else ("id", "label", "source")
-        if len(now) != 1 or any(row.get(k) != now[0].get(k) for k in fields):
-            return refusal("stale_numbered_surface",
-                           "Did not act: displayed controls changed. Read state again.",
-                           _stale_numeric_act=True)
-        if call.seen_mode:
-            # The shown control, at its current number (follow the
-            # control; the old number is never reinterpreted).
-            row, call.idx = now[0], number_now
-        # Resolve the existing PresentedSurface row against the same current
-        # identities used for labels, including request-published buttons.
-        interactions = call.pre_data.get("_decision_interactions",
-                                         call.pre_data.get("_interactions")) or []
-        screen_choice = _numbered_screen_choice(call.pre_data, row)
-        if screen_choice:
-            from .format import _interaction_is_story_choice_candidate
-            candidates = [it for it in interactions if _interaction_is_story_choice_candidate(it)]
-        else:
-            candidates = [it for it in interactions if
-                (it.get("source") == "choice" or (it.get("source") != "button" and it.get("type") == "choice")) == (row["source"] == "choice")]
-        matching = [it for it in candidates if
-            (it.get("id") == row["id"] if row.get("id") else
-             (pending_interaction_label(it) if row["source"] == "choice"
-              else it.get("display_label")) == row.get("label"))]
-        if row["source"] == "choice" and not row.get("id") and not screen_choice:
-            # Synthetic screen buttons have independent interaction indices.
-            # Only a native menu pins duplicate labels to an ordinal.
-            # The presented choice ordinal is the shim's enabled-choice
-            # ordinal. It distinguishes equal labels inside this already
-            # verified menu; it is never a fallback for unpresented numbers.
-            indexed = [it for it in matching if it.get("index") == row.get("index")]
-            if len(indexed) == 1:
-                matching = indexed
-        matched = matching[0] if len(matching) == 1 else None
-        if row["source"] == "choice" and candidates and matched is None:
-            return refusal("numbered_identity_mismatch",
-                           "Did not act: the displayed choice has no unique interaction. Read state again.",
-                           _stale_numeric_act=True)
-        if matched is not None and row["source"] == "choice":
-            # An ID proves which resolver row we found, not that it was the row
-            # the agent saw. Preserve the display boundary (including the empty
-            # choice placeholder) and refuse mismatched request/interaction data.
-            shown_label = pending_interaction_label(matched)
-            if shown_label != row.get("label"):
-                return refusal("numbered_identity_mismatch",
-                               "Did not act: the displayed choice does not match its interaction. Read state again.",
-                               _stale_numeric_act=True)
-        operation_refusal = _control_operation_refusal(matched or row, call.operation, call.pre_state_result)
-        if operation_refusal is not None:
-            return operation_refusal
-        if row["source"] == "button" and candidates and matched is None:
-            return {"ok": False, "_unmapped_numbered_button": True,
-                    "error": "Numbered button has no unambiguous interaction identity. Read state again."}
-        identity = (matched or {}).get("id") or row.get("id")
-        direct_choice = (row["source"] == "choice" and matched and not screen_choice
-                         and matched.get("index") == call.idx
-                         and not matched.get("disabled"))
-        if not direct_choice and (identity or row["source"] == "button"
-                                  or row.get("label") != "[unlabelled choice]"):
-            if not identity and sum(r.get("label") == row.get("label") for r in shown) != 1:
-                return {"ok": False, "error": "Numbered control has no unambiguous identity."}
-            call.target_str = str(identity or row["label"])
-            call.target_is_interaction_id = bool(identity)
-            call.is_numeric = False
-            call.idx = None
-        if matched:
-            from .client import interaction_fingerprint
-            # The shown row by recorded identity: its id, else its label
-            # within its section (two id-less rows are not one row).
-            previous = [it for it in (call.table.interactions or [])
-                        if isinstance(it, dict) and same_row(it, matched)
-                        and it.get("source") == matched.get("source")]
-            if len(previous) == 1:
-                expected = interaction_fingerprint(previous[0])
-                if interaction_fingerprint(matched) != expected:
-                    return refusal("stale_numbered_surface",
-                                   "Did not act: the selected binding changed since it was displayed. Read state again.",
-                                   _stale_numeric_act=True)
-                call.expected_interaction = expected
-            elif matched.get("binding_revision") is not None:
-                return refusal("numbered_binding_not_presented",
-                               "Did not act: the displayed control has no saved binding evidence. Read state again.")
-            else:
-                # Older story-only presentations carry their request/value
-                # mapping rather than a native screen-button revision.
-                call.expected_interaction = interaction_fingerprint(matched)
-        if call.seen_mode:
-            # Proven against what the agent saw: the client and bridge check
-            # the decision just verified, not the one the agent read, so a
-            # change only in unprinted rows no longer refuses at submission.
-            # A row rewritten to its identity is checked as a target (request,
-            # occurrence, binding); a number stays bound to this same read.
-            # The decision digest covers exactly the numbered rows; the raw
-            # snapshot also holds rows never printed (a pop-up that closes on
-            # its own timer), so it binds only without a decision.
-            call.expected_decision = presentation_decision(call.pre_data)
-            call.expected_snapshot = (None if not call.is_numeric or call.expected_decision is not None
-                                      else presentation_snapshot(call.pre_data))
+        seen_follow: dict | bool | None = None
+        if _act_sameness() == "seen":
+            try:
+                seen_follow = _seen_numbered_follow(call)
+            except ValueError:
+                seen_follow = None
+        plan, num_refusal, needs_empty_fallback = resolve_numeric_act_target(
+            target_str=call.target_str,
+            by=call.by,
+            idx=call.idx,
+            operation=call.operation,
+            do_wait=do_wait,
+            starts_timeline=starts_timeline,
+            table=call.table,
+            pre_data=call.pre_data,
+            pre_state_result=call.pre_state_result,
+            read_request_id=call.read_request_id,
+            pre_pending_id=call.pre_pending_id,
+            read_choices=call.read_choices,
+            read_actionable_snapshot=call.read_actionable_snapshot,
+            pre_actionable_snapshot=call.pre_actionable_snapshot,
+            expected_decision=call.expected_decision,
+            expected_snapshot=call.expected_snapshot,
+            expected_interaction=call.expected_interaction,
+            expected_epoch=call.expected_epoch,
+            current_epoch=current_epoch,
+            seen_follow_result=seen_follow,
+            seen_number=call.seen_number,
+        )
+        if num_refusal is not None:
+            return num_refusal
+        if needs_empty_fallback:
+            call.seen_mode = seen_follow is True
+            return _bind_numeric_act_target(ctx, call) or refusal(
+                "nothing_numbered",
+                "Did not act: nothing is numbered. Read state again.",
+            )
+        assert plan is not None
+        apply_resolved_act_plan(call, plan)
         return None
 
-    if not call.is_numeric:
-        try:
-            _timed_out = _act_preflight_timeout_result(params)
-            if _timed_out is not None:
-                return _timed_out
-            state = _call_with_timeout(
+    call.expected_decision = presentation_decision(call.pre_data)
+    if call.expected_epoch is not None and call.expected_epoch != current_epoch:
+        return refusal(
+            "stale_game_instance",
+            "Did not act: the game timeline changed since you last looked. Read state and choose again.",
+            _stale_numeric_act=True,
+        )
+    try:
+        _timed_out = _act_preflight_timeout_result(params)
+        if _timed_out is not None:
+            return _timed_out
+        live_state = (
+            _call_with_timeout(
                 ctx.client.state,
                 _remaining_act_result_timeout(params, 3.0),
-            ) or {}
-            if not isinstance(state, dict) or not state.get("decision"):
-                return refusal("act_state_unavailable",
-                               "Did not act: the current decision could not be read. Read state and try again.")
-            from .decision import decision_interactions
-            interactions = _normalize_interaction_disabled(decision_interactions(state))
-            # A panel can open between initial presentation and this binding read.
-            # Resolve only against the surface that will authorize the click.
-            live = {"_data": build_state_data(state)}
-            covered = _modal_overlay_hidden_label_refusal(call.target_str, live)
-            if covered is not None:
-                return covered
-            hidden_choice_labels = _hidden_choice_labels(live)
-            resolve = _label_only_match if call.by == "label" else _resolve_label_interaction
-            # One resolution: rows answer to their ids and printed numbered
-            # lines whole, and to the labels and annotated forms the agent
-            # read, partially. by="label" names labels only, never a number.
-            printed = (None if call.by == "label"
-                       else (live["_data"].get("pending") or {}).get("choices"))
-            match = resolve_with_shown_choices(resolve, call.target_str, interactions,
-                                               _pending_choice_items(state), hidden_choice_labels,
-                                               printed=printed)
-            exact_match = match.exact
-            if match.ambiguous:
-                # Fail closed before ever reaching the shim: an ambiguous
-                # target must never be forwarded for the shim to guess at
-                # independently (Echoes' KIT/toolkit shape once resolved
-                # differently on each side of that seam).
-                return _ambiguous_act_target_refusal(
-                    call.target_str, match.ambiguous, call.table.controls)
-            matched = match.matched
-            if matched and not exact_match and not selectable_row(matched):
-                unavailable = _information_stem_refusal(call, matched, interactions)
-                if unavailable:
-                    return unavailable
-            if matched and isinstance(params.get("_retry_match"), dict):
-                params["_retry_match"].update(matched)
-            # An exact label acts on the live decision by design (it names
-            # its target; tests: test_decision_false_refusals,
-            # test_exact_labels_and_ids_keep_live_resolution). It must not
-            # carry a choice made on the decision the agent was shown onto a
-            # newer row that unread story has since led to (act("Yes") once
-            # landed on a newer menu's Yes). The fence
-            # asks whether the matched row is the occurrence the agent was
-            # shown (the numbered acts' row rule), so an unrelated HUD row or
-            # toast never refuses it;
-            # unread means the live decision's lead-up. The last decision
-            # shown survives the presentation being cleared (instance change,
-            # lane takeover, CLI withholding); a label act made without
-            # any read still resolves live.
-            shown = shown_fence(ctx.client)
-            if (isinstance(shown, dict) and isinstance(matched, dict)
-                    and not shown_target_current(shown, state.get("decision"), matched)
-                    and not _decision_prefix_delivered(ctx, state, story_only=True)):
-                return refusal("unread_story",
-                               "Did not act: unread story came before this option appeared. "
-                               "Call {} before choosing.".format(tool_ref("wait")))
-            operation_refusal = _control_operation_refusal(matched, call.operation, call.pre_state_result)
-            if operation_refusal is not None:
-                return operation_refusal
-            call.expected_decision = state.get('decision')
-            if matched and not exact_match and call.table.closed_sections:
-                # An abbreviation presumes the reader saw the row; an exact
-                # label or id names its target and keeps live resolution.
-                from .presented_table import closed_section_refusal
-                closed = call.table.closed_entry(row=matched)
-                if closed is not None:
-                    return closed_section_refusal(closed, repr(str(call.target).strip()))
-            if matched and not exact_match:
-                from .client import interaction_fingerprint
-                expected = interaction_fingerprint(matched)
-                previous = resolve_with_shown_choices(
-                    resolve, str(call.target).strip(), call.table.interactions or [], [])
-                same_decision = decision_still_valid(
-                    DecisionRef.from_binding(call.table.decision), call.expected_decision)
-                if same_decision and call.table.delivers(matched) is not None:
-                    # The table's decision may hold rows the reader was not
-                    # shown (a folded section, a sections reply's private
-                    # read): an abbreviation needs its own row delivered.
-                    same_decision = call.table.delivers(matched)
-                # A stable selected row may survive unrelated surface changes,
-                # but the earlier target must have meant that same visible row.
-                same_shown_row = (previous.matched is not None
-                    and interaction_fingerprint(previous.matched) == expected
-                    and _shown_partial_target(call.table, matched)
-                    and decision_still_valid(
-                        DecisionRef.from_binding(call.table.decision, target=expected),
-                        call.expected_decision, interactions=interactions))
-                if not same_decision and not same_shown_row:
-                    if (not call.table.decision and not call.table.controls
-                            and not getattr(ctx.client, "last_shown_decision", None)):
-                        # Nothing was shown to this caller yet, so nothing
-                        # "changed": say what a partial label needs.
-                        return refusal("unread_partial_label",
-                                       "Did not act: {!r} is part of a label, and no state has "
-                                       "been read yet to show which control it means. {} first, "
-                                       "or send the full label.".format(
-                                           str(call.target).strip(), tool_ref("state", verb="Read")))
-                    change = _describe_decision_change(call.table.decision, call.expected_decision)
-                    return refusal("stale_presented_surface",
-                                   "Did not act: the displayed choices changed. Read state again.",
-                                   stale_details={"change": change})
-                call.expected_decision = call.table.decision
-            if matched and not matched.get("_request_only"):
-                from .client import interaction_fingerprint
-                call.expected_interaction = interaction_fingerprint(matched)
-            if matched and call.target_str == matched.get("id") and call.by != "label":
-                # A supplied canonical id must not become its ambiguous label.
-                call.target_is_interaction_id = True
-            if matched and not call.target_is_interaction_id:
-                # Interpret agent text once: the client and shim receive the
-                # resolved row's identity. They match a string target as an
-                # id (and request-only ids are display indexes) before any
-                # label, so a label such as "1" must never be sent to be
-                # matched a second time.
-                identity = matched.get("id")
-                label = str(matched.get("display_label") or "")
-                if identity:
-                    call.target_str = str(identity)
-                    call.target_is_interaction_id = True
-                elif (matched.get("_request_only") or not label or label.strip().isdigit()
-                      or any(str(row.get("id")) == label.strip() for row in interactions)):
-                    return refusal("label_identity_unavailable",
-                                   "Did not act: that label's row has no stable identity yet. "
-                                   "Read state again, then repeat the act.")
-                else:
-                    call.target_str = label
-            if not matched:
-                # The act is refused either way; a declared modal panel just
-                # explains WHY the target is not on the surface, and that it
-                # is one CLOSE away rather than gone.
-                panel_refusal = _modal_overlay_hidden_label_refusal(
-                    call.target_str, live, unresolved=True,
-                )
-                if panel_refusal is not None:
-                    return panel_refusal
-                picker = "menu" in (call.pre_data.get("_live_prompt_screens") or ())
-                note = _open_panel_note(call.pre_state_result) if interactions and not picker else ""
-                if note:
-                    note += (" Use its controls, or close it ({}) first if the target is "
-                             "outside it.".format(tool_ref("back")))
-                guidance = " Call {} and act on a visible option.".format(tool_ref("state"))
-                if not interactions:
-                    guidance = " No controls are visible yet. {} to check again.".format(
-                        tool_ref("wait", verb="call"))
-                elif not note:
-                    guidance = _available_navigation_hint(call, interactions) or guidance
-                return refusal("target_not_visible",
-                               "Did not act - target {!r} is not in the rendered "
-                               "choices or controls.{}{}".format(call.target_str, note, guidance),
-                               _target_not_visible_at_act=True)
-            # Request-published rows are already included by decision_interactions.
-            # Never forward unmatched text for a second independent resolution.
-        except Exception:
-            return refusal("act_state_unavailable",
-                           "Did not act: the current control could not be verified. Read state and try again.")
-
-
-    if call.expected_snapshot is not None:
-        from .client import interaction_fingerprint
-        interactions = call.pre_data.get("_interactions") or []
-        selected = [it for it in interactions if
-                    (it.get("index") == call.idx if call.is_numeric
-                     else it.get("id") == call.target_str)]
-        if len(selected) == 1:
-            call.expected_interaction = interaction_fingerprint(selected[0])
+            )
+            or {}
+        )
+        shown_rec = shown_fence(ctx.client)
+        prefix_delivered = True
+        if (
+            isinstance(shown_rec, dict)
+            and isinstance(live_state, dict)
+            and live_state.get("decision")
+            and any(
+                isinstance(it, dict)
+                and not shown_target_current(shown_rec, live_state.get("decision"), it)
+                for it in _normalize_interaction_disabled(decision_interactions(live_state))
+            )
+        ):
+            prefix_delivered = _decision_prefix_delivered(ctx, live_state, story_only=True)
+        plan, lbl_refusal, matched_updates = resolve_label_act_target(
+            raw_target=getattr(call, "target", call.target_str),
+            target_str=call.target_str,
+            by=call.by,
+            operation=call.operation,
+            do_wait=do_wait,
+            starts_timeline=starts_timeline,
+            table=call.table,
+            pre_data=call.pre_data,
+            pre_state_result=call.pre_state_result,
+            expected_snapshot=call.expected_snapshot,
+            expected_interaction=call.expected_interaction,
+            expected_epoch=call.expected_epoch,
+            current_epoch=current_epoch,
+            live_state=live_state,
+            shown_fence_record=shown_rec,
+            last_shown_decision=getattr(ctx.client, "last_shown_decision", None),
+            decision_prefix_delivered=prefix_delivered,
+        )
+        if matched_updates and isinstance(params.get("_retry_match"), dict):
+            params["_retry_match"].update(matched_updates)
+        if plan is not None:
+            apply_resolved_act_plan(call, plan)
+        if lbl_refusal is not None:
+            return lbl_refusal
+        return None
+    except Exception:
+        return refusal(
+            "act_state_unavailable",
+            "Did not act: the current control could not be verified. Read state and try again.",
+        )
 
 
 def _snapshot_pre_act_sequence(ctx: HandlerContext, call: _ActCall) -> dict | None:
@@ -10652,177 +8205,33 @@ def _snapshot_pre_act_sequence(ctx: HandlerContext, call: _ActCall) -> dict | No
         pass
 
 
-def _numbered_buttons_beside(read: dict) -> bool:
-    """True when numbered buttons are shown beside a text prompt, so a
-    number may still name one of them."""
-    try:
-        return numbered_button_count(read.get("buttons"), read.get("_button_categories")) > 0
-    except Exception:
-        return True  # Unknown: leave the number to the normal binding.
 
 
 def _bind_numeric_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None:
-    """Hold a still-numeric target to the list the caller actually saw.
-
-    Past this point a raw number would be resolved against the shim's LIVE
-    value map, so anything the rendered snapshot cannot account for refuses
-    loudly instead. Returns a refusal, or None.
-    """
-    params = call.params
-    # All targets go through the shim's unified interaction list
-    # (choices + buttons merged, post-transform).  The shim act command
-    # resolves by index, label, or ID.
-    # Numeric contract: `act N` is a reply to the last rendered numbered
-    # list — an index into what the format layer numbered in the pre-act
-    # snapshot, nothing else.  By this point every rendered number that
-    # maps to a BUTTON has been resolved to a concrete label/id above;
-    # a still-numeric target is only ever forwarded to the shim as a
-    # reply within the rendered CHOICE range.  Everything else refuses
-    # loudly here instead of letting the shim resolve the raw number
-    # against its live value_map / focus list (the dynamic value_map
-    # scan is how a numeric act during pure narration clicked a
-    # newly-sensitive nav button).  A missing snapshot (state fetch
-    # failed) keeps the legacy fallthrough — never refuse on missing
-    # telemetry.
-    if call.is_numeric and call.idx is not None and isinstance(
-            (call.pre_state_result or {}).get("_data"), dict):
-        try:
-            _rd = call.pre_state_result["_data"]
-            _rd_pending = _rd.get("pending") or {}
-            _choice_n = (
-                pending_numbered_choice_count(_rd_pending)
-                if _rd_pending.get("type") == "choice" else 0
-            )
-            _btn_n = numbered_button_count(
-                _rd.get("buttons"), _rd.get("_button_categories"))
-            _max_visible = _choice_n + _btn_n
-        except Exception:
-            _choice_n = _btn_n = _max_visible = None
-        if _max_visible == 0:
-            _read = call.pre_state_result
-            if (_read.get("_state_unavailable") and type(_read.get("http_status")) is int
-                    and _read["http_status"] > 0 and isinstance(_read.get("error"), str)):
-                # The bridge answered the state read with a refusal or a
-                # failure (403, 409, 5xx): that is why nothing is numbered,
-                # not narration or an absent game.
-                return refusal(_read.get("reason") or "state_read_failed",
-                               "Did not act: " + _read["error"],
-                               http_status=_read["http_status"])
-            if _rd.get("unread_story"):
-                return refusal("unread_story",
-                               "Did not act: unread story comes first. Call {} before choosing.".format(tool_ref("wait")))
-            if _rd.get("_state_unavailable"):
-                # An outage was refused before this; what is left is a read
-                # that returned no state (a rebound observation), which is not
-                # "narration in progress" and not a reason to launch.
-                return refusal("state_unavailable",
-                               "Did not act: the game state could not be read. Read state and try again.")
-            hidden = _rd.get("_hidden_menu")
-            if isinstance(hidden, dict):
-                return refusal("target_hidden_by_panel",
-                               _hidden_behind_panel_refusal_text(
-                               None, str(hidden.get("panel") or "the panel"),
-                               game_menu=bool((_rd.get("_lifecycle") or {}).get("suspended_game_menu_pending"))),
-                               _modal_overlay_hides_target=True)
-            disabled_only = _disabled_options_state(call.pre_state_result)
-            if disabled_only:
-                # A menu shown entirely greyed out: no number can
-                # answer it and waiting brings nothing; say so at once, in
-                # the words wait and advance use there.
-                return refusal("all_options_disabled",
-                               "Did not act (target {}). {}".format(
-                                   call.idx, _all_options_disabled_hint(disabled_only)))
-            if call.operation == "act" and call.do_wait and call.read_request_id:
-                recovered = _recover_numeric_act_during_autoadvance(
-                    ctx,
-                    call.pre_state_result,
-                    call.pre_state_sig,
-                    params,
-                )
-                if recovered is not None:
-                    return recovered
-            # Pure narration (or an unnumbered UI): there is no list the
-            # number could be replying to.
-            return _nothing_numbered_refusal(call.idx, _rd)
-        if _max_visible is not None and call.idx > _max_visible:
-            # Refuse numbers outside the controls presented to this client.
-            return refusal("index_out_of_range",
-                           "Index {} is out of range — {} option(s) available "
-                           "(1-{}). Call {} to see the current options.".format(
-                               call.idx, _max_visible, _max_visible, tool_ref("state")))
-        if _choice_n is not None and call.idx > _choice_n:
-            return refusal("numbered_control_unavailable",
-                           "Numbered control is unavailable; read state again.",
-                           _unmapped_numbered_button=True)
-        if (
-            call.is_numeric
-            and call.read_request_id
-            and call.pre_pending_id
-            and call.read_request_id != call.pre_pending_id
-        ):
-            # Staleness binding: a numeric reply targets the numbered
-            # choice list the caller last saw.  The pending request id
-            # has changed since that render — the world moved on, and
-            # index N of the NEW menu may be a completely different
-            # choice.  The codebase treats a new request id as a new
-            # decision point (drain_stale_pending_request), so this is
-            # genuine drift, not a re-render.
-            #
-            # A changed id is NOT on its own a changed decision, and the
-            # message below claims one.  An Echoes act in a test run was
-            # refused on a menu whose rendered_choices and current_choices its
-            # own stale_details showed to be character-for-character identical,
-            # five labels in the same order; only the id had rotated.  The
-            # refusal now needs a real surface difference as well, and stays
-            # fail-closed: it refuses when the id changed AND the surface
-            # changed, or when the surface cannot be read at all.
-            #
-            # The strongest available comparison wins.  When the caller's read
-            # carried a full actionable snapshot, an identical one now means
-            # nothing the numbering depends on moved -- interactions, the
-            # other-button row, disabled state and action values included --
-            # and a differing one means something did, even if the numbered
-            # labels alone still match (a vanished KIT button renumbers
-            # everything below it).  Explicit shim reissue provenance is a
-            # strict subset of this and no longer needs its own arm.
-            _same_actionable_surface = (
-                call.read_actionable_snapshot is not None
-                and call.read_actionable_snapshot
-                == call.pre_actionable_snapshot
-            )
-            # With no snapshot to compare -- an older shim, or the CLI, which
-            # persists neither snapshot nor choices across invocations -- the
-            # numbered list is the whole readable surface.  An identical list
-            # (same labels, same count, same order) is a re-registration: the
-            # act binds against the CURRENT snapshot, so index N resolves
-            # through the live menu's own value map and still reads as the
-            # option the caller chose.  An empty list is unreadable, not
-            # equal, and keeps the strict refusal.
-            _same_visible_menu = (
-                call.read_actionable_snapshot is None
-                and _numbered_choices_unchanged(
-                    call.read_choices, call.pre_state_result,
-                )
-            )
-            if not (_same_actionable_surface or _same_visible_menu):
-                return refusal("stale_numbered_surface",
-                               "Did not act — the state changed since you last "
-                               "looked (the numbered choices were replaced). Call "
-                               "{} to see the current decision, then act again.".format(tool_ref("wait")),
-                               stale_details={
-                                   "rendered_request_id": call.read_request_id,
-                                   "current_request_id": call.pre_pending_id,
-                                   "rendered_choices": list(call.read_choices or []),
-                                   "current_choices": list(
-                                       ((call.pre_data.get("_pending_raw") or {}).get(
-                                           "choices") or [])
-                                   ),
-                                   "rendered_snapshot_present": isinstance(
-                                       call.read_actionable_snapshot, dict),
-                                   "current_snapshot_present": isinstance(
-                                       call.pre_actionable_snapshot, dict),
-                               },
-                               _stale_numeric_act=True)
+    """Hold a still-numeric target to the list the caller actually saw."""
+    bind_refusal, try_recovery = decide_numeric_act_binding(
+        is_numeric=call.is_numeric,
+        idx=call.idx,
+        operation=call.operation,
+        do_wait=call.do_wait,
+        read_request_id=call.read_request_id,
+        pre_pending_id=call.pre_pending_id,
+        read_choices=call.read_choices,
+        read_actionable_snapshot=call.read_actionable_snapshot,
+        pre_actionable_snapshot=call.pre_actionable_snapshot,
+        pre_data=call.pre_data,
+        pre_state_result=call.pre_state_result,
+    )
+    if try_recovery:
+        recovered = _recover_numeric_act_during_autoadvance(
+            ctx,
+            call.pre_state_result,
+            call.pre_state_sig,
+            call.params,
+        )
+        if recovered is not None:
+            return recovered
+    return bind_refusal
 
 
 def _submit_act(ctx: HandlerContext, call: _ActCall) -> None:
@@ -15560,26 +12969,8 @@ def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check
     return finalize_action_result(result)
 
 
-def _game_menu_page_note() -> str:
-    return ("A game menu page is open and waits for one of its controls; use {} on one of them, "
-            "or {} to return.".format(tool_ref("act"), tool_ref("back")))
 
 
-def _nothing_numbered_refusal(idx: object, data: dict) -> dict:
-    """A number with nothing numbered: on a game-menu page (the state read's
-    own lifecycle context) point at its controls, never at wait or advance,
-    which that page refuses."""
-    if ((data or {}).get("_lifecycle") or {}).get("context") == "game_menu":
-        return refusal("nothing_numbered",
-                       "Nothing is numbered on this game menu page; nothing was submitted. "
-                       + _game_menu_page_note() + " (target {})".format(idx),
-                       _nothing_numbered_at_act=True)
-    return refusal("nothing_numbered",
-                   "Did not act — nothing is numbered right now "
-                   "(narration in progress or controls disabled). Use {} or {}, or "
-                   "{} by label for UI buttons. (target {})".format(
-                       tool_ref("wait"), tool_ref("advance"), tool_ref("act"), idx),
-                   _nothing_numbered_at_act=True)
 
 
 # Screens the stock game menu draws its pages and navigation on.

@@ -22,16 +22,18 @@ _HANDOFF_RESCAN = 3600
 _HANDOFF_SCANS = {}  # directory -> monotonic time of the last pruning
 
 
-def _handoff_bytes(directory):
+def _handoff_bytes(directory, *, clock=None, wall_clock=None):
     """Bytes staged in the folder now, by every writer sharing it.
 
     Summed from the folder on each new file, never from this process's own
     accounting: several MCP servers may stage into one folder.
     """
+    now_mono = time.monotonic if clock is None else clock
+    now_wall = time.time if wall_clock is None else wall_clock
     key = str(directory)
     pruned = _HANDOFF_SCANS.get(key)
-    prune = pruned is None or time.monotonic() - pruned >= _HANDOFF_RESCAN
-    total, cutoff = 0, time.time() - _HANDOFF_MAX_AGE
+    prune = pruned is None or now_mono() - pruned >= _HANDOFF_RESCAN
+    total, cutoff = 0, now_wall() - _HANDOFF_MAX_AGE
     with os.scandir(directory) as entries:
         for entry in entries:
             # Only names this writer stages; the folder may hold other files.
@@ -47,11 +49,11 @@ def _handoff_bytes(directory):
                 continue
             total += info.st_size
     if prune:
-        _HANDOFF_SCANS[key] = time.monotonic()
+        _HANDOFF_SCANS[key] = now_mono()
     return total
 
 
-def _refresh_reused(target):
+def _refresh_reused(target, *, now_ns=None):
     """Mark a staged frame as reused by this reply; False if it is gone.
 
     Keeps the hourly pruning from expiring it. The new mtime always differs
@@ -59,7 +61,7 @@ def _refresh_reused(target):
     own fresh write sees the reuse.
     """
     try:
-        now = time.time_ns()
+        now = time.time_ns() if now_ns is None else now_ns
         os.utime(target, ns=(now, max(now, target.stat().st_mtime_ns + 1000)))
     except FileNotFoundError:
         return False   # withdrawn meanwhile: stage it anew
@@ -135,7 +137,7 @@ def _publish_if_absent(temporary, target, raw, written):
         raise
 
 
-def image_content_kwargs(data):
+def image_content_kwargs(data, *, clock=None, wall_clock=None, now_ns=None):
     """Optional local image handoff; CLI event logs can truncate base64.
 
     A staged file is not a delivery record. Only the client's completed reply
@@ -164,9 +166,15 @@ def image_content_kwargs(data):
         directory = Path(root)
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / (digest + '.png')
-        if not (target.exists() and _refresh_reused(target)):
+        refresh_kwargs = {"now_ns": now_ns} if now_ns is not None else {}
+        handoff_kwargs = {}
+        if clock is not None:
+            handoff_kwargs["clock"] = clock
+        if wall_clock is not None:
+            handoff_kwargs["wall_clock"] = wall_clock
+        if not (target.exists() and _refresh_reused(target, **refresh_kwargs)):
             limit = byte_limit('VNFLIGHT_VISUAL_HANDOFF_BYTES', 1024**3)
-            if _handoff_bytes(directory) + len(raw) > limit:
+            if _handoff_bytes(directory, **handoff_kwargs) + len(raw) > limit:
                 return result
             temporary = directory / (uuid.uuid4().hex + '.tmp')
             temporary.write_bytes(raw)
@@ -178,11 +186,11 @@ def image_content_kwargs(data):
                 # same frame reuses the winner's file and never withdraws it.
                 written = _publish_if_absent(temporary, target, raw, written)
             except FileExistsError:
-                _refresh_reused(target)
+                _refresh_reused(target, **refresh_kwargs)
                 return result
             # Another writer may have staged meanwhile: re-check the folder
             # and withdraw this file rather than exceed the shared budget.
-            if _handoff_bytes(directory) > limit:
+            if _handoff_bytes(directory, **handoff_kwargs) > limit:
                 _withdraw_own_write(target, written)
     except (ValueError, OSError):
         pass  # Image delivery itself never depends on the handoff folder.
@@ -865,7 +873,9 @@ class VisualDelivery:
 
     _CHECKPOINT_LIMIT = 2 * 1024 * 1024
 
-    def __init__(self):
+    def __init__(self, *, clock=None, sleep=None):
+        self._clock = clock
+        self._sleep = sleep
         self.cursor = None
         self.reply_cursor = None
         self.generation = 0
@@ -1084,10 +1094,11 @@ class VisualDelivery:
                 or os.environ.get('VNFLIGHT_MCP_PRIVATE_PREFLIGHT') == '1'):
             return None
         scope = self.scope(client)
+        now_fn = time.monotonic if self._clock is None else self._clock
         timeout = 2.0
         deadline = arguments.get('_response_deadline')
         if isinstance(deadline, (int, float)):
-            timeout = min(timeout, max(0, deadline - time.monotonic()))
+            timeout = min(timeout, max(0, deadline - now_fn()))
         try:
             page = client.visual_history(status_only=True, images=False, timeout=timeout) if timeout > 0 else {}
             if scope == self.scope(client):
@@ -1178,10 +1189,12 @@ class VisualDelivery:
             anchors.append('view:' + view_anchor)
         eligibility = dict(anchors=list(dict.fromkeys(anchors))[-8192:],
                            consumed=self.consumed, deferred=self.deferred, current_view=view_anchor)
+        now_fn = time.monotonic if self._clock is None else self._clock
+        sleep_fn = time.sleep if self._sleep is None else self._sleep
         timeout = 2.0
         deadline = arguments.get('_response_deadline')
         if isinstance(deadline, (int, float)):
-            timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+            timeout = min(timeout, max(0.0, deadline - now_fn()))
         try:
             # A pulsing map/panel uses the shim's two-second fallback. A
             # quarter-second read otherwise hands its controls back without the
@@ -1189,8 +1202,8 @@ class VisualDelivery:
             # gets this bounded grace; narration and terminal reveals never wait.
             grace = 2.25 if view.get('kind') in ('map', 'panel') else .25
             if isinstance(deadline, (int, float)):
-                grace = min(grace, max(0.0, deadline - time.monotonic()))
-            opportunity = time.monotonic() + grace
+                grace = min(grace, max(0.0, deadline - now_fn()))
+            opportunity = now_fn() + grace
             waiting_for_view = bool(view_anchor and 'view:' + view_anchor not in self.story_ids)
             page = (client.visual_history(after=self.cursor, automatic=True,
                     images=not waiting_for_view, timeout=timeout,
@@ -1204,18 +1217,18 @@ class VisualDelivery:
                    and isinstance(page, dict) and 'visual_frames' in page
                    and not page.get('configuration_error')
                    and not page.get('view_ready')
-                   and time.monotonic() + .05 < opportunity):
-                time.sleep(.05)
+                   and now_fn() + .05 < opportunity):
+                sleep_fn(.05)
                 try:
                     page = client.visual_history(after=self.cursor, automatic=True, images=False,
-                        timeout=min(.5, max(.001, opportunity - time.monotonic())),
+                        timeout=min(.5, max(.001, opportunity - now_fn())),
                         status_only=True, view=view_anchor)
                 except Exception:
                     break  # Still try the single final image read.
             if waiting_for_view:
                 # Metadata polls never consume delivery. Fetch the bytes once,
                 # even if the final readiness poll failed transiently.
-                remaining = timeout if not isinstance(deadline, (int, float)) else min(timeout, max(0, deadline - time.monotonic()))
+                remaining = timeout if not isinstance(deadline, (int, float)) else min(timeout, max(0, deadline - now_fn()))
                 page = (client.visual_history(after=self.cursor, automatic=True, images=True,
                         timeout=remaining, eligibility=eligibility) if remaining > 0
                         else {'error': 'Visual read deadline expired'})

@@ -80,18 +80,20 @@ class _OperationGate:
     its lifetime, without making an fsync block unrelated command polls.
     Exclusive callers may re-enter (authority effects do so).
     """
-    def __init__(self):
+    def __init__(self, *, clock=None):
         self._condition = threading.Condition()
         self._readers = {}
         self._writer = None
         self._depth = 0
         self._waiting = 0
+        self._clock = clock
 
     def acquire(self, blocking=True, timeout=SHIM_OPERATION_LOCK_TIMEOUT, *, shared=False):
         if timeout is None or not math.isfinite(timeout) or timeout < 0:
             raise ValueError('A finite nonnegative gate timeout is required')
         owner = threading.get_ident()
-        deadline = time.monotonic() + timeout
+        now_fn = time.monotonic if self._clock is None else self._clock
+        deadline = now_fn() + timeout
         with self._condition:
             if not shared and owner in self._readers and self._writer != owner:
                 raise RuntimeError('Release the live operation before retiring a slot')
@@ -110,7 +112,7 @@ class _OperationGate:
                         else:
                             self._writer, self._depth = owner, self._depth + 1
                         return True
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - now_fn()
                     if not blocking or remaining <= 0:
                         return False
                     self._condition.wait(remaining)

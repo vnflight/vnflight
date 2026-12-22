@@ -23,7 +23,7 @@ def send(bridge, slot, instance, seq, *, route='event', kind='narration', **extr
     return bridge.post('/%s/%s' % (slot, route), body)
 
 
-@settings(max_examples=20, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=20, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
 @example(steps=[('story', 7), ('reclaim', 1), ('reload', 1), ('frame', 20), ('delayed', 9), ('story', 1), ('retry', 1), ('reset', 3)])
 @example(steps=[('abandoned', 7), ('reload', 1), ('abandoned', 2)])
 @given(steps=st.lists(st.tuples(st.sampled_from(['story', 'frame', 'reset', 'reload', 'delayed', 'retry', 'reclaim', 'abandoned']),

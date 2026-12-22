@@ -37,11 +37,11 @@ class DurabilityTicket:
     # returned the older one.
     _order = itertools.count()
 
-    def __init__(self):
+    def __init__(self, *, created=None):
         self.done = threading.Event()
         self.operations = []
         self.cursor = 0
-        self.created = time.monotonic()
+        self.created = time.monotonic() if created is None else created
         self.order = next(DurabilityTicket._order)
         self.failed_at = None
         self.error = None
@@ -62,8 +62,10 @@ class DurabilityWriter:
     a failed operation stays at the head and retries without replaying the
     successful prefix. Ticket waits belong outside all admission locks.
     """
-    def __init__(self, capacity=64):
+    def __init__(self, capacity=64, *, clock=None, backoff_wait=None):
         self.capacity = capacity
+        self._clock = time.monotonic if clock is None else clock
+        self._backoff_wait = backoff_wait
         self.commit_lock = BoundedLock(admission=True)
         self._condition = threading.Condition()
         self._queue = deque()
@@ -86,7 +88,8 @@ class DurabilityWriter:
                     thread.start()
                 except Exception as exc:
                     head = self._queue[0]
-                    head.failed_at = head.failed_at or time.monotonic()
+                    if head.failed_at is None:
+                        head.failed_at = self._clock()
                     head.error = storage_error_text(exc)
                 else:
                     self._thread = thread
@@ -106,7 +109,7 @@ class DurabilityWriter:
             with self._condition:
                 if self._stopping or (reserve and len(self._queue) >= self.capacity):
                     raise Busy(not_applied=True)
-            ticket = DurabilityTicket()
+            ticket = DurabilityTicket(created=self._clock())
             ticket.reserved = reserve
             self._local.batch = ticket
             try:
@@ -155,7 +158,7 @@ class DurabilityWriter:
     def status(self):
         with self._condition:
             head = self._queue[0] if self._queue else None
-            return dict(pending=len(self._queue), age=(time.monotonic() - head.created if head else 0),
+            return dict(pending=len(self._queue), age=(self._clock() - head.created if head else 0),
                         failed_at=head.failed_at if head else None,
                         error=head.error if head else None,
                         optional_failures=self._optional_failures, optional_error=self._optional_error)
@@ -195,17 +198,20 @@ class DurabilityWriter:
             except Exception as exc:
                 with self._condition:
                     if ticket.failed_at is None:
-                        ticket.failed_at = time.monotonic()
+                        ticket.failed_at = self._clock()
                     ticket.error = storage_error_text(exc)
                     # Every batch exit notifies; under traffic a plain wait
                     # retried the failed head on each event. New work stays
                     # queued behind it until the backoff elapses.
-                    retry_at = time.monotonic() + delay
+                    retry_at = self._clock() + delay
                     while not self._stopping:
-                        remaining = retry_at - time.monotonic()
+                        remaining = retry_at - self._clock()
                         if remaining <= 0:
                             break
-                        self._condition.wait(remaining)
+                        if self._backoff_wait is not None:
+                            self._backoff_wait(self._condition, remaining)
+                        else:
+                            self._condition.wait(remaining)
                 delay = min(RETRY_DELAY_MAX, delay * 2)
                 continue
             with self._condition:
@@ -217,7 +223,7 @@ class DurabilityWriter:
             delay = .05
 
     def close(self, timeout=1.0):
-        deadline = time.monotonic() + timeout
+        deadline = self._clock() + timeout
         try:
             self.barrier(timeout)
         except Busy:
@@ -228,7 +234,7 @@ class DurabilityWriter:
             pending = len(self._queue)
             thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            thread.join(timeout=max(0.0, deadline - self._clock()))
         return pending
 
 
