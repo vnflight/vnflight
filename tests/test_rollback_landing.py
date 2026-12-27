@@ -1,4 +1,5 @@
 """A rewind's reply names the last line shown where the game landed."""
+from vnflight import navigation_handlers
 import re
 from types import SimpleNamespace as NS
 
@@ -627,7 +628,7 @@ def test_the_rolled_back_notice_shows_the_lines_either_side():
 def test_a_callers_wait_releases_the_rewind_hold_and_the_landing_read_keeps_it(monkeypatch):
     from vnflight import handlers
     sent = []
-    monkeypatch.setattr(handlers, '_run_transport_bounded_command',
+    monkeypatch.setattr(navigation_handlers, '_run_transport_bounded_command',
                         lambda ctx, name, params, **kw: sent.append((name, kw)) or {'success': True})
     reason = ['held_for_advance']
     ctx = NS(client=NS(state=lambda: dict(game_state=dict(playback_status=dict(
@@ -803,11 +804,11 @@ def test_the_hold_names_wait_only_when_auto_advance_would_resume(monkeypatch, au
 
 def test_a_rewind_that_read_its_landing_does_not_send_the_agent_to_wait(monkeypatch):
     from vnflight import handlers
-    monkeypatch.setattr(handlers, '_undelivered_story_count', lambda ctx, state=None: 2)
-    monkeypatch.setattr(handlers, '_run_transport_bounded_command', lambda ctx, name, params: {'success': True})
-    monkeypatch.setattr(handlers, '_recover_advance_menu_race', lambda ctx, result, params, command_name: result)
+    monkeypatch.setattr(navigation_handlers, '_undelivered_story_count', lambda ctx, state=None: 2)
+    monkeypatch.setattr(navigation_handlers, '_run_transport_bounded_command', lambda ctx, name, params: {'success': True})
+    monkeypatch.setattr(navigation_handlers, '_recover_advance_menu_race', lambda ctx, result, params, command_name: result)
     landed = [True]
-    monkeypatch.setattr(handlers, '_read_rewind_landing',
+    monkeypatch.setattr(navigation_handlers, '_read_rewind_landing',
                         lambda ctx, result, params: dict(result, wait={}) if landed[0] else result)
     ctx = NS(client=NS(), hooks=NS(before_action=None, after_command=None))
     result = handlers._handle_story_navigation_command(ctx, {}, tool_name='rewind', command_name='rewind')
@@ -1104,10 +1105,10 @@ def test_equal_distances_count_the_newest_choice_first():
 def test_the_rewind_tool_passes_to_choice_and_refuses_other_targets(monkeypatch):
     from vnflight import handlers
     sent = []
-    monkeypatch.setattr(handlers, '_run_transport_bounded_command',
+    monkeypatch.setattr(navigation_handlers, '_run_transport_bounded_command',
                         lambda ctx, name, params, **kw: sent.append(kw) or {'success': False, 'reason': 'x'})
     ctx = NS(hooks=NS(before_action=None, after_command=None), client=NS())
-    monkeypatch.setattr(handlers, '_undelivered_story_count', lambda ctx: 0)
+    monkeypatch.setattr(navigation_handlers, '_undelivered_story_count', lambda ctx: 0)
     handlers.handle_rewind(ctx, {'to': 'choice'})
     handlers.handle_rewind(ctx, {})
     handlers.handle_rewind(ctx, {'to': 'choice', 'count': 3})
@@ -1123,7 +1124,7 @@ def test_the_rewind_tool_passes_to_choice_and_refuses_other_targets(monkeypatch)
 def test_too_few_choices_names_the_reachable_count_in_the_callers_syntax(monkeypatch, interface, hint):
     from vnflight import handlers
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', [interface])
-    monkeypatch.setattr(handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(
+    monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(
         success=False, reason='fewer_earlier_choices', reachable=2,
         error="Only 2 remembered choice(s) are within the game's rollback reach."))
     error = handlers.handle_rewind(None, {'to': 'choice', 'count': 3})['error']
@@ -1148,7 +1149,7 @@ def test_a_rewind_whose_landing_another_reply_delivered_still_names_its_outcome(
     from types import SimpleNamespace
     from vnflight import handlers, tool_text
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
-    monkeypatch.setattr(handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(
+    monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(
         success=True, ok=True, confirmed=True, execution_applied=True, command='rewind', wait={},
         rewind_history='Story before this point: transcript(before="c1").'))
     result = handlers.handle_rewind(SimpleNamespace(), {})
@@ -1168,7 +1169,7 @@ def test_a_returned_rewind_on_a_choice_screen_says_rewinding_goes_no_further(mon
 
 def test_an_applied_rewind_to_a_choice_says_how_far_it_went(monkeypatch):
     from vnflight import handlers
-    monkeypatch.setattr(handlers, '_handle_story_navigation_command',
+    monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command',
                         lambda ctx, params, **kw: {'success': True, 'ok': True, 'confirmed': True})
     assert handlers.handle_rewind(None, {'to': 'choice'})['message'] == 'Rewound to the last choice you made.'
     assert handlers.handle_rewind(None, {'to': 'choice', 'count': 3})['message'] == 'Rewound 3 choices back.'
@@ -1183,7 +1184,7 @@ def test_a_rewind_that_came_back_claims_no_distance(monkeypatch, where):
     status = {'_data': {'playback_status': {'pause_reason': 'held_for_advance', 'rewind_returned': True}}}
     reply = {'success': True, 'ok': True, 'confirmed': True}
     reply.update({'wait': status} if where == 'wait' else status)
-    monkeypatch.setattr(handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(reply))
+    monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(reply))
     for params in ({}, {'to': 'choice'}, {'to': 'choice', 'count': 2}):
         assert 'message' not in handlers.handle_rewind(None, params)
 
@@ -1191,7 +1192,7 @@ def test_a_rewind_that_came_back_claims_no_distance(monkeypatch, where):
 def test_a_reply_read_back_by_its_nonce_claims_no_distance(monkeypatch):
     # The arguments of a read-back need not be the original call's.
     from vnflight import handlers
-    monkeypatch.setattr(handlers, '_handle_story_navigation_command',
+    monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command',
                         lambda ctx, params, **kw: {'success': True, 'ok': True, 'confirmed': True})
     assert handlers.handle_rewind(None, {'command_nonce': 'n1'})['message'] == 'Rewound.'
     assert handlers.handle_rewind(None, {'command_nonce': 'n1', 'to': 'choice'})['message'] == 'Rewound.'

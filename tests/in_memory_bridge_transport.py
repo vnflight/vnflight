@@ -30,11 +30,15 @@ from urllib.parse import urlsplit
 from vnflight import (
     act_settle,
     bridge as bridge_mod,
+    bridge_http,
     cli,
     client as client_mod,
     handlers,
+    lifecycle_handlers,
+    navigation_handlers,
     presentation_lane,
     settle,
+    slot_manager,
     slot_transactions,
 )
 from vnflight.bridge import BridgeHandler, GameState, SlotManager
@@ -279,18 +283,9 @@ class InMemoryBridgeTransport:
         except ImportError:
             pass
         if patch_clocks:
-            for mod in (
-                act_settle,
-                bridge_mod,
-                cli,
-                client_mod,
-                handlers,
-                presentation_lane,
-                settle,
-                slot_transactions,
-            ):
-                if hasattr(mod, "time"):
-                    monkeypatch.setattr(mod, "time", self.clock)
+            from clock_helpers import FULL_HOST_CLOCK_MODULES, install_clock
+
+            install_clock(monkeypatch, self.clock, FULL_HOST_CLOCK_MODULES)
         return self
 
     def close(self) -> None:

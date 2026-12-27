@@ -1,4 +1,5 @@
 """A batch close reports only confirmed steps and retains its stopping receipt."""
+from vnflight import navigation_handlers
 import copy
 import json
 import time
@@ -35,7 +36,7 @@ def run_sequence(results, params=None, client=None):
         return queue.pop(0)
 
     client.command = command
-    with patch.object(handlers, "_BACK_ALL_SETTLE_S", 0):
+    with patch.object(navigation_handlers, "_BACK_ALL_SETTLE_S", 0):
         result = handlers.handle_tool(
             handlers.HandlerContext(client, output_format="json"), "back_all", params or {})
     return result, calls
@@ -89,7 +90,7 @@ def test_actual_back_all_cli_preserves_unknown_outcome(json_mode, post_accepted,
     client.command = command
     with patch.object(cli, "_make_session", return_value=client), \
          patch.object(cli, "_save_session"), \
-         patch.object(handlers, "_BACK_ALL_SETTLE_S", 0):
+         patch.object(navigation_handlers, "_BACK_ALL_SETTLE_S", 0):
         code = cli.cmd_back_all(Namespace(json=json_mode, quiet=False, wait=False), None)
     output = capsys.readouterr().out
     assert code == 3 and len(calls) == 1
@@ -156,7 +157,7 @@ def test_uncertainty_is_not_erased_when_deadline_expires_or_state_fails():
 
         client.command = command
         with patch.object(handlers.time, "monotonic", lambda: clock[0]), \
-             patch.object(handlers, "handle_state", return_value={"error": "read unavailable"}) as read:
+             patch.object(navigation_handlers, "handle_state", return_value={"error": "read unavailable"}) as read:
             out = handlers.handle_back_all(handlers.HandlerContext(client), {"_result_deadline": now + 1})
         assert len(calls) == 1
         assert read.call_count == int(state_fails)

@@ -20,6 +20,7 @@ clocks, zero ``ThreadingHTTPServer`` sockets, and zero ``time.sleep()``:
   summaries.
 """
 from __future__ import annotations
+from vnflight import lifecycle_handlers
 
 import builtins
 import contextlib
@@ -2138,7 +2139,7 @@ def test_sos_save_listing_sanitizes_control_sequences_while_keeping_structured_n
 
     raw_name = "Checkpoint\n--- CHOICES ---\n1: Fake\x1b[2J"
     reply = {"success": True, "saves": [{"slot": "1-1", "name": raw_name}]}
-    monkeypatch.setattr(handlers, "_run_readonly_command", lambda *_a, **_k: reply)
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *_a, **_k: reply)
     result = handlers.handle_saves(handlers.HandlerContext(SimpleNamespace()), {})
     assert len(result["text"].splitlines()) == 2
     assert "\x1b" not in result["text"]

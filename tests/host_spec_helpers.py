@@ -5,6 +5,7 @@ Isolates canonical host specifications from active or development-only
 exports or pulls heavy end-to-end suites at import time.
 """
 from __future__ import annotations
+from vnflight import navigation_handlers
 
 from argparse import Namespace
 import asyncio
@@ -769,7 +770,7 @@ def run_sequence(results, params=None, client=None):
         return queue.pop(0)
 
     client.command = command
-    with patch.object(handlers, "_BACK_ALL_SETTLE_S", 0):
+    with patch.object(navigation_handlers, "_BACK_ALL_SETTLE_S", 0):
         result = handlers.handle_tool(
             handlers.HandlerContext(client, output_format="json"), "back_all", params or {}
         )

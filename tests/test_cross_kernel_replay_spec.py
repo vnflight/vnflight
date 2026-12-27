@@ -498,6 +498,8 @@ def replay_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(socket, "socket", _forbid_socket)
     monkeypatch.setattr(socket, "create_connection", _forbid_socket)
 
+    from clock_helpers import FORMAT_CLOCK_MODULES, FULL_HOST_CLOCK_MODULES, install_clock
+
     time_proxy = SimpleNamespace(
         time=clock.time,
         monotonic=clock.monotonic,
@@ -506,17 +508,11 @@ def replay_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         gmtime=time.gmtime,
         localtime=time.localtime,
     )
-    for mod in (
-        bridge_mod,
-        client_mod,
-        handlers,
-        cli,
-        settle_mod,
-        fmt_mod,
-        overlay_pres_mod,
-        visual_hist_mod,
-    ):
-        monkeypatch.setattr(mod, "time", time_proxy)
+    install_clock(
+        monkeypatch,
+        time_proxy,
+        (*FULL_HOST_CLOCK_MODULES, *FORMAT_CLOCK_MODULES, overlay_pres_mod, visual_hist_mod),
+    )
 
     prev_iface = fmt_mod._TEXT_INTERFACE[0]
     fmt_mod.set_text_interface("mcp")
@@ -1406,8 +1402,10 @@ from vnflight.visual_settings import byte_limit
 
 
 def test_xk_rce_replayed_automatic_menu_does_not_disarm_story_idle(monkeypatch):
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
     clock = [0.]
-    monkeypatch.setattr(handlers, "time", NS(monotonic=lambda: clock[0]))
+    install_clock(monkeypatch, NS(monotonic=lambda: clock[0]), HANDLER_CLOCK_MODULES)
     reader = handlers._WaitStoryHandback(None, seconds=237, armed=True, since=0, idle_seconds=20)
     clock[0] = 1
     reader([dict(type="choice_request", id="only"), dict(type="choice_resolved", request_id="only"),

@@ -20,13 +20,22 @@ The protocol version is defined by `SHIM_PROTOCOL_VERSION` in `src/vnflight/shim
 
 ## The generated build
 
-`dist/vnflight.py` and `dist/_vnflight_runtime.py` are **build artifacts**: `src/vnflight/` is bundled by
+`dist/vnflight.py`, `dist/_vnflight_runtime.py`, and root `vnflight.rpy` are
+**build artifacts**: `src/vnflight/` is bundled into `dist/`, and `src/shim/`
+(plus shared target matching from `src/vnflight/target_matching.py`) is
+assembled into `vnflight.rpy` by
 
 ```bash
 python build_vnflight.py
 ```
 
-Never edit either generated file by hand; edit `src/vnflight/` and rebuild. `vnflight.rpy` is hand-written and is the single source of the shim.
+Never edit generated files by hand; edit `src/vnflight/` or `src/shim/` and
+rebuild. Useful builder options:
+
+- `python build_vnflight.py --check` — read-only check that `vnflight.rpy` and `dist/` are up to date (exits non-zero if stale).
+- `python build_vnflight.py --shim-only` — rebuild only root `vnflight.rpy` from `src/shim/` and `src/vnflight/target_matching.py`.
+- `python build_vnflight.py --locate-shim-line <LINE>` — map a 1-based line number from a `vnflight.rpy` traceback back to its `src/shim/` or `src/vnflight/target_matching.py` source line.
+- `git blame -w -C -C -C src/shim/<slice>.py` — follow commit history across the column-0 shim extraction.
 
 The small entry point verifies the runtime's SHA-256 and imports it from the
 same directory. Python caches the runtime in `__pycache__`, avoiding compilation
@@ -40,18 +49,19 @@ Without a cache, the split loader must compile its runtime on each call;
 users who deliberately disable caching may prefer the standalone build below.
 
 For a standalone build with no runtime companion, generate the same combined
-body directly as the entry point:
+body directly as the entry point together with a matching shim copy:
 
 ```bash
-python build_vnflight.py --single-file --output release/vnflight.py
+python build_vnflight.py --single-file --output release/vnflight.py --shim-output release/vnflight.rpy
 ```
 
-Package that file with `vnflight.rpy` and `vnflight.default.json`: three files
-instead of the split build's four. The standalone script compiles on each CLI
-invocation; the split build is faster for repeated calls. Both formats use the
-same generated product code, and artifact smoke tests exercise both. The default
-build continues to use the split format. Use a separate output directory
-for standalone exports; the builder does not remove existing companion files.
+Package `release/vnflight.py` with `release/vnflight.rpy` and
+`vnflight.default.json`: three files instead of the split build's four. The
+standalone script compiles on each CLI invocation; the split build is faster
+for repeated calls. Both formats use the same generated product code, and
+artifact smoke tests exercise both. The default build continues to use the
+split format. Use a separate output directory for standalone exports; the
+builder does not remove existing companion files.
 
 The client-side rules for which story rows an action owns (observed, held, claimed, recorded, acknowledged) and their invariants are documented in the module docstring of `src/vnflight/delivery_ownership.py`, next to the code that enforces them.
 
@@ -483,8 +493,10 @@ python -m pytest tests -q                    # unit tests, about ten minutes
 python -m pytest tests/test_build.py -q      # dist/ matches build_vnflight.py output
 ```
 
-After editing `src/`, run `python build_vnflight.py` and commit the regenerated
-`dist/` files; otherwise `tests/test_build.py` fails.
+After editing `src/` (`src/vnflight/` or `src/shim/`), run
+`python build_vnflight.py` and commit the regenerated `vnflight.rpy` and
+`dist/` files (or verify read-only with `python build_vnflight.py --check`);
+otherwise `tests/test_build.py` fails.
 
 The shim's unit tests only string-match and stub-execute `vnflight.rpy`; nothing runs it. After any shim change, drive the built CLI against a real game on **both** Ren'Py 7 and Ren'Py 8 (the defects that reach users differ between them): `launch --wait`, `act Start`, `wait`, `back` at the story screen (must refuse), `cmd debug_crash` (needs an empty `game/vnflight_debug.enabled` marker file) then `act Ignore` (the exception screen must render and clear), a panel or overlay if the game has one, and `stop`. Echoes of Tomorrow runs on both engines when you point two config entries at the same project directory with different SDKs.
 

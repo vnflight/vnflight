@@ -4,29 +4,19 @@
 from __future__ import annotations
 
 import ast
-
 import copy
-
 import gc
-
 import json
-
 import pickle
-
 import re
-
 import textwrap
-
 import types
-
 from functools import lru_cache
-
 from pathlib import Path
 
 import pytest
 
 from vnflight.bridge import GameState
-
 from vnflight.shim_schema import (
     ACTIONABLE_ITEM_FIELDS,
     ACTIONABLE_REQUEST_FIELDS,
@@ -38,6 +28,7 @@ from vnflight.shim_schema import (
     SHIM_REQUEST_CHOICE_FIELDS,
     SHIM_PROTOCOL_VERSION,
 )
+
 
 from shim_loader import (
     ROOT,
@@ -71,6 +62,7 @@ from shim_loader import (
     shim_nodes,
     shown_input_helpers,
 )
+
 
 @pytest.mark.parametrize("completion", ["external", "override", "native", "cancel", "error", "nonstring"])
 def test_input_outcome_requires_native_return_and_preserves_actual_value(completion):
@@ -130,6 +122,7 @@ def test_input_outcome_requires_native_return_and_preserves_actual_value(complet
     assert events[0]["request_id"] == "input-one"
     assert events[0].get("input_nonce") == (None if completion == "native" else "delivery-one")
 
+
 def test_input_repeated_delivery_cannot_restart_or_replace_observation():
     request = types.SimpleNamespace(input_delivery={})
     ns = load_shim_functions("_vnf_accept_input_action", namespace={"_vnf_request": request})
@@ -140,6 +133,7 @@ def test_input_repeated_delivery_cannot_restart_or_replace_observation():
     assert claim({"input_nonce": "different", "text": "Sam"}) is False
     assert request.input_delivery == snapshot
 
+
 def test_navigation_entry_does_not_deduplicate_later_native_failure_in_outbox():
     key = load_shim_functions("_critical_event_key")["_critical_event_key"]
     entry = dict(type="command_result", command="act", nonce="prefs",
@@ -148,6 +142,7 @@ def test_navigation_entry_does_not_deduplicate_later_native_failure_in_outbox():
                   success=False, execution_pending=False, error="late failure")
     assert key(None, entry) != key(None, failed)
     assert key(None, entry) is not None and key(None, failed) is not None
+
 
 def test_input_native_resolution_exception_emits_correlated_cancellation():
     from test_legacy_input_event import fixture
@@ -165,6 +160,7 @@ def test_input_native_resolution_exception_emits_correlated_cancellation():
                            success=False, timestamp=1, reason="native input failed")]
     assert request.input_delivery["outcome_reported"] is True
     assert request.input_delivery["submitted"] is False
+
 
 @pytest.mark.parametrize("surface", ["ready", "stale", "same_context", "wrong_screen", "not_menu"])
 @pytest.mark.parametrize("late_failure", [False, True])
@@ -241,6 +237,7 @@ def test_native_show_menu_entry_is_proven_inside_call_and_survives_nested_action
     # The entry observer, nested action and outer completion do not recount the parent.
     assert ns['_vnf_runtime'].action_binding_counts['unverified_executions'] == 2
 
+
 @pytest.mark.parametrize("rendered,child_menu", [(False, True), (True, False), (True, True)])
 def test_custom_native_action_enters_rendered_game_menu_before_call_returns(rendered, child_menu):
     events = []
@@ -288,6 +285,7 @@ def test_custom_native_action_enters_rendered_game_menu_before_call_returns(rend
         assert not any(e["type"] == "navigation_completed" for e in events)
     assert ns["_vnf_native_menu_entries"] == []
 
+
 @pytest.mark.parametrize("renpy_major", [6, 7, 8])
 def test_visible_screen_discovery_exposes_menu_tag_on_supported_engines(renpy_major):
     class Screen:
@@ -309,6 +307,7 @@ def test_visible_screen_discovery_exposes_menu_tag_on_supported_engines(renpy_ma
             scene_lists=lambda: scene_lists)),
     })
     assert ns["_vnf_get_showing_screens"]() == [("menu", menu)]
+
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("arguments", [{}, {"tag": None}, {"tag": "background"}])
@@ -333,6 +332,7 @@ def test_scene_wrapper_forwards_engine_arguments(enabled, arguments):
     assert calls == [(("master",), arguments)]
     assert events == ([{"type": "scene", "layer": "master"}] if enabled else [])
     assert ns["_vnf_runtime"]._vnf_screenshot_pending is None
+
 
 @pytest.mark.parametrize("key_name", ["content_hash", "_empty_hash"])
 @pytest.mark.parametrize("snapshot_available", [False, True])
@@ -401,6 +401,12 @@ def test_playback_changes_invalidate_unchanged_screen_snapshot(key_name, snapsho
     assert key() != before_availability
     assert ns["content_key"] != original_content
 
+
+# The Ren'Py SDKs are read-only reference trees kept out of git (and so out
+# of git worktrees); they only live at this fixed absolute location. Prefer
+# a same-name sibling of ROOT (a normal checkout) so the tests still work if
+# the SDKs are ever vendored in-repo, but fall back to the absolute path so
+# these tests pass from an isolated worktree too.
 @pytest.mark.parametrize("changed_surface", [False, True])
 @pytest.mark.parametrize("missing_poller", [False, True])
 def test_ui_act_defers_then_refreshes_targets_without_replaying_old_action(changed_surface, missing_poller):
@@ -489,6 +495,7 @@ def test_ui_act_defers_then_refreshes_targets_without_replaying_old_action(chang
                 "_old_bindings": {}, "_new_bindings": {}})
             assert actual == (repeats == 1 or forced)
 
+
 @pytest.mark.parametrize("poller_ticking", [False, True])
 def test_pump_takes_over_when_a_present_poller_has_silenced_timers(poller_ticking):
     """Ren'Py 7 drops modal TIMEEVENTs for timers under a modal screen; its
@@ -531,6 +538,7 @@ def test_pump_takes_over_when_a_present_poller_has_silenced_timers(poller_tickin
     ns["renpy"].exports.get_screen = lambda name: None
     assert ns["_vnf_poller_timers_live"]() is False
 
+
 def test_missing_poller_native_return_propagates_once_from_event_loop():
     class EndInteraction(Exception):
         pass
@@ -559,6 +567,7 @@ def test_missing_poller_native_return_propagates_once_from_event_loop():
     assert ns["_vnf_native_action_queue"] is None
     ns["_vnf_missing_poller_observation_pump"]()
     assert values == ["ignore"]
+
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_native_navigation_completion_follows_execution(fails):
@@ -598,6 +607,7 @@ def test_native_navigation_completion_follows_execution(fails):
         ns["_vnf_execute_native_action_once"]()
         assert len(events) == 2
 
+
 def test_shim_protocol_version_matches_python_contract():
     source = SHIM.read_text(encoding="utf-8")
     match = re.search(
@@ -613,6 +623,7 @@ def test_shim_protocol_version_matches_python_contract():
     assert '_vnf_os_module.environ.get("VNFLIGHT_LAUNCH_ID")' in source
     assert "if _vnf_slot_assigned:" in source
     assert "self._cfg.enabled = False" in source
+
 
 def test_replaced_native_action_cannot_confirm_original_click():
     events, executed = [], []
@@ -633,6 +644,7 @@ def test_replaced_native_action_cannot_confirm_original_click():
     assert executed == [replacement]
     assert len(events) == 1 and events[0]["nonce"] == "old"
     assert events[0]["success"] is False and "replaced" in events[0]["error"]
+
 
 @pytest.mark.parametrize("failure", ["transport", "missing_slot"])
 def test_initial_slot_assignment_failure_disables_shim(failure):
@@ -690,6 +702,7 @@ def test_initial_slot_assignment_failure_disables_shim(failure):
     assert config.enabled is False
     assert client.slot_id is None
 
+
 def test_recovery_slot_assignment_failure_remains_retryable():
     import threading
     import types
@@ -741,6 +754,7 @@ def test_recovery_slot_assignment_failure_remains_retryable():
     assert client.assign_slot() is False
     assert config.enabled is True
     assert receipts == []
+
 
 @pytest.mark.parametrize("failure", ["malformed", "protocol", "http_409",
     "http_409_null", "http_409_list", "http_409_string"])
@@ -822,6 +836,7 @@ def test_terminal_slot_assignment_respects_disable_mode(
         assert receipts[-1][0][0]["launch_id"] == "candidate-launch"
         assert receipts[-1][0][1] == "failed"
 
+
 @pytest.mark.parametrize("transient_failure", ["transport", "reserved"])
 def test_initial_slot_assignment_retries_transient_failure_with_same_identity(
     transient_failure,
@@ -900,6 +915,7 @@ def test_initial_slot_assignment_retries_transient_failure_with_same_identity(
     assert assignment["registration_retry_until"] > 0
     assert receipts[-1][0][1] == "assigned"
 
+
 def test_direct_launch_assignment_sends_environment_launch_id():
     import threading
     import types
@@ -964,6 +980,7 @@ def test_direct_launch_assignment_sends_environment_launch_id():
     assert assignment["registration_retry_mode"] == "single"
     assert "registration_retry_until" not in assignment
 
+
 def test_transactional_command_nonce_cache_prevents_double_execution():
     source = SHIM.read_text(encoding="utf-8")
 
@@ -971,6 +988,7 @@ def test_transactional_command_nonce_cache_prevents_double_execution():
     assert "_vnf_publish_command_result(_cmd_nonce" in source
     assert "Replaying cached command result for nonce" in source
     assert "_vnf_client.push_event_sync(dict(_cached_result))" in source
+
 
 def test_shim_routes_text_conversion_through_unicode_safe_helpers():
     """Bare str(value) is unsafe for non-ASCII unicode on Ren'Py 6/7."""
@@ -1108,6 +1126,7 @@ def test_shim_routes_text_conversion_through_unicode_safe_helpers():
             BareStrVisitor().visit(probe)
             assert bool(unsafe_exception_formats) is unsafe, diagnostic
 
+
 def test_metadata_error_diagnostic_never_formats_the_exception_value():
     touched, logs = [], []
     class HostileException(Exception):
@@ -1128,6 +1147,7 @@ def test_metadata_error_diagnostic_never_formats_the_exception_value():
     assert ns['_vnf_action_metadata_detail'](Action(), 'value') is None
     assert logs == ['Skipping action metadata Action.value (HostileException)']
     assert touched == []
+
 
 def test_shim_container_predicates_accept_native_and_revertable_values():
     module = parse_shim_python()
@@ -1164,6 +1184,7 @@ def test_shim_container_predicates_accept_native_and_revertable_values():
     assert namespace["_vnf_is_list"](json.loads('[1]'))
     assert namespace["_vnf_is_list"](RevertableList([1]))
     assert namespace["_vnf_is_sequence"]((1, 2))
+
 
 def test_progress_nodes_can_defer_label_visit_until_passive_check():
     module = parse_shim_python()
@@ -1247,6 +1268,7 @@ def test_progress_nodes_can_defer_label_visit_until_passive_check():
     namespace["_vnf_on_label"]("ordinary_label")
     assert events[-1]["to"] == "ordinary_label"
 
+
 def test_generic_inventory_changes_require_adapter_and_leave_game_data_untouched():
     inventory = {}
     renpy = types.SimpleNamespace(
@@ -1265,6 +1287,7 @@ def test_generic_inventory_changes_require_adapter_and_leave_game_data_untouched
     assert result["success"] is False and result["execution_applied"] is False
     assert "adapter" in result["error"]
     assert inventory == {}
+
 
 def test_inventory_capture_keeps_non_ascii_and_unprintable_items_isolated():
     class Unprintable:
@@ -1297,6 +1320,7 @@ def test_inventory_capture_keeps_non_ascii_and_unprintable_items_isolated():
         {"name": ""},
     ]
     assert stats == {}
+
 
 def assigned_dict_fields(fn: ast.FunctionDef, name: str) -> set[str]:
     """Collect literal fields assigned to one dict variable in a function."""
@@ -1347,6 +1371,7 @@ def assigned_dict_fields(fn: ast.FunctionDef, name: str) -> set[str]:
                 fields.add(target.slice.value)
     return fields
 
+
 def appended_dict_field_sets(
     fn: ast.FunctionDef,
     name: str,
@@ -1373,6 +1398,7 @@ def appended_dict_field_sets(
         out.append(frozenset(keys))
     return out
 
+
 def menu_choice_request_projection(module):
     """The actual request producer after canonical interaction IDs are minted."""
     wrapper = function_node(module, "_wrapper_inner")
@@ -1383,6 +1409,7 @@ def menu_choice_request_projection(module):
                        for child in ast.walk(node))]
     assert len(matches) == 1
     return matches[0]
+
 
 def test_actionable_schema_matches_shim_emitters():
     """Keep bridge projections tied to the dicts built by vnflight.rpy."""
@@ -1446,6 +1473,13 @@ def test_actionable_schema_matches_shim_emitters():
         ACTIONABLE_REQUEST_TARGET_FIELDS
     )
 
+
+# Every save command first keeps an isolated launch's store private, and
+# compares ownership with the shared-store tag.
+
+
+
+
 def test_fixture_injects_real_playback_mode_dependency_when_absent():
     ns = exec_shim_nodes([], namespace={
         "vnf_player": types.SimpleNamespace(dialogue_advance_mode="auto", allow_user_override=True),
@@ -1455,11 +1489,13 @@ def test_fixture_injects_real_playback_mode_dependency_when_absent():
     ns["vnf_player"].allow_user_override = False
     assert ns["_vnf_effective_dialogue_advance_mode"]() == "external"
 
+
 def test_fixture_preserves_explicit_playback_mode_stub():
     stub = lambda: "test-owned-mode"
     ns = exec_shim_nodes([], namespace={"_vnf_effective_dialogue_advance_mode": stub})
     assert ns["_vnf_effective_dialogue_advance_mode"] is stub
     assert ns["_vnf_effective_dialogue_advance_mode"]() == "test-owned-mode"
+
 
 def test_fixture_explicit_playback_mode_extraction_uses_real_function():
     stub = lambda: "test-owned-mode"
@@ -1470,6 +1506,15 @@ def test_fixture_explicit_playback_mode_extraction_uses_real_function():
     })
     assert ns["_vnf_effective_dialogue_advance_mode"] is not stub
     assert ns["_vnf_effective_dialogue_advance_mode"]() == "text"
+
+
+# Small shown-input request helpers. A loaded function that calls one of
+# them gets it (and the helpers it calls) loaded too.
+
+
+
+
+
 
 def test_text_fallback_decodes_python2_non_ascii_bytes():
     class FormatFailure:
@@ -1486,6 +1531,7 @@ def test_text_fallback_decodes_python2_non_ascii_bytes():
 
     assert ns["_vnf_text"](FormatFailure()) == "\ufffd"
 
+
 def global_names(fn: ast.FunctionDef) -> set[str]:
     out: set[str] = set()
     for node in fn.body:
@@ -1493,10 +1539,12 @@ def global_names(fn: ast.FunctionDef) -> set[str]:
             out.update(node.names)
     return out
 
+
 def test_shim_renpy_version_parser_handles_build_suffixes():
     source = SHIM.read_text(encoding="utf-8")
     assert "def _vnf_parse_renpy_version" in source
     assert "tuple(int(x) for x in _vnf_version_part.split('.'))" not in source
+
 
 def test_renpy6_filter_text_tags_preserves_non_ascii_unicode():
     class Py2UnicodeLike(str):
@@ -1517,6 +1565,7 @@ def test_renpy6_filter_text_tags_preserves_non_ascii_unicode():
     value = Py2UnicodeLike("Tôi {i}ở đây{/i} — Đinh")
     assert ns["_vnf_filter_text_tags"](value, allow=set()) == "Tôi ở đây — Đinh"
 
+
 def test_menu_and_input_text_paths_use_unicode_safe_conversion():
     source = SHIM.read_text(encoding="utf-8")
 
@@ -1526,6 +1575,7 @@ def test_menu_and_input_text_paths_use_unicode_safe_conversion():
     assert "_vnf_player_visible_text(lbl)" in source
     assert "_vnf_stringify(label) or \"\"" in source
     assert 'u"".join(_vnf_text(part) for part in text)' in source
+
 
 def test_shim_has_action_label_fallback_for_image_buttons():
     source = SHIM.read_text(encoding="utf-8")
@@ -1538,6 +1588,7 @@ def test_shim_has_action_label_fallback_for_image_buttons():
     assert "label = _vnf_action_label_hint(action)" in source
     assert 'getattr(func, "__name__", "") == "_returns"' in source
     assert '"_page"' in source
+
 
 def test_focus_choice_action_dedup_uses_normalized_label_key():
     renpy = types.SimpleNamespace(
@@ -1585,6 +1636,7 @@ def test_focus_choice_action_dedup_uses_normalized_label_key():
 
     assert result == [actions[0], actions[2]]
 
+
 def assigned_names(fn: ast.FunctionDef) -> set[str]:
     out: set[str] = set()
     for node in ast.walk(fn):
@@ -1593,10 +1645,12 @@ def assigned_names(fn: ast.FunctionDef) -> set[str]:
                 out.add(target.id)
     return out
 
+
 def test_shim_python_blocks_parse():
     blocks = iter_python_blocks(SHIM.read_text(encoding="utf-8"))
     assert len(blocks) >= 4
     parse_shim_python()
+
 
 def test_bridge_mutations_share_one_source_ordered_outbox():
     module = parse_shim_python()
@@ -1614,6 +1668,7 @@ def test_bridge_mutations_share_one_source_ordered_outbox():
     assert "self._post" in ast.unparse(outbox_worker)
     assert "_queue_post" in ast.unparse(push_request)
 
+
 def _dedup_only_client(namespace):
     """Pure dedup fixtures need neither network activity nor retained threads."""
     client = namespace["VNFBridgeClient"](types.SimpleNamespace(enabled=False))
@@ -1627,6 +1682,7 @@ def _dedup_only_client(namespace):
         worker.join(1)
         assert not worker.is_alive()
     return client
+
 
 def test_choice_request_caption_is_registered_for_screen_text_dedup():
     import threading
@@ -1686,6 +1742,7 @@ def test_choice_request_caption_is_registered_for_screen_text_dedup():
     })
     assert after_resolution["texts"] == ["Should I tell him?"]
 
+
 @pytest.mark.parametrize("boundary", ["game_started", "game_resumed", "mod_loaded"])
 def test_timeline_boundary_retires_request_caption_dedup(boundary):
     import threading
@@ -1712,6 +1769,7 @@ def test_timeline_boundary_retires_request_caption_dedup(boundary):
 
     assert scraped["texts"] == ["Old prompt"]
 
+
 def test_choice_request_dedup_uses_python2_safe_string_predicate():
     source = ast.unparse(
         function_node(parse_shim_python(), "_dedup_event")
@@ -1719,6 +1777,7 @@ def test_choice_request_dedup_uses_python2_safe_string_predicate():
 
     assert "isinstance(c, basestring)" in source
     assert "isinstance(c, str)" not in source
+
 
 def test_bridge_outbox_sends_prior_events_before_sync_boundary():
     import threading
@@ -1754,6 +1813,7 @@ def test_bridge_outbox_sends_prior_events_before_sync_boundary():
         ("/event", "story", 1),
         ("/request", "choice", 2),
     ]
+
 
 def test_bridge_outbox_preserves_a_concurrent_burst_before_request_boundary():
     """A loaded producer burst remains one contiguous source chronology."""
@@ -1803,6 +1863,7 @@ def test_bridge_outbox_preserves_a_concurrent_burst_before_request_boundary():
     assert [source_seq for _path, source_seq in sent] == list(range(1, 202))
     assert sent[-1] == ("/request", 201)
 
+
 def test_screenshot_lane_cannot_block_story_request_barrier():
     import threading
     import types
@@ -1843,6 +1904,7 @@ def test_screenshot_lane_cannot_block_story_request_barrier():
     assert result == {"ok": True}
     assert sent == [("/request", "choice_request", client._source_id)]
     release_screenshot.set()
+
 
 def test_screenshot_lane_coalesces_waiting_frames_to_latest():
     import threading
@@ -1886,6 +1948,7 @@ def test_screenshot_lane_coalesces_waiting_frames_to_latest():
         time.sleep(0.01)
 
     assert sent == ["A", "C"]
+
 
 def test_repeated_bridge_failures_attempt_async_backlog_and_retain_barrier():
     import threading
@@ -1950,6 +2013,7 @@ def test_repeated_bridge_failures_attempt_async_backlog_and_retain_barrier():
         assert not client._outbox
         assert type(client._outbox) is namespace["_VNF_NATIVE_LIST_TYPE"]
 
+
 def test_bridge_failure_fast_drain_does_not_shorten_barrier_timeout():
     import threading
     import time
@@ -1996,6 +2060,7 @@ def test_bridge_failure_fast_drain_does_not_shorten_barrier_timeout():
         client._closed = True
         with client._outbox_condition:
             client._outbox_condition.notify_all()
+
 
 def test_bridge_barrier_expires_in_queue_without_late_submission():
     import threading
@@ -2051,6 +2116,7 @@ def test_bridge_barrier_expires_in_queue_without_late_submission():
     assert elapsed < 0.5
     assert sent == [("/event", "narration"), ("/reset", "probe")]
 
+
 def test_menu_teardown_cancels_current_replacement_request_id():
     from test_autoskip_handover import pipeline
 
@@ -2083,6 +2149,7 @@ def test_menu_teardown_cancels_current_replacement_request_id():
                if event["type"] in ("choice_resolved", "choice_withdrawn")]
     assert [(event["type"], event["request_id"]) for event in endings] == [
         ("choice_resolved", "request-2")]
+
 
 def test_resolution_expired_behind_request_is_retried_in_order():
     import threading
@@ -2190,6 +2257,7 @@ def test_resolution_expired_behind_request_is_retried_in_order():
             worker.join(2)
             assert not worker.is_alive()
 
+
 @pytest.mark.parametrize(
     "delivery_mode", ["not_accepted", "accepted"])
 def test_critical_event_retries_in_place_before_later_story_output(
@@ -2274,6 +2342,7 @@ def test_critical_event_retries_in_place_before_later_story_output(
             worker.join(2)
         assert all(not worker.is_alive() for worker in workers)
 
+
 def test_successful_critical_event_does_not_restart_without_pending_command():
     import threading
     import time
@@ -2323,6 +2392,7 @@ def test_successful_critical_event_does_not_restart_without_pending_command():
     assert following_observation.wait(2.0)
     assert client._critical_event_items == {}
     assert restarts == []
+
 
 @pytest.mark.parametrize("status", [403, 409])
 def test_terminal_critical_event_rejection_suspends_without_unblocking(status):
@@ -2378,6 +2448,7 @@ def test_terminal_critical_event_rejection_suspends_without_unblocking(status):
             client._outbox_condition.notify_all()
         client._outbox_worker_thread.join(5)
         assert not client._outbox_worker_thread.is_alive()
+
 
 def test_critical_event_acceptance_unknown_is_retained_deterministically():
     import threading
@@ -2445,6 +2516,7 @@ def test_critical_event_acceptance_unknown_is_retained_deterministically():
     assert attempts[0]["_source_seq"] == attempts[1]["_source_seq"]
     assert len(state.transcript) == 1
     assert client._critical_event_items == {}
+
 
 def test_critical_retry_uses_fresh_timeout_after_caller_budget_expires():
     import threading
@@ -2530,6 +2602,7 @@ def test_critical_retry_uses_fresh_timeout_after_caller_budget_expires():
                 worker.join(5.0)
                 assert not worker.is_alive()
 
+
 def test_shim_forwards_nonce_to_all_command_results():
     source = SHIM.read_text(encoding="utf-8")
 
@@ -2545,6 +2618,7 @@ def test_shim_forwards_nonce_to_all_command_results():
     assert "finally:" in source
     assert "_vnf_client.push_event = _old_push_event" in source
     assert "_vnf_client.push_event_sync = _old_push_event_sync" in source
+
 
 def test_critical_outbox_state_is_native_and_pauses_command_consumption():
     source = SHIM.read_text(encoding="utf-8")
@@ -2570,6 +2644,7 @@ def test_critical_outbox_state_is_native_and_pauses_command_consumption():
     ):
         function_source = ast.unparse(function_node(module, function_name))
         assert "has_pending_critical_events" in function_source
+
 
 def test_pending_command_is_not_executed_across_critical_barrier():
     pending = {"name": "set", "args": {}, "nonce": "set-2"}
@@ -2598,6 +2673,7 @@ def test_pending_command_is_not_executed_across_critical_barrier():
     assert ns["_vnf_pending_command_box"][0] is pending
     assert calls == []
 
+
 def test_shim_save_load_emit_matching_command_results_without_fake_quick_aliases():
     source = SHIM.read_text(encoding="utf-8")
 
@@ -2614,6 +2690,7 @@ def test_shim_save_load_emit_matching_command_results_without_fake_quick_aliases
     successes = [row for row in fields if row.get("success") == "True"]
     assert len(successes) == 1
     assert successes[0]["slot"] == "slot"
+
 
 def test_shim_load_resets_only_after_load_success_signal():
     source = SHIM.read_text(encoding="utf-8")
@@ -2642,6 +2719,7 @@ def test_shim_load_resets_only_after_load_success_signal():
     assert "_vnf_after_load_callback()" not in declined
     assert "success=False" in declined
 
+
 def test_native_load_and_rollback_emit_resume_events():
     module = parse_shim_python()
     after_load = function_node(module, "_vnf_after_load_callback")
@@ -2658,6 +2736,7 @@ def test_native_load_and_rollback_emit_resume_events():
     assert "_vnf_finish_rollback_resume()" in observe_rollback_source
     assert "game_resumed" in finish_source and "rollback" in finish_source
 
+
 class _FakeRewindExports:
     def __init__(self, can_rollback_value):
         self._can_rollback_value = can_rollback_value
@@ -2665,12 +2744,14 @@ class _FakeRewindExports:
     def can_rollback(self):
         return self._can_rollback_value
 
+
 class _FakeRewindGame:
     def __init__(self, context_rollback):
         self._context = types.SimpleNamespace(rollback=context_rollback)
 
     def context(self):
         return self._context
+
 
 class _FakeRewindRenpy:
     """Stubs only the can_rollback() signals _vnf_cmd_rewind consults.
@@ -2695,6 +2776,7 @@ class _FakeRewindRenpy:
         self.store = types.SimpleNamespace(_rollback=store_rollback)
         self.game = _FakeRewindGame(context_rollback)
 
+
 class _FakeRollbackAction:
     """Stand-in for the common00 ``Rollback`` screen action."""
 
@@ -2702,12 +2784,14 @@ class _FakeRollbackAction:
         self.args = args
         self.kwargs = kwargs
 
+
 class _RewindRecordingClient:
     def __init__(self):
         self.events = []
 
     def push_event(self, event):
         self.events.append(event)
+
 
 def _load_rewind_namespace(fake_renpy, is_legacy):
     client = _RewindRecordingClient()
@@ -2725,6 +2809,7 @@ def _load_rewind_namespace(fake_renpy, is_legacy):
     )
     return ns, client
 
+
 def test_rewind_queues_rollback_when_checkpoint_available_on_renpy75():
     fake_renpy = _FakeRewindRenpy(can_rollback_value=True, rollback_enabled=True)
     ns, client = _load_rewind_namespace(fake_renpy, is_legacy=True)
@@ -2733,6 +2818,7 @@ def test_rewind_queues_rollback_when_checkpoint_available_on_renpy75():
 
     assert client.events == []  # No completion before the queued native call.
     assert isinstance(ns["_vnf_native_action_queue"], _FakeRollbackAction)
+
 
 def test_rewind_refusal_names_game_disabled_reason():
     # e.g. an adapter game's options.rpy sets config.rollback_enabled = False
@@ -2749,6 +2835,7 @@ def test_rewind_refusal_names_game_disabled_reason():
     assert event["reason"] == "rollback_disabled_by_game"
     assert event["error"] == "Rewind is disabled by the game. Use load() on a save to go back, or continue."
     assert ns["_vnf_native_action_queue"] is None
+
 
 def test_rewind_refusal_names_context_blocked_reason_on_renpy8():
     # A called screen / nested interaction (renpy.game.context().rollback
@@ -2769,6 +2856,7 @@ def test_rewind_refusal_names_context_blocked_reason_on_renpy8():
     assert event["reason"] == "context_blocks_rollback"
     assert "called screen" in event["error"]
 
+
 def test_rewind_refusal_names_no_checkpoint_reason_on_legacy():
     # rollback is enabled and no game-side gate applies -- can_rollback()
     # is False only because the rollback log has no checkpoint yet.
@@ -2781,6 +2869,7 @@ def test_rewind_refusal_names_no_checkpoint_reason_on_legacy():
     event = client.events[0]
     assert event["success"] is False
     assert event["reason"] == "no_checkpoint_yet"
+
 
 def test_shim_load_preserves_state_on_failure_and_resets_on_success():
     class LoadSucceeded(Exception):
@@ -2864,6 +2953,7 @@ def test_shim_load_preserves_state_on_failure_and_resets_on_success():
     assert attempt["receipt"]["slot"] == "1-1"
     assert attempt["restore"] is namespace["_vnf_runtime"]._vnf_restore
 
+
 def test_shim_transform_pipelines_log_failures_and_preserve_control_flow():
     source = SHIM.read_text(encoding="utf-8")
 
@@ -2880,6 +2970,7 @@ def test_shim_transform_pipelines_log_failures_and_preserve_control_flow():
         assert log_text in fn_source
         assert "_vnf_tb_module.format_exc()" in fn_source
 
+
 def test_shim_profiles_support_text_dialogue_advance_mode():
     source = SHIM.read_text(encoding="utf-8")
 
@@ -2894,6 +2985,7 @@ def test_shim_profiles_support_text_dialogue_advance_mode():
     assert "_reveal_time + vnf_player.post_reveal_hold" in source
     assert "_read_time + vnf_player.auto_advance_delay" in source
 
+
 def test_save_slot_redirect_has_logger_before_init_call():
     source = SHIM.read_text(encoding="utf-8")
     log_pos = source.index("def _vnf_log(msg):")
@@ -2901,6 +2993,7 @@ def test_save_slot_redirect_has_logger_before_init_call():
     init_call_pos = source.index("_vnf_apply_save_slot(vnf_player.save_slot)")
 
     assert log_pos < apply_pos < init_call_pos
+
 
 def test_act_command_handler_keeps_observation_metadata_in_runtime():
     module = parse_shim_python()
@@ -2914,6 +3007,7 @@ def test_act_command_handler_keeps_observation_metadata_in_runtime():
     assert not (names & (global_names(fn) | global_names(button)))
     assert names <= {node.attr for node in ast.walk(button) if isinstance(node, ast.Attribute)
                      and isinstance(node.value, ast.Name) and node.value.id == "_vnf_runtime"}
+
 
 def test_button_observation_queues_native_action_and_pending_click():
     module = parse_shim_python()
@@ -2929,6 +3023,7 @@ def test_button_observation_queues_native_action_and_pending_click():
     assert {node.attr for node in ast.walk(writer) if isinstance(node, ast.Attribute)
             and isinstance(node.ctx, ast.Store)} == {
                 "_vnf_native_action_queue", "_vnf_pending_click_action", "_vnf_pending_click"}
+
 
 def test_nvl_scroll_tracks_rebuilt_adjustment_with_same_geometry():
     """A Ren'Py interaction restart must not strand choice observation."""
@@ -2980,6 +3075,7 @@ def test_nvl_scroll_tracks_rebuilt_adjustment_with_same_geometry():
     now[0] = 14.1
     assert ns["_vnf_nvl_scroll_in_progress"]() is False
 
+
 def test_nvl_scroll_rebuilt_before_bottom_clears_prior_settle_time():
     class Adjustment:
         def __init__(self, value):
@@ -3024,6 +3120,7 @@ def test_nvl_scroll_rebuilt_before_bottom_clears_prior_settle_time():
     assert scroll.adj is live_adjustment
     assert scroll.done_time is None
 
+
 def test_nvl_scroll_bottom_observed_outside_tick_starts_grace_period():
     adjustment = types.SimpleNamespace(range=600, page=300, value=600)
     scroll = types.SimpleNamespace(
@@ -3049,6 +3146,7 @@ def test_nvl_scroll_bottom_observed_outside_tick_starts_grace_period():
     assert scroll.done_time == 12.0
     now[0] = 14.1
     assert ns["_vnf_nvl_scroll_in_progress"]() is False
+
 
 def test_nvl_scroll_gate_rebuild_before_bottom_restarts_settle_time():
     old_adjustment = types.SimpleNamespace(range=600, page=300, value=600)
@@ -3077,6 +3175,7 @@ def test_nvl_scroll_gate_rebuild_before_bottom_restarts_settle_time():
     live_adjustment.value = 600
     assert ns["_vnf_nvl_scroll_in_progress"]() is True
     assert scroll.done_time == 12.0
+
 
 def test_choice_observation_has_progress_lease_and_hard_deadline():
     now = [15.0]
@@ -3130,6 +3229,7 @@ def test_choice_observation_has_progress_lease_and_hard_deadline():
     ns["_vnf_execute_observation"]()
     assert finished == [True]
 
+
 def test_choice_observation_deadline_stays_inside_bridge_idle_budget():
     request = types.SimpleNamespace()
     ns = load_shim_functions(
@@ -3154,10 +3254,12 @@ def test_choice_observation_deadline_stays_inside_bridge_idle_budget():
     vnf_player.action_timeout = object()
     assert ns["_vnf_begin_observation"](4) == 90.0
 
+
 def test_act_button_observation_skips_main_menu_context():
     source = SHIM.read_text(encoding="utf-8")
     assert 'not getattr(renpy.store, "main_menu", False)' in source
     assert 'matched_screen not in ("menu", "main_menu")' in source
+
 
 def test_direct_choice_observation_delay_is_numeric_for_cli_consumers():
     source = SHIM.read_text(encoding="utf-8")
@@ -3168,6 +3270,7 @@ def test_direct_choice_observation_delay_is_numeric_for_cli_consumers():
     assert 'type="observation_started"' in body
     assert "delay=0.0" in body
     assert "delay=None" not in body
+
 
 def _exact_button_shim_interactions():
     """A reconstructed recorded surface: a KIT button alongside a story
@@ -3188,6 +3291,7 @@ def _exact_button_shim_interactions():
          "display_label": "KIT"},
     ]
 
+
 def _load_resolve_act_interaction(interactions, aliases=None):
     return load_shim_functions(
         "_vnf_resolve_act_interaction",
@@ -3199,10 +3303,12 @@ def _load_resolve_act_interaction(interactions, aliases=None):
         },
     )
 
+
 @pytest.mark.parametrize("target", ["KIT", "LOG", "The"])
 def test_act_resolver_short_absent_control_does_not_select_story(target):
     ns = _load_resolve_act_interaction(_exact_button_shim_interactions()[:3])
     assert ns["_vnf_resolve_act_interaction"]({"label": target}) == (None, None)
+
 
 def test_act_resolver_exact_button_wins_over_fuzzy_toolkit_choice():
     """act(target="KIT") must resolve to the exact KIT button, never
@@ -3215,6 +3321,7 @@ def test_act_resolver_exact_button_wins_over_fuzzy_toolkit_choice():
     assert matched is not None
     assert matched["id"] == "hud:KIT"
 
+
 def test_act_resolver_exact_story_choice_label_still_resolves():
     ns = _load_resolve_act_interaction(_exact_button_shim_interactions())
 
@@ -3226,6 +3333,7 @@ def test_act_resolver_exact_story_choice_label_still_resolves():
     assert ambiguous is None
     assert matched is not None
     assert matched["id"] == "3"
+
 
 def test_act_resolver_fuzzy_match_refuses_when_ambiguous():
     """Without an exact hit, a fuzzy target must land on exactly one
@@ -3246,6 +3354,7 @@ def test_act_resolver_fuzzy_match_refuses_when_ambiguous():
         "map:HABITAT", "map:HABITAT_LOG",
     }
 
+
 def test_act_resolver_exact_match_ties_across_categories_refuse():
     """A target that exactly matches BOTH a story choice and a button must
     refuse instead of silently preferring one category."""
@@ -3265,6 +3374,7 @@ def test_act_resolver_exact_match_ties_across_categories_refuse():
     assert ambiguous is not None
     assert {itr["source"] for itr in ambiguous} == {"choice", "button"}
 
+
 def test_act_resolver_numeric_index_is_unambiguous():
     ns = _load_resolve_act_interaction(_exact_button_shim_interactions())
 
@@ -3273,6 +3383,7 @@ def test_act_resolver_numeric_index_is_unambiguous():
     assert ambiguous is None
     assert matched is not None
     assert matched["id"] == "hud:KIT"
+
 
 def test_act_command_pushes_candidate_list_on_ambiguous_target():
     """The command handler surfaces every candidate and never queues a
@@ -3312,6 +3423,7 @@ def test_act_command_pushes_candidate_list_on_ambiguous_target():
     assert ns["_vnf_native_action_queue"] is None
     assert ns["_vnf_pending_click"] is None
 
+
 def test_interaction_builder_uniquifies_duplicate_ids():
     ns = load_shim_functions("_vnf_build_interactions", namespace={
         "_vnf_normalize_quotes": lambda text: text})
@@ -3319,6 +3431,7 @@ def test_interaction_builder_uniquifies_duplicate_ids():
                     type="button", index=i) for i in (1, 2)]
     rows = ns["_vnf_build_interactions"](actions, set_global=False)
     assert [row["id"] for row in rows] == ["inventory:Use", "inventory:Use#2"]
+
 
 def test_selected_state_survives_real_action_and_interaction_builders():
     ns = load_shim_functions(
@@ -3342,6 +3455,7 @@ def test_selected_state_survives_real_action_and_interaction_builders():
         }], [])
         assert menus[0]["disabled"] is selected
 
+
 def test_stock_menu_return_is_navigation_but_valued_return_stays_choice():
     ns = load_shim_functions("_vnf_categorize_action", namespace={
         "_VNF_SCREEN_CATEGORIES": {}, "_VNF_NAV_ACTIONS": frozenset(), "_VNF_QUICK_FILE_ACTIONS": frozenset(), "_VNF_FILE_SLOT_SCREENS": frozenset(),
@@ -3351,6 +3465,7 @@ def test_stock_menu_return_is_navigation_but_valued_return_stays_choice():
     assert ns["_vnf_categorize_action"](action) == "nav"
     assert ns["_vnf_categorize_action"](dict(action, action_strs=["Return value=yes"])) == "choice"
     assert ns["_vnf_categorize_action"](dict(action, screen="star_map_screen")) == "choice"
+
 
 def test_focus_toggle_selection_is_sampled_and_changes_scrape_signature():
     scrape = function_node(parse_shim_python(), "_vnf_scrape_visible_screens")
@@ -3373,6 +3488,7 @@ def test_focus_toggle_selection_is_sampled_and_changes_scrape_signature():
     assert results[0] != results[1]
     assert '"is_selected": _focus_selected' in SHIM.read_text(encoding="utf-8")
 
+
 def test_wait_after_action_hint_flows_to_button_act_result():
     source = SHIM.read_text(encoding="utf-8")
     function_node(parse_shim_python(), "_vnf_build_action_list")
@@ -3382,6 +3498,7 @@ def test_wait_after_action_hint_flows_to_button_act_result():
     assert '"_wait_after_action"' in source
     assert 'interaction["wait_after_action"] = bool(a["_wait_after_action"])' in source
     assert 'wait_after_action=_itr_matched.get("wait_after_action")' in source
+
 
 def test_story_navigation_commands_are_distinct_from_overlay_back():
     source = SHIM.read_text(encoding="utf-8")
@@ -3421,6 +3538,7 @@ def test_story_navigation_commands_are_distinct_from_overlay_back():
     assert len(constructors) == 1 and [(kw.arg, kw.value.value) for kw in constructors[0].keywords] == [('force', False)]
     assert '_vnf_queue_native_command(cmd_name, cmd_args, RollForward(), kind="rollforward")' in source
 
+
 def test_manual_advance_refuses_during_pre_request_menu_window():
     ns = load_shim_functions(
         "_vnf_story_advance_block_reason",
@@ -3441,6 +3559,7 @@ def test_manual_advance_refuses_during_pre_request_menu_window():
     assert ns["_vnf_story_advance_block_reason"]() == dict(success=False, execution_applied=False,
         reason="choice_active", error="A choice/menu interaction is active; use act().")
 
+
 def test_unavailable_roll_forward_is_not_exposed_as_an_action():
     renpy = types.SimpleNamespace(exports=types.SimpleNamespace(
         roll_forward_info=lambda: None))
@@ -3460,6 +3579,7 @@ def test_unavailable_roll_forward_is_not_exposed_as_an_action():
     assert ns["_vnf_action_transform_unavailable_roll_forward"](
         actions, {}) == actions
 
+
 def test_auto_advance_on_uses_enable_helper_once():
     source = SHIM.read_text(encoding="utf-8")
     function_node(parse_shim_python(), "_vnf_cmd_auto_advance_on")
@@ -3471,6 +3591,7 @@ def test_auto_advance_on_uses_enable_helper_once():
         == 1
     )
     assert "_vnf_enable_auto_advance()" in source
+
 
 def test_command_results_declare_gameplay_causal_boundaries():
     source = SHIM.read_text(encoding="utf-8")
@@ -3503,6 +3624,7 @@ def test_command_results_declare_gameplay_causal_boundaries():
         source.index("    def _vnf_cmd_auto_advance_on")
     ]
     assert 'kind="skip"' in skip_source
+
 
 def test_command_failure_with_unprintable_exception_still_emits_result():
     class UnprintableError(Exception):
@@ -3568,6 +3690,7 @@ def test_command_failure_with_unprintable_exception_still_emits_result():
     }
     assert client.methods == ["sync", "sync"]
 
+
 def test_nonce_command_handler_async_result_is_promoted_to_sync_delivery():
     class RecordingClient:
         def __init__(self):
@@ -3621,8 +3744,10 @@ def test_nonce_command_handler_async_result_is_promoted_to_sync_delivery():
         "nonce": "nonce-1",
     }]
 
+
 class _OutboxDrained(BaseException):
     """Raised where the ordered worker would idle: its outbox is empty."""
+
 
 def drain_outbox_synchronously(client):
     """Run the client's ordered worker on this thread until it would idle.
@@ -3646,6 +3771,7 @@ def drain_outbox_synchronously(client):
         pass
     finally:
         condition.wait = wait
+
 
 @pytest.mark.parametrize("first_receipt", ["pending", "delivered"])
 def test_cached_command_replay_does_not_duplicate_bridge_receipt(first_receipt):
@@ -3727,6 +3853,7 @@ def test_cached_command_replay_does_not_duplicate_bridge_receipt(first_receipt):
     assert state.transcript[0]["type"] == "command_result"
     assert state.transcript[0]["nonce"] == "nonce-1"
 
+
 def test_full_restart_diag_does_not_filter_native_arguments():
     fn = function_node(parse_shim_python(), "_vnf_diag_full_restart")
     assert fn.args.vararg.arg == "args" and fn.args.kwarg.arg == "kwargs"
@@ -3736,6 +3863,17 @@ def test_full_restart_diag_does_not_filter_native_arguments():
     assert len(calls) == 1
     assert isinstance(calls[0].args[0], ast.Starred)
     assert calls[0].keywords[0].arg is None
+
+
+# ---------------------------------------------------------------------------
+# Launch-file handshake (executable slice)
+#
+# steam:// launches don't inherit the vnflight launcher's env, so the shim
+# reads game/vnflight_launch.json as an env-overriding source.  These tests
+# exec the reader + VNFPlayerConfig slice out of the shim and drive it with
+# real files.
+# ---------------------------------------------------------------------------
+
 
 def _launch_file_namespace(gamedir):
     """Exec the launch-file reader + VNFPlayerConfig slice from the shim."""
@@ -3787,6 +3925,7 @@ def _launch_file_namespace(gamedir):
     exec(compile(sliced, str(shim_path), "exec"), namespace)
     return namespace, sliced
 
+
 def _write_launch_json(gamedir, payload):
     import json as json_mod
 
@@ -3794,11 +3933,25 @@ def _write_launch_json(gamedir, payload):
     path.write_text(json_mod.dumps(payload), encoding="utf-8")
     return path
 
+
 def _set_launch_env(monkeypatch, bridge, token, save):
     monkeypatch.setenv("VNFLIGHT_ENABLED", "1")
     monkeypatch.setenv("VNFLIGHT_BRIDGE_URL", bridge)
     monkeypatch.setenv("VNFLIGHT_SHIM_TOKEN", token)
     monkeypatch.setenv("VNFLIGHT_SAVE_SLOT", save)
+
+
+# ---------------------------------------------------------------------------
+# Screenshot push throttle (executable slice)
+#
+# `_vnf_capture_screenshot` is the single choke point for every screenshot
+# path (interaction callback, scene change, 6.x tick, manual command).  Under
+# auto-advance + restart_interaction churn the callbacks fire ~20x/sec; the
+# min-interval + content-dedup gates keep that from saturating the bridge.
+# These tests exec the throttle slice out of the shim and drive it with a
+# controllable clock + capture bytes.
+# ---------------------------------------------------------------------------
+
 
 class _FakeClock:
     def __init__(self):
@@ -3807,12 +3960,14 @@ class _FakeClock:
     def time(self):
         return self.now
 
+
 class _RecordingClient:
     def __init__(self):
         self.pushes = []
 
     def push_event(self, event):
         self.pushes.append(event)
+
 
 def _screenshot_namespace(clock, client, player, capture):
     """Exec the throttle state + `_vnf_capture_screenshot` slice from the shim.
@@ -3857,6 +4012,7 @@ def _screenshot_namespace(clock, client, player, capture):
     exec(compile(sliced, str(SHIM), "exec"), namespace)
     return namespace, sliced
 
+
 def _screenshot_player():
     import types
 
@@ -3867,6 +4023,17 @@ def _screenshot_player():
         screenshot_min_interval=1.0,
         debug=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Turbo mode (executable slice)
+#
+# Turbo is the "render as fast as the engine allows" switch for agent-driven
+# validation runs: instant text, no transitions, clamped scripted pauses.
+# Everything it touches is saved on the way in, so these tests care mostly
+# about the restore path and about the pause patch NOT stacking.
+# ---------------------------------------------------------------------------
+
 
 def _turbo_namespace(player=None, preferences=None, pause=None):
     """Exec the turbo block out of the shim against a fake Ren'Py."""
@@ -3937,6 +4104,19 @@ def _turbo_namespace(player=None, preferences=None, pause=None):
     namespace["_stash_calls"] = stash_calls
     return namespace, sliced
 
+
+# ---------------------------------------------------------------------------
+# Panel (overlay / modal) text freshness
+#
+# A registered blocking overlay — Echoes' KIT/LOG/MAP, an adapter game's
+# inventory/journal — draws a snapshot of live state: item counts, rows that
+# only exist while something is held.  The scrape's delta filter exists for
+# the opposite kind of screen (NVL history, terminal scrollback), and it used
+# to swallow a re-shown panel whose lines had been emitted once before, so the
+# panel body read as whatever happened to be new on the screens underneath.
+# ---------------------------------------------------------------------------
+
+
 def _panel_text_helpers():
     return load_shim_functions(
         "_vnf_panel_text_tags",
@@ -3944,6 +4124,7 @@ def _panel_text_helpers():
         "_vnf_scrape_text_pairs",
         "_vnf_modal_delta_texts",
     )
+
 
 def _kit_scrape(counts, conditional=None):
     """Texts + per-text screen tags for one KIT-open scrape.
@@ -3961,11 +4142,25 @@ def _kit_scrape(counts, conditional=None):
         sources.append("equipment_screen")
     return texts, sources
 
+
+# ---------------------------------------------------------------------------
+# Menu-caption attribution (executable slice)
+#
+# Ren'Py speaks a `menu:` caption through the NARRATOR from
+# ast.Menu.execute(), a path that never updates store._last_say_who.  The
+# stale value still names whoever spoke last, so without a guard the
+# caption is published as that character's dialogue -- live Echoes runs
+# rendered Elara's interior prompts as "[Dr. Chen] Should I tell him?".
+# ---------------------------------------------------------------------------
+
+
 class _FakeMenuNode:
     """Stand-in for renpy.ast.Menu."""
 
+
 class _FakeSayNode:
     """Stand-in for renpy.ast.Say."""
+
 
 class _FakeCharacter:
     def __init__(self, name, kind=None):
@@ -3974,6 +4169,7 @@ class _FakeCharacter:
         # retain it.  Character(kind=nvl) exposes both mode and display type.
         self.mode = kind or "adv"
         self.display_args = {"type": "nvl" if kind == "nvl" else "say"}
+
 
 def _character_callback_env(node, last_say_who, last_say_what,
                             characters=None, mode="adv", string_types=str,
@@ -4088,6 +4284,7 @@ def _character_callback_env(node, last_say_who, last_say_what,
         return ns["_vnf_character_callback"], pushed, state
     return ns["_vnf_character_callback"], pushed
 
+
 def _nvl_occurrence_env():
     """Load the occurrence reconciler with Ren'Py-like name resolution."""
     pushed: list[dict] = []
@@ -4120,6 +4317,7 @@ def _nvl_occurrence_env():
         },
     )
     return ns, pushed, occurrences
+
 
 def _after_load_observer_env(lifecycle, *, renpy6, latch_pending,
                              after_rollback):
@@ -4156,6 +4354,7 @@ def _after_load_observer_env(lifecycle, *, renpy6, latch_pending,
         },
     )
 
+
 def _load_choice_merge_fns():
     source = SHIM.read_text(encoding="utf-8")
     start = source.index("    def _vnf_normalize_focus_label(label):")
@@ -4178,6 +4377,7 @@ def _load_choice_merge_fns():
     exec(compile(sliced, str(SHIM), "exec"), namespace)
     namespace["_test_logged"] = logged
     return namespace
+
 
 def _run_cmd_back(*, called_screen=None, modal=None, generic_game_menu=False,
                   screens=(), registered=(), passive=(), panel_lookup=None, rewind=True):
@@ -4209,6 +4409,19 @@ def _run_cmd_back(*, called_screen=None, modal=None, generic_game_menu=False,
     ns["_vnf_cmd_back"]("back", {})
     return events
 
+
+# ---------------------------------------------------------------------------
+# Modal overlay PRESENTATION
+#
+# Blocking says "this screen owns input".  Modal says "the player sees this
+# INSTEAD of the scene", which is a different question and needs its own
+# declaration: an adapter game's journal is blocking but sits beside its dialogue,
+# while Echoes' LOG/KIT/MAP paint a full-screen scrim over the observatory.
+# The consumer needs the second fact to know whether to layer the panel's rows
+# over the scene or present the panel as the whole surface.
+# ---------------------------------------------------------------------------
+
+
 def _overlay_registry_functions():
     return load_shim_functions(
         "_vnf_register_overlay_screen",
@@ -4221,6 +4434,7 @@ def _overlay_registry_functions():
             "_vnf_modal_overlay_screens": set(),
         },
     )
+
 
 def _restore_test_env():
     ctx = types.SimpleNamespace(current="after_load_dialogue", return_stack=["saved_say"],
@@ -4240,12 +4454,21 @@ def _restore_test_env():
             "_vnf_client": client})
     return ns, runtime, ctx, queued
 
+
 def _capture_restore_test_frame(ns, interactions):
     assert ns["_vnf_begin_restore_capture"]()
     ns["_vnf_record_restore_screen"](
         {"type": "screen_content", "texts": [], "buttons": []}, [])
     ns["_vnf_restore_event"]({"type": "game_state", "interactions": interactions})
     ns["_vnf_finish_restore_capture"]()
+
+
+# --- A pending choice act is never dropped silently -------------------------
+# The choice receipt carries execution_pending=True; the bridge keeps the act
+# "accepted" until a final result arrives.  Every path that ends the menu must
+# therefore settle the nonce, or the act waits for the lease expiry and is then
+# blamed on the game.
+
 
 class _PendingChoiceRequest:
     def __init__(self, nonce="n1", target=2, value_map=None):
@@ -4260,6 +4483,7 @@ class _PendingChoiceRequest:
         self.action_nonce = None
         self.obs_target = None
 
+
 class _PendingChoiceClient:
     def __init__(self):
         self.events = []
@@ -4270,12 +4494,14 @@ class _PendingChoiceClient:
     def cancel_request_retry(self, _request_id):
         pass
 
+
 class _PendingChoicePreresolve:
     final_target = None
     final_value_map = None
 
     def reset(self):
         pass
+
 
 def _load_pending_choice_fns(request, client, preresolve=None, shim_flag=None):
     return load_shim_functions(
@@ -4295,6 +4521,10 @@ def _load_pending_choice_fns(request, client, preresolve=None, shim_flag=None):
             "_vnf_text": lambda value, default=u"": str(value),
         },
     )
+
+
+# --- Menu values are unwrapped exactly as Ren'Py returns them ----------------
+
 
 def _load_choice_return_value():
     class ChoiceReturn:

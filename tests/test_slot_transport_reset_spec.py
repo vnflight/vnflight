@@ -14,6 +14,7 @@ Zero ``ThreadingHTTPServer`` sockets and zero ``time.sleep`` calls:
   size-based journal maintenance, retained reset receipts & log rotation
 """
 from __future__ import annotations
+from vnflight import bridge_http
 
 import copy
 import json
@@ -1156,7 +1157,7 @@ def test_st8_generation_bridgehandler_setup_closed_socket_headerconnecti(tmp_pat
         is_empty=lambda: True,
     )
     with monkeypatch.context() as mp:
-        mp.setattr(bridge_mod, "_schedule_shutdown", lambda s: shut_scheduled.append(s))
+        mp.setattr(bridge_http, "_schedule_shutdown", lambda s: shut_scheduled.append(s))
         srv._retry_journals()
     assert shut_scheduled == [srv]
 

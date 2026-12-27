@@ -1,4 +1,5 @@
 """Launch failures retain a cleanup address without sacrificing a running game."""
+from vnflight import lifecycle_handlers
 import socket
 
 import pytest
@@ -54,7 +55,7 @@ def test_private_replacement_preserves_game_when_existing_bridge_is_unreachable(
     # state remains in place, so a premature stop would kill this fixture.
     monkeypatch.setattr(client, "is_up", lambda **kw: False)
     ctx = handlers.HandlerContext(client)
-    monkeypatch.setattr(handlers, "_run_cli",
+    monkeypatch.setattr(lifecycle_handlers, "_run_cli",
                         lambda *a, **kw: pytest.fail("must not stop or spawn through CLI"))
     result = handlers.handle_launch(ctx, dict(game_id="fixture", _stop_existing=True))
     assert result["reason"] == "bridge_unavailable"

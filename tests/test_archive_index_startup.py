@@ -7,7 +7,7 @@ import socket
 
 import pytest
 
-from vnflight import bridge as module
+from vnflight import slot_manager as module
 from vnflight.bridge import BridgeHandler, SlotManager, ThreadedHTTPServer
 from test_archive_read_retry import sealed_archive
 

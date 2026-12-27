@@ -3,17 +3,15 @@ import json
 
 import pytest
 
-from vnflight import act_settle, cli, client, handlers, mcp, overlay_presentation, presentation_lane
+from clock_helpers import HOST_CLOCK_MODULES, install_clock
+from vnflight import cli, client, handlers, mcp, overlay_presentation
 from test_client_elapsed_clock import Clock
 from test_mcp_capabilities import _capture_tool_arguments, provisioned_mcp_runtime
 
 
 @pytest.fixture
 def clock(monkeypatch):
-    clock = Clock()
-    for module in (act_settle, cli, client, handlers, mcp, overlay_presentation, presentation_lane):
-        monkeypatch.setattr(module, 'time', clock)
-    return clock
+    return install_clock(monkeypatch, Clock(), (*HOST_CLOCK_MODULES, mcp, overlay_presentation))
 
 
 def scripted_transport(peer, clock, monkeypatch, family):

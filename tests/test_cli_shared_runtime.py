@@ -1,4 +1,6 @@
 """CLI adapters exercise the same consumption and receipt rules as MCP."""
+from vnflight import lifecycle_handlers
+from vnflight import navigation_handlers
 import json
 from argparse import Namespace
 
@@ -211,7 +213,7 @@ def test_input_runs_shared_post_input_hook_once_and_saves_held_story(monkeypatch
     def after_input(ctx, result, text, **kwargs):
         calls.append(text)
         ctx.client._prefetched_events = [held]
-    monkeypatch.setattr(handlers, "_run_after_input_text_hook", after_input)
+    monkeypatch.setattr(navigation_handlers, "_run_after_input_text_hook", after_input)
     monkeypatch.setattr(cli, "_make_session", lambda *a: client)
     saved = []
     monkeypatch.setattr(cli, "_save_session", lambda *a: saved.append(list(client._prefetched_events)))
@@ -383,7 +385,7 @@ def test_cli_progress_lost_reply_is_a_failed_read_not_an_unconfirmed_action(monk
     client = MockClient()
     monkeypatch.setattr(cli, "_make_session", lambda *a: client)
     monkeypatch.setattr(cli, "_save_session", lambda *a: None)
-    monkeypatch.setattr(handlers, "_run_transport_bounded_command", lambda *a, **k: {
+    monkeypatch.setattr(lifecycle_handlers, "_run_transport_bounded_command", lambda *a, **k: {
         "ok": False, "success": False, "outcome_unconfirmed": True, "reason": "command_result_timeout"})
     rc = cli.cmd_progress(args(json=json_mode), object())
     out = capsys.readouterr().out

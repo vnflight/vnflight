@@ -46,7 +46,8 @@ def test_temporary_archive_error_recovers_on_same_manager(tmp_path, monkeypatch,
     # scheduling on the worker must not advance the archive retry clock.
     now = time.monotonic()
     clock = SimpleNamespace(**dict(vars(time), monotonic=lambda: now))
-    monkeypatch.setattr(bridge_module, "time", clock)
+    from vnflight import slot_manager
+    monkeypatch.setattr(slot_manager, "time", clock)
     with pytest.raises(Busy):
         restored.get_transaction_archive(slot)
     attempt = restored._archive_loads[slot]

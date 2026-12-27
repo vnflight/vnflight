@@ -1,4 +1,5 @@
 """Public recovery and lifecycle boundaries exercised over loopback."""
+from vnflight import lifecycle_handlers
 
 import asyncio
 import json
@@ -795,9 +796,9 @@ def test_stop_clears_slot_bound_submissions(monkeypatch, detached):
     )
     client._pending_load = dict(nonce="prior-load", instance_id="old-instance")
     ctx = handlers.HandlerContext(client=client)
-    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    monkeypatch.setattr(lifecycle_handlers, "_bridge_args", lambda *a: [])
     monkeypatch.setattr(
-        handlers,
+        lifecycle_handlers,
         "_run_cli",
         lambda *a, **kw: dict(
             ok=True,

@@ -1,4 +1,5 @@
 """Post-input command receipts distinguish scheduling from actual execution."""
+from vnflight import navigation_handlers
 import copy
 
 import pytest
@@ -16,7 +17,7 @@ def test_actual_input_handler_preserves_pending_nonce_without_confirming_child(m
     client._command_results['after_input_text'] = receipt
     original = copy.deepcopy(receipt)
     observed = []
-    monkeypatch.setattr(handlers, '_settle_after_input_text_hook_action',
+    monkeypatch.setattr(navigation_handlers, '_settle_after_input_text_hook_action',
                         lambda context, **kw: observed.append((context, kw)))
     result = handlers.handle_input_text(ctx, {'text': 'Owned', 'wait': wait})
     assert result['confirmed'] is True  # Existing native input outcome only.
@@ -40,7 +41,7 @@ def test_failed_or_unproven_hook_does_not_claim_execution(monkeypatch, receipt):
     client = MockClient(); ctx = handlers.HandlerContext(client)
     client._state = {'custom_commands': ['after_input_text']}
     client._command_results['after_input_text'] = receipt
-    monkeypatch.setattr(handlers, '_settle_after_input_text_hook_action',
+    monkeypatch.setattr(navigation_handlers, '_settle_after_input_text_hook_action',
                         lambda *a, **kw: pytest.fail('No executed action was proven'))
     # Missing screen is a readiness retry only; exhaust its bounded budget.
     if receipt.get('auto_confirm_skipped'):
@@ -67,7 +68,7 @@ def test_locator_rejection_is_visible_without_claiming_confirmation(monkeypatch)
             return dict(success=False, error=str(exc))
         pytest.fail('Locator-less mod click was admitted')
     client.command = hook
-    monkeypatch.setattr(handlers, '_settle_after_input_text_hook_action',
+    monkeypatch.setattr(navigation_handlers, '_settle_after_input_text_hook_action',
                         lambda *a, **kw: pytest.fail('Rejected child must not settle'))
     result = handlers.handle_input_text(ctx, {'text': 'Owned', 'wait': False})
     assert 'native_locator is required' in result['_after_input_text_error']

@@ -8,6 +8,7 @@ Covers:
 - ``src/vnflight/overlay_presentation.py`` (Contracts OP1-OP4 + OverlayPresentationStateMachine; clock-injected, zero HTTP)
 """
 from __future__ import annotations
+from vnflight import lifecycle_handlers
 
 import base64
 import copy
@@ -3736,7 +3737,7 @@ def test_vo_visual_handoff_rescan_hidden_lines_and_profile_visual_preservation(
         defs = {"see_visuals": False, "visual_scenes": True, "screenshot_size": [640, 360], "screenshot_outbox_mb": 8, **({"turbo": False} if with_turbo else {})}
         prof = {"see_visuals": True, "visual_scenes": True, "screenshot_size": [1280, 720], "screenshot_outbox_mb": 32, **({"turbo": True} if with_turbo else {})}
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_run_transport_bounded_command", lambda _c, nm, _p, **kw: (sent_p.append((nm, kw.get("changes"))), {"success": True, "defaults": dict(defs)} if nm == "get_defaults" else {"success": True, "applied": [{"key": "turbo", "old_value": True, "value": False}] if with_turbo else []})[1])
+            mp.setattr(lifecycle_handlers, "_run_transport_bounded_command", lambda _c, nm, _p, **kw: (sent_p.append((nm, kw.get("changes"))), {"success": True, "defaults": dict(defs)} if nm == "get_defaults" else {"success": True, "applied": [{"key": "turbo", "old_value": True, "value": False}] if with_turbo else []})[1])
             res_p = handlers.handle_set_profile(types.SimpleNamespace(config={"profiles": {"hybrid": prof}}, games_dir=None), {"profile": "default"})
         kept_p = {it["key"]: it for it in res_p["skipped"]}
         assert set(kept_p) == {"see_visuals", "visual_scenes", "screenshot_size", "screenshot_outbox_mb"} and all("value" not in it for it in kept_p.values())

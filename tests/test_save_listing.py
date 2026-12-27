@@ -1,4 +1,5 @@
 """The engine's physical slots remain discoverable without reading save pickles."""
+from vnflight import lifecycle_handlers
 from types import SimpleNamespace as NS
 
 import pytest
@@ -115,7 +116,7 @@ def test_invalid_page_never_reaches_engine_or_bridge(params, monkeypatch):
     run, reads = listing([], {})
     assert run(**params)["reason"] == "invalid_arguments"
     assert reads == []
-    monkeypatch.setattr(handlers, "_run_readonly_command",
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command",
                         lambda *a, **kw: pytest.fail("invalid page was sent"))
     assert handlers.handle_saves(HandlerContext(client=NS()), params)["reason"] == "invalid_arguments"
 
@@ -129,7 +130,7 @@ def test_mcp_and_cli_expose_a_readonly_listing(monkeypatch, capsys):
     def query(ctx, command, params, **kw):
         sent.append((command, kw))
         return dict(run(**kw), read_only=True)
-    monkeypatch.setattr(handlers, "_run_readonly_command", query)
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", query)
     client = NS()
     ctx = HandlerContext(client=client)
     monkeypatch.setattr(cli, "_make_session", lambda *a: client)
@@ -146,7 +147,7 @@ def test_mcp_and_cli_expose_a_readonly_listing(monkeypatch, capsys):
 
 
 def test_lost_listing_reply_is_a_failed_read_not_an_uncertain_save(monkeypatch):
-    monkeypatch.setattr(handlers, "_run_transport_bounded_command", lambda *a, **kw:
+    monkeypatch.setattr(lifecycle_handlers, "_run_transport_bounded_command", lambda *a, **kw:
         dict(success=False, transaction_state="acceptance_unknown", outcome_unconfirmed=True))
     result = handlers.handle_saves(HandlerContext(client=NS()), {})
     assert result["read_only"] and result["reason"] == "query_unavailable"
@@ -158,6 +159,6 @@ def test_lost_listing_reply_is_a_failed_read_not_an_uncertain_save(monkeypatch):
     dict(success=True, saves=[dict(slot="ok", name=12)]),
 ])
 def test_bad_listing_reply_reports_a_failed_read(reply, monkeypatch):
-    monkeypatch.setattr(handlers, "_run_readonly_command", lambda *a, **kw: reply)
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *a, **kw: reply)
     result = handlers.handle_saves(HandlerContext(client=NS()), {})
     assert result["reason"] == "invalid_save_list" and result["_tool_error"]

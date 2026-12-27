@@ -1,4 +1,5 @@
 """Short new paths, stable existing saves, and read-only launch preparation."""
+from vnflight import lifecycle_handlers
 import hashlib
 import os
 from pathlib import Path
@@ -129,7 +130,7 @@ def test_private_mcp_preflight_uses_the_child_session_root_before_stop(tmp_path,
                              is_up=lambda **kw: True)
     ctx = handlers.HandlerContext(client)
     calls = []
-    monkeypatch.setattr(handlers, 'handle_stop', lambda *args: calls.append('stop') or
+    monkeypatch.setattr(lifecycle_handlers, 'handle_stop', lambda *args: calls.append('stop') or
                         {'ok': False, 'error': 'fixture stops after read-only planning'})
     ctx.hooks.run_cli = lambda *args, **kwargs: pytest.fail('No child should start in this fixture')
     params = mcp.apply_private_launch_policy('launch', {'game_id': 'owned', 'save_slot': 'Agent'}, shared_bridge=False)
@@ -151,7 +152,7 @@ def test_private_mcp_without_bound_runtime_refuses_before_stop(monkeypatch):
     from vnflight import handlers
     client = SimpleNamespace(bridge_url='http://127.0.0.1:9', slot_prefix='/old')
     ctx = handlers.HandlerContext(client)
-    monkeypatch.setattr(handlers, 'handle_stop', lambda *args: pytest.fail('Missing runtime must not stop a game'))
+    monkeypatch.setattr(lifecycle_handlers, 'handle_stop', lambda *args: pytest.fail('Missing runtime must not stop a game'))
     result = handlers.handle_launch(ctx, {'game_id': 'owned', 'save_slot': 'agent', '_stop_existing': True})
     assert result['reason'] == 'launch_preflight_failed'
     assert 'provisioned session' in result['error']
@@ -177,7 +178,7 @@ def test_private_replacement_refuses_a_missing_executable_before_stopping(tmp_pa
     client = SimpleNamespace(bridge_url='http://127.0.0.1:9', slot_prefix='/1', is_up=lambda **kwargs: True,
                              session_runtime=SimpleNamespace(data_dir=tmp_path / 'data'))
     ctx = handlers.HandlerContext(client, games_dir=str(tmp_path))
-    monkeypatch.setattr(handlers, 'handle_stop', lambda *args: pytest.fail('A missing replacement stopped the game'))
+    monkeypatch.setattr(lifecycle_handlers, 'handle_stop', lambda *args: pytest.fail('A missing replacement stopped the game'))
     params = mcp.apply_private_launch_policy('launch', {'game_id': 'owned'}, shared_bridge=False)
     result = handlers.handle_launch(ctx, params)
     assert result.get('reason') == 'launch_preflight_failed'

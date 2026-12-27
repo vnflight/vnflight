@@ -24,11 +24,9 @@ from vnflight.format import build_wait_data, format_wait_text
 
 @pytest.fixture(autouse=True)
 def _virtual_ending_clock(monkeypatch):
-    sim = SimulatedTransportClock()
-    for mod in (act_settle, bridge_mod, client_mod, handlers_mod, presentation_lane, settle):
-        if hasattr(mod, "time"):
-            monkeypatch.setattr(mod, "time", sim)
-    return sim
+    from clock_helpers import FULL_HOST_CLOCK_MODULES, install_clock
+
+    return install_clock(monkeypatch, SimulatedTransportClock(), FULL_HOST_CLOCK_MODULES)
 
 
 def _types(gs, since=0):

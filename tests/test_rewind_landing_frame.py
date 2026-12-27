@@ -1206,9 +1206,10 @@ def test_rewind_hold_only_released_by_story_moving_navigation(running_bridge, mo
             time.sleep(delay)
             now += delay
 
+        from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
         clock = SimpleNamespace(**dict(vars(time), monotonic=lambda: now, sleep=sleep))
-        for module in (handlers, client, settle):
-            monkeypatch.setattr(module, "time", clock)
+        install_clock(monkeypatch, clock, (*HANDLER_CLOCK_MODULES, client, settle))
         result = handlers.handle_tool(game.ctx, 'act', dict(target='Toolkit', result_timeout=4, format=fmt))
         assert result.get('transaction_state') in ('applied', 'settled'), result
         releases = [cmd['args']['hold'] for cmd in game.log if cmd['name'] == 'release_rewind_hold']

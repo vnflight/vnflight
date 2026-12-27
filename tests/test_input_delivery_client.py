@@ -1,4 +1,5 @@
 """Native-confirmed input continuation and lost transport recovery."""
+from vnflight import navigation_handlers
 import copy
 import pytest
 from vnflight.client import BridgeClient
@@ -258,8 +259,8 @@ def test_native_user_return_is_not_claimed_as_submitted_input(wire, accepted):
 def test_handler_does_not_run_hook_or_quiet_wait_on_acceptance(monkeypatch, wire):
     from vnflight import handlers
     c, state, result, posts, now = wire
-    monkeypatch.setattr(handlers, "_run_after_input_text_hook", lambda *a, **k: pytest.fail("Premature hook"))
-    monkeypatch.setattr(handlers, "handle_wait", lambda *a, **k: pytest.fail("Premature generic wait"))
+    monkeypatch.setattr(navigation_handlers, "_run_after_input_text_hook", lambda *a, **k: pytest.fail("Premature hook"))
+    monkeypatch.setattr(navigation_handlers, "handle_wait", lambda *a, **k: pytest.fail("Premature generic wait"))
     answer = handlers.handle_input_text(handlers.HandlerContext(c), {"text": "Alex", "timeout": .3})
     assert not answer["confirmed"] and "wait" not in answer
 
@@ -270,8 +271,8 @@ def test_handler_delivers_native_consequence_once(monkeypatch, wire):
     c.input_text("Alex", wait=False)
     resolve(result)
     hooks, waits = [], []
-    monkeypatch.setattr(handlers, "_run_after_input_text_hook", lambda *a, **k: hooks.append(True))
-    monkeypatch.setattr(handlers, "handle_wait", lambda *a, **k: waits.append(True) or {"text": "Welcome Alex"})
+    monkeypatch.setattr(navigation_handlers, "_run_after_input_text_hook", lambda *a, **k: hooks.append(True))
+    monkeypatch.setattr(navigation_handlers, "handle_wait", lambda *a, **k: waits.append(True) or {"text": "Welcome Alex"})
     ctx = handlers.HandlerContext(c)
     first = handlers.handle_input_text(ctx, {"text": "Alex"})
     again = handlers.handle_input_text(ctx, {"text": "Alex", "request_id": "name"})

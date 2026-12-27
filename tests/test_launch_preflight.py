@@ -1,4 +1,5 @@
-﻿"""Pre-spawn failures must not consume a slot or discard uncertain ownership."""
+"""Pre-spawn failures must not consume a slot or discard uncertain ownership."""
+from vnflight import lifecycle_handlers
 import json
 import time
 import os
@@ -103,7 +104,7 @@ def test_private_mcp_launch_validates_before_stopping_existing_game(monkeypatch,
     ctx = handlers.HandlerContext(client)
     client.slot_prefix = "/old"
     calls = []
-    monkeypatch.setattr(handlers, "handle_stop", lambda *a: calls.append("stop") or {"ok": True})
+    monkeypatch.setattr(lifecycle_handlers, "handle_stop", lambda *a: calls.append("stop") or {"ok": True})
     ctx.hooks.run_cli = lambda *a, **k: calls.append("launch") or {"error": "unexpected"}
     monkeypatch.setattr(lib, "shim_report", lambda *a: (None, None))
     monkeypatch.setattr(lib, "discover_games", lambda *a: [{"id": "known", "launch_cmd": "" if failure == "command" else "game.exe"}])

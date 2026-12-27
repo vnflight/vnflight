@@ -4,6 +4,7 @@ The rotation is each SDK's own loadsave.cycle_saves, FileLocation.rename and
 MultiLocation rename/newest/list (pinned engine excerpts) over real files in
 two save locations.
 """
+from vnflight import lifecycle_handlers
 import contextlib
 import os
 import subprocess
@@ -450,7 +451,7 @@ def test_the_listing_marks_a_slot_whose_older_copy_is_not_yours(mcp_text, monkey
     assert rows["1-3"]["owner"] == "own" and rows["1-3"]["other_copies"] == "player"
     assert rows["1-3"]["name"] == "agent newer save" and result["own_total"] == 2
     assert "other_copies" not in rows["1-4"]
-    monkeypatch.setattr(handlers, "_run_readonly_command", lambda *args, **kwargs: dict(result))
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *args, **kwargs: dict(result))
     text = handlers.handle_saves(None, {})["text"].splitlines()
     assert ("\"1-3\" — agent newer save (an older copy in another save folder is the player's; "
             "save(slot=..., overwrite=true, other=true) replaces it too)") in text

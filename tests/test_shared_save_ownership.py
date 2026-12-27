@@ -1,4 +1,6 @@
 """Shared save stores: each vnflight slot's saves are tagged, and another's needs an explicit choice."""
+from vnflight import lifecycle_handlers
+from vnflight import navigation_handlers
 import hashlib
 from types import SimpleNamespace as NS
 
@@ -118,7 +120,7 @@ def test_shared_listing_text_has_one_heading_per_group(monkeypatch):
     reply = dict(success=True, total=3, offset=0, next_offset=None, own_total=1, saves=[
         dict(slot="vnf-abc123-named-camp", name="camp", owner="own"),
         dict(slot="1-3", name="Theirs", owner="slot"), dict(slot="1-1", name="Player", owner="player")])
-    monkeypatch.setattr(handlers, "_run_readonly_command", lambda *args, **kwargs: dict(reply))
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *args, **kwargs: dict(reply))
     text = handlers.handle_saves(None, {})["text"].splitlines()
     assert text[0] == "Your saves (pass slot to load):"
     assert text[1].startswith('"vnf-abc123-named-camp"')
@@ -139,7 +141,7 @@ def test_quick_load_marker_names_other_true_when_the_newest_quick_save_is_not_yo
     monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
     reply = dict(success=True, total=1, offset=0, next_offset=None, own_total=0, quick_load_slot="quick-1",
                  quick_load_owner="player", saves=[dict(slot="quick-1", name="", owner="player", quick_load=True)])
-    monkeypatch.setattr(handlers, "_run_readonly_command", lambda *args, **kwargs: dict(reply))
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *args, **kwargs: dict(reply))
     text = handlers.handle_saves(None, {})["text"]
     assert "(newest quick save: load(other=true) without slot loads it)" in text
     reply.update(quick_load_owner="own", saves=[dict(slot="quick-1", name="", owner="own", quick_load=True)])
@@ -150,7 +152,7 @@ def test_quick_load_marker_names_other_true_when_the_newest_quick_save_is_not_yo
 
 
 def test_isolated_listing_text_is_unchanged(monkeypatch):
-    monkeypatch.setattr(handlers, "_run_readonly_command", lambda *args, **kwargs: dict(
+    monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *args, **kwargs: dict(
         success=True, total=1, offset=0, next_offset=None, saves=[dict(slot="1-1", name="Mine")]))
     assert handlers.handle_saves(None, {})["text"].splitlines()[:2] == [
         "Save slots (pass slot to load):", '"1-1" — Mine']
@@ -231,7 +233,7 @@ def test_named_load_of_an_untagged_save_needs_the_choice():
 
 def test_host_passes_the_other_choice_and_validates_it(monkeypatch):
     calls = []
-    monkeypatch.setattr(handlers, "_run_transport_bounded_command",
+    monkeypatch.setattr(navigation_handlers, "_run_transport_bounded_command",
                         lambda ctx, command, params, **kwargs: calls.append((command, kwargs))
                         or {"reason": "transport_timeout_before_submission"})
     handlers.handle_load(None, {"slot": "1-1", "other": True})

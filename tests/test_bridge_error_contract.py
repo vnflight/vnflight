@@ -14,7 +14,7 @@ from vnflight.shim_schema import BRIDGE_ERROR_RULES, bridge_error_payload
 
 def test_every_error_producer_declares_a_registered_reason():
     root = Path(__file__).parents[1]
-    for filename in ('bridge.py', 'reservations.py'):
+    for filename in ('bridge.py', 'slot_manager.py', 'bridge_http.py', 'reservations.py'):
         tree = ast.parse((root / 'src' / 'vnflight' / filename).read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):

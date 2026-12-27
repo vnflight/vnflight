@@ -23,6 +23,8 @@ queue/load recovery lifecycles with zero HTTP servers and zero ``time.sleep()``:
   resets.
 """
 from __future__ import annotations
+from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+from vnflight import navigation_handlers
 
 from collections import OrderedDict
 import json
@@ -1294,8 +1296,7 @@ def test_tx6_rewind_ordereddict_capture_landing():
 
 def test_tx7_bridge_absorbs_test_bridge_settle_clock_test_bridge_hea(monkeypatch):
     for jump in (-3600, 3600):
-        clock = VirtualClock(0.0)
-        monkeypatch.setattr(bridge_module, "time", clock)
+        clock = install_clock(monkeypatch, VirtualClock(0.0), BRIDGE_CLOCK_MODULES)
         state = GameState()
         try:
             # 1. Observed boundary settle, heartbeat at origin 0, and trailing post-settle attribution
@@ -1341,8 +1342,7 @@ def test_tx7_bridge_absorbs_test_bridge_settle_clock_test_bridge_hea(monkeypatch
 
 def test_tx7_bridge_silent_shim_idle_release_click(tmp_path, monkeypatch):
     # 3. Silent shim idle release, click/drag render observation timeout, and recovery clock origin
-    clock = VirtualClock(2_000_000.0)
-    monkeypatch.setattr(bridge_module, "time", clock)
+    clock = install_clock(monkeypatch, VirtualClock(2_000_000.0), BRIDGE_CLOCK_MODULES)
     r_dir = tmp_path / "rec_clock"
     s_orig = GameState(storage_dir=str(r_dir))
     s_orig.configure_identity(1, "owned-clock", 1234)
@@ -1368,8 +1368,7 @@ def test_tx7_bridge_silent_shim_idle_release_click(tmp_path, monkeypatch):
     # 4. ACT_PROCESS_CLOCK_FIELDS never persisted across append/compact/reset/load/free
     for boundary in ("append", "compact", "reset", "load", "free"):
         b_dir = tmp_path / f"bound_{boundary}"
-        clock = VirtualClock(17.0)
-        monkeypatch.setattr(bridge_module, "time", clock)
+        clock = install_clock(monkeypatch, VirtualClock(17.0), BRIDGE_CLOCK_MODULES)
         sb = GameState(storage_dir=str(b_dir))
         try:
             sb.configure_identity(1, "owned-clock", 1234)
@@ -1397,8 +1396,7 @@ def test_tx7_bridge_silent_shim_idle_release_click(tmp_path, monkeypatch):
 
 def test_tx7_bridge_journal_failure_degradation_oldest_failed(tmp_path, monkeypatch):
     # 5. Journal failure degradation, oldest failed item selection, SlotManager registration rejections, and decision_expires_at
-    clock = VirtualClock(0.0)
-    monkeypatch.setattr(bridge_module, "time", clock)
+    clock = install_clock(monkeypatch, VirtualClock(0.0), BRIDGE_CLOCK_MODULES)
     sh = GameState(storage_dir=str(tmp_path / "health"))
     real_sync = JsonlStore.sync
     try:
@@ -1809,8 +1807,8 @@ def test_tx7b_late_gamestate_push_pending_request(monkeypatch):
     ):
         resets: list[dict] = []
         with monkeypatch.context() as mp:
-            mp.setattr(h_mod, "_run_transport_bounded_command", lambda *_a, _u=unk_load, **_k: dict(_u))
-            mp.setattr(h_mod, "_reset_timeline_context", lambda *_a, **_k: resets.append(_k))
+            mp.setattr(navigation_handlers, "_run_transport_bounded_command", lambda *_a, _u=unk_load, **_k: dict(_u))
+            mp.setattr(navigation_handlers, "_reset_timeline_context", lambda *_a, **_k: resets.append(_k))
             res_ul = h_mod.handle_load(argparse.Namespace(hooks=h_mod.Hooks()), {"command_nonce": "fixture-load"})
             assert action_outcome(res_ul) == "unconfirmed" and resets
 
@@ -1828,8 +1826,8 @@ def test_tx7b_action_outcome_timeout_before(tmp_path, monkeypatch):
     )
 
     with monkeypatch.context() as mp:
-        mp.setattr(h_mod, "_run_transport_bounded_command", lambda *_a, **_k: transport_timeout_before_submission())
-        mp.setattr(h_mod, "_reset_timeline_context", lambda *_a, **_k: pytest.fail("refused load keeps menu"))
+        mp.setattr(navigation_handlers, "_run_transport_bounded_command", lambda *_a, **_k: transport_timeout_before_submission())
+        mp.setattr(navigation_handlers, "_reset_timeline_context", lambda *_a, **_k: pytest.fail("refused load keeps menu"))
         assert action_outcome(h_mod.handle_load(argparse.Namespace(hooks=h_mod.Hooks()), {})) == "refused"
 
     reconciled: list[Any] = []
@@ -2636,7 +2634,7 @@ def test_tx7d_dispatch_lease_release_navigation_entry(monkeypatch: pytest.Monkey
     nav_clock = [1000.0]
     with monkeypatch.context() as mp:
         real_bt = bridge_mod.time
-        mp.setattr(bridge_mod, "time", NS(monotonic=lambda: nav_clock[0], time=real_bt.time, sleep=real_bt.sleep))
+        install_clock(mp, NS(monotonic=lambda: nav_clock[0], time=real_bt.time, sleep=real_bt.sleep), BRIDGE_CLOCK_MODULES)
         gn = GameState()
         try:
             gn.set_pending_request({"type": "choice_request", "id": "parent", "choices": ["One", "Two"]})
@@ -3098,7 +3096,7 @@ def test_tx_non_resolve_path_read_text() -> None:
     host_srcs = {p.name: p.read_text(encoding="utf-8") for p in sorted(src_dir.glob("*.py"))}
     cmp_re = re.compile(r"""(?:\.get\(\s*["']reason["'][^()]*\)|\[["']reason["']\]|\breason\b)\s*(?:==|!=|not\s+in|in)\s*(\{[^{}]*\}|\([^()]*\)|\[[^\[\]]*\]|["'][a-z0-9_]+["'])""")
     compared: dict[str, list[str]] = {}
-    for nm in ("action_outcome.py", "handlers.py", "cli.py", "mcp.py", "format.py"):
+    for nm in ("action_outcome.py", "handlers.py", "navigation_handlers.py", "lifecycle_handlers.py", "cli.py", "cli_install.py", "cli_parser.py", "mcp.py", "format.py", "interaction_format.py", "event_format.py"):
         for m in cmp_re.finditer(host_srcs[nm]):
             for r in re.findall(r"""["']([a-z][a-z0-9_]*)["']""", m.group(1)):
                 compared.setdefault(r, []).append(f"{nm}:{host_srcs[nm].count(chr(10), 0, m.start()) + 1}")
@@ -3129,7 +3127,7 @@ def test_tx_non_resolve_path_read_text() -> None:
     assert seen_keys and len(seen_keys) == len(set(seen_keys))
     assert set(ACTION_REASON_CATEGORIES.values()) == {"not_dispatched", "refused", "failed", "unconfirmed", "diagnostic"}
     assert reason_category("stale_surface") == "not_dispatched" and reason_category(None) is None
-    h_body = host_srcs["handlers.py"]
+    h_body = "\n".join(host_srcs[k] for k in ("handlers.py", "navigation_handlers.py", "lifecycle_handlers.py"))
     h_body = h_body.replace(h_body[h_body.index("_ACT_TARGET_MISSING_PROSE = {") : h_body.index("def _act_failure_reason_is(")], "")
     for prose in ('No interaction matching" in', 'No active choice request" in', 'unknown command" in'):
         assert prose not in h_body
@@ -3143,7 +3141,7 @@ def test_tx_lazy_settle_grace_and_trailing_window(
     for kind in ("request", "outcome"):
         clk = Clock(0)
         with monkeypatch.context() as mp:
-            mp.setattr(bridge_mod, "time", clk)
+            install_clock(mp, clk, BRIDGE_CLOCK_MODULES)
             st1 = GameState()
             try:
                 submit(st1, nonce="first")
@@ -3163,7 +3161,7 @@ def test_tx_lazy_settle_grace_and_trailing_window(
                 st1._durability.close()
 
             clk2 = Clock(0)
-            mp.setattr(bridge_mod, "time", clk2)
+            install_clock(mp, clk2, BRIDGE_CLOCK_MODULES)
             st2 = GameState()
             try:
                 submit(st2, nonce="first")

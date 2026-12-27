@@ -7,6 +7,7 @@ session file saves, so these reads must leave them as they were: the
 interrupted CLI cases below print the checkpoint between the action's reply
 and the wait that would have shown the menu.
 """
+from vnflight import navigation_handlers
 import json
 import subprocess
 import sys
@@ -36,7 +37,7 @@ def _peer_at_menu(bridge):
 
 def test_a_deferred_back_all_leaves_a_real_client_s_read_caches(bridge, monkeypatch):
     peer = _peer_at_menu(bridge)
-    monkeypatch.setattr(handlers, "_run_transport_bounded_command",
+    monkeypatch.setattr(navigation_handlers, "_run_transport_bounded_command",
                         lambda *a, **k: {"success": False, "nothing_to_close": True})
     before = _cached(peer)
     assert before["request"] != "owned"
@@ -47,7 +48,7 @@ def test_a_deferred_back_all_leaves_a_real_client_s_read_caches(bridge, monkeypa
 
 def test_a_shown_back_all_still_records_the_menu(bridge, monkeypatch):
     peer = _peer_at_menu(bridge)
-    monkeypatch.setattr(handlers, "_run_transport_bounded_command",
+    monkeypatch.setattr(navigation_handlers, "_run_transport_bounded_command",
                         lambda *a, **k: {"success": False, "nothing_to_close": True})
     handlers.handle_tool(handlers.HandlerContext(peer), "back_all", {})
     assert peer.last_request_id == "owned"
@@ -62,10 +63,10 @@ def test_the_auto_retry_s_private_reread_leaves_a_real_client_s_read_caches(brid
     assert _cached(peer) == before
 
 
-_CHECKPOINT_PROBE = """from vnflight import cli, handlers
+_CHECKPOINT_PROBE = """from vnflight import cli, navigation_handlers
 import json
 if {stub_back}:
-    handlers._run_transport_bounded_command = lambda *a, **k: {{"success": False, "nothing_to_close": True}}
+    navigation_handlers._run_transport_bounded_command = lambda *a, **k: {{"success": False, "nothing_to_close": True}}
 def inspect_read(s, *args, **kwargs):
     print(json.dumps(dict(binding=s.last_request_id, choices=s.last_choices,
                           disk_request=args[1].get_last_request_id(cli._cli_state_key(s))), default=str))

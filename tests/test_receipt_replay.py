@@ -24,8 +24,15 @@ def test_menu_receipt_replay(running_bridge, simulated_story_time, monkeypatch, 
     origin, epoch = clock.now, time.time()
     # Only the time observed by the bridge advances with the reader.
     # Networking and thread shutdown still use real sleeps.
-    monkeypatch.setattr(bridge, "time", SimpleNamespace(
-        monotonic=clock.monotonic, time=lambda: epoch + (clock.now - origin), sleep=time.sleep))
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+
+    install_clock(
+        monkeypatch,
+        SimpleNamespace(
+            monotonic=clock.monotonic, time=lambda: epoch + (clock.now - origin), sleep=time.sleep
+        ),
+        BRIDGE_CLOCK_MODULES,
+    )
     schedule = deque()
     advance = clock.sleep
 

@@ -36,6 +36,7 @@ Contracts covered (consolidating ``test_act_story_budget.py``,
   chooses ``wait()`` vs ``wait(action_nonce=...)`` accurately below the story.
 """
 from __future__ import annotations
+from vnflight import navigation_handlers
 
 import json
 import runpy
@@ -716,10 +717,13 @@ def test_s8_public_and_internal_wait_act_window_wiring(monkeypatch):
 
 
 def test_s8_wait_story_handback_clock_with_fake_time(monkeypatch):
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
     clock = [100.0]
-    monkeypatch.setattr(
-        handlers, "time",
+    install_clock(
+        monkeypatch,
         SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)),
+        HANDLER_CLOCK_MODULES,
     )
     hb = handlers._WaitStoryHandback(None, seconds=285.0, armed=True, since=clock[0], idle_seconds=20.0)
     assert hb([]) is None
@@ -755,8 +759,9 @@ def _run_settle_loop(monkeypatch, outputs, *, budget=290.0, wall_step=0.0):
         monotonic=lambda: clock["mono"],
         sleep=lambda s: clock.__setitem__("mono", clock["mono"] + s),
     )
-    monkeypatch.setattr(handlers, "time", fake_time)
-    monkeypatch.setattr(act_settle, "time", fake_time)
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
+    install_clock(monkeypatch, fake_time, (*HANDLER_CLOCK_MODULES, act_settle))
     monkeypatch.setattr(handlers, "_stop_failed_or_preempted_act", lambda *_a: False)
     monkeypatch.setattr(handlers, "_keep_rejected_render_occurrences", lambda *_a: None)
     feed = iter(outputs)
@@ -842,9 +847,10 @@ def test_s8_post_choice_advance_preserves_remaining_budget(monkeypatch, wall_ste
         return dict(ok=True, success=True)
 
     mc.wait, mc.command = fake_wait, fake_cmd
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
     ft = SimpleNamespace(time=lambda: clock["wall"], monotonic=lambda: clock["mono"], sleep=lambda _: None)
-    monkeypatch.setattr(handlers, "time", ft)
-    monkeypatch.setattr(act_settle, "time", ft)
+    install_clock(monkeypatch, ft, (*HANDLER_CLOCK_MODULES, act_settle))
     handlers.handle_act(ctx, dict(target="1", wait=True, timeout=5))
     assert clock["mono"] == pytest.approx(15.0) and budgets[-1] == pytest.approx(0.25)
 
@@ -1143,10 +1149,13 @@ def test_s11_game_gamestate_simplenamespace_push_close(monkeypatch):
     }
     for order in ("receipt_first", "state_first"):
         elapsed = [1000.0]
+        from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+
         real_t = bridge_mod.time
-        monkeypatch.setattr(
-            bridge_mod, "time",
+        install_clock(
+            monkeypatch,
             SimpleNamespace(monotonic=lambda _e=elapsed: _e[0], time=real_t.time, sleep=real_t.sleep),
+            BRIDGE_CLOCK_MODULES,
         )
         gs = GameState()
         try:
@@ -1169,7 +1178,7 @@ def test_s11_game_gamestate_simplenamespace_push_close(monkeypatch):
             assert gs.submit_command_with_ack({"name": "act", "nonce": "next", "reset_generation": 0, "args": {"label": "Load"}})[0]
         finally:
             gs._durability.close()
-            monkeypatch.setattr(bridge_mod, "time", real_t)
+            install_clock(monkeypatch, real_t, BRIDGE_CLOCK_MODULES)
 
     # 2. Choice receipt replayed after its successor menu arrived still marks settle_observed.
     gs_rep = GameState()
@@ -1811,8 +1820,8 @@ def test_s13_make_wire_input_text(monkeypatch: pytest.MonkeyPatch) -> None:
     cl_w5.input_text("Alex", wait=False)
     resolve_in_wire(rec_w5)
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "_run_after_input_text_hook", lambda *_a, **_kw: None)
-        mp.setattr(handlers, "handle_wait", lambda *_a, **_kw: {"error": "state read failed", "_state_unavailable": True})
+        mp.setattr(navigation_handlers, "_run_after_input_text_hook", lambda *_a, **_kw: None)
+        mp.setattr(navigation_handlers, "handle_wait", lambda *_a, **_kw: {"error": "state read failed", "_state_unavailable": True})
         r_fup = handle_tool(HandlerContext(cl_w5), "input_text", {"text": "Alex"})
     assert r_fup["confirmed"] and r_fup["action_outcome"] == "applied" and r_fup["wait"]["_state_unavailable"]
     assert mcp_tool_failed("input_text", r_fup) is False and mcp_tool_failed("state", r_fup["wait"]) is True
@@ -1980,7 +1989,7 @@ def test_s14_input_recovery_prompt_successors_and_lookup_timeouts(
         cl_in._get = lambda path, params=None, **_kw: (200, gs_in.get_state()) if path == "/state" else (200, gs_in.get_input_result(params["request_id"], params.get("attempt_id")))
         cl_in._post = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Recovery must never submit"))
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_run_after_input_text_hook", lambda *_a, **_k: None)
+            mp.setattr(navigation_handlers, "_run_after_input_text_hook", lambda *_a, **_k: None)
             ctx_in = handlers.HandlerContext(client=cl_in)
             r_mis = handlers.handle_input_text(ctx_in, {"text": "Alice", "request_id": "name", "wait": False})
             assert r_mis["reason"] == "input_payload_mismatch" and ctx_in.client._pending_input is None
@@ -2259,7 +2268,9 @@ def test_s14_shared_rendered_action_surface_signature() -> None:
     for fn_s in (handlers._screen_action_landed, handlers._rendered_surface_left_pre_act_screen):
         src_s = inspect.getsource(fn_s)
         assert "_action_surface_changed(" in src_s and "_state_signature(" not in src_s and "_visible_output_signature(" not in src_s
-    assert "_screen_action_locally_retired" not in inspect.getsource(handlers)
+    from vnflight import lifecycle_handlers, navigation_handlers
+    for _hm in (handlers, navigation_handlers, lifecycle_handlers):
+        assert "_screen_action_locally_retired" not in inspect.getsource(_hm)
 
 
 def test_s14_shared_hub_simplenamespace_settle_after(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2774,8 +2785,9 @@ def _as_act_loop(monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any, with
     from vnflight.client import BridgeClient
     from vnflight.shim_schema import shim_payload_error
 
-    monkeypatch.setattr(bridge_mod, "time", simulated_host_time)
-    monkeypatch.setattr(slot_transactions, "time", simulated_host_time)
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+
+    install_clock(monkeypatch, simulated_host_time, (*BRIDGE_CLOCK_MODULES, slot_transactions))
     game = GameState()
     try:
         game._shim_transport.claim("owned-shim")
@@ -3061,8 +3073,9 @@ def _ucs_install_clock(monkeypatch):
     clock.time = lambda: clock.now
     clock.monotonic = lambda: clock.now
     clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
-    monkeypatch.setattr(handlers, "time", clock)
-    monkeypatch.setattr(settle, "time", clock)
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
+    install_clock(monkeypatch, clock, (*HANDLER_CLOCK_MODULES, settle))
     return clock
 
 

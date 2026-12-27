@@ -5,7 +5,7 @@ import pytest
 
 from test_handlers import MockClient, MockWaitResult
 from scripted_game import call, game, running_bridge  # noqa: F401
-from vnflight import handlers
+from vnflight import handlers, navigation_handlers
 
 
 @pytest.mark.parametrize("route", ["wait", "input_text", "act"])
@@ -13,8 +13,11 @@ from vnflight import handlers
                                            ("timeout", 36), ("deadline", 37)])
 def test_shared_story_budget(monkeypatch, route, stop, expected):
     now = [1000.]
-    monkeypatch.setattr(handlers, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0],
-                              sleep=lambda secs: now.__setitem__(0, now[0] + secs)))
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
+    fake_clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0],
+                                 sleep=lambda secs: now.__setitem__(0, now[0] + secs))
+    install_clock(monkeypatch, fake_clock, HANDLER_CLOCK_MODULES)
     client = MockClient()
     ctx = handlers.HandlerContext(client=client)
     answers = dict(id="fork", type="choice_request", choices=["East", "West"])

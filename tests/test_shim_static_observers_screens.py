@@ -3,59 +3,14 @@
 from __future__ import annotations
 import ast
 import copy
-import gc
 import json
-import pickle
 import re
-import textwrap
 import types
-from functools import lru_cache
-from pathlib import Path
 import pytest
-from vnflight.bridge import GameState
-from vnflight.shim_schema import (
-    ACTIONABLE_ITEM_FIELDS,
-    ACTIONABLE_REQUEST_FIELDS,
-    ACTIONABLE_REQUEST_TARGET_FIELDS,
-    SHIM_CHOICE_REQUEST_PAYLOAD_FIELDS,
-    SHIM_GAME_STATE_BUTTON_FIELDS,
-    SHIM_INTERACTION_FIELDS,
-    SHIM_REQUEST_BUTTON_FIELDS,
-    SHIM_REQUEST_CHOICE_FIELDS,
-    SHIM_PROTOCOL_VERSION,
-)
 from shim_loader import (
-    ROOT,
-    SHIM,
-    SHOWN_INPUT_HELPERS,
-    _EXECUTOR_DELIVERY_HELPERS,
-    _PYTHON_BLOCK_RE,
-    _SAVE_STORE_HELPERS,
-    _builtin_table,
-    _cached_builtin_table,
-    _clone_cached_module,
-    _custom_node_code,
-    _decoded_source,
-    _fixture_source_index,
-    _function_referenced_names,
-    _indent_width,
-    _indexed_function,
-    _parse_rpy_source,
-    _selected_templates,
-    _shim_source,
-    _single_function_code,
-    _support_prelude_code,
-    _whole_tree,
-    exec_shim_nodes,
-    function_node,
-    install_fixture_menu_owner,
-    iter_python_blocks,
-    load_shim_functions,
-    parse_rpy_python,
-    parse_shim_python,
-    shim_nodes,
-    shown_input_helpers,
+    function_node, load_shim_functions, parse_shim_python,
 )
+import test_shim_static
 from test_shim_static import (
     _after_load_observer_env, _nvl_occurrence_env,
 )
@@ -874,7 +829,7 @@ def test_renpy6_rollback_wrapper_marks_successful_restart():
 
     assert pending == [True]
 
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     assert "_vnf_rollback_pending = [False]" not in source
     assert "_VNF_NATIVE_LIST_TYPE((False,))" in source
     assert "_vnf_sys_mod._vnf_rollback_pending[0] = True" in source
@@ -1787,7 +1742,7 @@ def test_nvl_reinit_drops_unpaired_native_entry_queue_and_baselines_page():
     assert reloaded is True
     assert queue is pending
     assert queue == []
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     assert "if _vnf_nvl_tracker_reloaded:" in source
     assert "_vnf_baseline_nvl_capture_state()" in source
 

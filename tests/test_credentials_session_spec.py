@@ -22,6 +22,8 @@ child-process identity/launch checks:
 - CR7: ``SessionStorageStateMachine`` Hypothesis stateful verification.
 """
 from __future__ import annotations
+from vnflight import cli_install
+from vnflight import lifecycle_handlers
 
 import argparse
 import contextlib
@@ -1381,8 +1383,8 @@ def test_cs_launch_session_throw_fail(tmp_path: Path, monkeypatch: pytest.Monkey
     ctx_l.config = {"profiles": {"calm": {"auto_advance": False, "auto_advance_on_start": False, "text_cps": 30}}, "games": {"g1": {"default_profile": "calm"}}}
     ctx_l.hooks.run_cli = lambda *_a, timeout=0: {"ok": True, "output": json.dumps({"success": True, "slot_id": 3, "message": "launched"})}
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "_launch_startup_reserve", lambda _c: 15.0)
-        mp.setattr(handlers, "_validated_setting_application_receipt", lambda app, _ch: (app, None))
+        mp.setattr(lifecycle_handlers, "_launch_startup_reserve", lambda _c: 15.0)
+        mp.setattr(lifecycle_handlers, "_validated_setting_application_receipt", lambda app, _ch: (app, None))
         res_l = handlers.handle_tool(ctx_l, "launch", {"game_id": "g1"})
     assert res_l.get("profile") == "calm" and [kw.get("changes") for _n, kw in fc_l.commands] == [{"text_cps": 30}]
 
@@ -1794,7 +1796,8 @@ def test_cs_threadedhttpserver_server_close_branch_coverage(monkeypatch: pytest.
                 srv._lifecycle_thread = NS(join=lambda timeout=None: joined_srv.append(("life", timeout)))
                 srv._journal_retry_thread = NS(join=lambda timeout=None: joined_srv.append(("retry", timeout)))
                 clk_srv = [100.0]
-                mp.setattr(bridge_mod, "time", NS(monotonic=lambda: clk_srv[0], time=lambda: clk_srv[0], sleep=lambda _s: None))
+                from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+                install_clock(mp, NS(monotonic=lambda: clk_srv[0], time=lambda: clk_srv[0], sleep=lambda _s: None), BRIDGE_CLOCK_MODULES)
                 ev_srv: list[Any] = []
                 st_clean = NS(
                     _durability=NS(close=lambda timeout=0.0: (ev_srv.append(("clean_close", round(timeout, 2))), clk_srv.__setitem__(0, clk_srv[0] + 1.0), 0)[2]),
@@ -2210,9 +2213,11 @@ from inmem_bridge_helpers import _inmem_bridge_client
 
 def test_cs_shared_liveness_policy_across_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
     # 2a. Shared liveness policy across bridge, client, and lib + PermissionError -> unknown
+    from vnflight import slot_manager
+
     for st_val in ("alive", "dead", "unknown"):
         with monkeypatch.context() as mp:
-            for mod in (bridge_mod, client_mod, lib):
+            for mod in (slot_manager, client_mod, lib):
                 mp.setattr(mod, "pid_state", lambda _pid, s=st_val: s)
             assert bridge_mod.SlotManager(load_archives=False)._pid_alive(42) == (st_val != "dead")
             assert lib._is_process_alive(42) == (st_val != "dead")
@@ -2697,7 +2702,7 @@ def test_cs_fail_cmd_endedmenusess_namespace(tmp_path: Path, monkeypatch: pytest
             return {"ok": True, "output": json.dumps({"success": True, "slot_id": created_d["slot_id"]})}
 
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_load_config", lambda: {})
+            mp.setattr(lifecycle_handlers, "_load_config", lambda: {})
             l_res = handlers.handle_launch(HandlerContext(client_lt, hooks=handlers.Hooks(run_cli=_child_launch)), {"game_id": "new-game"})
         assert l_res.get("ok"), l_res
         assert client_lt.token == new_slot_tok and client_lt.token != mgr_lt.admin_token
@@ -2938,8 +2943,10 @@ def test_cs_cli_screenshot_stop_elsewhere_shim_env_and_handle_exit(
     assert ok_json["status"] == "success" and out_png.is_file()
 
     bad_args = NS(json=True, no_marks=False, output=str(tmp_path), slot=None, bridge="http://127.0.0.1:9500")
+    from clock_helpers import CLI_CLOCK_MODULES, install_clock
+
     with monkeypatch.context() as mp:
-        mp.setattr(cli, "time", simulated_host_time)
+        install_clock(mp, simulated_host_time, CLI_CLOCK_MODULES)
         mp.setattr(cli, "_make_session", lambda *_a: sess_ok)
         assert cli.cmd_screenshot(bad_args, ClientState(str(tmp_path))) == 1
     assert "error" in json.loads(capsys.readouterr().out)
@@ -3019,7 +3026,7 @@ def test_cs_private_replacement_games_dir_launch_timeout_and_stop_child_budget(
             mp.setattr(lib, "discover_games", lambda gd, d=disc_g, r=root_g, ex=exe_g: (d.append(gd), [{"id": "owned", "launch_cmd": f'"{ex}"'}] if gd == r else [])[1])
             mp.setattr(lib, "shim_report", lambda *_a: (None, None))
             mp.setattr(lib, "_find_game_install_path", lambda *_a, i=inst_g: i)
-            mp.setattr(handlers, "handle_stop", lambda *_a, s=stop_g: (s.append(True), {"ok": False, "error": "End of read-only preflight probe"})[1])
+            mp.setattr(lifecycle_handlers, "handle_stop", lambda *_a, s=stop_g: (s.append(True), {"ok": False, "error": "End of read-only preflight probe"})[1])
             ctx_g.hooks.run_cli = lambda *_a, **_kw: pytest.fail("This probe must not launch a game")
             res_g = handlers.handle_launch(ctx_g, {"game_id": "owned", "_stop_existing": True})
         assert disc_g == [root_g] and stop_g == [True] and res_g["reason"] == "launch_pre_stop_failed" and cl_g.slot_prefix == "/old"
@@ -3290,7 +3297,7 @@ def test_cs_stale_adapter_cleanup_and_manifest_version_guards(
     st1 = lib.shim_status("mygame", str(root1))
     assert st1["checked"] and not st1["ok"] and {"vnf_old.rpy", "vnf_old.rpyc", "vnf_orphan.rpyc"} <= set(st1["stale"])
     with monkeypatch.context() as mp:
-        mp.setattr(cli, "_confirm", lambda _p: False)
+        mp.setattr(cli_install, "_confirm", lambda _p: False)
         assert cli.cmd_install_shim(_install_args("mygame", root1, yes=False), FakeClientState()) == 1
         assert (g1 / "vnf_old.rpyc").exists() and "vnf_old.rpyc" in capsys.readouterr().out
     assert cli.cmd_install_shim(args1, FakeClientState()) == 0
@@ -3987,11 +3994,11 @@ def test_cr_iso_stop_exposes_json_error_without_detaching_on_failed_exit(monkeyp
     body = dict(success=body_success, game_launch_id="bound", slot_id=1,
                 error="Cleanup is unconfirmed; retain the session", reason="cleanup_pending")
     raw = prefix + json.dumps(body, indent=2)
-    monkeypatch.setattr(handlers, "_run_cli", lambda *a, **kw: dict(error=raw, output=raw))
-    monkeypatch.setattr(handlers, "_reconcile_applied_timeline_jump",
+    monkeypatch.setattr(lifecycle_handlers, "_run_cli", lambda *a, **kw: dict(error=raw, output=raw))
+    monkeypatch.setattr(lifecycle_handlers, "_reconcile_applied_timeline_jump",
                         lambda *a, **kw: pytest.fail("failed stop detached its reservation"))
     ctx = NS(client=NS(credential=NS(binding=NS(game_launch_id="bound"))))
-    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    monkeypatch.setattr(lifecycle_handlers, "_bridge_args", lambda *a: [])
     result = handlers.handle_stop(ctx, dict(game="fixture"))
     assert result["error"] == body["error"] and result["reason"] == "cleanup_pending"
     assert result["ok"] is False and result["success"] is False
@@ -4001,8 +4008,8 @@ def test_cr_iso_stop_exposes_json_error_without_detaching_on_failed_exit(monkeyp
 def test_cr_iso_ambiguous_stop_output_is_not_used_as_a_receipt(monkeypatch):
     raw = '{"error": "first"}\n{"error": "second"}'
     original = dict(error=raw, output=raw)
-    monkeypatch.setattr(handlers, "_run_cli", lambda *a, **kw: original)
-    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    monkeypatch.setattr(lifecycle_handlers, "_run_cli", lambda *a, **kw: original)
+    monkeypatch.setattr(lifecycle_handlers, "_bridge_args", lambda *a: [])
     assert handlers.handle_stop(NS(), dict(game="fixture")) == original
 
 
@@ -4011,10 +4018,10 @@ def test_cr_iso_ambiguous_stop_output_is_not_used_as_a_receipt(monkeypatch):
 def test_cr_iso_stop_only_detaches_a_successful_matching_receipt(monkeypatch, identity, ok):
     raw = "Cleanup diagnostic\n" + json.dumps(dict(
         success=ok, game_launch_id=identity, slot_id=1))
-    monkeypatch.setattr(handlers, "_run_cli", lambda *a, **kw: dict(ok=ok, output=raw))
-    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    monkeypatch.setattr(lifecycle_handlers, "_run_cli", lambda *a, **kw: dict(ok=ok, output=raw))
+    monkeypatch.setattr(lifecycle_handlers, "_bridge_args", lambda *a: [])
     detached = []
-    monkeypatch.setattr(handlers, "_reconcile_applied_timeline_jump",
+    monkeypatch.setattr(lifecycle_handlers, "_reconcile_applied_timeline_jump",
                         lambda *a, **kw: detached.append(kw))
     ctx = NS(client=NS(credential=NS(binding=NS(game_launch_id="bound"))))
     result = handlers.handle_stop(ctx, dict(game="fixture"))
@@ -4182,7 +4189,7 @@ def test_cr_lso_pre_stop_timeout_is_not_reported_as_a_refusal(_lso_replacement, 
 
 def test_cr_lso_pending_stop_cannot_authorize_replacement(_lso_replacement, monkeypatch):
     ctx, _clock = _lso_replacement
-    monkeypatch.setattr(handlers, 'handle_stop', lambda *a: dict(
+    monkeypatch.setattr(lifecycle_handlers, 'handle_stop', lambda *a: dict(
         ok=True, success=True, transaction_state='accepted', execution_pending=True))
     ctx.hooks.run_cli = lambda *a, **kw: pytest.fail('Pending stop cannot launch')
     result = handlers.handle_launch(ctx, dict(game_id='fixture', _stop_existing=True))

@@ -26,11 +26,9 @@ from vnflight.bridge import GameState
 
 @pytest.fixture(autouse=True)
 def _virtual_transport_clock(monkeypatch):
-    sim = SimulatedTransportClock()
-    for mod in (act_settle, bridge_mod, cli, client_mod, handlers, presentation_lane, settle):
-        if hasattr(mod, "time"):
-            monkeypatch.setattr(mod, "time", sim)
-    return sim
+    from clock_helpers import FULL_HOST_CLOCK_MODULES, install_clock
+
+    return install_clock(monkeypatch, SimulatedTransportClock(), FULL_HOST_CLOCK_MODULES)
 
 
 def _now():

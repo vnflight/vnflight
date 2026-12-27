@@ -3,59 +3,21 @@
 from __future__ import annotations
 import ast
 import copy
-import gc
 import json
-import pickle
 import re
-import textwrap
 import types
-from functools import lru_cache
 from pathlib import Path
 import pytest
 from vnflight.bridge import GameState
 from vnflight.shim_schema import (
-    ACTIONABLE_ITEM_FIELDS,
-    ACTIONABLE_REQUEST_FIELDS,
-    ACTIONABLE_REQUEST_TARGET_FIELDS,
-    SHIM_CHOICE_REQUEST_PAYLOAD_FIELDS,
-    SHIM_GAME_STATE_BUTTON_FIELDS,
-    SHIM_INTERACTION_FIELDS,
-    SHIM_REQUEST_BUTTON_FIELDS,
-    SHIM_REQUEST_CHOICE_FIELDS,
+    ACTIONABLE_ITEM_FIELDS, SHIM_CHOICE_REQUEST_PAYLOAD_FIELDS, SHIM_GAME_STATE_BUTTON_FIELDS,
+    SHIM_INTERACTION_FIELDS, SHIM_REQUEST_BUTTON_FIELDS, SHIM_REQUEST_CHOICE_FIELDS,
     SHIM_PROTOCOL_VERSION,
 )
 from shim_loader import (
-    ROOT,
-    SHIM,
-    SHOWN_INPUT_HELPERS,
-    _EXECUTOR_DELIVERY_HELPERS,
-    _PYTHON_BLOCK_RE,
-    _SAVE_STORE_HELPERS,
-    _builtin_table,
-    _cached_builtin_table,
-    _clone_cached_module,
-    _custom_node_code,
-    _decoded_source,
-    _fixture_source_index,
-    _function_referenced_names,
-    _indent_width,
-    _indexed_function,
-    _parse_rpy_source,
-    _selected_templates,
-    _shim_source,
-    _single_function_code,
-    _support_prelude_code,
-    _whole_tree,
-    exec_shim_nodes,
-    function_node,
-    install_fixture_menu_owner,
-    iter_python_blocks,
-    load_shim_functions,
-    parse_rpy_python,
-    parse_shim_python,
-    shim_nodes,
-    shown_input_helpers,
+    exec_shim_nodes, function_node, load_shim_functions, parse_shim_python,
 )
+import test_shim_static
 from test_shim_static import (
     _FakeCharacter, _FakeMenuNode, _FakeSayNode, _PendingChoiceClient,
     _PendingChoicePreresolve, _PendingChoiceRequest, _after_load_observer_env,
@@ -776,7 +738,7 @@ def test_menu_wrapper_attaches_caption_before_request_publication():
 
 
 def test_menu_caption_handoff_uses_nonrollback_native_state():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert "_vnf_sys_mod._vnf_pending_menu_caption = _VNF_NATIVE_LIST_TYPE" in source
     assert "_vnf_commit_pending_menu_caption()" in ast.unparse(
@@ -822,7 +784,7 @@ def test_renpy7_narrator_menu_restores_engine_joined_captions_from_ast():
     ]
     assert result[0]["caption"] is True
     assert evaluated == []
-    assert '"is_caption": is_caption' in SHIM.read_text(encoding="utf-8")
+    assert '"is_caption": is_caption' in test_shim_static.SHIM.read_text(encoding="utf-8")
 
 
 def test_joined_raw_menu_caption_dedups_the_rendered_screen_payload():
@@ -1047,7 +1009,7 @@ def test_auto_advance_never_fires_inside_a_menu_interaction():
     every menu shape for the whole window -- pin that it sits between the
     choice-screen check and the stale-say dismissal.
     """
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     start = source.index("    def _vnf_periodic_auto_advance():")
     end = source.index("\n    # Do NOT enable auto-advance during init", start)
@@ -1063,7 +1025,7 @@ def test_auto_advance_never_fires_inside_a_menu_interaction():
 
 def test_auto_advance_refreshes_custom_overlay_guard_before_dismissal():
     """A just-opened call-screen must beat a stale say-line timer."""
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = source.index("    def _vnf_periodic_auto_advance():")
     end = source.index("\n    # Do NOT enable auto-advance during init", start)
     fn = source[start:end]
@@ -1090,7 +1052,7 @@ def test_disabled_return_buttons_stay_scraped_and_stale_drop_sees_them():
        is exactly how Echoes' greyed one-shots were stale-dropped out of
        every game_state.
     """
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     # Half 1: inside the Return-action branch, the disabled arm continues
     # (falls through to the button record) instead of returning.
@@ -1194,7 +1156,7 @@ def test_back_refuses_to_resolve_a_live_choice_menu():
     items persisting to the finale (bridge/logs 102243, seqs 1868-1949).
     Same family as the wait-door auto-advance menu guard.
     """
-    src = SHIM.read_text(encoding="utf-8")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = src.index("def _vnf_cmd_back")
     end = src.index("def _vnf_cmd_inspect", start)
     body = src[start:end]
@@ -1337,7 +1299,7 @@ def test_called_screen_requires_engine_screen_interaction_before_refining_name()
 
 
 def test_generic_game_menu_requires_renpy_menu_context():
-    src = SHIM.read_text(encoding="utf-8")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = src.index("def _vnf_is_generic_game_menu_showing")
     end = src.index("def _vnf_has_modal_overlay", start)
     body = src[start:end]
@@ -1403,7 +1365,7 @@ def test_generic_game_menu_requires_renpy_menu_context():
 
 
 def test_screen_scrape_carries_explicit_main_menu_provenance():
-    src = SHIM.read_text(encoding="utf-8")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = src.index("def _vnf_scrape_visible_screens")
     body = src[start:]
 
@@ -1415,7 +1377,7 @@ def test_screen_scrape_carries_explicit_main_menu_provenance():
 
 
 def test_orphan_choice_resync_does_not_bypass_deferred_pacing():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = source.index("        # --- Orphan choice detection ---")
     end = source.index("        if vnf_player.debug:", start)
     orphan_block = source[start:end]
@@ -1446,7 +1408,7 @@ def test_modern_overlay_self_heals_missing_command_poller_screen():
         "vnf_player": types.SimpleNamespace(enabled=False, debug=False),
     }
     exec(
-        compile(ast.Module(body=[overlay], type_ignores=[]), SHIM, "exec"),
+        compile(ast.Module(body=[overlay], type_ignores=[]), test_shim_static.SHIM, "exec"),
         namespace,
     )
     run_overlay = namespace["_vnf_overlay"]
@@ -1497,7 +1459,7 @@ def test_modern_overlay_self_heals_missing_command_poller_screen():
 
 
 def test_host_pointer_motion_can_be_disabled_for_unattended_runs():
-    src = SHIM.read_text(encoding="utf-8")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert "self.move_host_pointer = True" in src
     tracker_start = src.index("def is_user_active(self):")
@@ -1551,7 +1513,7 @@ def test_host_pointer_gate_prevents_native_motion_and_tracking(legacy, enabled):
 
 
 def test_mouse_drift_baseline_resets_after_timeline_recovery():
-    src = SHIM.read_text(encoding="utf-8")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert "def sync(self):" in src
     assert src.count("_vnf_mouse.sync()") >= 4
@@ -1590,7 +1552,7 @@ def test_exception_detection_edge_is_consumed_after_recovery():
     )
     namespace = {"_VNF_NATIVE_OBJECT_TYPE": object}
     exec(compile(ast.Module(body=[state_class], type_ignores=[]),
-                 str(SHIM), "exec"), namespace)
+                 str(test_shim_static.SHIM), "exec"), namespace)
     state = namespace["_VNFExceptionState"]()
 
     state.exception_flag = True
@@ -1729,7 +1691,7 @@ def test_modal_overlay_screens_reach_both_actionable_payloads():
     real surface change; screen_content is what the format layer reads to
     decide the panel is the primary surface.
     """
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert "_vnf_modal_overlay_screens = _VNF_NATIVE_SET_TYPE()" in source
     assert 'ev["modal_overlay_screens"] = _ov_modal' in source
@@ -2367,14 +2329,14 @@ def test_menu_value_unwraps_renpy_choice_like_renpy_8():
 
 
 def test_value_map_and_highlight_use_single_level_unwrap():
-    src = SHIM.read_text(encoding="utf-8").replace("\r\n", "\n")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "raw_value = _vnf_choice_return_value(value)" in src
     assert 'while hasattr(raw_value, "value")' not in src
     assert 'while v is not None and hasattr(v, "value")' not in src
 
 
 def test_newer_act_settles_the_pending_act_it_replaces():
-    src = SHIM.read_text(encoding="utf-8").replace("\r\n", "\n")
+    src = test_shim_static.SHIM.read_text(encoding="utf-8").replace("\r\n", "\n")
     report = src.index('"A newer act replaced this act before it executed."')
     assign = src.index("_vnf_request.action_nonce = _new_nonce")
     assert report < assign
@@ -2411,6 +2373,6 @@ def test_shim_has_no_backslash_line_continuations():
     """Ren'Py 6.99.12's script lexer reads a backslash-continued python line
     as a new line and refuses the whole shim ("indentation mismatch"), so the
     game never registers. Wrap long conditions in parentheses instead."""
-    offenders = [number for number, line in enumerate(SHIM.read_text(encoding="utf-8").splitlines(), 1)
+    offenders = [number for number, line in enumerate(test_shim_static.SHIM.read_text(encoding="utf-8").splitlines(), 1)
                  if line.rstrip().endswith("\\") and not line.lstrip().startswith("#")]
     assert offenders == []

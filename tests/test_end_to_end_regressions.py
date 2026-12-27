@@ -6,6 +6,7 @@ against a real bridge. The shim is exercised through its own functions with
 engine-shaped stand-ins (behaviour copied from Ren'Py 7.5.2 / 8.5.2). No
 game or native process is touched.
 """
+from vnflight import navigation_handlers
 import os
 import re
 import time
@@ -172,10 +173,10 @@ def test_shown_input_text_runs_the_widgets_changed_callback():
 
 def _stub_back_all(monkeypatch, step_results, state):
     steps = iter(step_results)
-    monkeypatch.setattr(h, "_run_transport_bounded_command",
+    monkeypatch.setattr(navigation_handlers, "_run_transport_bounded_command",
                         lambda ctx, name, params, **kw: next(steps))
-    monkeypatch.setattr(h, "handle_state", lambda ctx, params: dict(state))
-    monkeypatch.setattr(h, "_BACK_ALL_SETTLE_S", 0)
+    monkeypatch.setattr(navigation_handlers, "handle_state", lambda ctx, params: dict(state))
+    monkeypatch.setattr(navigation_handlers, "_BACK_ALL_SETTLE_S", 0)
 
 
 def test_back_all_that_closed_screens_succeeds_through_the_real_handler(monkeypatch, capsys):

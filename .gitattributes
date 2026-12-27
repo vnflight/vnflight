@@ -1,2 +1,5 @@
 /dist/vnflight.py text eol=lf
 /dist/_vnflight_runtime.py text eol=lf
+/vnflight.rpy text eol=lf
+/src/shim/** text eol=lf
+*.rpy diff=python

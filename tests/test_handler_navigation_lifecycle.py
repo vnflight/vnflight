@@ -1,4 +1,6 @@
 """Navigation, input-text, save/load, screenshot, tool-text, and lifecycle handler tests."""
+from vnflight import navigation_handlers
+from vnflight import lifecycle_handlers
 
 from credential_helpers import bound_act_command, scripted_credential
 
@@ -28,78 +30,13 @@ from host_spec_helpers import (
 )
 
 
-def _menu_state(*labels, request_id="menu-1"):
-    """Minimal rendered-menu state: numeric acts are a reply to a rendered
-    numbered list, so tests that act by number need one on screen."""
-    return {
-        "status": "waiting_for_input",
-        "pending_request": {
-            "type": "choice_request",
-            "id": request_id,
-            "choices": list(labels),
-        },
-        "game_state": {
-            "interactions": [
-                {"source": "choice", "type": "choice", "index": i,
-                 "display_label": label, "disabled": False}
-                for i, label in enumerate(labels, 1)
-            ],
-        },
-    }
+from handler_suite_helpers import (
+    _menu_state,
+    client,
+    ctx,
+    mock_credential_session,
+)
 
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-@pytest.fixture
-def client():
-    return MockClient()
-
-
-@pytest.fixture
-def ctx(client):
-    from vnflight.handlers import HandlerContext
-    return HandlerContext(client=client)
-
-
-@pytest.fixture
-def mock_credential_session(ctx, tmp_path):
-    # Handler tests script the child receipt; real persistence/authority is
-    # exercised by test_session_runtime and the CLI subprocess tests.
-    from types import SimpleNamespace
-    runtime = SimpleNamespace(path=tmp_path / "session.json", data_dir=tmp_path,
-        refresh=lambda: None,
-        client=lambda selector=None: SimpleNamespace(credential=scripted_credential(
-            ctx.client.bridge_url, selector or 1)))
-    ctx.client.session_runtime = runtime
-    def bind(credential):
-        ctx.client.credential = credential
-        ctx.client.token = credential.token
-        ctx.client.slot_prefix = "/" + str(credential.binding.slot_id)
-    ctx.client.bind_credential = bind
-    return runtime
-
-
-# ---------------------------------------------------------------------------
-# handle_act
-# ---------------------------------------------------------------------------
-
-def _last_wait_call(client) -> dict:
-    """The kwargs of the last client.wait() call."""
-    for name, payload in reversed(client.calls):
-        if name == "wait":
-            return payload
-    raise AssertionError("client.wait() was never called")
-
-
-def _wait_kwargs(client) -> dict:
-    """Last wait() kwargs minus the callback for forwarding assertions."""
-    return {
-        key: value
-        for key, value in _last_wait_call(client).items()
-        if key != "on_events"
-    }
 
 
 
@@ -888,7 +825,7 @@ class TestHandleBackAll:
 
     def _script(self, ctx, monkeypatch, results):
         from vnflight import handlers
-        monkeypatch.setattr(handlers, "_BACK_ALL_SETTLE_S", 0)
+        monkeypatch.setattr(navigation_handlers, "_BACK_ALL_SETTLE_S", 0)
         queue = list(results)
 
         def command(cmd_name, **args):
@@ -2607,7 +2544,7 @@ class TestLifecycleHandlers:
         from vnflight import handlers
         ctx.client.credential = NS(binding=NS(game_launch_id='bound-launch'))
         detached = []
-        monkeypatch.setattr(handlers, '_reconcile_applied_timeline_jump',
+        monkeypatch.setattr(lifecycle_handlers, '_reconcile_applied_timeline_jump',
                             lambda *a, **kw: detached.append(kw))
         # Even an old reservation can report the currently bound slot number.
         ctx.hooks.run_cli = lambda *a, **kw: dict(ok=ok, output=prefix + json.dumps(
@@ -2622,7 +2559,7 @@ class TestLifecycleHandlers:
         import time
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {"fast_forward": True}},
         })
         ctx.hooks.run_cli = lambda *_args, **_kwargs: pytest.fail(
@@ -2841,7 +2778,7 @@ class TestLifecycleHandlers:
             up["value"] = bridge_up
             return {"ok": True, "success": True}
 
-        monkeypatch.setattr(handlers, "handle_stop", fake_stop)
+        monkeypatch.setattr(lifecycle_handlers, "handle_stop", fake_stop)
         result = handlers.handle_launch(ctx, {
             "game_id": "g", "_stop_existing": True,
             "_transport_deadline": 155.0,
@@ -3031,7 +2968,7 @@ class TestLifecycleHandlers:
     def test_set_profile_uses_live_client_token_path(self, ctx, monkeypatch):
         from vnflight import handlers
         from vnflight.handlers import handle_set_profile
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {
                 "turbo": {
                     "auto_advance": True,
@@ -3060,7 +2997,7 @@ class TestLifecycleHandlers:
     def test_set_profile_reports_live_client_set_failure(self, ctx, monkeypatch):
         from vnflight import handlers
         from vnflight.handlers import handle_set_profile
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {"fast_forward": True}}
         })
         ctx.client._command_results["set"] = {
@@ -3076,7 +3013,7 @@ class TestLifecycleHandlers:
     def test_set_profile_preserves_acceptance_unknown_nonce(self, ctx, monkeypatch):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {"fast_forward": True}},
         })
         ctx.client._command_results["set"] = {
@@ -3099,7 +3036,7 @@ class TestLifecycleHandlers:
     def test_set_profile_reuses_supplied_command_nonce(self, ctx, monkeypatch):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {"fast_forward": True}},
         })
         ctx.client._command_results["set"] = {
@@ -3130,7 +3067,7 @@ class TestLifecycleHandlers:
         clock = {"now": 100.0}
         monkeypatch.setattr(
             handlers.time, "monotonic", lambda: clock["now"])
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {
                 "auto_advance": True,
                 "auto_advance_delay": 0.05,
@@ -3165,7 +3102,7 @@ class TestLifecycleHandlers:
     def test_set_profile_reports_shim_errors_list(self, ctx, monkeypatch):
         from vnflight import handlers
         from vnflight.handlers import handle_set_profile
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {"fast_forward": True}}
         })
         ctx.client._command_results["set"] = {
@@ -3183,7 +3120,7 @@ class TestLifecycleHandlers:
             self, ctx, monkeypatch):
         from vnflight import handlers
         from vnflight.handlers import handle_set_profile
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {
                 "turbo": {
                     "fast_forward": True,
@@ -3225,7 +3162,7 @@ class TestLifecycleHandlers:
             self, ctx, monkeypatch):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"turbo": {"fast_forward": True}},
         })
         ctx.client._command_results["get_defaults"] = {
@@ -3285,7 +3222,7 @@ class TestLifecycleHandlers:
         from vnflight.handlers import handle_set_profile
         real = self._real_profiles()
         assert real["profiles"]["turbo"]["turbo"] is True
-        monkeypatch.setattr(handlers, "_load_config", lambda: real)
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: real)
         ctx.client._command_results["set"] = {
             "success": True,
             "applied": [
@@ -3306,7 +3243,7 @@ class TestLifecycleHandlers:
         from vnflight import handlers
         from vnflight.handlers import handle_set_profile
         real = self._real_profiles()
-        monkeypatch.setattr(handlers, "_load_config", lambda: real)
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: real)
         ctx.client._command_results["set"] = {
             "success": True,
             "applied": [
@@ -3329,7 +3266,7 @@ class TestLifecycleHandlers:
         from vnflight import handlers
         from vnflight.handlers import handle_set_profile
         real = self._real_profiles()
-        monkeypatch.setattr(handlers, "_load_config", lambda: real)
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: real)
         ctx.client._command_results["get_defaults"] = {
             "success": True,
             "defaults": {
@@ -3365,7 +3302,7 @@ class TestLifecycleHandlers:
                 "success": True, "slot_id": 3, "message": "launched",
             })},
         )[1]
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {
                 "turbo": {
                     "auto_advance": True,
@@ -3407,7 +3344,7 @@ class TestLifecycleHandlers:
     def test_set_profile_reports_only_actual_changes(self, ctx, monkeypatch):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"hybrid_text": {
                 "auto_advance": True,
                 "text_cps": 45,
@@ -3431,7 +3368,7 @@ class TestLifecycleHandlers:
     def test_set_profile_reports_already_applied(self, ctx, monkeypatch):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"hybrid_text": {"text_cps": 45}}
         })
         ctx.client._command_results["set"] = {
@@ -3451,7 +3388,7 @@ class TestLifecycleHandlers:
     ):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"string_config": {
                 "text_cps": "45",
                 "auto_advance": "false",
@@ -3483,7 +3420,7 @@ class TestLifecycleHandlers:
             self, ctx, monkeypatch, applied):
         from vnflight import handlers
 
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "profiles": {"hybrid_text": {"text_cps": 45}}
         })
         ctx.client._command_results["set"] = {
@@ -3509,7 +3446,7 @@ class TestLifecycleHandlers:
                 "success": True, "slot_id": 4, "message": "launched",
             })}
         )
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "games": {
                 "echoes_of_tomorrow": {"default_profile": "turbo"},
             },
@@ -3548,7 +3485,7 @@ class TestLifecycleHandlers:
                 ],
             }),
         }
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "games": {
                 "echoes_of_tomorrow": {"default_profile": "turbo"},
             },
@@ -3579,14 +3516,14 @@ class TestLifecycleHandlers:
                 "success": True, "slot_id": 4, "message": "launched",
             })}
         )
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "games": {
                 "echoes_of_tomorrow": {"default_profile": "turbo"},
             },
         })
         applied = []
         monkeypatch.setattr(
-            handlers, "handle_set_profile",
+            lifecycle_handlers, "handle_set_profile",
             lambda seen_ctx, params: applied.append(params["profile"])
             or {"ok": True},
         )
@@ -3616,13 +3553,13 @@ class TestLifecycleHandlers:
                 "profile_name": "turbo",
             }),
         }
-        monkeypatch.setattr(handlers, "_load_config", lambda: {
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {
             "games": {
                 "echoes_of_tomorrow": {"default_profile": "turbo"},
             },
         })
         monkeypatch.setattr(
-            handlers, "handle_set_profile",
+            lifecycle_handlers, "handle_set_profile",
             lambda *args: (_ for _ in ()).throw(
                 AssertionError("ambiguous child profile must not be retried")
             ),
@@ -3658,7 +3595,7 @@ class TestLifecycleHandlers:
                 "success": True, "slot_id": 7, "message": "launched",
             }),
         }
-        monkeypatch.setattr(handlers, "_load_config", lambda: {"games": {}})
+        monkeypatch.setattr(lifecycle_handlers, "_load_config", lambda: {"games": {}})
         ctx.client.slot_prefix = "/2"
         ctx.client._dynamic_slot_selector = "latest:owned_game"
         ctx.client._dynamic_slot_resolved_at = 123.0

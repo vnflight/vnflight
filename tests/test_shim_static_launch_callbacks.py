@@ -2,60 +2,17 @@
 
 from __future__ import annotations
 import ast
-import copy
-import gc
 import json
-import pickle
 import re
 import textwrap
 import types
-from functools import lru_cache
-from pathlib import Path
 import pytest
-from vnflight.bridge import GameState
-from vnflight.shim_schema import (
-    ACTIONABLE_ITEM_FIELDS,
-    ACTIONABLE_REQUEST_FIELDS,
-    ACTIONABLE_REQUEST_TARGET_FIELDS,
-    SHIM_CHOICE_REQUEST_PAYLOAD_FIELDS,
-    SHIM_GAME_STATE_BUTTON_FIELDS,
-    SHIM_INTERACTION_FIELDS,
-    SHIM_REQUEST_BUTTON_FIELDS,
-    SHIM_REQUEST_CHOICE_FIELDS,
-    SHIM_PROTOCOL_VERSION,
-)
+from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
 from shim_loader import (
-    ROOT,
-    SHIM,
-    SHOWN_INPUT_HELPERS,
-    _EXECUTOR_DELIVERY_HELPERS,
-    _PYTHON_BLOCK_RE,
-    _SAVE_STORE_HELPERS,
-    _builtin_table,
-    _cached_builtin_table,
-    _clone_cached_module,
-    _custom_node_code,
-    _decoded_source,
-    _fixture_source_index,
-    _function_referenced_names,
-    _indent_width,
-    _indexed_function,
-    _parse_rpy_source,
-    _selected_templates,
-    _shim_source,
-    _single_function_code,
-    _support_prelude_code,
-    _whole_tree,
-    exec_shim_nodes,
-    function_node,
-    install_fixture_menu_owner,
-    iter_python_blocks,
-    load_shim_functions,
-    parse_rpy_python,
+    exec_shim_nodes, function_node, install_fixture_menu_owner, load_shim_functions,
     parse_shim_python,
-    shim_nodes,
-    shown_input_helpers,
 )
+import test_shim_static
 from test_shim_static import (
     _FakeCharacter, _FakeClock, _FakeSayNode, _RecordingClient, _character_callback_env,
     _kit_scrape, _launch_file_namespace, _nvl_occurrence_env, _panel_text_helpers,
@@ -65,7 +22,7 @@ from test_shim_static import (
 
 
 def test_game_state_choices_follow_visible_transformed_choice_actions():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     fn = function_node(parse_shim_python(), "_vnf_prepare_action_surface")
 
     assert "_visible_choice_actions" in assigned_names(fn)
@@ -80,7 +37,7 @@ def test_game_state_choices_follow_visible_transformed_choice_actions():
 
 
 def test_modal_game_menu_masks_underlying_story_choices():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     function_node(parse_shim_python(), "_vnf_push_game_state")
 
     assert "_story_choices_masked = _vnf_story_choice_coverage(modal_screens, overlay_active)" in source
@@ -103,7 +60,7 @@ def test_modal_game_menu_masks_underlying_story_choices():
 
 
 def test_generic_game_menu_blocks_advance_and_reports_menu_context():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     periodic = source[
         source.index("    def _vnf_periodic_auto_advance"):
@@ -175,7 +132,7 @@ def test_generic_game_menu_focus_fallback_ignores_underlying_buttons():
 
 
 def test_game_state_carries_source_stat_sample_time():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     function_node(parse_shim_python(), "_vnf_push_game_state")
 
     assert '_gs["_stats_ts"] = _stats_ts' in source
@@ -183,7 +140,7 @@ def test_game_state_carries_source_stat_sample_time():
 
 
 def test_screen_content_carries_overlay_rows_by_contributor():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert '_ov_texts_by_screen[_ov_tag] = list(_osd_texts)' in source
     assert 'ev["overlay_texts_by_screen"] = _ov_texts_by_screen' in source
@@ -199,7 +156,7 @@ def test_screen_content_carries_overlay_rows_by_contributor():
 
 
 def test_screen_scrape_publishes_registry_wide_retained_overlay_tags():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assignment = "_ov_retained = _vnf_bi_sorted(_vnf_retained_overlay_screens)"
     publication = 'ev["overlay_retained_screens"] = _ov_retained'
@@ -210,7 +167,7 @@ def test_screen_scrape_publishes_registry_wide_retained_overlay_tags():
 
 
 def test_menu_action_transforms_rebuild_visible_choice_value_map():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     function_node(parse_shim_python(), "_vnf_make_menu_wrapper")
 
     assert "_visible_choices = []" in source
@@ -228,7 +185,7 @@ def test_menu_action_transforms_rebuild_visible_choice_value_map():
 
 
 def test_resync_restores_local_choice_state_when_bridge_pending_matches():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert 'message="Already in sync"' in source
     assert 'message="Restored local choice state"' in source
@@ -362,7 +319,7 @@ def test_resync_settles_visibility_filter_before_activating_choice():
 
 
 def test_visibility_filter_rebases_saved_menu_context_with_replacement():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = source.index("    def _vnf_periodic_vis_check():")
     end = source.index(
         '    _vnf_register_engine_callback("periodic_callbacks",', start)
@@ -409,7 +366,7 @@ def test_menu_context_clears_after_menu_returns(outcome):
 
 
 def test_menu_wrapper_notifies_bridge_when_choice_resolves():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert 'type="choice_resolved"' in source
     assert "request_id=_wrapper_req[0]" in source
@@ -418,7 +375,7 @@ def test_menu_wrapper_notifies_bridge_when_choice_resolves():
 
 
 def test_focus_list_fallback_uses_clicked_actions():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     assert "_focus_fallback_full = _vnf_needs_focus_button_fallback(" in source
     assert 'getattr(_w, "clicked", None)' in source
@@ -440,7 +397,7 @@ def test_focus_list_fallback_uses_clicked_actions():
 
 
 def test_input_prompt_transform_runs_before_pending_request():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     module = parse_shim_python()
 
     assert "self.input_prompt_transform = None" in source
@@ -489,7 +446,7 @@ def test_auto_advancing_projection_does_not_reexecute_entry_predicates():
 
 
 def test_context_end_detection_tracks_gameplay_seen():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     fn = function_node(parse_shim_python(), "_vnf_detect_context")
 
     assert "_vnf_gameplay_seen" in source
@@ -875,7 +832,7 @@ def test_selected_show_menu_with_arguments_stays_usable(version):
 @pytest.mark.parametrize("main_menu, enabled, full", [(True, False, True), (False, False, False), (False, True, True)])
 @pytest.mark.parametrize("snapshot_available", [False, True])
 def test_menu_text_publication_does_not_enable_gameplay_scraping(main_menu, enabled, full, snapshot_available):
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = source.index("        if vnf_player.scrape_screens or ev.get(")
     end = source.index("        # Modal screen text:", start)
     client = _RecordingClient()
@@ -1182,7 +1139,7 @@ def test_fast_forward_then_turbo_restore_in_non_lifo_order():
 def test_fast_forward_does_not_touch_transitions_so_turbo_owns_them():
     """Guards the no-duplication claim: the fast-forward helpers save and
     set text_cps/afm/delays but never preferences.transitions."""
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     start = source.index("    def _vnf_enable_fast_forward():")
     end = source.index("    # --- Turbo mode ---", start)
     ff_source = source[start:end]
@@ -1224,7 +1181,7 @@ def test_turbo_slice_is_py2_compatible():
 
 
 def test_turbo_is_a_settable_config_key_with_a_false_default():
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
 
     # Declared on the config object -> accepted by `set` (which rejects
     # anything not already an attribute of vnf_player) and captured in the
@@ -1267,7 +1224,7 @@ def test_set_turbo_key_applies_only_on_transition():
 def test_screenshot_config_field_is_settable_like_other_screenshot_keys():
     """`screenshot_min_interval` is a simple vnf_player attr captured in the
     init-time defaults snapshot, so `set`/profiles can adjust it."""
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     assert "self.screenshot_min_interval = 1.0" in source
     # Snapshot rule: non-underscore, non-callable attrs become settable
     # defaults; a float field qualifies.
@@ -1522,7 +1479,7 @@ def test_panel_text_helpers_are_py2_compatible():
 
 def test_scrape_uses_panel_aware_text_helpers():
     """Wiring check: the scrape path must go through the helpers."""
-    source = SHIM.read_text(encoding="utf-8")
+    source = test_shim_static.SHIM.read_text(encoding="utf-8")
     assert "_emit_texts = _vnf_scrape_emit_texts(" in source
     assert "_panel_tags = _vnf_panel_text_tags(" in source
     assert "delta = _vnf_modal_delta_texts(texts, sources, prev_pairs, due," in source
@@ -1532,6 +1489,17 @@ def test_scrape_uses_panel_aware_text_helpers():
     assert ("_vnf_last_scrape_text_pairs[:] = _vnf_scrape_text_pairs("
             in source)
     assert "all_data[\"texts\"], _text_sources, _prev_pairs)" in source
+
+
+# ---------------------------------------------------------------------------
+# Modal transcript dedup is PER SOURCE SCREEN
+#
+# An earlier change made the screen_text event carry only lines the modal itself drew,
+# but it still asked "was this string anywhere in the previous scrape?".  A
+# popup that repeats a string the HUD was already showing ("STATION STATUS")
+# therefore lost that line the moment it opened -- the modal's transcript
+# entry silently omitted text the player could plainly see on it.
+# ---------------------------------------------------------------------------
 
 
 def test_modal_line_kept_when_another_screen_showed_the_same_text_before():

@@ -209,9 +209,10 @@ def test_diagnostic_shutdown_accounts_for_held_and_dropped_lines(monkeypatch):
 def test_bridge_has_no_synchronous_print_calls():
     import ast
     from pathlib import Path
-    tree = ast.parse((Path(__file__).parents[1] / 'src/vnflight/bridge.py').read_text(encoding='utf-8'))
-    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                   and n.func.id == 'print' for n in ast.walk(tree))
+    for _bfn in ('bridge.py', 'slot_manager.py', 'bridge_http.py'):
+        tree = ast.parse((Path(__file__).parents[1] / 'src/vnflight' / _bfn).read_text(encoding='utf-8'))
+        assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                       and n.func.id == 'print' for n in ast.walk(tree))
 
 
 @pytest.mark.parametrize('sink', ['_flush_log','_persist_transaction_event'])

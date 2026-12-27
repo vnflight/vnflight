@@ -1,4 +1,6 @@
 """Independent real HTTP servers in one process: state, authority and lifecycle."""
+from vnflight import bridge_http
+from vnflight import slot_manager
 import http.client
 import json
 import os
@@ -164,7 +166,7 @@ def test_http_free_schedules_non_keepalive_shutdown(tmp_path):
 def test_watchdog_reap_schedules_non_keepalive_shutdown(tmp_path, monkeypatch):
     with running(tmp_path / 'reaped', 'reaped') as (server, thread):
         assign(server, 'owned-slot', 'owned')
-        monkeypatch.setattr(bridge, 'owned_process_state', lambda identity: 'dead')
+        (monkeypatch.setattr(slot_manager, 'owned_process_state', lambda identity: 'dead'), monkeypatch.setattr(bridge_http, 'owned_process_state', lambda identity: 'dead'))
         server.shutdown_grace_seconds = .01
         server.slots.start_pid_watchdog(interval=.01,
             on_empty=lambda: bridge._schedule_shutdown(server))

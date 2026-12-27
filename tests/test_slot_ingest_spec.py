@@ -1416,9 +1416,9 @@ def test_si39_delayed_prior_shim_events_fenced_after_reclaim_and_reset(tmp_path:
 
 
 def test_si39_drag_settle_without_readback_and_unattributed_reset_fence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = SimulatedTransportClock()
-    monkeypatch.setattr(bridge_mod, "time", clock)
-    monkeypatch.setattr(slot_transactions, "time", clock)
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+
+    clock = install_clock(monkeypatch, SimulatedTransportClock(), (*BRIDGE_CLOCK_MODULES, slot_transactions))
     drag_gs = GameState(storage_dir=str(tmp_path / "drag_noreadback"))
     try:
         drag_gs._shim_transport.claim("drag-shim")

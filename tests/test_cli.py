@@ -5,6 +5,7 @@ the bridge process dies mid-wait, read-only commands must exit non-zero
 when the bridge is unreachable, and install-shim must never half-succeed
 silently.
 """
+from vnflight import cli_install
 
 import json
 import os
@@ -2568,7 +2569,7 @@ def _record_fetch(monkeypatch, tmp_path):
         calls.append((url, expected_sha256, str(destination)))
         return tmp_path / "snap" / "manifest.json"
 
-    monkeypatch.setattr(cli, "fetch_mods_manifest", fake_fetch)
+    monkeypatch.setattr(cli_install, "fetch_mods_manifest", fake_fetch)
     return calls
 
 
@@ -2576,7 +2577,7 @@ def test_fetch_mods_uses_the_pinned_snapshot_and_asks_first(tmp_path, monkeypatc
     root = _fetch_root(tmp_path)
     calls = _record_fetch(monkeypatch, tmp_path)
     prompts = []
-    monkeypatch.setattr(cli, "_confirm", lambda prompt: (prompts.append(prompt), True)[1])
+    monkeypatch.setattr(cli_install, "_confirm", lambda prompt: (prompts.append(prompt), True)[1])
 
     rc = cli.cmd_fetch_mods(_fetch_args(root, yes=False), FakeClientState())
 
@@ -2597,7 +2598,7 @@ def test_fetch_mods_hint_pastes_into_valid_json(tmp_path, monkeypatch, capsys, i
     import re
     root = _fetch_root(tmp_path)
     target = (root / "mods" if inside else tmp_path / "elsewhere") / "manifest.json"
-    monkeypatch.setattr(cli, "fetch_mods_manifest", lambda *a, **k: target)
+    monkeypatch.setattr(cli_install, "fetch_mods_manifest", lambda *a, **k: target)
     assert cli.cmd_fetch_mods(_fetch_args(root, yes=True), FakeClientState()) == 0
     err = capsys.readouterr().err
     pair = re.search(r'Set ("mods_manifest": ".*?") in vnflight', err).group(1)
@@ -2633,7 +2634,7 @@ def test_install_shim_unknown_id_and_unlocated_game_say_what_to_do(tmp_path, mon
 def test_fetch_mods_yes_skips_the_question(tmp_path, monkeypatch, capsys):
     root = _fetch_root(tmp_path)
     calls = _record_fetch(monkeypatch, tmp_path)
-    monkeypatch.setattr(cli, "_confirm", lambda prompt: pytest.fail("asked despite --yes"))
+    monkeypatch.setattr(cli_install, "_confirm", lambda prompt: pytest.fail("asked despite --yes"))
 
     assert cli.cmd_fetch_mods(_fetch_args(root, yes=True), FakeClientState()) == 0
     assert len(calls) == 1
@@ -2642,7 +2643,7 @@ def test_fetch_mods_yes_skips_the_question(tmp_path, monkeypatch, capsys):
 def test_fetch_mods_declined_prompt_downloads_nothing(tmp_path, monkeypatch, capsys):
     root = _fetch_root(tmp_path)
     calls = _record_fetch(monkeypatch, tmp_path)
-    monkeypatch.setattr(cli, "_confirm", lambda prompt: False)
+    monkeypatch.setattr(cli_install, "_confirm", lambda prompt: False)
 
     assert cli.cmd_fetch_mods(_fetch_args(root, yes=False), FakeClientState()) == 1
     assert calls == []
@@ -2652,7 +2653,7 @@ def test_fetch_mods_declined_prompt_downloads_nothing(tmp_path, monkeypatch, cap
 def test_fetch_mods_explicit_arguments_win_over_the_pin(tmp_path, monkeypatch):
     root = _fetch_root(tmp_path)
     calls = _record_fetch(monkeypatch, tmp_path)
-    monkeypatch.setattr(cli, "_confirm", lambda prompt: pytest.fail("explicit args never prompt"))
+    monkeypatch.setattr(cli_install, "_confirm", lambda prompt: pytest.fail("explicit args never prompt"))
 
     rc = cli.cmd_fetch_mods(
         _fetch_args(root, url="https://example.org/m.json", sha256="B" * 64, yes=False),

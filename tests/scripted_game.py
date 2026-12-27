@@ -69,30 +69,9 @@ class ScheduledHostClock:
 
 def install_virtual_host_clock(monkeypatch, server=None) -> ScheduledHostClock:
     import scripted_game as self_mod
-    from vnflight import (
-        act_settle,
-        bridge as bridge_mod,
-        cli,
-        client,
-        handlers as handlers_mod,
-        presentation_lane,
-        settle,
-        slot_transactions,
-    )
+    from clock_helpers import FULL_HOST_CLOCK_MODULES, install_clock
 
-    clock = ScheduledHostClock()
-    for mod in (
-        act_settle,
-        bridge_mod,
-        cli,
-        client,
-        handlers_mod,
-        presentation_lane,
-        settle,
-        slot_transactions,
-        self_mod,
-    ):
-        monkeypatch.setattr(mod, "time", clock)
+    clock = install_clock(monkeypatch, ScheduledHostClock(), (*FULL_HOST_CLOCK_MODULES, self_mod))
     if server is not None and hasattr(server, "shutdown_grace_seconds"):
         server.shutdown_grace_seconds = 3600.0
     return clock

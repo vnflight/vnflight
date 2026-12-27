@@ -1,4 +1,5 @@
 """Parallel-run regression: independent bridge startups must not rewrite shared history."""
+from vnflight import bridge_http, slot_manager
 import json
 import re
 import subprocess
@@ -97,7 +98,7 @@ def test_archive_loading_does_not_rewrite_large_journal(tmp_path, monkeypatch):
 
 def test_corrupt_archive_warns_preserves_and_does_not_block_healthy_archive(tmp_path, monkeypatch):
     diagnostics = []
-    monkeypatch.setattr(bridge, 'diagnostic', diagnostics.append)
+    monkeypatch.setattr(slot_manager, 'diagnostic', diagnostics.append)
     manager = bridge.SlotManager(storage_dir=str(tmp_path))
     bad_id, bad = archived(manager, "bad")
     good_id, good = archived(manager, "good")
@@ -127,7 +128,7 @@ def test_corrupt_active_identity_refuses_partial_nonce_recovery(tmp_path):
     b'{"journal_type":"act_transaction_seal","seal_id":[]}\n'])
 def test_invalid_journal_schema_is_unavailable_not_partial(tmp_path, payload, monkeypatch):
     diagnostics = []
-    monkeypatch.setattr(bridge, 'diagnostic', diagnostics.append)
+    monkeypatch.setattr(slot_manager, 'diagnostic', diagnostics.append)
     manager = bridge.SlotManager(storage_dir=str(tmp_path))
     sid, journal = archived(manager)
     journal.write_bytes(journal.read_bytes() + payload)
@@ -139,7 +140,7 @@ def test_invalid_journal_schema_is_unavailable_not_partial(tmp_path, payload, mo
 
 
 def test_index_cannot_import_foreign_journal(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(bridge, 'diagnostic', print)
+    monkeypatch.setattr(slot_manager, 'diagnostic', print)
     foreign = bridge.SlotManager(storage_dir=str(tmp_path / "foreign"))
     sid, journal = archived(foreign)
     own = tmp_path / "own"
@@ -173,7 +174,7 @@ def test_corrupt_index_does_not_crash_free_or_get_overwritten(tmp_path, monkeypa
     # The diagnostic sink runs on a separate thread. Observe the warning at
     # submission, before stderr or its capture can close.
     messages = []
-    monkeypatch.setattr(bridge, "diagnostic", lambda message, **kwargs: messages.append(message))
+    monkeypatch.setattr(slot_manager, "diagnostic", lambda message, **kwargs: messages.append(message))
     manager = bridge.SlotManager(storage_dir=str(tmp_path))
     index = tmp_path / "transaction_archives.jsonl"
     # Corruption arrives during this live session. Already corrupt storage is
@@ -208,8 +209,8 @@ def test_server_claims_endpoint_before_storage(tmp_path, monkeypatch):
         order.append("storage")
         return real_manager(**kwargs)
     monkeypatch.setenv("VNFLIGHT_DATA_DIR", str(tmp_path / "private"))
-    monkeypatch.setattr(bridge, "ThreadedHTTPServer", Server)
-    monkeypatch.setattr(bridge, "SlotManager", manager)
+    monkeypatch.setattr(bridge_http, "ThreadedHTTPServer", Server)
+    monkeypatch.setattr(bridge_http, "SlotManager", manager)
     monkeypatch.setattr(real_manager, "start_pid_watchdog", lambda *args, **kwargs: None)
     bridge.run_bridge_server(port=12345, verbose=False)
     assert order == ["bound", "storage", "served"]
@@ -220,8 +221,8 @@ def test_failed_bind_never_loads_storage(monkeypatch):
         raise OSError("address in use")
     def forbidden(**kwargs):
         pytest.fail("failed bind must not touch storage")
-    monkeypatch.setattr(bridge, "ThreadedHTTPServer", occupied)
-    monkeypatch.setattr(bridge, "SlotManager", forbidden)
+    monkeypatch.setattr(bridge_http, "ThreadedHTTPServer", occupied)
+    monkeypatch.setattr(bridge_http, "SlotManager", forbidden)
     with pytest.raises(OSError, match="address in use"):
         bridge.run_bridge_server()
 

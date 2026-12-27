@@ -1,4 +1,5 @@
 """Operator configuration, real receipt consumption, and CLI projection."""
+from vnflight import lifecycle_handlers
 import json
 from types import SimpleNamespace as NS
 
@@ -69,7 +70,7 @@ def test_remote_profile_skips_startup_policy_and_preserves_playback(monkeypatch)
     def command(ctx, name, params, **kw):
         sent.append(kw)
         return {'success':True, 'applied':[{'key':'auto_advance','old_value':False,'value':True}]}
-    monkeypatch.setattr(handlers, '_run_transport_bounded_command', command)
+    monkeypatch.setattr(lifecycle_handlers, '_run_transport_bounded_command', command)
     result = handlers.handle_set_profile(ctx, {'profile':'owned'})
     assert sent == [{'changes':{'auto_advance':True}}]
     assert result['skipped'][0]['key'] == 'strict_action_bindings'

@@ -1,4 +1,5 @@
 """Post-input readiness probes must not turn progress into a false failure."""
+from vnflight import navigation_handlers
 import pytest
 
 from vnflight import handlers
@@ -162,7 +163,7 @@ def _input_then(monkeypatch, receipt, pending, command_results=()):
         wait_result['pending'] = pending
     if command_results:
         wait_result['command_results'] = list(command_results)
-    monkeypatch.setattr(handlers, 'handle_wait', lambda ctx, params: dict(wait_result))
+    monkeypatch.setattr(navigation_handlers, 'handle_wait', lambda ctx, params: dict(wait_result))
     result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Ari'})
     public = handlers.strip_internal_result_fields(result)
     return result, public, handlers.render_tool_result_text(public)
@@ -205,7 +206,7 @@ def test_next_menu_rewords_a_text_format_wait(monkeypatch, receipt):
         out = format_wait_text(dict(data), fmt='text')
         out['_data'] = data
         return out
-    monkeypatch.setattr(handlers, 'handle_wait', text_wait)
+    monkeypatch.setattr(navigation_handlers, 'handle_wait', text_wait)
     result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Ari'})
     text = handlers.render_tool_result_text(handlers.strip_internal_result_fields(result))
     assert result['auto_confirm_after_progress'] is True
@@ -238,7 +239,7 @@ def test_topic_buttons_count_as_the_story_moving_on(monkeypatch, buttons, progre
         out['_data'] = data
         out['command_results'] = [dict(late)]
         return out
-    monkeypatch.setattr(handlers, 'handle_wait', text_wait)
+    monkeypatch.setattr(navigation_handlers, 'handle_wait', text_wait)
     result = handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'Cedar Junction'})
     text = handlers.render_tool_result_text(handlers.strip_internal_result_fields(result))
     if progressed:
@@ -302,7 +303,7 @@ def _typed_then(monkeypatch, pending):
     monkeypatch.setattr(client, 'command', lambda *a, **kw: dict(PENDING))
     monkeypatch.setattr(client, 'poll', lambda **kw: [])
     wait = dict(story=[dict(type='narration', text='The spider lunges.')], pending=dict(pending))
-    monkeypatch.setattr(handlers, 'handle_wait', lambda ctx, params: dict(wait))
+    monkeypatch.setattr(navigation_handlers, 'handle_wait', lambda ctx, params: dict(wait))
     return handlers.handle_input_text(handlers.HandlerContext(client), {'text': 'fire'})
 
 

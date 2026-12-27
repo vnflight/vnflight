@@ -2975,9 +2975,9 @@ def test_wr43b_late_load_recovery_skips_story_before_newest_load_and_reusable_ac
     if failed:
         from vnflight import act_settle, bridge as bridge_mod, client as client_mod, presentation_lane, settle, slot_transactions
 
-        clk = SimulatedTransportClock()
-        for mod_t in (act_settle, bridge_mod, client_mod, handlers, presentation_lane, settle, slot_transactions):
-            monkeypatch.setattr(mod_t, "time", clk)
+        from clock_helpers import FULL_HOST_CLOCK_MODULES, install_clock
+
+        clk = install_clock(monkeypatch, SimulatedTransportClock(), FULL_HOST_CLOCK_MODULES)
         gr, cr = _make_wr43_peer(tmp_path, "p_reusable")
         try:
             gr._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE = 0.0
@@ -3129,9 +3129,11 @@ def test_wr45_completed_input_preserves_story_handback_and_cli_mcp_refusal_bound
     from vnflight.client import BridgeClient
 
     for ending in ("choice_withdrawn", "choice_resolved", "input_resolved"):
+        from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
         now = [1000.0]
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "time", SimpleNamespace(monotonic=lambda: now[0]))
+            install_clock(mp, SimpleNamespace(monotonic=lambda: now[0]), HANDLER_CLOCK_MODULES)
             handback = handlers._WaitStoryHandback(None, seconds=20, armed=True, since=now[0])
             assert not handback([{"type": ending}, {"type": "narration", "text": "Story continues"}])
             for elapsed in range(1, 21):
@@ -3192,13 +3194,12 @@ def test_wr45_completed_input_preserves_story_handback_and_cli_mcp_refusal_bound
 def test_wr46_input_success_with_trailing_read_outage_delivers_both_across_formats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from clock_helpers import HOST_CLOCK_MODULES, install_clock
     from in_memory_bridge_transport import SimulatedTransportClock
-    from vnflight import act_settle, client as client_mod, mcp, presentation_lane, settle
+    from vnflight import client as client_mod, mcp
     from vnflight.client import BridgeClient
 
-    clock = SimulatedTransportClock()
-    for mod in (act_settle, client_mod, handlers, presentation_lane, settle):
-        monkeypatch.setattr(mod, "time", clock)
+    clock = install_clock(monkeypatch, SimulatedTransportClock(), HOST_CLOCK_MODULES)
     monkeypatch.setattr(
         client_mod,
         "bridge_urlopen",
@@ -3399,17 +3400,14 @@ def test_wr49_decision_prefix_delivered_and_rescued_transcript_dedup() -> None:
 
 
 def test_wr49_unread_story_fence_and_load_readiness_continuation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from clock_helpers import HOST_CLOCK_MODULES, install_clock
     from types import SimpleNamespace
     from in_memory_bridge_transport import InMemoryBridgeTransport, SimulatedTransportClock
     from host_spec_helpers import MockClient, MockWaitResult
     from host_spec_helpers import load_readiness_client as load_client, load_readiness_frame as load_frame, load_readiness_reader as load_reader
     from vnflight.client import BridgeClient
-    from vnflight import act_settle, client as client_mod, presentation_lane, settle
 
-    clock = SimulatedTransportClock()
-    for mod_t in (act_settle, client_mod, handlers, presentation_lane, settle):
-        if hasattr(mod_t, "time"):
-            monkeypatch.setattr(mod_t, "time", clock)
+    clock = install_clock(monkeypatch, SimulatedTransportClock(), HOST_CLOCK_MODULES)
     m_cl = MockClient()
     m_cl.cursor = 6
     m_cl._wait_result = MockWaitResult(events=[{"type": "narration", "text": "First", "_seq": 6}])

@@ -2,6 +2,9 @@
 ## vnflight shim — lets an AI agent (or any bridge client) play this game
 ## ============================================================================
 ##
+## Generated from src/shim/ and src/vnflight/target_matching.py by
+## build_vnflight.py -- do not edit vnflight.rpy directly; edit src/shim/ and rebuild.
+##
 ## `vnflight.py install-shim` copies this file into a Ren'Py game's `game/`
 ## folder. It stays inert until the game is started by `vnflight.py launch`
 ## (or was installed with --always-on), then talks to the vnflight bridge.

@@ -1,4 +1,5 @@
 """Install/download compatibility gates use the actual source shim before writing."""
+from vnflight import cli_install
 import hashlib
 import json
 from pathlib import Path
@@ -99,7 +100,7 @@ def test_install_checks_exact_copy_source_not_config_root_shim(tmp_path, monkeyp
     (root/'vnflight.rpy').write_text('init python:\n    _vnf_shim_api = 1\n')
     selected = tmp_path/'selected.rpy'
     selected.write_text('# legacy source actually selected for copying\n')
-    monkeypatch.setattr(cli, 'shim_source_path', lambda _: selected)
+    monkeypatch.setattr(cli_install, 'shim_source_path', lambda _: selected)
     assert cli.cmd_install_shim(_install_args('mygame', root), FakeClientState()) == 1
     assert not (game_dir/'game'/'vnflight.rpy').exists()
     assert not (game_dir/'game'/'vnf_thing.rpy').exists()

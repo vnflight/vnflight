@@ -274,11 +274,11 @@ class _InMemScriptedGame:
     HELD = {"auto_advance_requested": False, "mode": None, "native_afm_enabled": False, "pause_reason": None, "line_awaits_click": True}
 
     def __init__(self, tmp_path: Path, name: str, monkeypatch: Any, sim_clock: Any):
-        from vnflight import bridge as bridge_mod, format as vf, handlers, slot_transactions as slot_tx_mod
+        from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+        from vnflight import format as vf, handlers, slot_transactions as slot_tx_mod
 
         monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
-        monkeypatch.setattr(bridge_mod, "time", sim_clock)
-        monkeypatch.setattr(slot_tx_mod, "time", sim_clock)
+        install_clock(monkeypatch, sim_clock, (*BRIDGE_CLOCK_MODULES, slot_tx_mod))
         mgr, client, _shim_call, _lid, sid, _ = _inmem_bridge_client(tmp_path, name)
         self.mgr = mgr
         self.client = client

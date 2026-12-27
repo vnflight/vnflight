@@ -4,6 +4,7 @@ import time
 import pytest
 
 import vnflight.bridge as bridge_module
+from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
 from credential_helpers import post_shim_row, provision
 from test_dispatch_handoff import shim_poll
 from test_session_runtime import running_bridge
@@ -41,8 +42,7 @@ def submit(state, name='act', nonce='first'):
 @pytest.mark.parametrize('elapsed', [0.0, 2000000.0])
 def test_http_lease_redelivery_follows_elapsed_time_and_preserves_fifo(
         running_bridge, monkeypatch, name, jump, elapsed):
-    clock = Clock(elapsed)
-    monkeypatch.setattr(bridge_module, 'time', clock)
+    clock = install_clock(monkeypatch, Clock(elapsed), BRIDGE_CLOCK_MODULES)
     client = provision(running_bridge, 'owned-clock')
     state = running_bridge.slots.get(client.credential.binding.slot_id)
     submit(state, name)
@@ -66,8 +66,7 @@ def test_http_lease_redelivery_follows_elapsed_time_and_preserves_fifo(
 
 @pytest.mark.parametrize('jump', [-3600.0, 3600.0])
 def test_missing_act_receipt_warning_uses_elapsed_time_without_claiming_failure(monkeypatch, jump):
-    clock = Clock(0)
-    monkeypatch.setattr(bridge_module, 'time', clock)
+    clock = install_clock(monkeypatch, Clock(0), BRIDGE_CLOCK_MODULES)
     state = GameState()
     try:
         submit(state)
@@ -88,8 +87,7 @@ def test_missing_act_receipt_warning_uses_elapsed_time_without_claiming_failure(
 
 @pytest.mark.parametrize('elapsed', [0.0, 100.0])
 def test_recovered_warning_window_starts_fresh_in_the_new_clock_domain(tmp_path, monkeypatch, elapsed):
-    clock = Clock(2000000)
-    monkeypatch.setattr(bridge_module, 'time', clock)
+    clock = install_clock(monkeypatch, Clock(2000000), BRIDGE_CLOCK_MODULES)
     state = GameState(storage_dir=str(tmp_path))
     state.configure_identity(1, 'owned-clock', 1234)
     submit(state)
@@ -115,8 +113,7 @@ def test_recovered_warning_window_starts_fresh_in_the_new_clock_domain(tmp_path,
 @pytest.mark.parametrize('name', ['act', 'save'])
 @pytest.mark.parametrize('proved', [False, True])
 def test_undelivered_lease_is_retryable_even_at_clock_origin(monkeypatch, name, proved):
-    clock = Clock(0)
-    monkeypatch.setattr(bridge_module, 'time', clock)
+    clock = install_clock(monkeypatch, Clock(0), BRIDGE_CLOCK_MODULES)
     state = GameState()
     try:
         submit(state, name)

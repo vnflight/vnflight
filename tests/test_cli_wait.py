@@ -1,3 +1,4 @@
+from vnflight import navigation_handlers
 import pytest
 import os
 import sys
@@ -1037,7 +1038,7 @@ def test_cmd_input_uses_longer_story_grace(monkeypatch):
 
     monkeypatch.setattr(cli, "_make_session", lambda args, state: FakeInputSession())
     monkeypatch.setattr(cli, "_save_session", lambda session, args, state: None)
-    monkeypatch.setattr(handlers, "handle_wait", fake_wait)
+    monkeypatch.setattr(navigation_handlers, "handle_wait", fake_wait)
 
     args = Namespace(
         text=["Alex"],
@@ -1076,7 +1077,7 @@ def test_cmd_input_saves_the_story_the_post_input_hook_held(monkeypatch):
              "text": "The city felt different tonight."})
 
     monkeypatch.setattr(cli, "_make_session", lambda args, state: FakeInputSession())
-    monkeypatch.setattr(handlers, "_run_after_input_text_hook", fake_hook)
+    monkeypatch.setattr(navigation_handlers, "_run_after_input_text_hook", fake_hook)
     monkeypatch.setattr(
         cli, "_save_session",
         lambda session, args, state: saves.append(list(session._prefetched_events)))
@@ -1141,7 +1142,7 @@ def test_cmd_input_auto_confirms_adapter_confirm_screen(monkeypatch):
 
     monkeypatch.setattr(cli, "_make_session", lambda args, state: session)
     monkeypatch.setattr(cli, "_save_session", lambda session, args, state: None)
-    monkeypatch.setattr(handlers, "handle_wait", fake_wait)
+    monkeypatch.setattr(navigation_handlers, "handle_wait", fake_wait)
 
     args = Namespace(
         text=["Nadia"],

@@ -1,4 +1,6 @@
 """Private bridge creator identity and shutdown admission under real HTTP."""
+from vnflight import bridge_http
+from vnflight import slot_manager
 from contextlib import contextmanager
 import hashlib
 import json
@@ -52,7 +54,7 @@ def test_empty_private_bridge_only_retires_for_confirmed_creator_death(tmp_path,
         assert record is creator
         observed.set()
         return state
-    monkeypatch.setattr(bridge, "owned_process_state", census)
+    (monkeypatch.setattr(slot_manager, 'owned_process_state', census), monkeypatch.setattr(bridge_http, 'owned_process_state', census))
     with running(tmp_path, creator=creator) as (server, thread):
         assert observed.wait(2)
         if state == "dead":
@@ -68,7 +70,7 @@ def test_empty_private_bridge_only_retires_for_confirmed_creator_death(tmp_path,
 
 def test_dead_creator_does_not_end_a_live_game(tmp_path, monkeypatch):
     state = ["alive"]
-    monkeypatch.setattr(bridge, "owned_process_state", lambda record: state[0])
+    (monkeypatch.setattr(slot_manager, 'owned_process_state', lambda record: state[0]), monkeypatch.setattr(bridge_http, 'owned_process_state', lambda record: state[0]))
     with running(tmp_path, creator={"owned": "creator"}) as (server, thread):
         assign(server, "slot", "game")
         state[0] = "dead"

@@ -264,7 +264,7 @@ def pytest_runtest_call(item):
 def simulated_story_time(monkeypatch):
     """Advance only the synchronous mock reader when it would sleep."""
     import time
-    from vnflight import act_settle, handlers, presentation_lane, settle
+    from clock_helpers import STORY_CLOCK_MODULES, install_clock
 
     class Clock:
         now = time.monotonic()
@@ -279,17 +279,14 @@ def simulated_story_time(monkeypatch):
         def __getattr__(self, attr):
             return getattr(time, attr)
 
-    clock = Clock()
-    for module in (handlers, act_settle, presentation_lane, settle):
-        monkeypatch.setattr(module, "time", clock)
-    return clock
+    return install_clock(monkeypatch, Clock(), STORY_CLOCK_MODULES)
 
 
 @pytest.fixture
 def simulated_host_time(monkeypatch):
     """Advance synchronous host client and handler poll loops when they would sleep."""
     import time
-    from vnflight import act_settle, cli, client, handlers, presentation_lane, settle
+    from clock_helpers import HOST_CLOCK_MODULES, install_clock
 
     class Clock:
         now = time.monotonic()
@@ -304,10 +301,7 @@ def simulated_host_time(monkeypatch):
         def __getattr__(self, attr):
             return getattr(time, attr)
 
-    clock = Clock()
-    for module in (act_settle, cli, client, handlers, presentation_lane, settle):
-        monkeypatch.setattr(module, "time", clock)
-    return clock
+    return install_clock(monkeypatch, Clock(), HOST_CLOCK_MODULES)
 
 
 @pytest.fixture(autouse=True)

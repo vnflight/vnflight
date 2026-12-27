@@ -7,6 +7,8 @@ Covers:
 - ``src/vnflight/tool_text.py`` (Contracts TT1-TT3: verdict fallbacks, resume guidance, all 18 tool renderers, navigation & launch/stop host receipts)
 """
 from __future__ import annotations
+from vnflight import lifecycle_handlers
+from vnflight import navigation_handlers
 
 import argparse
 import base64
@@ -1143,14 +1145,14 @@ def test_fp11_static_source_toolref_and_delivery_not_sent_audits(monkeypatch: py
                     found_mcp_calls.append(f"{py_path.name}:{n.lineno}: {n.value[:80]!r}")
         assert not found_mcp_calls
         assert not hasattr(cli, "_CLI_TOOL_CALL") and not hasattr(cli, "_cli_tool_calls")
-        cli_src = (src_dir / "cli.py").read_text(encoding="utf-8")
+        cli_src = "\n".join((src_dir / fn).read_text(encoding="utf-8") for fn in ("cli.py", "cli_install.py", "cli_parser.py"))
         assert 'recover_transport", "the CLI' not in cli_src and "bridge_connect(start" not in cli_src
 
         tool_names = sorted({t["name"] for t in mcp._TOOLS} | {"cmd"}, key=len, reverse=True)
         alt_tools = "|".join(re.escape(nm) for nm in tool_names)
         bare_tool_re = re.compile(r"\b(?:[Uu]se|[Cc]all|[Rr]un|or|with|then)\s+(?:the\s+)?(" + alt_tools + r")\b(?![(`])")
         mixed_iface_re = re.compile(r"\bIn (?:the CLI|MCP)\b")
-        fmt_src = (src_dir / "format.py").read_text(encoding="utf-8")
+        fmt_src = "\n".join((src_dir / fn).read_text(encoding="utf-8") for fn in ("format.py", "interaction_format.py", "event_format.py"))
         assert "f'  act \"" not in fmt_src and 'act \\"' not in fmt_src
         fmt_tr = ast.parse(fmt_src)
         fmt_skip = {id(n) for n in _doc_nodes(fmt_tr)}
@@ -1163,7 +1165,7 @@ def test_fp11_static_source_toolref_and_delivery_not_sent_audits(monkeypatch: py
             and (bare_tool_re.search(n.value) or mixed_iface_re.search(n.value))
         ]
 
-        for mod_fname in ("handlers.py", "wait_reconcile.py", "act_resolution.py", "client.py", "client_decisions.py"):
+        for mod_fname in ("handlers.py", "navigation_handlers.py", "lifecycle_handlers.py", "wait_reconcile.py", "act_resolution.py", "client.py", "client_decisions.py"):
             m_lines = (src_dir / mod_fname).read_text(encoding="utf-8").splitlines()
             for ln_no, ln_txt in enumerate(m_lines, 1):
                 if "Did not act" in ln_txt and "def " not in ln_txt and 'return "Did not act' not in ln_txt and "# " not in ln_txt.split("Did not act")[0]:
@@ -1535,7 +1537,7 @@ def test_fp11_cli_guidance_exit_codes_wait_outage_and_inspect_stats(
                 assert "unconfirmed" in u_out and "not applied" not in u_out
 
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_undelivered_story_count", lambda _c: 2)
+            mp.setattr(navigation_handlers, "_undelivered_story_count", lambda _c: 2)
             rc_rw, out_rw = run_cli(mp, cli.cmd_rewind, FakeClient(command_result={"type": "command_result", "command": "rewind", "success": True, "ok": True, "confirmed": True, "nonce": "c-1"}), wait=False, timeout=None)
             assert rc_rw == 0 and "2 story line(s) were waiting" in out_rw and "the CLI `wait` command" not in out_rw
         with monkeypatch.context() as mp:
@@ -1544,7 +1546,7 @@ def test_fp11_cli_guidance_exit_codes_wait_outage_and_inspect_stats(
             rc_av, out_av = run_cli(mp, cli.cmd_advance, FakeClient(), wait=False, timeout=None)
             assert rc_av == 1 and out_av.count("A choice menu is active") == 1 and "Call the CLI `wait` command to read the story" in out_av and "wait()" not in out_av
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_BACK_ALL_SETTLE_S", 0)
+            mp.setattr(navigation_handlers, "_BACK_ALL_SETTLE_S", 0)
             _rc_ba, out_ba = run_cli(mp, cli.cmd_back_all, FakeClient(state={"status": "waiting_for_input", "instance_id": "i1", "reset_generation": 0}, command_result={"type": "command_result", "command": "back", "success": False, "ok": False, "nonce": "c-1", "reason": "custom_called_screen", "execution_applied": False, "error": "This screen was called by the game; use its own controls (e.g. Leave) to close it."}), wait=False, timeout=None)
             assert "This screen was called by the game; use its own controls" in out_ba and "back_all: closed" not in out_ba
 
@@ -2229,7 +2231,7 @@ def test_fp12_act_receipt_number_presented(tmp_path: Path, monkeypatch: pytest.M
     assert handlers._with_act_receipt_number({"label": "Alpha"}, "1", "act")["presented_number"] == 1
 
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "handle_state", lambda *_a, **_k: {"unread_story": True, "pacing_guidance": "Call wait"})
+        mp.setattr(navigation_handlers, "handle_state", lambda *_a, **_k: {"unread_story": True, "pacing_guidance": "Call wait"})
         r_adv = handlers._recover_advance_menu_race(HandlerContext(NS()), {"success": False, "reason": "choice_active", "error": "e"}, {}, command_name="advance")
     assert r_adv["unread_story"] is True and r_adv["pacing_guidance"] == "Call wait"
 
@@ -2483,9 +2485,10 @@ def test_fp13_text_interface_inmem_bridge(tmp_path: Path, monkeypatch: pytest.Mo
         gs_ro = mgr_ro.get(cl_ro.credential.binding.slot_id)
         try:
             gs_ro.push_event({"type": "context", "context": "in_game"})
+            from clock_helpers import install_clock
+
             with monkeypatch.context() as mp:
-                mp.setattr(cli, "time", fake_t)
-                mp.setattr(client_mod, "time", fake_t)
+                install_clock(mp, fake_t, (cli, client_mod))
                 mp.setattr(cli, "_make_session", lambda *_a: cl_ro)
                 mp.setattr(cli, "_save_session", lambda *_a: None)
                 for verb_ro in ("inspect", "progress"):
@@ -2592,12 +2595,12 @@ def test_fp13_exact_boundary_contracts(
     # 3. handlers._run_readonly_command L15199 & L15201
     ctx_ro = HandlerContext(NS())
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "_run_transport_bounded_command", lambda *_a, **_k: None)
+        mp.setattr(lifecycle_handlers, "_run_transport_bounded_command", lambda *_a, **_k: None)
         assert handlers._run_readonly_command(ctx_ro, "progress", {}) is None
-        mp.setattr(handlers, "_run_transport_bounded_command", lambda *_a, **_k: {"ok": True, "success": True, "phase": "act1"})
+        mp.setattr(lifecycle_handlers, "_run_transport_bounded_command", lambda *_a, **_k: {"ok": True, "success": True, "phase": "act1"})
         r_ok = handlers._run_readonly_command(ctx_ro, "progress", {})
         assert r_ok == {"ok": True, "success": True, "phase": "act1", "read_only": True}
-        mp.setattr(handlers, "_run_transport_bounded_command", lambda *_a, **_k: {"ok": False, "success": False, "outcome_unconfirmed": True, "reason": "timeout"})
+        mp.setattr(lifecycle_handlers, "_run_transport_bounded_command", lambda *_a, **_k: {"ok": False, "success": False, "outcome_unconfirmed": True, "reason": "timeout"})
         r_unc = handlers._run_readonly_command(ctx_ro, "progress", {})
         assert r_unc["reason"] == "query_unavailable" and r_unc["read_only"] is True and r_unc["mutation_may_have_applied"] is False
 
@@ -4188,7 +4191,7 @@ def test_fp_public_handle_profile_render_tool(monkeypatch: pytest.MonkeyPatch) -
     def _run_prof(prof_set: dict[str, Any]) -> tuple[dict[str, Any], str]:
         with monkeypatch.context() as mp:
             mp.setattr(
-                handlers,
+                lifecycle_handlers,
                 "_run_transport_bounded_command",
                 lambda _c, name, _p, **kw: {"success": True, "defaults": dict(defs)}
                 if name == "get_defaults"
@@ -4249,8 +4252,8 @@ def test_fp_public_handle_profile_render_tool(monkeypatch: pytest.MonkeyPatch) -
     ctx_ba.client.command = lambda *_a, **_k: next(reps_ba)
     fail_ba = {"ok": False, "error": "Reservation ended; cleanup.", "reason": "reservation_ended", "http_status": 410, "_tool_error": True}
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "_BACK_ALL_SETTLE_S", 0)
-        mp.setattr(handlers, "handle_state", lambda *_a, **_k: dict(fail_ba))
+        mp.setattr(navigation_handlers, "_BACK_ALL_SETTLE_S", 0)
+        mp.setattr(navigation_handlers, "handle_state", lambda *_a, **_k: dict(fail_ba))
         res_ba = handlers.handle_back_all(ctx_ba, {})
     assert res_ba["ok"] is True and res_ba["closed"] == 1 and res_ba["state_read_failure"] == fail_ba
     assert not any(k in res_ba for k in ("reason", "http_status", "_tool_error", "error")) and "cleanup.." not in res_ba["warning"]

@@ -28,78 +28,15 @@ from host_spec_helpers import (
 )
 
 
-def _menu_state(*labels, request_id="menu-1"):
-    """Minimal rendered-menu state: numeric acts are a reply to a rendered
-    numbered list, so tests that act by number need one on screen."""
-    return {
-        "status": "waiting_for_input",
-        "pending_request": {
-            "type": "choice_request",
-            "id": request_id,
-            "choices": list(labels),
-        },
-        "game_state": {
-            "interactions": [
-                {"source": "choice", "type": "choice", "index": i,
-                 "display_label": label, "disabled": False}
-                for i, label in enumerate(labels, 1)
-            ],
-        },
-    }
+from handler_suite_helpers import (
+    _last_wait_call,
+    _menu_state,
+    _wait_kwargs,
+    client,
+    ctx,
+    mock_credential_session,
+)
 
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-@pytest.fixture
-def client():
-    return MockClient()
-
-
-@pytest.fixture
-def ctx(client):
-    from vnflight.handlers import HandlerContext
-    return HandlerContext(client=client)
-
-
-@pytest.fixture
-def mock_credential_session(ctx, tmp_path):
-    # Handler tests script the child receipt; real persistence/authority is
-    # exercised by test_session_runtime and the CLI subprocess tests.
-    from types import SimpleNamespace
-    runtime = SimpleNamespace(path=tmp_path / "session.json", data_dir=tmp_path,
-        refresh=lambda: None,
-        client=lambda selector=None: SimpleNamespace(credential=scripted_credential(
-            ctx.client.bridge_url, selector or 1)))
-    ctx.client.session_runtime = runtime
-    def bind(credential):
-        ctx.client.credential = credential
-        ctx.client.token = credential.token
-        ctx.client.slot_prefix = "/" + str(credential.binding.slot_id)
-    ctx.client.bind_credential = bind
-    return runtime
-
-
-# ---------------------------------------------------------------------------
-# handle_act
-# ---------------------------------------------------------------------------
-
-def _last_wait_call(client) -> dict:
-    """The kwargs of the last client.wait() call."""
-    for name, payload in reversed(client.calls):
-        if name == "wait":
-            return payload
-    raise AssertionError("client.wait() was never called")
-
-
-def _wait_kwargs(client) -> dict:
-    """Last wait() kwargs minus the callback for forwarding assertions."""
-    return {
-        key: value
-        for key, value in _last_wait_call(client).items()
-        if key != "on_events"
-    }
 
 
 _MODAL_HUB_CHOICES = ["Check the generator", "Call Marcus", "Head outside"]
@@ -345,9 +282,9 @@ class TestHandleAct:
         # The admission flags themselves still never reach the act result.
         assert "admission_open" not in result
 
-    def test_the_admission_wait_never_outlives_the_callers_deadline(self):
+    def test_the_admission_wait_never_outlives_the_callers_deadline(self, simulated_host_time):
         """result_timeout is the whole budget; this only ever spends the rest."""
-        import time as _time
+        _time = simulated_host_time
 
         from vnflight.handlers import HandlerContext, _await_act_admission
 
@@ -554,8 +491,10 @@ class TestHandleAct:
             handlers, "_settle_after_successful_act", settle_at_deadline)
         ctx = HandlerContext(client=BoundaryClient())
 
+        from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
         with monkeypatch.context() as act_clock:
-            act_clock.setattr(handlers, "time", clock)
+            install_clock(act_clock, clock, HANDLER_CLOCK_MODULES)
             acted = handle_act(ctx, {"target": "Start", "wait": True})
 
         assert acted["transaction_state"] == "settled"
@@ -730,8 +669,13 @@ class TestHandleAct:
         now = [1000.0]
         def advance(seconds):
             now[0] += seconds
-        monkeypatch.setattr(handlers, "time", SimpleNamespace(
-            time=lambda: now[0], monotonic=lambda: now[0], sleep=advance))
+        from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
+        install_clock(
+            monkeypatch,
+            SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0], sleep=advance),
+            HANDLER_CLOCK_MODULES,
+        )
 
         ctx.client._state = _menu_state("Continue")
         ctx.hooks.before_action = lambda _name, _payload: advance(0.04)
@@ -793,9 +737,9 @@ class TestHandleAct:
         assert result.get("success") is True
         assert ctx.client.action_calls[-1] == ("act", 1)
 
-    def test_presentation_reserves_only_effective_acceptance_window(self, ctx):
+    def test_presentation_reserves_only_effective_acceptance_window(self, ctx, simulated_host_time):
         """A short result budget must not discard unused transport headroom."""
-        import time
+        time = simulated_host_time
         from vnflight.handlers import handle_act
 
         ctx.client._state = _menu_state("Continue")
@@ -884,8 +828,8 @@ class TestHandleAct:
         assert 0 <= settle_timeout < 0.16
         assert result["transaction_state"] == "settled"
 
-    def test_admission_probe_receives_only_the_remaining_budget(self):
-        import time as _time
+    def test_admission_probe_receives_only_the_remaining_budget(self, simulated_host_time):
+        _time = simulated_host_time
 
         from vnflight.handlers import HandlerContext, _await_act_admission
 
@@ -6546,9 +6490,9 @@ class TestHandleAct:
             "opaque-prefetch", malformed, unrelated,
         ]
 
-    def test_passive_overlay_bare_choice_uses_occurrence_ledger(self, ctx):
+    def test_passive_overlay_bare_choice_uses_occurrence_ledger(self, ctx, simulated_host_time):
         from vnflight import overlay_presentation
-        import time
+        time = simulated_host_time
 
         from vnflight import handlers
 

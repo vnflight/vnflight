@@ -648,3 +648,209 @@ def test_artifact_exports_private_hub_http_request_helper():
     assert seen[0] == ("POST", "http://127.0.0.1:19500/status", b'{"probe": 1}', 1.5)
     err_code, err_payload = helper("GET", "http://127.0.0.1:19500/conflict", timeout=1.0)
     assert err_code == 409 and err_payload == {"error": "busy"}
+
+
+class TestShimBuild:
+    """Tests for assembling root vnflight.rpy from src/shim/ and target_matching.py."""
+
+    def test_vnflight_rpy_matches_shim_build_output_and_check_is_readonly(self, tmp_path):
+        import build_vnflight as bv
+
+        shim_path = os.path.join(_root, "vnflight.rpy")
+        before_stat = os.stat(shim_path)
+        before_bytes = open(shim_path, "rb").read()
+        assert bv.assemble_shim() == _read_normalized(shim_path)
+
+        check = subprocess.run(
+            [sys.executable, os.path.join(_root, "build_vnflight.py"), "--check"],
+            capture_output=True, text=True, cwd=_root, timeout=60,
+        )
+        assert check.returncode == 0, check.stderr
+        assert open(shim_path, "rb").read() == before_bytes
+        assert os.stat(shim_path).st_mtime_ns == before_stat.st_mtime_ns
+
+        stale_shim = tmp_path / "vnflight.rpy"
+        stale_shim.write_text("# stale\n", encoding="utf-8")
+        stale_check = subprocess.run(
+            [
+                sys.executable, os.path.join(_root, "build_vnflight.py"),
+                "--check", "--shim-output", str(stale_shim),
+            ],
+            capture_output=True, text=True, cwd=_root, timeout=60,
+        )
+        assert stale_check.returncode == 1
+        assert stale_shim.read_text(encoding="utf-8") == "# stale\n"
+
+    def test_shim_manifest_rejects_missing_duplicate_and_unexpected_files(self, tmp_path):
+        import shutil
+        import build_vnflight as bv
+
+        copy_dir = tmp_path / "shim"
+        shutil.copytree(os.path.join(_root, "src", "shim"), copy_dir)
+        assert bv.validate_shim_manifest(copy_dir)
+
+        dup_manifest = bv.SHIM_MANIFEST + ({"kind": "py", "file": "01_bootstrap_and_config.py"},)
+        with pytest.raises(ValueError, match="Duplicate shim slice"):
+            bv.validate_shim_manifest(copy_dir, dup_manifest)
+
+        extra = copy_dir / "99_unexpected.py"
+        extra.write_text("# -*- coding: utf-8 -*-\npass\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Unexpected shim slice"):
+            bv.validate_shim_manifest(copy_dir)
+        extra.unlink()
+
+        (copy_dir / "02_bridge_client.py").unlink()
+        with pytest.raises(FileNotFoundError, match="Missing shim slice"):
+            bv.validate_shim_manifest(copy_dir)
+
+    def test_shim_slices_have_no_unexpected_duplicate_definitions(self, tmp_path):
+        import build_vnflight as bv
+
+        assert bv._find_duplicate_shim_definitions() == {}
+
+        d1 = tmp_path / "a.py"
+        d2 = tmp_path / "b.py"
+        d1.write_text("# -*- coding: utf-8 -*-\ndef _vnf_dup():\n    return 1\n", encoding="utf-8")
+        d2.write_text("# -*- coding: utf-8 -*-\ndef _vnf_dup():\n    return 2\n", encoding="utf-8")
+        mini = ({"kind": "py", "file": "a.py"}, {"kind": "py", "file": "b.py"})
+        assert bv._find_duplicate_shim_definitions(tmp_path, mini) == {
+            "_vnf_dup": ["src/shim/a.py", "src/shim/b.py"],
+        }
+        with pytest.raises(ValueError, match="Duplicate top-level shim definitions"):
+            bv.assemble_shim(tmp_path, mini)
+
+        # Raw .rpy slices with python blocks (including headers with trailing comments)
+        # are checked alongside .py slices too.
+        raw_dir = tmp_path / "raw_dup"
+        raw_dir.mkdir()
+        (raw_dir / "a.py").write_text("# -*- coding: utf-8 -*-\ndef _vnf_cmd_load():\n    return 1\n", encoding="utf-8")
+        for header in ("init 999 python:", "init 999 python:  # start hook"):
+            (raw_dir / "tail.rpy").write_text(f"{header}\n    def _vnf_cmd_load():\n        return 2\n", encoding="utf-8")
+            raw_manifest = ({"kind": "py", "file": "a.py"}, {"kind": "raw", "file": "tail.rpy"})
+            assert bv._find_duplicate_shim_definitions(raw_dir, raw_manifest) == {
+                "_vnf_cmd_load": ["src/shim/a.py", "src/shim/tail.rpy"],
+            }
+            with pytest.raises(ValueError, match="Duplicate top-level shim definitions"):
+                bv.assemble_shim(raw_dir, raw_manifest)
+
+    def test_shim_slices_compile_on_supported_pythons(self):
+        from pathlib import Path
+        import build_vnflight as bv
+
+        py_paths = [
+            Path(_root) / "src" / "shim" / entry["file"]
+            for entry in bv.SHIM_MANIFEST
+            if entry["kind"] == "py"
+        ]
+        assert py_paths
+        for path in py_paths:
+            raw = path.read_bytes()
+            text = raw.decode("utf-8").replace("\r\n", "\n")
+            assert text.splitlines()[0] == bv.SHIM_CODING_COOKIE, path.name
+            compile(raw, str(path), "exec")
+            ast.parse(text, filename=str(path), feature_version=(3, 10))
+
+        # When Ren'Py's Python 2.7 runtime is configured, verify direct byte-source compilation
+        # using the SDK's pythonlib2.7 bootstrap when present (required by Ren'Py 6.99.4).
+        py27 = os.environ.get("VNFLIGHT_PYTHON2") or os.environ.get("VNFLIGHT_TEST_PYTHON2")
+        if py27 and os.path.isfile(py27):
+            exe = Path(py27)
+            stdlib = exe.parent.parent / "pythonlib2.7"
+            compile_loop = (
+                "for p in paths:\n"
+                "    with open(p, 'rb') as f: src = f.read()\n"
+                "    compile(src, p, 'exec')\n"
+            )
+            if stdlib.is_dir():
+                cmd = [
+                    str(exe), "-E", "-OO", "-S", "-c",
+                    "import sys; sys.path[:0] = sys.argv[1:3]; paths = sys.argv[3:]\n" + compile_loop,
+                    str(stdlib), str(exe.parent / "Lib"), *(str(p) for p in py_paths),
+                ]
+            else:
+                cmd = [
+                    str(exe), "-E", "-c",
+                    "import sys; paths = sys.argv[1:]\n" + compile_loop,
+                    *(str(p) for p in py_paths),
+                ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            assert res.returncode == 0, res.stdout + res.stderr
+
+    def test_locate_shim_line_maps_built_lines_to_exact_source_lines(self):
+        from pathlib import Path
+        import build_vnflight as bv
+
+        built_lines = _read_normalized(os.path.join(_root, "vnflight.rpy")).splitlines()
+        root_path = Path(_root)
+
+        def _find_line(needle: str, occurrence: int | None = None) -> int:
+            matches = [i + 1 for i, ln in enumerate(built_lines) if ln == needle]
+            if occurrence is None:
+                assert len(matches) == 1, (needle, matches)
+                return matches[0]
+            assert occurrence < len(matches), (needle, occurrence, matches)
+            return matches[occurrence]
+
+        # Derive every probe from built text so future edits shifting line numbers stay green.
+        probes = [
+            1,
+            _find_line("python early:"),
+            _find_line("init -990 python:"),
+            _find_line("    class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):"),
+            _find_line("    def _vnf_screen_widget_ids(root):"),
+            _find_line("init 999 python:", occurrence=0),
+            _find_line("    # BEGIN GENERATED TARGET MATCHING"),
+            _find_line("    def _vnf_control_label_text(value):"),
+            _find_line("    def _vnf_control_label_visible_text(value):"),
+            _find_line("    def _vnf_cmd_act(cmd_name, cmd_args):"),
+            _find_line("init 999 python:", occurrence=1),
+            _find_line("screen vnf_command_poller():"),
+        ]
+        for ln in probes:
+            source_label, source_line = bv.locate_shim_line(ln)
+            built_text = built_lines[ln - 1]
+            if source_label.startswith("src/shim/"):
+                slice_lines = _read_normalized(str(root_path / source_label)).splitlines()
+                slice_text = slice_lines[source_line - 1]
+                expected = ("    " + slice_text if slice_text else "") if source_label.endswith(".py") else slice_text
+                assert expected == built_text, (ln, source_label, source_line, expected, built_text)
+            elif source_label == "src/vnflight/target_matching.py":
+                tm_lines = _read_normalized(str(root_path / source_label)).splitlines()
+                assert tm_lines[source_line - 1] in (
+                    "def control_label_text(value):",
+                    "def control_label_visible_text(value):",
+                )
+            elif source_label.startswith("<shim-header: "):
+                assert built_text in ("init -990 python:", "init 999 python:")
+            else:
+                assert source_label == "<generated: target_matching marker>"
+                assert built_text == "    # BEGIN GENERATED TARGET MATCHING"
+
+        act_line = _find_line("    def _vnf_cmd_act(cmd_name, cmd_args):")
+        cli_res = subprocess.run(
+            [sys.executable, os.path.join(_root, "build_vnflight.py"), "--locate-shim-line", str(act_line)],
+            capture_output=True, text=True, cwd=_root, timeout=30,
+        )
+        assert cli_res.returncode == 0, cli_res.stderr
+        assert cli_res.stdout.strip().startswith("src/shim/13_act_commands_and_dispatch.py:")
+
+        with pytest.raises(ValueError, match="out of range"):
+            bv.locate_shim_line(len(built_lines) + 1)
+        with pytest.raises(ValueError, match=">= 1"):
+            bv.locate_shim_line(0)
+
+    def test_build_shim_writes_lf_bytes_and_is_idempotent(self, tmp_path):
+        import build_vnflight as bv
+
+        out = tmp_path / "vnflight.rpy"
+        assert bv.build_shim(out) is True
+        raw = out.read_bytes()
+        assert b"\r\n" not in raw
+        assert bv.build_shim(out) is False
+        assert bv.check_artifacts(shim_output=out) == []
+        # Rejects CRLF drift in --check and rewrites it back to clean LF bytes.
+        out.write_bytes(raw.replace(b"\n", b"\r\n"))
+        assert bv.check_artifacts(shim_output=out) != []
+        assert bv.build_shim(out) is True
+        assert out.read_bytes() == raw
+        assert bv.check_artifacts(shim_output=out) == []

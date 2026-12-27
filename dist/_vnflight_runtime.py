@@ -55,6 +55,7 @@ import inspect
 import functools
 import argparse
 import contextvars
+import socket
 from collections import OrderedDict, deque
 
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence, Set as AbstractSet
@@ -67,6 +68,8 @@ from copy import deepcopy
 
 from dataclasses import dataclass, field
 
+from datetime import datetime
+
 from difflib import SequenceMatcher
 
 from enum import Enum
@@ -75,7 +78,11 @@ from fnmatch import fnmatchcase
 
 from functools import lru_cache, wraps
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 from pathlib import Path, PurePath
+
+from socketserver import ThreadingMixIn
 
 from threading import Event, Lock
 
@@ -83,7 +90,7 @@ from types import SimpleNamespace
 
 from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Protocol, Sequence, Set, Tuple, TypeVar
 
-from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit, urlunsplit
 
 
 
@@ -33330,7 +33337,9 @@ def project_screen_response(slot: Any, *, archived: bool=False) -> dict[str, Any
 
 
 
+
 _IS_WINDOWS = platform.system() == "Windows"
+
 
 # The interface reading this process's text: "cli" (default) or "mcp". The
 # MCP server sets it at startup so hints name only the syntax the agent has.
@@ -33347,17 +33356,27 @@ def set_text_interface(name: str) -> None:
 # twin: a CLI agent starts a bridge by launching the game.
 _CLI_COMMAND_NAMES = {"input_text": "input", "recover_transport": "recover", "bridge_connect": "launch",
                       "transcript": "history"}
+
+
 _CLI_DROPPED_ARGS = {"bridge_connect": {"start"}}
+
+
 # MCP arguments the CLI takes positionally (in this order) or under another flag.
 _CLI_POSITIONAL_ARGS = {"act": ("target",), "adjust": ("target", "value"), "drag": ("source",), "stop": ("game",),
                         "info": ("node",)}
+
+
 _CLI_FLAG_NAMES = {"drag": {"target": "to"}}
+
+
 # MCP arguments the CLI takes as a word and its value: `sections show "MAP"`.
 _CLI_WORD_ARGS = {"sections": ("show", "open", "close")}
 
 
 class Slot(str):
     """A value the agent fills in, such as ``<N>``: printed bare, never quoted."""
+
+
 _CLI_VERBS = {"Read": "Run", "read": "run", "Check": "Run", "check": "run", "call plain": "run"}
 
 
@@ -33523,6 +33542,7 @@ def _auto_skipped_disabled_choices(event: dict) -> list[str]:
         return []
     return [label for label in labels if isinstance(label, str) and label]
 
+
 # ---------------------------------------------------------------------------
 # ANSI colour helpers
 # ---------------------------------------------------------------------------
@@ -33642,6 +33662,8 @@ LIFECYCLE_ROW_TYPES = frozenset({
     "game_resumed", "left_to_title", "gameplay_confirmed",
     "process_exiting", "process_gone", "reservation_ended",
 })
+
+
 ENDING_ROW_TYPE = "ending"
 
 
@@ -34854,10 +34876,14 @@ DECISION_FIELDS = ("pending", "_pending_raw", "buttons", "input_controls", "_int
                    "_decision_interactions", "_button_categories", "_hidden_menu", "timed_choice",
                    "_sole_option_auto_advancing", "_text_follows", "_live_prompt_screens", "_ended_choice_request_id",
                    "_title_controls")
+
+
 # BUTTON_BLOCK_FIELDS: what the renderer prints for the screen's buttons
 # (and sections.present_sections folds): the block, its recorded rows, the
 # numbered controls and the folded sections.
 BUTTON_BLOCK_FIELDS = ("buttons", "_buttons_categorized", "controls", "closed_sections", "_closed_sections")
+
+
 # SCREEN_FIELDS: everything the renderer adds to a reply for the screen:
 # the button block, the menu, the screen's raw and interaction rows, the
 # inputs with their guidance (a named bar's value), the decision's timer
@@ -34865,6 +34891,8 @@ BUTTON_BLOCK_FIELDS = ("buttons", "_buttons_categorized", "controls", "closed_se
 # ``pacing_guidance`` only while it equals ``_timer_pacing``: any other
 # pacing notice is not the screen's (presented_table.without_screen).
 TIMER_FIELDS = ("timed_choice", "timer_guidance", "_timer_pacing")
+
+
 SCREEN_FIELDS = BUTTON_BLOCK_FIELDS + ("pending", "_pending_raw", "_buttons_raw", "interactions", "choices",
                                        "_decision_interactions", "input_controls", "input_guidance",
                                        "_footer", "_status_line", "_stats_summary") + TIMER_FIELDS
@@ -35666,231 +35694,6 @@ def format_pending_text(
         hint = "Answer with {}.".format(tool_ref("input_text", "your text", invocation=True))
         return f"--- INPUT REQUIRED ---\n{prompt}\n\n{hint}"
     return f"--- PENDING: {pending['type']} ---"
-
-
-# ---------------------------------------------------------------------------
-# Anomaly formatting
-# ---------------------------------------------------------------------------
-
-# Detail keys lifted from `details` into the rendered summary, ordered by
-# importance. Skipped when missing / empty so summaries stay short.
-ANOMALY_VISIBILITY_MODES = ("off", "errors", "all")
-
-# Anomaly kinds that mean the GAME IS BROKEN, not that a scrape looked odd.
-# Everything else (duplicate_buttons, choice_count_mismatch,
-# empty_screen_with_choices, orphaned_choice_screen, menu_index_out_of_range)
-# is diagnostic: it was interleaved with dialogue until 578c4247 moved all
-# anomalies into the status channel, where nothing rendered them. Errors ride
-# the agent-facing channel again; the noisy kinds stay opt-in.
-ANOMALY_ERROR_KINDS = frozenset({"renpy_exception"})
-
-_ANOMALY_NOTE_MAX_CHARS = 240
-_ANOMALY_NOTE_MAX_LINES = 3
-
-
-def anomaly_is_error(kind: Any, message: Any = "") -> bool:
-    """True when this anomaly means the game itself failed."""
-    if str(kind or "").strip().lower() in ANOMALY_ERROR_KINDS:
-        return True
-    lowered = str(message or "").lower()
-    return "ren'py exception" in lowered or "renpy exception" in lowered
-
-
-def _anomaly_kind_and_message(entry: Any) -> tuple[str, str]:
-    """Split a status string ("kind: msg") or a raw anomaly event."""
-    if isinstance(entry, dict):
-        details = entry.get("details")
-        details = details if isinstance(details, dict) else {}
-        kind = (
-            entry.get("kind")
-            or entry.get("type")
-            or details.get("type")
-            or "unknown"
-        )
-        if str(kind) == "anomaly":
-            kind = details.get("type") or entry.get("kind") or "unknown"
-        kind = str(kind)
-        # Same text as the wait path builds from the event stream
-        # (build_wait_data: "kind: message"), so a latched copy of an
-        # anomaly and its streamed original render as one line.
-        message = entry.get("message") or details.get("message")
-        if message:
-            return kind, str(message)
-        text = format_anomaly_text(entry)
-        if text.startswith(kind):
-            text = text[len(kind):].strip()
-        return kind, text
-    text = str(entry or "")
-    kind, sep, message = text.partition(": ")
-    if not sep:
-        return "unknown", text
-    return kind, message
-
-
-def anomaly_display_lines(entries: Any, mode: str = "errors", *, ended: bool = False) -> list[str]:
-    """Agent-facing lines for anomalies, per visibility mode.
-
-    mode: "off" (render nothing), "errors" (game failures only, default),
-    "all" (every anomaly, including scrape diagnostics).
-    """
-    if not entries or mode == "off":
-        return []
-    if mode not in ANOMALY_VISIBILITY_MODES:
-        mode = "errors"
-    if isinstance(entries, (str, dict)):
-        entries = [entries]
-    lines: list[str] = []
-    error_kinds: set = set()
-    for entry in entries:
-        kind, message = _anomaly_kind_and_message(entry)
-        is_error = anomaly_is_error(kind, message)
-        if mode == "errors" and not is_error:
-            continue
-        if is_error:
-            # One GAME ERROR per kind: one exception fires the exception
-            # hook's anomaly and then the screen detector's generic one, and
-            # both carried the same recovery guidance. The first is kept.
-            if kind in error_kinds:
-                continue
-            error_kinds.add(kind)
-        flat = " ".join(str(message or "").split())
-        if len(flat) > _ANOMALY_NOTE_MAX_CHARS:
-            flat = flat[:_ANOMALY_NOTE_MAX_CHARS - 1].rstrip() + "…"
-        label = "GAME ERROR" if is_error else "anomaly"
-        line = f"{label} ({kind})"
-        if flat:
-            line += f": {flat}"
-        if is_error and ended:
-            # The ending resolved the error, as the bridge latch does; there
-            # is no screen left to dismiss.
-            line = line.rstrip(". ") + ". The game closed after this error."
-        elif is_error:
-            line = line.rstrip(". ")
-            line += (
-                ". The game may be showing its exception screen. {} and use {}"
-                " on a visible recovery control (for example, {} or {})."
-                " Neither {} nor {} dismisses this screen;"
-                " story choices will not respond until it is dismissed."
-            ).format(tool_ref("state", verb="Read"), tool_ref("act"),
-                     tool_ref("act", target="Ignore", phrase=False), tool_ref("act", target="Rollback", phrase=False),
-                     tool_ref("back"), tool_ref("rewind"))
-        if line not in lines:
-            lines.append(line)
-    return lines[:_ANOMALY_NOTE_MAX_LINES]
-
-
-def _anomaly_latch_is_current(anomaly: Any) -> bool:
-    """True while a latched anomaly still describes the game's situation.
-
-    The bridge marks the latch resolved when a later story event arrives
-    (dialogue, menu, lifecycle boundary), so "current" means no story
-    progress since the anomaly: an exception screen that is still up stays
-    reported however long it has been up, and a recovered one goes quiet
-    as soon as play continues. Age plays no part.
-    """
-    if not isinstance(anomaly, dict):
-        return False
-    if not isinstance(anomaly.get("_latched_at"), (int, float)):
-        # Every bridge we ship stamps the latch (same artifact, same build).
-        # An unstamped latch is malformed, not old.
-        return False
-    return "_resolved_at" not in anomaly
-
-
-def _anomaly_entries_from_data(data: Any) -> list:
-    """Collect anomaly entries from wait data or state data."""
-    if not isinstance(data, dict):
-        return []
-    entries: list = []
-    status = data.get("status")
-    if isinstance(status, dict):
-        found = status.get("anomalies")
-        if isinstance(found, list):
-            entries.extend(found)
-    found = data.get("anomalies")
-    if isinstance(found, list):
-        entries.extend(found)
-    elif isinstance(found, (str, dict)):
-        entries.append(found)
-    return entries
-
-
-def _attach_anomaly_note(out: Any, data: Any, mode: str) -> Any:
-    """Set out["anomaly_note"] when visible anomalies are present."""
-    if not isinstance(out, dict):
-        return out
-    # A closed stream has no recovery controls; only a known process exit is
-    # described as the game closing (a reservation can end, exit unconfirmed).
-    closed = bool(isinstance(data, dict) and data.get("stream_closed"))
-    exited = False
-    if closed:
-        rows = data.get("lifecycle") or ()
-        exited = (data.get("process") in ("exiting", "gone")
-                  or any(row.get("type") in ("process_exiting", "process_gone")
-                         or (row.get("type") == "reservation_ended"
-                             and row.get("process") in ("exiting", "gone")) for row in rows))
-    lines = anomaly_display_lines(_anomaly_entries_from_data(data), mode, ended=closed)
-    if closed and not exited:
-        lines = [line.replace("The game closed after this error.",
-                              "The session's stream closed after this error.") for line in lines]
-    if lines:
-        out["anomaly_note"] = "\n".join(lines)
-    return out
-
-
-ANOMALY_DETAIL_KEYS = (
-    "screen", "label", "kind", "request_id", "index", "expected", "actual",
-    "exception", "message", "missing", "duplicates",
-)
-
-
-def format_anomaly_text(ev: dict) -> str:
-    """Build a human-readable summary from a vnflight anomaly event.
-
-    Anomaly events ship as ``{"type": "anomaly", "kind": "...", "details": {...}}``
-    with no ``text`` field — the watchdog/shim layer assumes consumers
-    render ``kind`` + ``details``. This helper is the single canonical
-    formatter shared between the vnflight CLI / tool handlers and any
-    other client so all anomaly surfaces read the same way.
-    """
-    if not isinstance(ev, dict):
-        return ""
-    if ev.get("text"):
-        return render_game_text(ev["text"])
-    kind = ev.get("kind") or "unknown"
-    details = ev.get("details") or {}
-    parts: list = [render_game_label(kind)]
-    if isinstance(details, dict):
-        for key in ANOMALY_DETAIL_KEYS:
-            val = details.get(key)
-            if val in (None, "", [], {}):
-                continue
-            if isinstance(val, (list, tuple)):
-                rendered = ", ".join(render_game_label(x) for x in val[:3])
-                if len(val) > 3:
-                    rendered += f", … (+{len(val) - 3})"
-                parts.append(f"{key}=[{rendered}]")
-            else:
-                rendered = render_game_label(val)
-                if len(rendered) > 80:
-                    rendered = rendered[:77] + "..."
-                parts.append(f"{key}={rendered}")
-    return " ".join(parts)
-
-
-def anomaly_summary(ev: dict) -> dict:
-    """Optional library projection of an anomaly as kind/summary/details.
-
-    Frontends use their own complete result projection; this helper remains
-    available to callers that only need a standalone anomaly summary.
-    """
-    if not isinstance(ev, dict):
-        return {}
-    return {
-        "kind": ev.get("kind") or "unknown",
-        "summary": format_anomaly_text(ev),
-        "details": ev.get("details") or {},
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -36957,8 +36760,6 @@ def format_categorized_buttons(
     return "\n\n".join(blocks) if blocks else ""
 
 
-
-
 def pending_numbered_choice_count(pending: dict | None) -> int:
     """Number of choices that consumed an agent-visible number.
 
@@ -37393,582 +37194,296 @@ def _inventory_display_names(inv: Any, with_quantity: bool = False) -> list[str]
 
 
 # ---------------------------------------------------------------------------
-# Event formatting (CLI display)
+# Label and interaction normalization shared with the handler layer
 # ---------------------------------------------------------------------------
 
+def _normalize_label(s: str) -> str:
+    """Normalize a label for comparison — fold quotes, strip bullets, collapse whitespace.
 
-def _story_event_text(event: dict) -> str:
-    """Render a native edit as a delta only when the shim proved the append."""
-    if event.get("extends") and not isinstance(event.get("append_text"), str):
-        return "[revised] " + _display_text(event.get("text", ""))
-    text = _display_text(event.get("append_text", event.get("text", "")))
-    return continuation_text(text) if event.get("extends") else text
-
-
-def _transcript_menu_control_lines(event: dict, verbose: bool, colour: bool) -> list[str]:
-    """A recorded menu's non-choice controls, as state/wait showed them.
-
-    The event carries the same interactions and screen buttons a live
-    game_state does; rebuilding the surface from them keeps every number
-    equal to the one act used for that menu.
+    Also strips all quote characters entirely so the agent can match
+    'Thank you' against the game's "Thank you" without caring about
+    punctuation.
     """
-    game_state = dict(event)
-    if not isinstance(game_state.get("screen_buttons"), list):
-        game_state["screen_buttons"] = [
-            dict(label=row.get("display_label") or row.get("label") or "", id=row.get("id"),
-                 index=row.get("index"), screen=row.get("screen", ""),
-                 actions=list(row.get("action_names") or []), is_disabled=bool(row.get("disabled")),
-                 **({"category": row["category"]} if row.get("category") else {}))
-            for row in event.get("interactions") or []
-            if isinstance(row, dict) and row.get("source") == "button"]
-    data = build_state_data({"status": "waiting_for_input", "pending_request": event,
-                             "game_state": game_state})
-    surface = PresentedSurface(data)
-    pending = surface.pending or {}
-    lines: list[str] = []
-    actions = [
-        action for action in pending.get("actions") or []
-        if (isinstance(action, dict) and str(action.get("label") or "").strip()
-            and not _is_suppressed_pending_action(action)
-            and (action.get("category") or not item_is_disabled(action)))
+    import re
+    for ch in "\u201c\u201d\u201e\u201f\u2033":
+        s = s.replace(ch, '"')
+    for ch in "\u2018\u2019\u201a\u201b\u2032":
+        s = s.replace(ch, "'")
+    s = s.replace("\u2014", "-").replace("\u2013", "-")
+    s = s.replace("\u2026", "...")
+    s = re.sub(r"^[\s\u2022\u25cf\u25e6\u2023\-\*]+", "", s)
+    s = re.sub(r"^\d+[\.\)]\s*", "", s)
+    # Drop all straight quotes so 'Thank you' == "Thank you".
+    s = s.replace('"', "").replace("'", "")
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
+
+
+def _choice_interactions(state: dict) -> list[dict]:
+    return [
+        interaction for interaction in (state.get("interactions") or [])
+        if isinstance(interaction, dict)
+        and (
+            interaction.get("source") == "choice"
+            or interaction.get("type") == "choice"
+        )
     ]
-    bare = [a for a in actions if not a.get("category")]
-    if bare:
-        lines.append("")
-        for action in bare:
-            annotation = action.get("annotation", "")
-            entry = "  " + act_call(action.get("label", "?")) + (f" — {annotation}" if annotation else "")
-            lines.append(_dim(entry) if colour else entry)
-    categorized = [a for a in actions if a.get("category")]
-    if categorized:
-        lines.extend(_format_pending_action_groups(categorized, pending.get("_button_categories")))
-    if surface.buttons and "buttons" in surface.visible_sections(full=verbose):
-        text = format_categorized_buttons(surface.buttons, surface.categories)
-        if text:
-            lines.append("")
-            lines.append(text)
-    return lines
 
 
-def format_event(
-    event: dict, colour: bool = True, quiet: bool = False, show_stats: bool = True,
-    verbose: bool = True, visible_labels: Optional[Set[str]] = None,
-) -> Optional[str]:
-    """Convert a bridge event dict into a human-readable line or block."""
-    # Flattening keeps one label per row; multi-line choice labels get their
-    # own lines back from the raw text (see format_pending_text).
-    raw_value = event.get("value")
-    raw_choice_labels = {}
-    for raw in (event.get("full_items") or []) + (event.get("choices") or []):
-        label = raw.get("label") if isinstance(raw, dict) else raw
-        if isinstance(label, str) and "\n" in label.strip():
-            raw_choice_labels.setdefault(render_game_label(label), label)
-    event = render_game_fields(event)
-    etype = event.get("type", "")
-    notice = _control_notice_text(event)
-    if notice:
-        return notice
-    if etype == "command_result" and event.get("late_command_result"):
-        return _late_command_result_text(event) if _late_command_result_shown(event) else None
+def _raw_pending_labels(pending: dict | None) -> list[str]:
+    """Normalize the actionable labels carried by private request metadata."""
+    if not isinstance(pending, dict):
+        return []
+    labels = []
+    for choice in pending.get("choices") or []:
+        label = (
+            choice.get("label") or choice.get("caption")
+            if isinstance(choice, dict) else choice
+        )
+        if str(label or "").strip():
+            labels.append(_normalize_label(str(label).strip()))
+    return labels
 
-    # In quiet mode, hide certain events (but keep user actions visible)
-    if quiet:
-        if etype == "request_resolved" and event.get("by") != "user":
-            return None
-        if etype == "command_result":
-            return None
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
 
-    if etype == "dialogue":
-        char = render_speaker(event.get("character") or event.get("who") or "Narrator")
-        text = _story_event_text(event)
-        user = event.get("user_initiated")
-        prefix = _yellow("[user] ") if user and colour else "[user] " if user else ""
-        if colour:
-            return f"{prefix}{_cyan('[' + char + ']')} {text}"
-        return f"{prefix}[{char}] {text}"
-
-    if etype == "delivery_gap":
-        return _delivery_gap_text(event)
-
-    if etype == "game_restarted":
-        # A reader's notice, not story: the game was replaced mid-read.
-        return _display_text(event.get("text", ""))
-
-    if etype == "notification":
-        return "[Notification] " + _display_text(event.get("text", ""))
-
-    if etype == "narration":
-        text = _story_event_text(event)
-        if not text.strip():
-            return None
-        user = event.get("user_initiated")
-        prefix = _yellow("[user] ") if user and colour else "[user] " if user else ""
-        if colour:
-            return f"{prefix}  {text}"
-        return f"{prefix}  {text}"
-
-    if etype == "screen_text":
-        # Overlay / modal panel text (Roadwarden's journal, Echoes' KIT-LOG-MAP
-        # panels). This is real story content. Most screen_content remains
-        # stateful (passive overlay snapshots are the narrow exception), but
-        # this explicit event had no branch here and fell through to the unknown-type
-        # tail and was dropped whenever verbose was off.  handle_transcript()
-        # is the only caller that passes verbose=False, which is exactly how a
-        # transcript full of panel text reported "(empty transcript)".
-        texts = [
-            _display_text(str(t)).strip()
-            for t in (event.get("texts") or [])
-        ]
-        texts = [t for t in texts if t]
-        if not texts:
-            return None
-        return "\n".join("  " + t for t in texts)
-
-    if etype == "choice_request":
-        choices = event.get("choices", [])
-        full_items = event.get("full_items", [])
-        visible_choices = [
-            c for c in choices
-            if not _is_suppressed_pending_choice(c)
-        ]
-        visible_full_items = [
-            item for item in full_items
-            if not _is_suppressed_pending_choice(item)
-        ]
-        has_enabled_choices = bool(visible_choices)
-        if not has_enabled_choices and visible_full_items:
-            has_enabled_choices = any(
-                item
-                and not item.get("is_caption")
-                and not item.get("is_disabled")
-                for item in visible_full_items
-            )
-
-        if quiet:
-            # Quiet mode: just show the choices without the header
-            lines = []
-        else:
-            # No header for a menu with nothing selectable (see
-            # format_pending_text): its caption and Unavailable list say it.
-            header = "--- CHOICE REQUIRED ---" if has_enabled_choices else None
-            lines = [_bold(header) if colour else header] if header else []
-
-        # Ren'Py menu captions give context to the choices.
-        captions = [i["label"] for i in visible_full_items if i and i.get("is_caption")]
-        if captions:
-            for cap in captions:
-                rendered_caption = f"| {cap}"
-                lines.append(
-                    f"  {_dim(rendered_caption) if colour else rendered_caption}"
-                )
-
-        projected = _build_pending(dict(event, choices=visible_choices, full_items=visible_full_items)) or {}
-        for row in projected.get("choices") or []:
-            if row.get("index") is None:
-                continue
-            display_id, c_label = row["index"], row["label"]
-            suffix = choice_line_suffix(row)
-            raw_label = raw_choice_labels.get(c_label, c_label)
-            if colour:
-                rows = label_row_lines(f"  {display_id}: ", raw_label, _dim(suffix) if suffix else "")
-                rows[0] = rows[0].replace(f"  {display_id}: ", f"  {_yellow(str(display_id))}: ", 1)
-                lines.extend(rows)
-            else:
-                lines.extend(label_row_lines(f"  {display_id}: ", raw_label, suffix))
-
-        # Disabled choices: show as hints for options that may become available.
-        # When visible_labels is provided, only show disabled choices whose
-        # label is actually rendered on screen (some games hide insensitive
-        # items entirely rather than dimming them).
-        disabled_items = []
-        for i in visible_full_items:
-            if not i or not i.get("is_disabled") or i.get("is_caption"):
-                continue
-            # The game's label as written: "Unavailable:" is our marker, and a
-            # label's own "(disabled)" wording is game text.
-            lbl = str(i["label"] or "").rstrip()
-            if visible_labels is not None and lbl not in visible_labels:
-                continue
-            disabled_items.append(i)
-        if disabled_items and not quiet:
-            # Filter out empty/whitespace-only disabled labels.
-            _vis_disabled = []
-            for item in disabled_items:
-                label = str(item["label"] or "").rstrip()
-                if label.strip():
-                    _vis_disabled.append(label + choice_line_suffix(item))
-            if _vis_disabled:
-                lines.append("")
-                dis_hdr = "Unavailable:"
-                lines.append(f"  {_dim(dis_hdr) if colour else dis_hdr}")
-                for label in _vis_disabled:
-                    lines.append(f"  {_dim('- ' + label) if colour else '- ' + label}")
-
-        # Non-choice interactions (topics, nav, promoted, etc.).
-        # Use canonical interactions when available, fall back to legacy.
-        _cr_interactions = event.get("interactions")
-        if isinstance(_cr_interactions, list):
-            if not quiet:
-                # The menu's other controls, numbered by the allocator state,
-                # wait and act use: a past menu reads as it did live.
-                lines.extend(_transcript_menu_control_lines(event, verbose, colour))
-        else:
-            # Legacy path: promoted_buttons + screen_buttons.
-            promoted_buttons = event.get("promoted_buttons", [])
-            if promoted_buttons and not quiet:
-                visible_promoted = [
-                    pb for pb in promoted_buttons
-                    if not _is_suppressed_pending_action(pb)
-                ]
-                if visible_promoted:
-                    lines.append("")
-                for pb in visible_promoted:
-                    pb_label = pb.get("label", "?")
-                    pb_ann = pb.get("annotation", "")
-                    entry = "  " + act_call(pb_label) + (f" \u2014 {pb_ann}" if pb_ann else "")
-                    if colour:
-                        lines.append(_dim(entry))
-                    else:
-                        lines.append(entry)
-
-            screen_buttons = event.get("screen_buttons", [])
-            if screen_buttons and not quiet:
-                visible_sb = [
-                    sb for sb in screen_buttons
-                    if _categorize_button(sb) is not None
-                ]
-                if visible_sb:
-                    lines.append("")
-                    btn_text = format_screen_buttons(
-                        visible_sb, colour=colour, quiet=False,
-                        screen_categories=event.get("button_categories"),
-                        verbose=verbose,
-                    )
-                    if btn_text:
-                        lines.append(btn_text)
-
-        if not quiet:
-            message = "" if has_enabled_choices else _no_enabled_choices_guidance(
-                category for category in (
-                    _categorize_button(sb) for sb in event.get("screen_buttons") or []
-                    if not sb.get("disabled"))
-                if category is not None)
-            if message:
-                lines.append("")
-                lines.append(_dim(message) if colour else message)
-            lines.append("---")
-
-        # Include inventory/stats context if present (suppressed when
-        # show_stats is False to reduce noise in --wait output).
-        if show_stats:
-            inv = event.get("inventory", [])
-            stats = dict(event.get("stats") or {})
-            inv_label = stats.pop("_inventory_label", "Evidence") if stats else "Evidence"
-            # Strip metadata keys before display.
-            if stats:
-                stats = {k: v for k, v in stats.items() if not k.startswith("_")}
-            if inv:
-                lines.append("")
-                hdr = f"{inv_label}:"
-                lines.append(_dim(hdr) if colour else hdr)
-                for name in _inventory_display_names(inv, with_quantity=True):
-                    lines.append(f"  \u2022 {name}")
-            if stats:
-                lines.append("")
-                lines.append(_dim("Stats:") if colour else "Stats:")
-                for k, v in stats.items():
-                    if k.endswith("_desc"):
-                        continue
-                    desc = stats.get(f"{k}_desc")
-                    # render_game_fields renders values; keys are game text too.
-                    key = render_game_label(k)
-                    if desc:
-                        lines.append(f"  {key}: {v} ({desc})")
-                    else:
-                        lines.append(f"  {key}: {v}")
-        if quiet:
-            # In quiet mode: show choices with numbers but without header/separator
-            result_lines = ["  {}: {}".format(row["index"], row["label"])
-                            for row in projected.get("choices") or []
-                            if row.get("index") is not None]
-            return "\n".join(result_lines) if result_lines else None
-        return "\n".join(lines)
-
-    if etype == "input_request":
-        prompt = _normalize_input_prompt(event.get("prompt", "Enter text:"))
-        if event.get("prompt_unverified") is True:
-            prompt = f"Prompt (unverified): {prompt}"
-        if quiet:
-            # Quiet mode: just show the prompt without the header
-            return prompt
-        if colour:
-            return _bold(f"--- INPUT REQUIRED: {prompt} ---")
-        return f"--- INPUT REQUIRED: {prompt} ---"
-
-    if etype == "scene":
-        if not verbose:
-            return None
-        name = event.get("name", "")
-        if colour:
-            return _dim(f"(scene: {name})")
-        return f"(scene: {name})"
-
-    if etype == "show":
-        if not verbose:
-            return None
-        name = event.get("name", "")
-        if colour:
-            return _dim(f"(show: {name})")
-        return f"(show: {name})"
-
-    if etype == "hide":
-        if not verbose:
-            return None
-        name = event.get("name", "")
-        if colour:
-            return _dim(f"(hide: {name})")
-        return f"(hide: {name})"
-
-    if etype == "text_overlay":
-        text = event.get("text", "")
-        if colour:
-            return f"  {_bold(text)}"
-        return f"  {text}"
-
-    if etype == "pause":
-        if quiet or not verbose:
-            return None
-        delay = event.get("delay")
-        msg = f"(pause: {delay}s)" if delay is not None else "(pause)"
-        return _dim(msg) if colour else msg
-
-    if etype in ("nvl_show", "nvl_hide", "mod_loaded", "context"):
-        # Hide these in quiet mode or non-verbose mode
-        if quiet or not verbose:
-            return None
-        if colour:
-            return _dim(f"[{etype}]")
-        return f"[{etype}]"
-
-    if etype == "nvl_clear":
-        if not verbose:
-            return None
-        return _dim("---") if colour else "---"
-
-    if etype == "game_started":
-        # Hide in quiet mode or non-verbose
-        if quiet or not verbose:
-            return None
-        name = event.get("name", "")
-        if colour:
-            return _green(f"\u25b6 Game started: {name}")
-        return f"> Game started: {name}"
-
-    if etype in LIFECYCLE_ROW_TYPES or etype == ENDING_ROW_TYPE:
-        boundary = _timeline_boundary_text(event)
-        if boundary:
-            return _dim(boundary) if colour and etype == "game_resumed" else boundary
-        if quiet or not verbose:
-            return None
-        line = "{} ({})".format(etype, event.get("reason", "")) if event.get("reason") else etype
-        return _dim(line) if colour else line
-
-    if etype == "request_resolved":
-        by = event.get("by", "")
-        if by == "user":
-            value = event.get("value", "?")
-            line = f"[user chose] {value}"
-            return _yellow(line) if colour else line
-        return None  # other resolutions are internal
-
-    if etype in (
-        "command_result", "observation_started", "observation_progress",
-    ):
-        return None  # internal, not shown to the player
-
-    if etype == "user_choice":
-        label = event.get("label", "?")
-        line = f"[user chose] {label}"
-        return _yellow(line) if colour else line
-
-    if etype == "choice_resolved":
-        # The agent's own pick: without it a re-read transcript shows
-        # every past menu as unresolved. Human clicks and auto-advance render
-        # through their own user_choice / auto_skipped rows.
-        if event.get("resolved_by") == "other":
-            # A timer, HUD control or game code ended the menu.
-            line = "[menu ended without a pick]"
-            return _yellow(line) if colour else line
-        if event.get("resolved_by") not in ("shim", "external") or event.get("success") is False:
-            return None
-        line = f"[you chose] {event.get('label', '?')}"
-        return _yellow(line) if colour else line
-
-    if etype == "input_resolved":
-        # The agent's own answer to an input prompt, beside choice_resolved:
-        # without it a re-read transcript shows the prompt and not the reply.
-        if event.get("resolved_by") not in ("shim", "external") or event.get("success") is False:
-            return None
-        if event.get("masked"):
-            line = "[you entered a hidden value]"
-        else:
-            # Quote what was typed, whitespace included, as one escaped row;
-            # only terminal instructions are removed.
-            typed = "" if raw_value is None else str(raw_value)
-            typed = "\t".join(terminal_text(part) for part in typed.split("\t"))
-            line = "[you entered] {}".format(json.dumps(typed, ensure_ascii=False))
-        return _yellow(line) if colour else line
-
-    if etype == "auto_skipped":
-        label = event.get("label", "?")
-        text = event.get("text")
-        line = f"[only option, taken automatically] {label}"
-        if text:
-            line += f"\n  {text}"
-        for disabled in _auto_skipped_disabled_choices(event):
-            line += f"\n  [unavailable] {disabled}"
-        return _dim(line) if colour else line
-
-    if etype == "inventory_update":
-        if not verbose and event.get("changed") is None:
-            return None
-        # Use the same delta semantics as wait, including removal to empty.
-        labels = build_wait_data([_without_late(event)]).get("status", {}).get("inventory", [])
-        if not labels:
-            return None
-        line = "[inventory] " + ", ".join(labels)
-        return _dim(line) if colour else line
-
-    if etype == "stats_update":
-        if not verbose:
-            return None
-        # Show only changed keys when available.
-        changed = event.get("changed")
-        stats = event.get("stats", {})
-        if changed is not None and len(changed) < len(stats):
-            # Incremental update -- show only what changed.
-            # In non-verbose mode, skip metadata keys (prefixed with _).
-            if verbose:
-                parts = [f"{render_game_label(k)}: {v}" for k, v in changed.items()]
-            else:
-                parts = [f"{render_game_label(k)}: {v}" for k, v in changed.items()
-                         if not k.startswith("_")]
-            if not parts:
-                return None
-            line = "[stats] " + ", ".join(parts)
-        elif stats:
-            if not verbose:
-                return None  # suppress full stats dump in non-verbose
-            # Initial push or full reset -- just note the count.
-            line = f"[stats] {len(stats)} stats tracked"
-        else:
-            return None
-        return _dim(line) if colour else line
-
-    if etype == "screen_content":
-        texts = [_display_text(t) for t in event.get("texts", [])]
-        buttons = event.get("buttons", [])
-        screens = event.get("screens", [])
-        user = event.get("user_initiated")
-        if quiet and not texts and not buttons and not user:
-            return None
-        lines = []
-        if user:
-            parts = ["[user screen change]"]
-            added = event.get("screens_added")
-            removed = event.get("screens_removed")
-            if added:
-                parts.append("+" + ",".join(added))
-            if removed:
-                parts.append("-" + ",".join(removed))
-            hint = " ".join(parts)
-            lines.append(_yellow(hint) if colour else hint)
-        screen_label = ", ".join(screens) if screens else "unknown"
-        if not quiet and verbose:
-            header = f"[screen: {screen_label}]"
-            lines.append(_dim(header) if colour else header)
-        _modal_set = set(event.get("modal_screens") or [])
-        _text_sources = event.get("text_sources", [])
-        if _modal_set and _text_sources and len(_text_sources) == len(texts):
-            _base = [t for t, s in zip(texts, _text_sources) if s not in _modal_set]
-            _modal: Dict[str, List[str]] = {}
-            for t, s in zip(texts, _text_sources):
-                if s in _modal_set:
-                    _modal.setdefault(s, []).append(t)
-            _screen_names = event.get("screen_names", {})
-            for t in _base:
-                lines.append(f"  {t}")
-            for _ms, _mt in _modal.items():
-                _ms_label = _screen_names.get(_ms, _ms)
-                hdr = f"[{_ms_label}]"
-                lines.append(_bold(hdr) if colour else hdr)
-                for t in _mt:
-                    lines.append(f"  {t}")
-        else:
-            for t in texts:
-                lines.append(f"  {t}")
-        interactions = event.get("interactions")
-        if interactions:
-            itr_text = format_interactions(
-                interactions, colour=colour, quiet=quiet,
-                verbose=verbose,
-                extra_categories=event.get("button_categories"),
-            )
-            if itr_text:
-                lines.append(itr_text)
-        elif buttons:
-            btn_text = format_screen_buttons(
-                buttons, screens, colour=colour, quiet=quiet,
-                screen_categories=event.get("button_categories"),
-                verbose=verbose,
-            )
-            if btn_text:
-                lines.append(btn_text)
-        return "\n".join(lines) if lines else None
-
-    if etype == "screenshot":
-        return None
-
-    # Unknown event type -- show raw for debugging in verbose mode only.
-    if not verbose:
-        return None
-    return (
-        _dim(f"[{etype}] {json.dumps(event, ensure_ascii=False)[:120]}")
-        if colour
-        else f"[{etype}] {json.dumps(event, ensure_ascii=False)[:120]}"
-    )
+# ======================================================================
+# Module: interaction_format.py
+# ======================================================================
 
 
-# Each of these is its own happening: two equal ones are two events. Every
-# other row (screens, overlays, stats, scenes) is state a republish repeats.
-_HAPPENING_EVENT_TYPES = frozenset({"dialogue", "narration", "notification", "user_choice", "request_resolved"})
 
 
-def format_events(
-    events: List[dict], colour: bool = True, quiet: bool = False,
-    show_stats: bool = True, verbose: bool = True,
-) -> str:
-    """Format a list of events into a multi-line string."""
+
+# ---------------------------------------------------------------------------
+# Anomaly formatting
+# ---------------------------------------------------------------------------
+
+# Detail keys lifted from `details` into the rendered summary, ordered by
+# importance. Skipped when missing / empty so summaries stay short.
+ANOMALY_VISIBILITY_MODES = ("off", "errors", "all")
+
+
+# Anomaly kinds that mean the GAME IS BROKEN, not that a scrape looked odd.
+# Everything else (duplicate_buttons, choice_count_mismatch,
+# empty_screen_with_choices, orphaned_choice_screen, menu_index_out_of_range)
+# is diagnostic: it was interleaved with dialogue until 578c4247 moved all
+# anomalies into the status channel, where nothing rendered them. Errors ride
+# the agent-facing channel again; the noisy kinds stay opt-in.
+ANOMALY_ERROR_KINDS = frozenset({"renpy_exception"})
+
+
+_ANOMALY_NOTE_MAX_CHARS = 240
+
+
+_ANOMALY_NOTE_MAX_LINES = 3
+
+
+def anomaly_is_error(kind: Any, message: Any = "") -> bool:
+    """True when this anomaly means the game itself failed."""
+    if str(kind or "").strip().lower() in ANOMALY_ERROR_KINDS:
+        return True
+    lowered = str(message or "").lower()
+    return "ren'py exception" in lowered or "renpy exception" in lowered
+
+
+def _anomaly_kind_and_message(entry: Any) -> tuple[str, str]:
+    """Split a status string ("kind: msg") or a raw anomaly event."""
+    if isinstance(entry, dict):
+        details = entry.get("details")
+        details = details if isinstance(details, dict) else {}
+        kind = (
+            entry.get("kind")
+            or entry.get("type")
+            or details.get("type")
+            or "unknown"
+        )
+        if str(kind) == "anomaly":
+            kind = details.get("type") or entry.get("kind") or "unknown"
+        kind = str(kind)
+        # Same text as the wait path builds from the event stream
+        # (build_wait_data: "kind: message"), so a latched copy of an
+        # anomaly and its streamed original render as one line.
+        message = entry.get("message") or details.get("message")
+        if message:
+            return kind, str(message)
+        text = format_anomaly_text(entry)
+        if text.startswith(kind):
+            text = text[len(kind):].strip()
+        return kind, text
+    text = str(entry or "")
+    kind, sep, message = text.partition(": ")
+    if not sep:
+        return "unknown", text
+    return kind, message
+
+
+def anomaly_display_lines(entries: Any, mode: str = "errors", *, ended: bool = False) -> list[str]:
+    """Agent-facing lines for anomalies, per visibility mode.
+
+    mode: "off" (render nothing), "errors" (game failures only, default),
+    "all" (every anomaly, including scrape diagnostics).
+    """
+    if not entries or mode == "off":
+        return []
+    if mode not in ANOMALY_VISIBILITY_MODES:
+        mode = "errors"
+    if isinstance(entries, (str, dict)):
+        entries = [entries]
     lines: list[str] = []
-    prev: Optional[str] = None
-    for ev in events:
-        formatted = format_event(ev, colour=colour, quiet=quiet,
-                                 show_stats=show_stats, verbose=verbose)
-        # A republished stateful row reads the same twice; two equal
-        # notifications or picks are two events.
-        if formatted is not None and (formatted != prev or ev.get("type") in _HAPPENING_EVENT_TYPES):
-            lines.append(formatted)
-            prev = formatted
-    return "\n".join(lines)
+    error_kinds: set = set()
+    for entry in entries:
+        kind, message = _anomaly_kind_and_message(entry)
+        is_error = anomaly_is_error(kind, message)
+        if mode == "errors" and not is_error:
+            continue
+        if is_error:
+            # One GAME ERROR per kind: one exception fires the exception
+            # hook's anomaly and then the screen detector's generic one, and
+            # both carried the same recovery guidance. The first is kept.
+            if kind in error_kinds:
+                continue
+            error_kinds.add(kind)
+        flat = " ".join(str(message or "").split())
+        if len(flat) > _ANOMALY_NOTE_MAX_CHARS:
+            flat = flat[:_ANOMALY_NOTE_MAX_CHARS - 1].rstrip() + "…"
+        label = "GAME ERROR" if is_error else "anomaly"
+        line = f"{label} ({kind})"
+        if flat:
+            line += f": {flat}"
+        if is_error and ended:
+            # The ending resolved the error, as the bridge latch does; there
+            # is no screen left to dismiss.
+            line = line.rstrip(". ") + ". The game closed after this error."
+        elif is_error:
+            line = line.rstrip(". ")
+            line += (
+                ". The game may be showing its exception screen. {} and use {}"
+                " on a visible recovery control (for example, {} or {})."
+                " Neither {} nor {} dismisses this screen;"
+                " story choices will not respond until it is dismissed."
+            ).format(tool_ref("state", verb="Read"), tool_ref("act"),
+                     tool_ref("act", target="Ignore", phrase=False), tool_ref("act", target="Rollback", phrase=False),
+                     tool_ref("back"), tool_ref("rewind"))
+        if line not in lines:
+            lines.append(line)
+    return lines[:_ANOMALY_NOTE_MAX_LINES]
 
 
-def format_pending_request(
-    pending: dict, colour: bool = True, quiet: bool = False, show_stats: bool = True,
-    verbose: bool = True, visible_labels: Optional[Set[str]] = None,
-) -> str:
-    """Format a pending request for display (choice or input)."""
-    return format_event(pending, colour=colour, quiet=quiet, show_stats=show_stats,
-                        verbose=verbose, visible_labels=visible_labels) or ""
+def _anomaly_latch_is_current(anomaly: Any) -> bool:
+    """True while a latched anomaly still describes the game's situation.
+
+    The bridge marks the latch resolved when a later story event arrives
+    (dialogue, menu, lifecycle boundary), so "current" means no story
+    progress since the anomaly: an exception screen that is still up stays
+    reported however long it has been up, and a recovered one goes quiet
+    as soon as play continues. Age plays no part.
+    """
+    if not isinstance(anomaly, dict):
+        return False
+    if not isinstance(anomaly.get("_latched_at"), (int, float)):
+        # Every bridge we ship stamps the latch (same artifact, same build).
+        # An unstamped latch is malformed, not old.
+        return False
+    return "_resolved_at" not in anomaly
+
+
+def _anomaly_entries_from_data(data: Any) -> list:
+    """Collect anomaly entries from wait data or state data."""
+    if not isinstance(data, dict):
+        return []
+    entries: list = []
+    status = data.get("status")
+    if isinstance(status, dict):
+        found = status.get("anomalies")
+        if isinstance(found, list):
+            entries.extend(found)
+    found = data.get("anomalies")
+    if isinstance(found, list):
+        entries.extend(found)
+    elif isinstance(found, (str, dict)):
+        entries.append(found)
+    return entries
+
+
+def _attach_anomaly_note(out: Any, data: Any, mode: str) -> Any:
+    """Set out["anomaly_note"] when visible anomalies are present."""
+    if not isinstance(out, dict):
+        return out
+    # A closed stream has no recovery controls; only a known process exit is
+    # described as the game closing (a reservation can end, exit unconfirmed).
+    closed = bool(isinstance(data, dict) and data.get("stream_closed"))
+    exited = False
+    if closed:
+        rows = data.get("lifecycle") or ()
+        exited = (data.get("process") in ("exiting", "gone")
+                  or any(row.get("type") in ("process_exiting", "process_gone")
+                         or (row.get("type") == "reservation_ended"
+                             and row.get("process") in ("exiting", "gone")) for row in rows))
+    lines = anomaly_display_lines(_anomaly_entries_from_data(data), mode, ended=closed)
+    if closed and not exited:
+        lines = [line.replace("The game closed after this error.",
+                              "The session's stream closed after this error.") for line in lines]
+    if lines:
+        out["anomaly_note"] = "\n".join(lines)
+    return out
+
+
+ANOMALY_DETAIL_KEYS = (
+    "screen", "label", "kind", "request_id", "index", "expected", "actual",
+    "exception", "message", "missing", "duplicates",
+)
+
+
+def format_anomaly_text(ev: dict) -> str:
+    """Build a human-readable summary from a vnflight anomaly event.
+
+    Anomaly events ship as ``{"type": "anomaly", "kind": "...", "details": {...}}``
+    with no ``text`` field — the watchdog/shim layer assumes consumers
+    render ``kind`` + ``details``. This helper is the single canonical
+    formatter shared between the vnflight CLI / tool handlers and any
+    other client so all anomaly surfaces read the same way.
+    """
+    if not isinstance(ev, dict):
+        return ""
+    if ev.get("text"):
+        return render_game_text(ev["text"])
+    kind = ev.get("kind") or "unknown"
+    details = ev.get("details") or {}
+    parts: list = [render_game_label(kind)]
+    if isinstance(details, dict):
+        for key in ANOMALY_DETAIL_KEYS:
+            val = details.get(key)
+            if val in (None, "", [], {}):
+                continue
+            if isinstance(val, (list, tuple)):
+                rendered = ", ".join(render_game_label(x) for x in val[:3])
+                if len(val) > 3:
+                    rendered += f", … (+{len(val) - 3})"
+                parts.append(f"{key}=[{rendered}]")
+            else:
+                rendered = render_game_label(val)
+                if len(rendered) > 80:
+                    rendered = rendered[:77] + "..."
+                parts.append(f"{key}={rendered}")
+    return " ".join(parts)
+
+
+def anomaly_summary(ev: dict) -> dict:
+    """Optional library projection of an anomaly as kind/summary/details.
+
+    Frontends use their own complete result projection; this helper remains
+    available to callers that only need a standalone anomaly summary.
+    """
+    if not isinstance(ev, dict):
+        return {}
+    return {
+        "kind": ev.get("kind") or "unknown",
+        "summary": format_anomaly_text(ev),
+        "details": ev.get("details") or {},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -38075,6 +37590,7 @@ def get_category_meta(
             order.insert(insert_idx, name)
             insert_idx += 1
     return meta, order
+
 
 # Map interaction types (from shim) to display categories.
 _INTERACTION_TYPE_TO_CATEGORY: Dict[str, str] = {
@@ -38752,7 +38268,10 @@ def _live_choices_differ(
 
 
 _QUICK_FILE_ACTIONS = {"FileLoad", "FileSave", "FileTakeScreenshot"}
+
+
 _FILE_SLOT_SCREENS = {"save", "load", "file_slots"}
+
 
 # System nav actions that should stay as "nav" (compact display).
 _SYS_NAV_ACTIONS = {
@@ -38851,7 +38370,6 @@ def displayed_line_matches(target: str, rows: list) -> list:
     return [row for row in rows if not control_label_is_prompt(row) and any(
         control_label_key(line) == literal or control_label_key(line, exact=True) == exact
         for line in control_display_lines(row))]
-
 
 
 # ---------------------------------------------------------------------------
@@ -38964,6 +38482,594 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
         ambiguous=[back(row) for row in match.ambiguous] if match.ambiguous else match.ambiguous,
         exact=match.exact)
 
+# (intra-package import stripped by build)
+pass
+
+# ======================================================================
+# Module: event_format.py
+# ======================================================================
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Event formatting (CLI display)
+# ---------------------------------------------------------------------------
+
+
+def _story_event_text(event: dict) -> str:
+    """Render a native edit as a delta only when the shim proved the append."""
+    if event.get("extends") and not isinstance(event.get("append_text"), str):
+        return "[revised] " + _display_text(event.get("text", ""))
+    text = _display_text(event.get("append_text", event.get("text", "")))
+    return continuation_text(text) if event.get("extends") else text
+
+
+def _transcript_menu_control_lines(event: dict, verbose: bool, colour: bool) -> list[str]:
+    """A recorded menu's non-choice controls, as state/wait showed them.
+
+    The event carries the same interactions and screen buttons a live
+    game_state does; rebuilding the surface from them keeps every number
+    equal to the one act used for that menu.
+    """
+    game_state = dict(event)
+    if not isinstance(game_state.get("screen_buttons"), list):
+        game_state["screen_buttons"] = [
+            dict(label=row.get("display_label") or row.get("label") or "", id=row.get("id"),
+                 index=row.get("index"), screen=row.get("screen", ""),
+                 actions=list(row.get("action_names") or []), is_disabled=bool(row.get("disabled")),
+                 **({"category": row["category"]} if row.get("category") else {}))
+            for row in event.get("interactions") or []
+            if isinstance(row, dict) and row.get("source") == "button"]
+    data = build_state_data({"status": "waiting_for_input", "pending_request": event,
+                             "game_state": game_state})
+    surface = PresentedSurface(data)
+    pending = surface.pending or {}
+    lines: list[str] = []
+    actions = [
+        action for action in pending.get("actions") or []
+        if (isinstance(action, dict) and str(action.get("label") or "").strip()
+            and not _is_suppressed_pending_action(action)
+            and (action.get("category") or not item_is_disabled(action)))
+    ]
+    bare = [a for a in actions if not a.get("category")]
+    if bare:
+        lines.append("")
+        for action in bare:
+            annotation = action.get("annotation", "")
+            entry = "  " + act_call(action.get("label", "?")) + (f" — {annotation}" if annotation else "")
+            lines.append(_dim(entry) if colour else entry)
+    categorized = [a for a in actions if a.get("category")]
+    if categorized:
+        lines.extend(_format_pending_action_groups(categorized, pending.get("_button_categories")))
+    if surface.buttons and "buttons" in surface.visible_sections(full=verbose):
+        text = format_categorized_buttons(surface.buttons, surface.categories)
+        if text:
+            lines.append("")
+            lines.append(text)
+    return lines
+
+
+def format_event(
+    event: dict, colour: bool = True, quiet: bool = False, show_stats: bool = True,
+    verbose: bool = True, visible_labels: Optional[Set[str]] = None,
+) -> Optional[str]:
+    """Convert a bridge event dict into a human-readable line or block."""
+    # Flattening keeps one label per row; multi-line choice labels get their
+    # own lines back from the raw text (see format_pending_text).
+    raw_value = event.get("value")
+    raw_choice_labels = {}
+    for raw in (event.get("full_items") or []) + (event.get("choices") or []):
+        label = raw.get("label") if isinstance(raw, dict) else raw
+        if isinstance(label, str) and "\n" in label.strip():
+            raw_choice_labels.setdefault(render_game_label(label), label)
+    event = render_game_fields(event)
+    etype = event.get("type", "")
+    notice = _control_notice_text(event)
+    if notice:
+        return notice
+    if etype == "command_result" and event.get("late_command_result"):
+        return _late_command_result_text(event) if _late_command_result_shown(event) else None
+
+    # In quiet mode, hide certain events (but keep user actions visible)
+    if quiet:
+        if etype == "request_resolved" and event.get("by") != "user":
+            return None
+        if etype == "command_result":
+            return None
+
+    if etype == "dialogue":
+        char = render_speaker(event.get("character") or event.get("who") or "Narrator")
+        text = _story_event_text(event)
+        user = event.get("user_initiated")
+        prefix = _yellow("[user] ") if user and colour else "[user] " if user else ""
+        if colour:
+            return f"{prefix}{_cyan('[' + char + ']')} {text}"
+        return f"{prefix}[{char}] {text}"
+
+    if etype == "delivery_gap":
+        return _delivery_gap_text(event)
+
+    if etype == "game_restarted":
+        # A reader's notice, not story: the game was replaced mid-read.
+        return _display_text(event.get("text", ""))
+
+    if etype == "notification":
+        return "[Notification] " + _display_text(event.get("text", ""))
+
+    if etype == "narration":
+        text = _story_event_text(event)
+        if not text.strip():
+            return None
+        user = event.get("user_initiated")
+        prefix = _yellow("[user] ") if user and colour else "[user] " if user else ""
+        if colour:
+            return f"{prefix}  {text}"
+        return f"{prefix}  {text}"
+
+    if etype == "screen_text":
+        # Overlay / modal panel text (Roadwarden's journal, Echoes' KIT-LOG-MAP
+        # panels). This is real story content. Most screen_content remains
+        # stateful (passive overlay snapshots are the narrow exception), but
+        # this explicit event had no branch here and fell through to the unknown-type
+        # tail and was dropped whenever verbose was off.  handle_transcript()
+        # is the only caller that passes verbose=False, which is exactly how a
+        # transcript full of panel text reported "(empty transcript)".
+        texts = [
+            _display_text(str(t)).strip()
+            for t in (event.get("texts") or [])
+        ]
+        texts = [t for t in texts if t]
+        if not texts:
+            return None
+        return "\n".join("  " + t for t in texts)
+
+    if etype == "choice_request":
+        choices = event.get("choices", [])
+        full_items = event.get("full_items", [])
+        visible_choices = [
+            c for c in choices
+            if not _is_suppressed_pending_choice(c)
+        ]
+        visible_full_items = [
+            item for item in full_items
+            if not _is_suppressed_pending_choice(item)
+        ]
+        has_enabled_choices = bool(visible_choices)
+        if not has_enabled_choices and visible_full_items:
+            has_enabled_choices = any(
+                item
+                and not item.get("is_caption")
+                and not item.get("is_disabled")
+                for item in visible_full_items
+            )
+
+        if quiet:
+            # Quiet mode: just show the choices without the header
+            lines = []
+        else:
+            # No header for a menu with nothing selectable (see
+            # format_pending_text): its caption and Unavailable list say it.
+            header = "--- CHOICE REQUIRED ---" if has_enabled_choices else None
+            lines = [_bold(header) if colour else header] if header else []
+
+        # Ren'Py menu captions give context to the choices.
+        captions = [i["label"] for i in visible_full_items if i and i.get("is_caption")]
+        if captions:
+            for cap in captions:
+                rendered_caption = f"| {cap}"
+                lines.append(
+                    f"  {_dim(rendered_caption) if colour else rendered_caption}"
+                )
+
+        projected = _build_pending(dict(event, choices=visible_choices, full_items=visible_full_items)) or {}
+        for row in projected.get("choices") or []:
+            if row.get("index") is None:
+                continue
+            display_id, c_label = row["index"], row["label"]
+            suffix = choice_line_suffix(row)
+            raw_label = raw_choice_labels.get(c_label, c_label)
+            if colour:
+                rows = label_row_lines(f"  {display_id}: ", raw_label, _dim(suffix) if suffix else "")
+                rows[0] = rows[0].replace(f"  {display_id}: ", f"  {_yellow(str(display_id))}: ", 1)
+                lines.extend(rows)
+            else:
+                lines.extend(label_row_lines(f"  {display_id}: ", raw_label, suffix))
+
+        # Disabled choices: show as hints for options that may become available.
+        # When visible_labels is provided, only show disabled choices whose
+        # label is actually rendered on screen (some games hide insensitive
+        # items entirely rather than dimming them).
+        disabled_items = []
+        for i in visible_full_items:
+            if not i or not i.get("is_disabled") or i.get("is_caption"):
+                continue
+            # The game's label as written: "Unavailable:" is our marker, and a
+            # label's own "(disabled)" wording is game text.
+            lbl = str(i["label"] or "").rstrip()
+            if visible_labels is not None and lbl not in visible_labels:
+                continue
+            disabled_items.append(i)
+        if disabled_items and not quiet:
+            # Filter out empty/whitespace-only disabled labels.
+            _vis_disabled = []
+            for item in disabled_items:
+                label = str(item["label"] or "").rstrip()
+                if label.strip():
+                    _vis_disabled.append(label + choice_line_suffix(item))
+            if _vis_disabled:
+                lines.append("")
+                dis_hdr = "Unavailable:"
+                lines.append(f"  {_dim(dis_hdr) if colour else dis_hdr}")
+                for label in _vis_disabled:
+                    lines.append(f"  {_dim('- ' + label) if colour else '- ' + label}")
+
+        # Non-choice interactions (topics, nav, promoted, etc.).
+        # Use canonical interactions when available, fall back to legacy.
+        _cr_interactions = event.get("interactions")
+        if isinstance(_cr_interactions, list):
+            if not quiet:
+                # The menu's other controls, numbered by the allocator state,
+                # wait and act use: a past menu reads as it did live.
+                lines.extend(_transcript_menu_control_lines(event, verbose, colour))
+        else:
+            # Legacy path: promoted_buttons + screen_buttons.
+            promoted_buttons = event.get("promoted_buttons", [])
+            if promoted_buttons and not quiet:
+                visible_promoted = [
+                    pb for pb in promoted_buttons
+                    if not _is_suppressed_pending_action(pb)
+                ]
+                if visible_promoted:
+                    lines.append("")
+                for pb in visible_promoted:
+                    pb_label = pb.get("label", "?")
+                    pb_ann = pb.get("annotation", "")
+                    entry = "  " + act_call(pb_label) + (f" \u2014 {pb_ann}" if pb_ann else "")
+                    if colour:
+                        lines.append(_dim(entry))
+                    else:
+                        lines.append(entry)
+
+            screen_buttons = event.get("screen_buttons", [])
+            if screen_buttons and not quiet:
+                visible_sb = [
+                    sb for sb in screen_buttons
+                    if _categorize_button(sb) is not None
+                ]
+                if visible_sb:
+                    lines.append("")
+                    btn_text = format_screen_buttons(
+                        visible_sb, colour=colour, quiet=False,
+                        screen_categories=event.get("button_categories"),
+                        verbose=verbose,
+                    )
+                    if btn_text:
+                        lines.append(btn_text)
+
+        if not quiet:
+            message = "" if has_enabled_choices else _no_enabled_choices_guidance(
+                category for category in (
+                    _categorize_button(sb) for sb in event.get("screen_buttons") or []
+                    if not sb.get("disabled"))
+                if category is not None)
+            if message:
+                lines.append("")
+                lines.append(_dim(message) if colour else message)
+            lines.append("---")
+
+        # Include inventory/stats context if present (suppressed when
+        # show_stats is False to reduce noise in --wait output).
+        if show_stats:
+            inv = event.get("inventory", [])
+            stats = dict(event.get("stats") or {})
+            inv_label = stats.pop("_inventory_label", "Evidence") if stats else "Evidence"
+            # Strip metadata keys before display.
+            if stats:
+                stats = {k: v for k, v in stats.items() if not k.startswith("_")}
+            if inv:
+                lines.append("")
+                hdr = f"{inv_label}:"
+                lines.append(_dim(hdr) if colour else hdr)
+                for name in _inventory_display_names(inv, with_quantity=True):
+                    lines.append(f"  \u2022 {name}")
+            if stats:
+                lines.append("")
+                lines.append(_dim("Stats:") if colour else "Stats:")
+                for k, v in stats.items():
+                    if k.endswith("_desc"):
+                        continue
+                    desc = stats.get(f"{k}_desc")
+                    # render_game_fields renders values; keys are game text too.
+                    key = render_game_label(k)
+                    if desc:
+                        lines.append(f"  {key}: {v} ({desc})")
+                    else:
+                        lines.append(f"  {key}: {v}")
+        if quiet:
+            # In quiet mode: show choices with numbers but without header/separator
+            result_lines = ["  {}: {}".format(row["index"], row["label"])
+                            for row in projected.get("choices") or []
+                            if row.get("index") is not None]
+            return "\n".join(result_lines) if result_lines else None
+        return "\n".join(lines)
+
+    if etype == "input_request":
+        prompt = _normalize_input_prompt(event.get("prompt", "Enter text:"))
+        if event.get("prompt_unverified") is True:
+            prompt = f"Prompt (unverified): {prompt}"
+        if quiet:
+            # Quiet mode: just show the prompt without the header
+            return prompt
+        if colour:
+            return _bold(f"--- INPUT REQUIRED: {prompt} ---")
+        return f"--- INPUT REQUIRED: {prompt} ---"
+
+    if etype == "scene":
+        if not verbose:
+            return None
+        name = event.get("name", "")
+        if colour:
+            return _dim(f"(scene: {name})")
+        return f"(scene: {name})"
+
+    if etype == "show":
+        if not verbose:
+            return None
+        name = event.get("name", "")
+        if colour:
+            return _dim(f"(show: {name})")
+        return f"(show: {name})"
+
+    if etype == "hide":
+        if not verbose:
+            return None
+        name = event.get("name", "")
+        if colour:
+            return _dim(f"(hide: {name})")
+        return f"(hide: {name})"
+
+    if etype == "text_overlay":
+        text = event.get("text", "")
+        if colour:
+            return f"  {_bold(text)}"
+        return f"  {text}"
+
+    if etype == "pause":
+        if quiet or not verbose:
+            return None
+        delay = event.get("delay")
+        msg = f"(pause: {delay}s)" if delay is not None else "(pause)"
+        return _dim(msg) if colour else msg
+
+    if etype in ("nvl_show", "nvl_hide", "mod_loaded", "context"):
+        # Hide these in quiet mode or non-verbose mode
+        if quiet or not verbose:
+            return None
+        if colour:
+            return _dim(f"[{etype}]")
+        return f"[{etype}]"
+
+    if etype == "nvl_clear":
+        if not verbose:
+            return None
+        return _dim("---") if colour else "---"
+
+    if etype == "game_started":
+        # Hide in quiet mode or non-verbose
+        if quiet or not verbose:
+            return None
+        name = event.get("name", "")
+        if colour:
+            return _green(f"\u25b6 Game started: {name}")
+        return f"> Game started: {name}"
+
+    if etype in LIFECYCLE_ROW_TYPES or etype == ENDING_ROW_TYPE:
+        boundary = _timeline_boundary_text(event)
+        if boundary:
+            return _dim(boundary) if colour and etype == "game_resumed" else boundary
+        if quiet or not verbose:
+            return None
+        line = "{} ({})".format(etype, event.get("reason", "")) if event.get("reason") else etype
+        return _dim(line) if colour else line
+
+    if etype == "request_resolved":
+        by = event.get("by", "")
+        if by == "user":
+            value = event.get("value", "?")
+            line = f"[user chose] {value}"
+            return _yellow(line) if colour else line
+        return None  # other resolutions are internal
+
+    if etype in (
+        "command_result", "observation_started", "observation_progress",
+    ):
+        return None  # internal, not shown to the player
+
+    if etype == "user_choice":
+        label = event.get("label", "?")
+        line = f"[user chose] {label}"
+        return _yellow(line) if colour else line
+
+    if etype == "choice_resolved":
+        # The agent's own pick: without it a re-read transcript shows
+        # every past menu as unresolved. Human clicks and auto-advance render
+        # through their own user_choice / auto_skipped rows.
+        if event.get("resolved_by") == "other":
+            # A timer, HUD control or game code ended the menu.
+            line = "[menu ended without a pick]"
+            return _yellow(line) if colour else line
+        if event.get("resolved_by") not in ("shim", "external") or event.get("success") is False:
+            return None
+        line = f"[you chose] {event.get('label', '?')}"
+        return _yellow(line) if colour else line
+
+    if etype == "input_resolved":
+        # The agent's own answer to an input prompt, beside choice_resolved:
+        # without it a re-read transcript shows the prompt and not the reply.
+        if event.get("resolved_by") not in ("shim", "external") or event.get("success") is False:
+            return None
+        if event.get("masked"):
+            line = "[you entered a hidden value]"
+        else:
+            # Quote what was typed, whitespace included, as one escaped row;
+            # only terminal instructions are removed.
+            typed = "" if raw_value is None else str(raw_value)
+            typed = "\t".join(terminal_text(part) for part in typed.split("\t"))
+            line = "[you entered] {}".format(json.dumps(typed, ensure_ascii=False))
+        return _yellow(line) if colour else line
+
+    if etype == "auto_skipped":
+        label = event.get("label", "?")
+        text = event.get("text")
+        line = f"[only option, taken automatically] {label}"
+        if text:
+            line += f"\n  {text}"
+        for disabled in _auto_skipped_disabled_choices(event):
+            line += f"\n  [unavailable] {disabled}"
+        return _dim(line) if colour else line
+
+    if etype == "inventory_update":
+        if not verbose and event.get("changed") is None:
+            return None
+        # Use the same delta semantics as wait, including removal to empty.
+        labels = build_wait_data([_without_late(event)]).get("status", {}).get("inventory", [])
+        if not labels:
+            return None
+        line = "[inventory] " + ", ".join(labels)
+        return _dim(line) if colour else line
+
+    if etype == "stats_update":
+        if not verbose:
+            return None
+        # Show only changed keys when available.
+        changed = event.get("changed")
+        stats = event.get("stats", {})
+        if changed is not None and len(changed) < len(stats):
+            # Incremental update -- show only what changed.
+            # In non-verbose mode, skip metadata keys (prefixed with _).
+            if verbose:
+                parts = [f"{render_game_label(k)}: {v}" for k, v in changed.items()]
+            else:
+                parts = [f"{render_game_label(k)}: {v}" for k, v in changed.items()
+                         if not k.startswith("_")]
+            if not parts:
+                return None
+            line = "[stats] " + ", ".join(parts)
+        elif stats:
+            if not verbose:
+                return None  # suppress full stats dump in non-verbose
+            # Initial push or full reset -- just note the count.
+            line = f"[stats] {len(stats)} stats tracked"
+        else:
+            return None
+        return _dim(line) if colour else line
+
+    if etype == "screen_content":
+        texts = [_display_text(t) for t in event.get("texts", [])]
+        buttons = event.get("buttons", [])
+        screens = event.get("screens", [])
+        user = event.get("user_initiated")
+        if quiet and not texts and not buttons and not user:
+            return None
+        lines = []
+        if user:
+            parts = ["[user screen change]"]
+            added = event.get("screens_added")
+            removed = event.get("screens_removed")
+            if added:
+                parts.append("+" + ",".join(added))
+            if removed:
+                parts.append("-" + ",".join(removed))
+            hint = " ".join(parts)
+            lines.append(_yellow(hint) if colour else hint)
+        screen_label = ", ".join(screens) if screens else "unknown"
+        if not quiet and verbose:
+            header = f"[screen: {screen_label}]"
+            lines.append(_dim(header) if colour else header)
+        _modal_set = set(event.get("modal_screens") or [])
+        _text_sources = event.get("text_sources", [])
+        if _modal_set and _text_sources and len(_text_sources) == len(texts):
+            _base = [t for t, s in zip(texts, _text_sources) if s not in _modal_set]
+            _modal: Dict[str, List[str]] = {}
+            for t, s in zip(texts, _text_sources):
+                if s in _modal_set:
+                    _modal.setdefault(s, []).append(t)
+            _screen_names = event.get("screen_names", {})
+            for t in _base:
+                lines.append(f"  {t}")
+            for _ms, _mt in _modal.items():
+                _ms_label = _screen_names.get(_ms, _ms)
+                hdr = f"[{_ms_label}]"
+                lines.append(_bold(hdr) if colour else hdr)
+                for t in _mt:
+                    lines.append(f"  {t}")
+        else:
+            for t in texts:
+                lines.append(f"  {t}")
+        interactions = event.get("interactions")
+        if interactions:
+            itr_text = format_interactions(
+                interactions, colour=colour, quiet=quiet,
+                verbose=verbose,
+                extra_categories=event.get("button_categories"),
+            )
+            if itr_text:
+                lines.append(itr_text)
+        elif buttons:
+            btn_text = format_screen_buttons(
+                buttons, screens, colour=colour, quiet=quiet,
+                screen_categories=event.get("button_categories"),
+                verbose=verbose,
+            )
+            if btn_text:
+                lines.append(btn_text)
+        return "\n".join(lines) if lines else None
+
+    if etype == "screenshot":
+        return None
+
+    # Unknown event type -- show raw for debugging in verbose mode only.
+    if not verbose:
+        return None
+    return (
+        _dim(f"[{etype}] {json.dumps(event, ensure_ascii=False)[:120]}")
+        if colour
+        else f"[{etype}] {json.dumps(event, ensure_ascii=False)[:120]}"
+    )
+
+
+# Each of these is its own happening: two equal ones are two events. Every
+# other row (screens, overlays, stats, scenes) is state a republish repeats.
+_HAPPENING_EVENT_TYPES = frozenset({"dialogue", "narration", "notification", "user_choice", "request_resolved"})
+
+
+def format_events(
+    events: List[dict], colour: bool = True, quiet: bool = False,
+    show_stats: bool = True, verbose: bool = True,
+) -> str:
+    """Format a list of events into a multi-line string."""
+    lines: list[str] = []
+    prev: Optional[str] = None
+    for ev in events:
+        formatted = format_event(ev, colour=colour, quiet=quiet,
+                                 show_stats=show_stats, verbose=verbose)
+        # A republished stateful row reads the same twice; two equal
+        # notifications or picks are two events.
+        if formatted is not None and (formatted != prev or ev.get("type") in _HAPPENING_EVENT_TYPES):
+            lines.append(formatted)
+            prev = formatted
+    return "\n".join(lines)
+
+
+def format_pending_request(
+    pending: dict, colour: bool = True, quiet: bool = False, show_stats: bool = True,
+    verbose: bool = True, visible_labels: Optional[Set[str]] = None,
+) -> str:
+    """Format a pending request for display (choice or input)."""
+    return format_event(pending, colour=colour, quiet=quiet, show_stats=show_stats,
+                        verbose=verbose, visible_labels=visible_labels) or ""
 
 
 # ---------------------------------------------------------------------------
@@ -39153,57 +39259,10 @@ def _inspect_failure_lines(data: dict) -> list[str]:
                          f"(requires shim API {row.get('required')}, available {row.get('available')})")
     return lines
 
-
-# ---------------------------------------------------------------------------
-# Label and interaction normalization shared with the handler layer
-# ---------------------------------------------------------------------------
-
-def _normalize_label(s: str) -> str:
-    """Normalize a label for comparison — fold quotes, strip bullets, collapse whitespace.
-
-    Also strips all quote characters entirely so the agent can match
-    'Thank you' against the game's "Thank you" without caring about
-    punctuation.
-    """
-    import re
-    for ch in "\u201c\u201d\u201e\u201f\u2033":
-        s = s.replace(ch, '"')
-    for ch in "\u2018\u2019\u201a\u201b\u2032":
-        s = s.replace(ch, "'")
-    s = s.replace("\u2014", "-").replace("\u2013", "-")
-    s = s.replace("\u2026", "...")
-    s = re.sub(r"^[\s\u2022\u25cf\u25e6\u2023\-\*]+", "", s)
-    s = re.sub(r"^\d+[\.\)]\s*", "", s)
-    # Drop all straight quotes so 'Thank you' == "Thank you".
-    s = s.replace('"', "").replace("'", "")
-    s = re.sub(r"\s+", " ", s).strip().lower()
-    return s
-
-
-def _choice_interactions(state: dict) -> list[dict]:
-    return [
-        interaction for interaction in (state.get("interactions") or [])
-        if isinstance(interaction, dict)
-        and (
-            interaction.get("source") == "choice"
-            or interaction.get("type") == "choice"
-        )
-    ]
-
-
-def _raw_pending_labels(pending: dict | None) -> list[str]:
-    """Normalize the actionable labels carried by private request metadata."""
-    if not isinstance(pending, dict):
-        return []
-    labels = []
-    for choice in pending.get("choices") or []:
-        label = (
-            choice.get("label") or choice.get("caption")
-            if isinstance(choice, dict) else choice
-        )
-        if str(label or "").strip():
-            labels.append(_normalize_label(str(label).strip()))
-    return labels
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
 
 # ======================================================================
 # Module: sections.py
@@ -48304,6 +48363,2628 @@ def _rewind_outcome_message(result: dict[str, Any], params: dict[str, Any] | Non
     )
 
 # ======================================================================
+# Module: navigation_handlers.py
+# ======================================================================
+
+
+
+
+
+def render_tool_result_text(result: dict) -> str:
+    """Join rendered handler sections into the text agents expect.
+
+    error and warning lead the output: a swallowed error renders as
+    "(no new events)" and a dropped recovery warning tells the agent
+    its act succeeded cleanly when it may not have executed at all —
+    both are silent-failure modes.
+    """
+    sections = []
+    if result.get("surface_current") is False:
+        # Keep captured story and execution evidence, but do not present an
+        # interrupted observation's old controls as another live decision.
+        # JSON retains those historical rows with surface_current=False.
+        # A status rendered from consumed stat/inventory deltas (a dict in
+        # _data) is delivered once and kept; a live status line is not,
+        # also after a promotion replaced that _data.
+        consumed = _consumed_status(result)
+        result = {key: value for key, value in result.items() if key not in {
+            "pending", "buttons", "brief", "_footer", "stream_closed",
+            "input_guidance", "screen_open", "pacing_guidance",
+            "timer_guidance", "binding_guidance", "status",
+        }}
+        if consumed:
+            result["status"] = consumed
+        # What to do next depends on the server's tools and on what the
+        # recovery still owes: the recovery notice above this says it.
+        sections.append("Recovered observation; this is not the current screen.")
+    transport = result.get("transport")
+    if isinstance(transport, dict) and transport_health(transport)["visible"]:
+        sections.append("Transport: " + transport_health(transport)["message"])
+    err = result.get("error")
+    # A refusal provably did not run: its reason reads as one plain line,
+    # without the error glyph, the "Command failed" message, or the bare
+    # transaction status (driver view, Nov 2 2026). JSON keeps all of them.
+    refused = False
+    if err:
+        # Coerce non-string errors (dict/exception) rather than dropping
+        # them into "(no new events)" — never swallow a failure.
+        # (intra-package import stripped by build)
+        pass
+        kind = action_verdict(result).kind
+        refused = kind == 'refused'
+        prefix = ("Outcome unconfirmed: " if kind == 'unconfirmed'
+                  else "" if refused else "✗ ERROR: ")
+        sections.append(prefix + render_game_text(err))
+    if err and not refused and result.get("message") and result["message"] != err:
+        sections.append(render_game_text(result["message"]))
+    command_nonce = result.get("command_nonce")
+    if not (isinstance(command_nonce, str) and command_nonce) or result.get("action_nonce"):
+        command_nonce = None
+    if err and command_nonce and command_nonce not in render_game_text(err):
+        # (intra-package import stripped by build)
+        pass
+        # A retired command's nonce has nothing more to say (recovery: state).
+        if action_verdict(result).kind == 'unconfirmed' and action_recovery(result) == 'wait':
+            # The recovery advice names the nonce; text must carry its value.
+            sections.append("Recover using the same command_nonce={} on the same tool call.".format(
+                json.dumps(command_nonce, ensure_ascii=False)))
+            if isinstance(result.get("nonce_guidance"), str):
+                sections.append(result["nonce_guidance"])
+    warning = result.get("warning")
+    # The story hand-back hint follows the story it hands back: above it,
+    # agents read "No choice yet" below the story as "nothing happened".
+    handback_note = (warning if isinstance(warning, str) and warning.startswith((
+        "No choice yet", "Every listed option is disabled", "The action ran. Do not repeat it.",
+        "The action ran; more story may still follow.", "The transaction is still settling.",
+        "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
+        "The choice resolved, but its successor menu is still settling.",
+        "The successor menu is visible, but the prior action is still settling.")) else None)
+    title_hint = isinstance(warning, str) and warning.startswith(_TITLE_WAIT_PREFIX)
+    if warning and handback_note is None and not title_hint:
+        # A warning is guidance for a normal condition ("story is still
+        # arriving"); the alarm glyph stays reserved for game errors.
+        sections.append("Note: " + render_game_text(warning))
+    after_progress = result.get("auto_confirm_after_progress") is True
+    if result.get("auto_confirm_error") and after_progress:
+        # The story moved past the input; what failed is the adapter's own
+        # confirm step, which may still have had effects.
+        receipt = result.get("auto_confirm_receipt") if isinstance(result.get("auto_confirm_receipt"), dict) else {}
+        detail = receipt.get("error") or result.get("auto_confirm_reason")
+        sections.append("Your input was taken and the story moved on, but the game adapter's "
+                        "confirm step failed" + (": " + render_game_text(str(detail)) if detail else "")
+                        + ". Do not repeat the input.")
+    elif result.get("auto_confirm_error"):
+        sections.append("Input was entered, but automatic confirmation failed: "
+                        + render_game_text(result["auto_confirm_error"]) + " Read state before continuing.")
+    late_confirmation = _late_input_confirmation(result)
+    late_receipt = result.get("auto_confirm_late_receipt")
+    if result.get("auto_confirm_unconfirmed") and after_progress and late_confirmation is None:
+        if isinstance(late_receipt, dict) and late_receipt.get("success") is False:
+            detail = late_receipt.get("error") or late_receipt.get("reason")
+            sections.append("Your input was taken and the story moved on, but the game adapter's "
+                            "confirm step failed" + (": " + render_game_text(str(detail)) if detail else "")
+                            + ". Do not repeat the input.")
+        else:
+            sections.append("Your input was taken and the story moved on; the game adapter's confirm "
+                            "step has not reported its result. Do not repeat the input.")
+    elif late_confirmation is not None:
+        # The confirmation hook of this same input succeeded late: the
+        # input was submitted, and that is the whole headline.
+        sections.append("Submitted.")
+    elif result.get("auto_confirm_unconfirmed"):
+        sections.append("Input was entered, but automatic confirmation is unconfirmed. "
+                        "Read state before continuing; do not submit the input again.")
+    if isinstance(result.get("binding_guidance"), str):
+        sections.append(result["binding_guidance"])
+    if isinstance(result.get("retry_note"), str):
+        sections.append(result["retry_note"])
+    transaction = result.get("transaction")
+    transaction = transaction if isinstance(transaction, dict) else result
+    # (intra-package import stripped by build)
+    pass
+    before_receipt, after_receipt = split_sections_at_sequence(
+        _story_render_sections(result), transaction.get("accepted_event_seq"))
+    if before_receipt:
+        sections.append(_render_story_section_plan(before_receipt))
+    receipt_label = None
+    if _receipt_renderable(result) and not result.get("_receipt_rendered_before"):
+        label = transaction.get("resolved_label") or transaction.get("label")
+        # A native index is a game value, not the number shown by the frontend.
+        # Only this invocation's verified selector supplies a presented number.
+        number = result.get("presented_number")
+        if isinstance(label, str) and label:
+            receipt_label = label
+            sections.append("{} {}{}".format(
+                "Selected" if transaction.get("resolved_as") == "choice" else "Clicked",
+                str(number) + ": " if type(number) is int and number > 0 else "", render_game_label(label)))
+    if isinstance(result.get("input_guidance"), str):
+        sections.append(result["input_guidance"])
+    ended_while_typing = result.get("ended_while_typing") and result.get("confirmed")
+    if ended_while_typing:
+        sections.append("The game ended the input during typing. Acceptance is unknown.")
+    elif result.get("text_altered") is True and result.get("masked") and result.get("confirmed"):
+        sections.append("The game accepted a different value from the hidden text you submitted.")
+    accepted_value, typed = result.get("value"), result.get("submitted_text")
+    if (not ended_while_typing and _input_resolved_by_agent(result)
+            and isinstance(accepted_value, str) and isinstance(typed, str)
+            and accepted_value != typed and result.get("masked") is not True):
+        # The game's allow/exclude/length filters kept something else.
+        sections.append("The game accepted: " + json.dumps(render_game_label(accepted_value), ensure_ascii=False))
+    if result.get("screen_open"):
+        sections.append(str(result.get("next_step") or
+            "The text is entered, but the input screen is still open. "
+            "Act on its confirm control to continue; do not type the text again."))
+    if result.get("input_pending") and result.get("accepted"):
+        sections.append(render_game_text(result.get("message") or
+            "Input accepted; native completion is still pending. Use wait to observe it; do not submit different text."))
+    if isinstance(result.get("delivery_note"), str):
+        sections.append(result["delivery_note"])
+    if late_confirmation is not None:
+        # (intra-package import stripped by build)
+        pass
+        others = [row for row in result.get("command_results") or ()
+                  if isinstance(row, dict) and row is not late_confirmation
+                  and _late_command_result_shown(row)]
+        if others:
+            sections.append("\n".join(_late_command_result_text(row) for row in others))
+    elif isinstance(result.get("command_result_note"), str):
+        sections.append(result["command_result_note"])
+    if isinstance(result.get("control_notice"), str):
+        sections.append(result["control_notice"])
+    if result.get("external_link_returned"):
+        sections.extend("External URL (not opened): " + render_game_label(url) for url in result.get("urls", ())
+                        if isinstance(url, str))
+    if result.get("timer_released"):
+        sections.append("The countdown was released. Its timeout is a separate game event; wait to observe the outcome.")
+    if result.get("binding_validation") == "unverified" and (
+            err or result.get("success", result.get("ok")) is False):
+        # Under the default policy most clicks are unverified; on a success
+        # the line only taught agents to ignore it. A failure keeps it
+        # as a clue. JSON always carries binding_validation.
+        sections.append("Binding validation: unverified (compatibility policy).")
+    if result.get("operation") == "drag":
+        if result.get("gesture_completed") is True and result.get("release_delivered") is True:
+            computed = result.get("computed_target_control_id")
+            requested = result.get("target_control_id")
+            if result.get("target_matched") is False:
+                sections.append("Drag input completed, but the requested target was not reached: landed on {} instead of {}. Read state before another action.".format(
+                    render_game_label(result.get("computed_target_label") or computed or "no drop target"),
+                    render_game_label(result.get("target_label") or requested)))
+            else:
+                sections.append("Drag gesture completed; native target: {}. This does not assert game acceptance.".format(
+                    render_game_label(computed or result.get("computed_target_status", "unavailable"))))
+        elif result.get("execution_applied") is True or result.get("input_started") is True:
+            sections.append("Drag input started; release delivered: {}. Read state before a new action; do not repeat this drag.".format(
+                result.get("release_delivered") is True))
+        elif (result.get("execution_applied") is False
+              and (result.get("transaction_state") in {"failed", "rejected"}
+                   or (result.get("transaction_state") is None and not result.get("action_nonce")
+                       and result.get("success") is False))
+              and result.get("input_started") is not True):
+            sections.append("Drag refused before any effect; nothing was moved.")
+        elif result.get("execution_applied") is False:
+            sections.append("No drag input effect has been observed yet; the operation is still pending. Continue with wait.")
+        else:
+            sections.append("Drag requested; input delivery and completion are not yet confirmed. Continue with wait.")
+        if result.get("readback_status") == "observed":
+            sections.append("Observed final drag position: {} ({}).".format(
+                result.get("final_position"), result.get("coordinate_space")))
+        elif result.get("readback_reason") == "drag_snap_in_progress":
+            sections.append("The game is moving the dragged item (for example back to its start); its "
+                            "final position is not known yet. Read state before relying on where it ended.")
+        if result.get("callback_observation_status") in {"truncated", "unavailable"}:
+            sections.append("Drag callback observations: {}.".format(result["callback_observation_status"]))
+    if result.get("operation") == "adjust":
+        requested = result.get("requested_value")
+        if result.get("readback_status") == "observed":
+            sections.append("Adjustment: requested {}; applied {}; observed position {}.".format(
+                requested, result.get("applied_value"), result.get("observed_value")))
+        elif result.get("execution_applied"):
+            sections.append("Adjustment applied at position {}; rebuilt readback is {}.".format(
+                result.get("applied_value"), result.get("readback_status") or "unconfirmed"))
+        elif not err and result.get("transaction_state") in {"accepted", "applied", "acceptance_unknown"}:
+            sections.append("Adjustment requested at position {}; execution is not yet confirmed. Continue with wait.".format(requested))
+    elif result.get('operation') != 'drag' and not err:
+        # (intra-package import stripped by build)
+        pass
+        verdict = action_verdict(result)
+        if verdict.kind == 'pending' and verdict.recovery == 'wait' and not result.get('input_pending'):
+            if command_nonce:
+                sections.append(
+                    "Command accepted; execution is not yet confirmed. Check its "
+                    "outcome using the same command_nonce={} on the same tool call.".format(
+                        json.dumps(command_nonce, ensure_ascii=False)))
+                if isinstance(result.get("nonce_guidance"), str):
+                    sections.append(result["nonce_guidance"])
+            else:
+                nonce = result.get("action_nonce") or transaction.get("action_nonce")
+                continuation = (tool_ref("wait", action_nonce=nonce, phrase=False)
+                                if isinstance(nonce, str) and nonce else tool_ref("wait", phrase=False))
+                if warning != _unconfirmed_submission_warning(nonce):
+                    sections.append('Action accepted; execution is not yet confirmed. Continue with ' + continuation + '.')
+    # The default operator policy is silent in text (driver view, Nov 2
+    # 2026); JSON always carries it. Only a non-default choice the agent
+    # must know about is named: strict bindings explain refusals, and
+    # opening links has effects outside the game.
+    policy = result.get("operator_policy")
+    if isinstance(policy, dict) and policy.get("strict_action_bindings") is True:
+        sections.append("Action binding policy: strict (unverified bindings refuse).")
+    if isinstance(policy, dict) and policy.get("external_links") == "open":
+        sections.append("External links: opening enabled by the operator.")
+    # A crashed game is not story: it leads, like error/warning, because
+    # every later section (buttons, stats) looks normal on the exception
+    # screen and an agent cannot tell the difference from them alone.
+    anomaly_note = result.get("anomaly_note")
+    if anomaly_note:
+        sections.append(
+            "⚠ " + render_game_text(anomaly_note))
+    render_sections = after_receipt
+    pending_text = result.get("pending")
+    pending_text = pending_text if isinstance(pending_text, str) else ""
+    # Lines that only repeat the picked option or the menu's caption are shown
+    # once (display only; VNFLIGHT_DEDUPE_ECHOES=0 turns this off).
+    # (intra-package import stripped by build)
+    pass
+    # (intra-package import stripped by build)
+    pass
+    at_choice = bool(pending_text) and pending_requires_choice(result.get("_pending_raw"))
+    told = [section for section in (_story_render_sections(result) or ())
+            if isinstance(section, dict) and str(section.get("text") or "").strip()]
+    if told and (told[-1].get("panel_row") or told[-1].get("channel") == "screen_text"):
+        # The last rows are a panel or list, not a caption told again: the
+        # caption echo rule leaves them alone.
+        at_choice = False
+    if before_receipt or (result.get(_STORY_RENDER_SECTIONS_KEY) and render_sections):
+        story_text = dedupe_echoed_lines(
+            _render_story_section_plan(render_sections),
+            selected_label=receipt_label, at_choice=at_choice) if render_sections else ""
+        if story_text:
+            sections.append(story_text)
+        story_keys = ()
+    else:
+        story_keys = ("screen_text", "text") if result.get(
+            _SCREEN_TEXT_BEFORE_STORY_KEY
+        ) else ("text", "screen_text")
+    for key in (
+        *story_keys, "status", "_guidance", "rewind_history", "pending", "overlay_note", "buttons", "brief",
+    ):
+        if key == "_guidance":
+            if title_hint:
+                sections.append("Note: " + render_game_text(warning))
+            # Pause and timer hints follow the action's result and the story,
+            # beside the decision they describe.
+            for name in ("pacing_guidance", "timer_guidance"):
+                guidance = result.get(name)
+                if isinstance(guidance, str):
+                    sections.append("Note: " + guidance if guidance == act_story_handback_hint() else guidance)
+            continue
+        val = result.get(key)
+        if key == "text" and isinstance(val, str):
+            if result.get("reason") in ("reservation_pending", "unsupported_engine") and val == err:
+                continue  # This is the same diagnostic as the error above.
+            val = dedupe_echoed_lines(val, selected_label=receipt_label, at_choice=at_choice)
+        if val and isinstance(val, str):
+            # An admission acknowledgement is obsolete once the operation has
+            # finished. Keep the final receipt and any uncertainty warning.
+            if (key == "status" and val in {"accepted", "submitted"}
+                    and transaction.get("transaction_state") in {"accepted", "settled", "failed", "rejected"}):
+                continue
+            if key == "status" and val == "ended" and result.get("stream_closed"):
+                continue
+            if key == "status" and refused and val in {"failed", "rejected", "refused"}:
+                continue
+            if (key == "status" and val == "resolved" and result.get("input_nonce")
+                    and _input_resolved_by_agent(result)):
+                # An input outcome's receipt reads as the input's own line.
+                if ended_while_typing or "Submitted." in sections:
+                    continue
+                val = "Submitted."
+            # ``(no new events)`` is a fallback sentinel, not an event. If
+            # another surface contributes output, including a story render
+            # plan or footer, never present the sentinel beside it. When it
+            # is the only value, the empty section list below still returns
+            # the same sentinel.
+            if val.strip() == "(no new events)":
+                continue
+            if key == "status" and re.fullmatch(r"[a-z][a-z_]*", val):
+                # A lifecycle or receipt word ("playing", "accepted") is a
+                # fact about the game, never a bare line among the story.
+                val = "status: " + val
+            # Choice rendering includes categorized trailing actions inside
+            # the pending block. A late state merge can also retain the same
+            # formatted button block as a top-level section; render it once,
+            # based on the complete presentation block rather than raw labels.
+            if (
+                key == "buttons"
+                and val.strip()
+                and val.strip() in pending_text
+            ):
+                continue
+            sections.append(val)
+    if handback_note is not None:
+        sections.append("Note: " + render_game_text(handback_note))
+    if isinstance(result.get("closure_note"), str):
+        sections.append(result["closure_note"])
+    if (result.get("stream_closed") and not result.get("closure_note") and result.get("status") != "ended"
+            and result.get("reason") != "reservation_ended") and not any(
+            row.get("type") in ("process_exiting", "process_gone", "reservation_ended")
+            for row in result.get("lifecycle") or ()):
+        # The closing row was delivered earlier; say why nothing follows.
+        process = result.get("process") or (result.get("_data") or {}).get("process") or "unconfirmed"
+        sections.append(_session_ended_text(process))
+    if not sections and not err and result.get("success") is True:
+        # A successful navigation command (rewind, replay, advance) carries no
+        # story of its own; say what it did instead of "(no new events)".
+        if isinstance(result.get("message"), str) and result["message"].strip():
+            sections.append(render_game_text(result["message"]))
+        if result.get("command") == "rewind":
+            sections.append(rewind_landing_unread_note())
+        elif result.get("command") in {"replay", "advance"}:
+            sections.append(story_landed_note())
+    footer = result.get("_footer")
+    if footer and isinstance(footer, str):
+        sections.append(footer)
+    if sections:
+        return "\n\n".join(sections)
+    return "(no new events)"
+
+
+def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
+    """Type text for an input prompt."""
+    invalid = _timeout_argument_error(params)
+    if invalid is not None:
+        return invalid
+    text = params.get("text")
+    if text is None:
+        return refusal("invalid_arguments", "Missing 'text' parameter")
+    # Omitting request_id is how a caller answers the current prompt; a
+    # supplied but blank one is a retry that names no input, so it must
+    # not fall through to whichever prompt is live now.
+    request_id = params.get("request_id")
+    request_id = str(request_id).strip() if request_id is not None else None
+    if request_id == "":
+        return refusal(
+            "invalid_arguments",
+            "request_id is blank. Omit request_id to answer the current prompt; "
+            "pass it only to retry a pending input with the request_id that input returned.")
+    do_wait = _coerce_bool(params.get("wait"), True)
+    transport_deadline = params.get("_transport_deadline")
+    end = _reply_deadline(params)
+    if end is not None:
+        transport_deadline = min(end, transport_deadline) if transport_deadline is not None else end
+    withheld, seen_request_id = (_input_prompt_preflight(ctx, transport_deadline)
+                                 if request_id is None else (False, None))
+    if withheld:
+        # The current prompt is the one state() shows; while its lead-up is
+        # unread, state withholds it, so typing must not answer it either.
+        return refusal("unread_story",
+                       "Did not type: unread story comes first. Call {} before answering.".format(
+                           tool_ref("wait")))
+    hook_payload = {"text": text, "wait": do_wait}
+    if isinstance(transport_deadline, (int, float)):
+        hook_payload["_transport_deadline"] = transport_deadline
+    if ctx.hooks.before_action:
+        ctx.hooks.before_action("input_text", hook_payload)
+    if (
+        isinstance(transport_deadline, (int, float))
+        and time.monotonic() >= transport_deadline
+    ):
+        return _transport_timeout_before_submission()
+    input_method = ctx.client.input_text
+    try:
+        input_parameters = inspect.signature(input_method).parameters
+        supports_deadline = "deadline" in input_parameters
+    except (TypeError, ValueError):
+        input_parameters = {}
+        supports_deadline = True
+    input_kwargs: dict[str, Any] = {}
+    if supports_deadline and isinstance(transport_deadline, (int, float)):
+        input_kwargs["deadline"] = transport_deadline
+    if request_id:
+        input_kwargs["request_id"] = request_id
+    if request_id is None and "expected_request_id" in input_parameters:
+        # An empty expectation allows an existing pinned continuation to be
+        # observed, but cannot authorize a fresh submission after a failed read.
+        input_kwargs["expected_request_id"] = seen_request_id or ""
+    if "wait" in input_parameters:
+        # Native confirmation is distinct from reading subsequent story.
+        input_kwargs["wait"] = do_wait or params.get("_confirm_input") is True
+    if "timeout" in input_parameters:
+        input_kwargs["timeout"] = 5.0
+    if "timeout" in input_parameters and params.get("timeout") is not None:
+        input_kwargs["timeout"] = max(0.0, float(params["timeout"]))
+    # Both submission and the adapter hook can prefetch the successor's
+    # story and advance the cursor before the internal wait begins.
+    capture = getattr(ctx.client, "screen_decision_boundary", None)
+    boundary = capture() if do_wait and callable(capture) else None
+    result = _with_input_guidance(input_method(text, **input_kwargs))
+    native_confirmed = result.get("confirmed") is True and _result_succeeded(result)
+    fresh_outcome = native_confirmed and not result.get("_input_outcome_replayed")
+    if (fresh_outcome and _input_resolved_by_agent(result)
+            and not result.get("masked") and not result.get("ended_while_typing")):
+        with private_read(ctx.client):
+            _run_after_input_text_hook(
+                ctx, result, result.get("value", text), deadline=transport_deadline)
+    if do_wait and fresh_outcome and "wait" not in result:
+        wait_params: dict[str, Any] = {
+            "format": params.get("format", ctx.output_format),
+            "_min_wait": 5.0,
+            "_after_input": True,
+            "_answered_requests": (result.get("request_id"),),
+            "timeout": STORY_CAP_SECONDS,
+        }
+        if params.get("timeout") is not None:
+            wait_params["timeout"] = params["timeout"]
+        if isinstance(transport_deadline, (int, float)):
+            wait_params["_result_deadline"] = transport_deadline
+        if boundary is not None:
+            wait_params["_input_boundary"] = boundary
+        wait_result = handle_wait(ctx, wait_params)
+        idle_after_input = wait_result.pop("_input_idle", False)
+        result["wait"] = wait_result
+        _clear_input_confirm_alarm_after_progress(result, wait_result)
+        _merge_newer_render(result, wait_result, keep_story=False)
+        if (wait_result.get("_outage_reported")
+                or wait_result.get("transaction_state") == "read_unavailable"
+                or wait_result.get("reason") == "bridge_unavailable"):
+            # The input already succeeded. Only the subsequent read failed.
+            detail = ("The bridge denied access. Restore access first. "
+                      if wait_result.get("reason") == "access_denied" else
+                      "The bridge could not finish reading the story. ")
+            note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
+                detail, tool_ref("wait", verb="Call"))
+            result["warning"] = " ".join(filter(None, (result.get("warning"), note)))
+            result["_outage_reported"] = True
+        elif not wait_result.get("_interrupted"):
+            if (_input_resolved_by_agent(result)
+                    and not result.get("auto_confirm_unconfirmed") and not result.get("auto_confirm_error")
+                    and (idle_after_input or not wait_reached_stop(wait_result))
+                    and not _consumed_delivery(wait_result)):
+                # The empty follow-up replaced the prompt's status. Keep its
+                # confirmed receipt even when the caller's read budget expired.
+                if result.get("input_nonce"):
+                    result["status"] = "resolved"
+                if not result.get("warning") and not result.get("pacing_guidance"):
+                    note_wait_again(result, act_story_handback_hint())
+            _mark_story_only_act_result_continues(result)
+            if wait_result.get("_ended_by"):
+                result["_ended_by"] = wait_result["_ended_by"]
+    return result
+
+
+_INPUT_HOOK_TEXTS_KEPT = 16
+
+
+def _remember_input_hook_text(ctx: HandlerContext, nonce: str, text: object) -> None:
+    """Keep the typed text a confirmation hook ran for, so its late row can name it.
+
+    Masked inputs never run the hook, so nothing secret is kept. A
+    process-local CLI context forgets it, and the row stays generic.
+    """
+    kept = getattr(ctx, "_input_hook_texts", None)
+    if not isinstance(kept, dict):
+        return
+    kept[nonce] = str(text)
+    while len(kept) > _INPUT_HOOK_TEXTS_KEPT:
+        kept.pop(next(iter(kept)))
+
+
+def _name_input_hook_rows(ctx: HandlerContext, data: dict) -> None:
+    kept = getattr(ctx, "_input_hook_texts", None) or {}
+    for row in data.get("command_results") or ():
+        if (isinstance(row, dict) and row.get("command") == "after_input_text"
+                and row.get("nonce") in kept):
+            row["_input_text"] = kept[row["nonce"]]
+
+
+def _run_after_input_text_hook(
+    ctx: HandlerContext,
+    result: dict,
+    text: object,
+    *,
+    deadline: float | None = None,
+) -> None:
+    """Run a game-mod post-input hook when the shim advertises one."""
+    if result.get("masked"):
+        return  # Adapter command arguments are observable and may be logged.
+    command_name = "after_input_text"
+    remaining = deadline - time.monotonic() if deadline is not None else 3.0
+    if remaining <= 0:
+        return
+    try:
+        raw = _call_with_timeout(ctx.client.state, min(3.0, remaining)) or {}
+    except Exception:
+        raw = {}
+    custom_commands = raw.get("custom_commands")
+    if custom_commands is None:
+        game_state = raw.get("game_state")
+        if isinstance(game_state, dict):
+            custom_commands = game_state.get("custom_commands")
+    if (
+        isinstance(custom_commands, list)
+        and command_name not in custom_commands
+    ):
+        return
+    stop_at = time.monotonic() + 5.0
+    if deadline is not None:
+        stop_at = min(stop_at, deadline)
+    hook_result: dict | None = None
+    hook_attempt = 0
+
+    def unconfirmed(receipt):
+        return any(receipt.get(key) is True for key in (
+            "pending", "execution_pending", "acceptance_unknown", "mutation_may_have_applied",
+        )) or receipt.get("transaction_state") in {"accepted", "acceptance_unknown", "executing"}
+
+    def input_progressed(state):
+        pending = state.get("pending_request") or {}
+        if (isinstance(pending, dict)
+                and pending.get("type") == "choice_request") or state.get("status") == "ended":
+            return True
+        # A dialogue decision drawn as screen buttons (Roadwarden TOPICS) that
+        # nothing modal covers: no confirm screen can still be coming (an
+        # answer followed by narration kept the hook probing for 5 s).
+        game_state = state.get("game_state")
+        game_state = game_state if isinstance(game_state, dict) else state
+        if game_state.get("modal_screens"):
+            return False
+        return any(isinstance(btn, dict) and not btn.get("is_disabled") and _is_story_decision_button(btn)
+                   for btn in game_state.get("screen_buttons") or ())
+
+    while time.monotonic() < stop_at:
+        hook_nonce = ("input-hook-{}-{}".format(result["input_nonce"], hook_attempt)
+                      if result.get("input_nonce") else None)
+        if hook_nonce:
+            _remember_input_hook_text(ctx, hook_nonce, text)
+        try:
+            candidate = _run_transport_bounded_command(
+                ctx,
+                command_name,
+                {"_transport_deadline": stop_at},
+                _fresh_nonce=hook_nonce,
+                text=str(text),
+            )
+        except Exception as exc:
+            candidate = {"success": False, "acceptance_unknown": True, "error": str(exc)}
+        # A proved no-op remains the last result if a later readiness probe
+        # was never submitted. An accepted/unknown probe must stay visible.
+        if (isinstance(candidate, dict)
+                and candidate.get("reason") == "transport_timeout_before_submission"
+                and not unconfirmed(candidate)
+                and hook_result and hook_result.get("success") is True
+                and hook_result.get("auto_confirm_skipped") == "no_confirm_screen"):
+            break
+        hook_result = candidate
+        if not isinstance(hook_result, dict):
+            hook_result = {}
+        if (unconfirmed(hook_result) or hook_result.get("success") is not True
+                or hook_result.get("auto_confirm_skipped") != "no_confirm_screen"):
+            break
+        if input_progressed(raw):
+            hook_result = dict(hook_result, auto_confirm_skipped="input_progressed")
+            break
+        # A native no-op receipt permits the next bounded readiness probe.
+        hook_attempt += 1
+        if not hasattr(ctx.client, "poll"):
+            break
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            poll_preserving_events(
+                ctx.client,
+                timeout=min(0.2, remaining),
+            )
+            remaining = stop_at - time.monotonic()
+            if remaining > 0:
+                raw = _call_with_timeout(ctx.client.state, min(0.2, remaining)) or {}
+                if input_progressed(raw):
+                    hook_result = dict(hook_result, auto_confirm_skipped="input_progressed")
+                    break
+        except Exception:
+            break
+    result["_after_input_text"] = hook_result
+    if hook_result is None:
+        return
+    if unconfirmed(hook_result):
+        result["auto_confirm_unconfirmed"] = True
+        result["auto_confirm_message"] = (
+            "Input confirmation has not been observed. Inspect the current state; "
+            "do not repeat the input.")
+        if hook_result.get("command_nonce"):
+            result["auto_confirm_nonce"] = hook_result["command_nonce"]
+        return
+    if hook_result.get("click_executed") is True and hook_result.get("success") is True:
+        # Paired API6 adapters defer this command until its own located click
+        # completes. A scheduling acknowledgement is handled as unconfirmed.
+        result["auto_confirmed"] = True
+        result["auto_confirm_nonce"] = hook_result.get("nonce")
+        _settle_after_input_text_hook_action(ctx, deadline=deadline)
+        return
+    skipped = hook_result.get("auto_confirm_skipped")
+    if skipped and hook_result.get("success") is True:
+        result["_auto_confirm_skipped"] = skipped
+        result["auto_confirm_skipped"] = skipped
+        return
+    if not hook_result.get("success", hook_result.get("ok")):
+        error = str(hook_result.get("error") or "")
+        # A shim without this adapter command. Exact prose for older shims
+        # that send no reason: "unknown command failure" is a failed handler.
+        if (hook_result.get("reason") == "unknown_command"
+                or (hook_result.get("reason") is None
+                    and error.strip().lower() == "unknown command")):
+            result.pop("_after_input_text", None)
+            return
+        # The hook finds no confirm control once the game has already taken
+        # the input. If that input is no longer pending, nothing failed: the
+        # story moved on (Roadwarden reported "failed ... do not repeat"
+        # beside the next scene).
+        try:
+            remaining = (deadline - time.monotonic()) if deadline is not None else 1.0
+            latest = (_call_with_timeout(ctx.client.state, min(1.0, remaining)) or {}) if remaining > 0 else {}
+        except Exception:
+            latest = {}
+        pending = latest.get("pending_request") if isinstance(latest, dict) else None
+        status = latest.get("status") if isinstance(latest, dict) else None
+        input_gone = (isinstance(status, str) and status not in ("", "blocked_on_input", "unknown")
+                      and not (isinstance(pending, dict)
+                               and pending.get("type") in ("input", "input_request")))
+        # Only a proven no-op qualifies: the hook found no confirm control and
+        # queued nothing. Any other failure, or one with effects applied,
+        # stays visible.
+        noop = (hook_result.get("reason") == "confirmation_unavailable"
+                and hook_result.get("execution_applied") is not True
+                and not hook_result.get("click_executed"))
+        if noop and (input_gone or (isinstance(latest, dict) and latest and input_progressed(latest))):
+            result["_auto_confirm_skipped"] = "input_progressed"
+            result["auto_confirm_skipped"] = "input_progressed"
+            return
+        result["_after_input_text_error"] = (
+            error or "after_input_text hook failed"
+        )
+        result["auto_confirm_error"] = (
+            "The input confirmation hook failed. Inspect the current state and "
+            "use its visible confirm control if needed. Do not repeat the input.")
+        if hook_result.get("reason"):
+            result["auto_confirm_reason"] = hook_result["reason"]
+        if "execution_applied" in hook_result:
+            result["auto_confirm_execution_applied"] = hook_result["execution_applied"]
+            result["auto_confirm_retry_safe"] = False
+
+
+def _settle_after_input_text_hook_action(
+    ctx: HandlerContext, *, deadline: float | None = None,
+) -> None:
+    """Give queued mod actions one interaction cycle before follow-up wait."""
+    if not hasattr(ctx.client, "poll"):
+        return
+    stop_at = time.monotonic() + 1.2
+    if deadline is not None:
+        stop_at = min(stop_at, deadline)
+    while time.monotonic() < stop_at:
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            raw = _call_with_timeout(
+                ctx.client.state, min(3.0, remaining)) or {}
+        except Exception:
+            raw = {}
+        pending = raw.get("pending_request") or {}
+        if pending.get("type") in ("choice_request", "choices", "input_request"):
+            _preserve_late_post_input_events(ctx, deadline=deadline)
+            return
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            poll_preserving_events(
+                ctx.client,
+                timeout=min(0.2, remaining),
+            )
+        except Exception:
+            return
+
+
+def _preserve_late_post_input_events(
+    ctx: HandlerContext, *, deadline: float | None = None,
+) -> None:
+    """Roadwarden can push input-answer narration after the next prompt.
+
+    Native input confirmation can precede answer narration, so the next
+    wait() must still see any answer narration that arrives just after the
+    confirm action exposes a fresh choice_request.
+    """
+    story_types = {"narration", "dialogue", "auto_skipped"}
+    prefetched = getattr(ctx.client, "_prefetched_events", []) or []
+    if any(event.get("type") in story_types for event in prefetched):
+        return
+    stop_at = time.monotonic() + 1.0
+    if deadline is not None:
+        stop_at = min(stop_at, deadline)
+    while time.monotonic() < stop_at:
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            events = poll_preserving_events(
+                ctx.client,
+                timeout=min(0.2, remaining),
+            )
+        except Exception:
+            return
+        if any(event.get("type") in story_types for event in events or []):
+            return
+
+
+def handle_screenshot(ctx: HandlerContext, params: dict) -> dict:
+    """Take a screenshot of the current game screen."""
+    timeout = 10.0
+    for key in ("_result_deadline", "_transport_deadline"):
+        deadline = params.get(key)
+        if isinstance(deadline, (int, float)):
+            timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+    if timeout <= 0:
+        return refusal("screenshot_deadline_expired", "No screenshot: the call's time budget expired.")
+    img = (_call_with_timeout(ctx.client.screenshot, timeout) if params.get("marks", True)
+           else ctx.client.screenshot(timeout=timeout, marks=False))
+    if not img:
+        # Name the cause, as the CLI does: bridge down, paused
+        # delivery, a busy reservation or a failed capture in the game.
+        failure = getattr(ctx.client, "last_screenshot_failure", None)
+        failure = failure if isinstance(failure, dict) else {}
+        if failure.get("reason") == "bridge_unavailable":
+            return _bridge_unavailable_reply()
+        error = failure.get("error")
+        reason = failure.get("reason") or "screenshot_unavailable"
+        message = ("No screenshot: {}".format(error) if isinstance(error, str) and error
+                   else "No screenshot available")
+        if failure.get("sent"):
+            # The capture was requested; only its frame is missing.
+            return {"ok": False, "success": False, "reason": reason, "error": message}
+        return refusal(reason, message)
+    if ctx.hooks.format_screenshot:
+        img = ctx.hooks.format_screenshot(img)
+    return {"screenshot_base64": img}
+
+
+def handle_back_all(ctx: HandlerContext, params: dict) -> dict:
+    """Close overlay/menu screens until the world screen is back.
+
+    A bounded loop over the shim's ``back`` with ``overlays_only`` set, so
+    the shim refuses (``nothing_to_close``) instead of sending a bare
+    Return() into a say interaction once nothing dismissable is showing.
+    A called screen, a modal the shim cannot safely close, or a live choice
+    is a clean batch boundary; its individual back refusal is retained as
+    guidance. Unexpected refusals and uncertain execution fail the batch.
+    Reverses navigation only: it never runs a forward action.
+    """
+    if ctx.hooks.before_action:
+        ctx.hooks.before_action("back_all", dict(params or {}))
+    step_params = dict(params or {})
+    step_params.pop("command_nonce", None)
+    closed = 0
+    stopped_by = "max_steps"
+    refusal: dict | None = None
+    boundary: dict | None = None
+    deadlines = [params[key] for key in ("_result_deadline", "_transport_deadline")
+                 if isinstance(params.get(key), (int, float))]
+    deadline = min(deadlines) if deadlines else None
+    if deadline is not None:
+        # _run_transport_bounded_command reads _transport_deadline only.
+        step_params["_transport_deadline"] = deadline
+
+    def _remaining() -> float | None:
+        return None if deadline is None else deadline - time.monotonic()
+
+    for _ in range(_BACK_ALL_MAX_STEPS):
+        remaining = _remaining()
+        if remaining is not None and remaining <= 0:
+            stopped_by = "deadline"
+            break
+        result = _run_transport_bounded_command(
+            ctx, "back", step_params, overlays_only=True)
+        outcome = _classify_back_all_step(result)
+        if outcome != "closed":
+            stopped_by = outcome
+            if outcome in ("outcome_unconfirmed", "refusal", "failure"):
+                refusal = result
+            else:
+                boundary = result
+            break
+        closed += 1
+        if _BACK_ALL_SETTLE_S:
+            remaining = _remaining()
+            time.sleep(_BACK_ALL_SETTLE_S if remaining is None
+                       else max(0.0, min(_BACK_ALL_SETTLE_S, remaining)))
+    remaining = _remaining()
+    if remaining is not None and remaining <= 0:
+        # No fresh state read past the deadline: report what was done.
+        out = {"ok": True, "success": True}
+        deadline_note = (
+            "back_all ran out of its time budget; the current screen was "
+            "not re-read. Call {} to see where you are.".format(tool_ref("state")))
+    else:
+        state_params = {"brief": True}
+        if deadline is not None:
+            state_params["_result_deadline"] = deadline
+        out = handle_state(ctx, state_params)
+        deadline_note = None
+        if out.get("error"):
+            # The closes happened; only the follow-up read failed.
+            followup = dict(out)
+            deadline_note = ("back_all closed what it could, but the follow-up state "
+                             "read failed: {}. Call {} to see where you are.".format(
+                                 str(out["error"]).rstrip(". "), tool_ref("state")))
+            out = {"state_read_failure": followup}
+    # Without a refusal the loop ended where it should (nothing left to
+    # close, or a bound); the state read alone carries no success flag.
+    out["ok"] = True
+    out["success"] = True
+    out["closed"] = closed
+    out["stopped_by"] = stopped_by
+    summary = "back_all: closed {} screen{}.".format(
+        closed, "" if closed == 1 else "s")
+    # (intra-package import stripped by build)
+    pass
+    step_kind = action_verdict(refusal).kind if refusal is not None else None
+    batch = (None if refusal is None or stopped_by == "outcome_unconfirmed"
+             else _BACK_ALL_VERDICT[(closed > 0, step_kind)])
+    if refusal is not None:
+        # A fresh state read cannot prove what the last command did: keep
+        # its complete receipt.
+        out["stopped_command"] = dict(refusal)
+        stop_line = _BACK_ALL_STOP_LINE.get(step_kind, "Stopped")
+    if batch == "partial":
+        # Screens closed before the step stopped: partial progress, not
+        # "nothing ran". The step's evidence stays in its receipt.
+        out["partial"] = True
+        summary += " {}: {}".format(stop_line, render_game_label(
+            str(refusal.get("error") or refusal.get("reason") or "back did not close")))
+    elif batch is not None:
+        # Nothing closed: the batch reads as its step's verdict.
+        out["success"] = False
+        out["ok"] = False
+        out["reason"] = refusal.get("reason")
+        if batch == "refused":
+            out["execution_applied"] = False
+        out["error"] = str(refusal.get("error") or "back refused")
+        summary += " {}.".format(stop_line)
+    elif refusal is not None:
+        out["success"] = False
+        out["ok"] = False
+        # The recovery fields public clients use for an unconfirmed step.
+        for key in ("reason", "confirmed", "accepted", "applied",
+                    "acceptance_unknown", "outcome_unknown", "outcome_unconfirmed",
+                    "mutation_may_have_applied", "retry_safe", "transaction_state",
+                    "command_nonce", "nonce", "execution_pending", "execution_started",
+                    "execution_applied"):
+            if key in refusal:
+                out[key] = refusal[key]
+        # The step's generic retry advice does not apply to this batch:
+        # back_all does not accept a nonce for resuming the whole climb.
+        # Keep the original advice only in its exact stopped receipt.
+        out["error"] = (
+            "The last close command executed; its completion is unconfirmed."
+            if refusal.get("execution_applied") else
+            "The last close may have executed; its outcome is unconfirmed.")
+        summary += " The last close is unconfirmed and is not included in this count."
+        nonce = refusal.get("command_nonce") or refusal.get("nonce")
+        if nonce:
+            out["command_nonce"] = nonce
+            out["nonce_kind"] = "command"
+            out["error"] += " Last back step command nonce: {}.".format(nonce)
+        out["error"] += " Inspect state; rerunning back_all would submit new close commands."
+    elif boundary is not None:
+        # The individual back correctly refused to choose a story branch.
+        # Retain that receipt and guidance without failing the safe climb.
+        out["stopped_command"] = dict(boundary)
+        if stopped_by != "nothing_to_close":
+            # The refusal can quote game-authored names; the hint shares the
+            # summary's one row in both MCP and CLI output.
+            out["hint"] = render_game_label(
+                boundary.get("error") or "Use the visible control to continue.")
+            summary += " " + out["hint"]
+    elif stopped_by == "max_steps":
+        out["warning"] = (
+            "back_all reached its {}-step limit. Inspect the current state "
+            "before deciding whether another screen needs closing.".format(_BACK_ALL_MAX_STEPS))
+    if deadline_note and batch not in ("refused", "failed"):
+        # Nothing closed and the step refused or failed: the batch is that
+        # step's verdict, not partial progress whose screen went unread.
+        out["warning"] = (out["warning"] + "\n" if out.get("warning") else "") + deadline_note
+        out["partial"] = True
+    previous_text = out.get("text")
+    out["text"] = summary if not previous_text else (
+        summary + "\n\n" + str(previous_text))
+    if ctx.hooks.after_command:
+        out = ctx.hooks.after_command("back_all", out)
+    return out
+
+
+def _handle_story_navigation_command(
+    ctx: HandlerContext,
+    params: dict,
+    *,
+    tool_name: str,
+    command_name: str,
+) -> dict:
+    """Run one normal story navigation command through the shim."""
+    unread = 0
+    held_line = False
+    deadline = _reply_deadline(params or {})
+    budget_left = not isinstance(deadline, (int, float)) or deadline - time.monotonic() > 1.0
+    if (command_name in ("rewind", "replay", "advance") and not (params or {}).get("command_nonce")
+            and budget_left):
+        # One rollback steps back one checkpoint from the game's real
+        # position, not from the last line the agent read. Advance likewise
+        # dismisses the line showing now, which may be one the agent has not
+        # received yet.
+        if command_name == "advance":
+            # (intra-package import stripped by build)
+            pass
+            raw = _navigation_state(ctx)
+            held_line = bool(raw and (held_for_advance(raw) or line_held_for_click(raw)))
+            unread = _undelivered_story_count(ctx, raw)
+        else:
+            unread = _undelivered_story_count(ctx)
+    if ctx.hooks.before_action:
+        ctx.hooks.before_action(tool_name, dict(params or {}))
+    extra = {}
+    if command_name == "rewind" and (params or {}).get("to"):
+        extra["to"] = params["to"]
+        if "count" in params:
+            extra["count"] = params["count"]
+    result = _run_transport_bounded_command(ctx, command_name, params, **extra)
+    if (held_line and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
+            and result.get("success") is True
+            and not result.get("pending") and not result.get("execution_pending")
+            and not result.get("outcome_unconfirmed")):
+        budget = STORY_READ_SECONDS if deadline is None else deadline - time.monotonic()
+        if budget > 0 and not cancellation_requested():
+            waited = handle_wait(ctx, dict(timeout=budget, _result_deadline=deadline, _min_wait=.3,
+                                           format=(params or {}).get("format", ctx.output_format)))
+            waited = _split_earlier_action(result, waited)
+            result["wait"] = waited
+            _merge_newer_render(result, waited, keep_story=False)
+    if unread and isinstance(result, dict) and result.get("success") is True:
+        if command_name == "rewind" or "wait" not in result:
+            result["unread_story"] = True
+        if command_name == "rewind" or "wait" in result:
+            # The follow-up read owns any remaining unread flag. Preserve
+            # its guidance as well as the earlier position of the reader.
+            note = ("{} story line(s) were waiting to be delivered when you "
+                    "called {}; it moved from the game's current position, which was past what you "
+                    "had received.".format(unread, tool_name))
+            result["warning"] = " ".join(filter(None, (note, result.get("warning"))))
+        else:
+            result.setdefault("warning", "{} story line(s) were waiting to be delivered when you called {}; "
+                "it moved from the game's current position, which is past what you have received. Call "
+                "{} to read them and see where it landed.".format(unread, tool_name, tool_ref("wait")))
+    result = _recover_advance_menu_race(
+        ctx, result, params, command_name=command_name)
+    if command_name == "rewind":
+        result = _read_rewind_landing(ctx, result, params)
+        if unread and isinstance(result, dict) and result.get("success") is True:
+            # The landing read's render clears the flag; the game was still
+            # ahead of the reader when the rewind was asked.
+            result["unread_story"] = True
+    if (
+        isinstance(result, dict)
+        and result.get("nonce")
+        and not result.get("action_nonce")
+    ):
+        result.setdefault("command_nonce", result["nonce"])
+        result.setdefault("nonce_kind", "command")
+        result.setdefault(
+            "nonce_guidance",
+            "This command nonce can only recover the same {} call; it is not an "
+            "act transaction nonce and must not be passed to "
+            "{}.".format(tool_name, tool_ref("wait", action_nonce=...)),
+        )
+    if ctx.hooks.after_command:
+        result = ctx.hooks.after_command(command_name, result)
+    return result
+
+
+REWIND_LANDING_TIMEOUT = 5.0
+
+
+def _release_rewind_hold(ctx: HandlerContext, deadline: float | None = None, *,
+                         hold: int | None = None) -> bool:
+    """A caller's wait, or an act that ran, after a rewind resumes the game's pacing.
+
+    The landing holds auto-advance, auto-forward and single-choice auto-skip
+    so a rewind reads, and repeats, from where it landed. The rewind's own
+    landing read keeps the hold; the agent's next wait or applied act lets
+    them run again if they were on. Only the hold this call saw is released
+    (a newer rewind's stays), and only before ``deadline``. ``hold`` names
+    the one serial the caller may release (an act's: the hold it was
+    admitted on); another hold is left alone. True once it was released.
+    """
+    def held_serial(until: float):
+        # The bridge's cached state, not a game round trip: a CLI call is a
+        # new process without the last poll's view. A private read: it
+        # delivers nothing to the caller.
+        remaining = until - time.monotonic()
+        if remaining <= 0 or cancellation_requested():
+            return None
+        with private_read(ctx.client):
+            raw = _call_with_timeout(ctx.client.state, remaining)
+        status = ((raw.get("game_state") or {}).get("playback_status")
+                  if isinstance(raw, dict) else None)
+        if not isinstance(status, dict) or status.get("pause_reason") != "held_for_advance":
+            return None
+        return status.get("rewind_hold")
+
+    if deadline is None:
+        deadline = time.monotonic() + 2.0
+    try:
+        serial = held_serial(deadline)
+        if serial is None or (hold is not None and serial != hold):
+            return False  # Not held, a hold without a name, or another rewind's hold.
+        released = _run_transport_bounded_command(
+            ctx, "release_rewind_hold", {"_transport_deadline": deadline}, hold=serial)
+        if not (isinstance(released, dict) and released.get("released")):
+            return False  # Still held: advance() continues, and the reply says so.
+        # The wait must not return on the held sample published before the
+        # release: give the next published state a moment to show it.
+        until = min(deadline, time.monotonic() + 1.5)
+        while held_serial(until) == serial:
+            time.sleep(min(0.05, max(0.0, until - time.monotonic())))
+        return True
+    except Exception:
+        return False
+
+
+def _reply_deadline(params: dict) -> float | None:
+    """The earliest of the caller's result and response deadlines, or None."""
+    deadlines = [(params or {}).get(key) for key in ("_result_deadline", "_response_deadline")]
+    deadlines = [value for value in deadlines if isinstance(value, (int, float))]
+    return min(deadlines) if deadlines else None
+
+
+def _read_rewind_landing(ctx: HandlerContext, result: dict, params: dict) -> dict:
+    """An applied rewind's reply shows where it landed.
+
+    The bridge keeps each rewind's landing on its command, as the game showed
+    it: the rolled-back notice, the page up to the frame held for that rewind,
+    and that frame's hold. Every reply about this rewind is rendered from that
+    record, never from what the game shows now, so the same nonce always
+    describes the same landing. The original reply waits for it within its
+    budget and delivers its rows; a read back by command_nonce delivers
+    nothing. Without a record (not kept in time, evicted, or abandoned: the
+    hold was released or another rollback came first) the receipt stands and
+    its reply points to state().
+    """
+    # (intra-package import stripped by build)
+    pass
+    if not isinstance(result, dict) or action_outcome(result) != "applied":
+        return result
+    nonce = result.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        return result
+    deadline = _reply_deadline(params)
+    if (params or {}).get("command_nonce"):
+        until = time.monotonic() + 2.0
+        if deadline is not None:
+            until = min(until, deadline - 0.5)
+        landing = _kept_rewind_landing(ctx, nonce, until)
+        if landing is None or landing.get("abandoned"):
+            return result
+        return _render_rewind_landing(ctx, result, nonce, landing, params, original=False)
+    timeout = REWIND_LANDING_TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic() - 0.5)
+    if timeout <= 0:
+        return result
+    until = time.monotonic() + timeout
+    while True:
+        landing = _kept_rewind_landing(ctx, nonce, until)
+        if landing is not None:
+            if landing.get("abandoned"):
+                return result
+            return _deliver_rewind_landing(ctx, result, nonce, landing, params)
+        if time.monotonic() >= until or cancellation_requested():
+            return result
+        time.sleep(min(0.05, max(0.0, until - time.monotonic())))
+
+
+def _deliver_rewind_landing(ctx: HandlerContext, result: dict, nonce: str, landing: dict,
+                            params: dict) -> dict:
+    """The original reply: one wait delivers, from the reader's position.
+
+    The wait delivers in stream order whatever the reader has not read
+    (story from before the rewind, the rolled-back notice, the landing, its
+    status rows, a later screen under the same hold) and binds the controls
+    it may offer. It reads on until it has delivered the stream through the
+    landing's frame (a rolled-back notice read early is not the landing),
+    within the caller's deadline. It does not release the hold. What the
+    rewind did (its hold, whether it came back, its cursor) is the kept
+    landing's.
+    """
+    # (intra-package import stripped by build)
+    pass
+    # What the rewind did is known now; the read below adds what it can.
+    _state_landing_outcome(result, landing)
+    outcome_guidance = result.get("pacing_guidance")
+    # The read gets its own budget: waiting for the kept landing (a slow or
+    # loaded game) must not leave it too little time to deliver the landing.
+    read_until = time.monotonic() + REWIND_LANDING_TIMEOUT
+    deadline = _reply_deadline(params)
+    if deadline is not None:
+        read_until = min(read_until, deadline - 0.5)
+    if read_until <= time.monotonic():
+        return result  # What the rewind did stands; state() shows the screen.
+    wait_params = {"timeout": read_until - time.monotonic(), "_result_deadline": read_until}
+    if type(landing.get("frame_seq")) is int:
+        wait_params["_deliver_through"] = landing["frame_seq"]
+    if "format" in params:
+        wait_params["format"] = params["format"]
+    # Every row the read hands over, so none is lost if the reply cannot
+    # use the read: they go back to the next wait().
+    consumed = []
+    hook = ctx.hooks.on_event
+
+    def on_events(batch):
+        consumed.extend(event for event in batch if isinstance(event, dict))
+        return hook(batch) if hook else None
+
+    wait_params["_on_events"] = on_events
+    try:
+        waited = handle_wait(ctx, wait_params)
+    except Exception:
+        # (intra-package import stripped by build)
+        pass
+        preserve_prefetched_events(ctx.client, consumed)
+        return result
+    if not isinstance(waited, dict):
+        # (intra-package import stripped by build)
+        pass
+        preserve_prefetched_events(ctx.client, consumed)
+        return result
+    # An earlier act's verdict the read drained is that act's, told on its
+    # own line; it does not decide what the rewind's read delivered.
+    waited = _split_earlier_action(result, waited)
+    ended = False
+    if action_outcome(waited) in ("refused", "unconfirmed", "failed"):
+        ended = "reservation_ended" in (waited.get("reason"), (waited.get("transaction") or {}).get("reason"))
+        if ended:
+            # The game is gone: what the rewind did is history, not a hold.
+            _drop_landing_hold(result, landing)
+            if isinstance(waited.get("error"), str):
+                result.setdefault("warning", waited["error"])
+            if not (consumed or waited.get("_delivered_output")):
+                return result
+        elif not (consumed or waited.get("_delivered_output")):
+            return result  # Nothing read: what the rewind did stands; state() shows the screen.
+        # The read failed after it consumed story (an outage): what it read
+        # is delivered, and the landing is not claimed as shown.
+        waited = {key: value for key, value in waited.items() if key not in _ACTION_VERDICT_KEYS}
+        waited["_delivered_through"] = False
+    result["wait"] = waited
+    _merge_newer_render(result, waited, keep_story=False)
+    if ended or _landing_screen_gone(waited, landing):
+        # The read reached a closure or the title: its rows say so, and no
+        # hold is left to describe.
+        for rendered in (result, waited):
+            _drop_landing_hold(rendered, landing)
+    elif waited.get("_delivered_through") is False:
+        # The read stopped (deadline, outage) before the landing: what it
+        # delivered stands (it may end before the rolled-back notice, so it
+        # is not where the game is), with what the rewind did and state()
+        # for the screen. wait() would release the hold.
+        kept = landing.get("status") if isinstance(landing.get("status"), dict) else {}
+        stopped = ("The game rolled back; this reply stopped before showing where it landed. "
+                   "Call {} for the current screen.".format(tool_ref("state")))
+        if kept.get("rewind_returned") is True:
+            stopped = "This rewind came back to where it started. " + stopped
+        for rendered in (result, waited):
+            rendered.pop("unread_story", None)
+            rendered["playback_status"] = dict(kept)
+            rendered["pacing_guidance"] = stopped
+    else:
+        _apply_landing_status(result, landing, nonce, outcome_guidance)
+    _attach_landing_cursor(result, landing)
+    return result
+
+
+def _kept_rewind_landing(ctx: HandlerContext, nonce: str, until: float) -> dict | None:
+    """The bridge's record of this rewind's landing, or its abandoned mark
+    (a private receipt read)."""
+    remaining = until - time.monotonic()
+    read = getattr(ctx.client, "rewind_landing", None)
+    if remaining <= 0 or read is None:
+        return None
+    try:
+        with private_read(ctx.client):
+            landing = _call_with_timeout(functools.partial(read, nonce), remaining)
+    except Exception:
+        return None
+    if isinstance(landing, dict) and landing.get("abandoned") is True:
+        return landing  # No landing will be kept for this rewind.
+    if not (isinstance(landing, dict) and isinstance(landing.get("rows"), list) and landing["rows"]
+            and isinstance(landing["rows"][0], dict)):
+        return None
+    return landing
+
+
+def _render_rewind_landing(ctx: HandlerContext, result: dict, nonce: str, landing: dict, params: dict,
+                           *, original: bool = False) -> dict:
+    """A rewind read back by its nonce: the kept landing, delivering nothing."""
+    # (intra-package import stripped by build)
+    pass
+    rendered = build_rewind_landing_render(
+        landing, fmt=handler_format(params.get("format", ctx.output_format))
+    )
+    result["wait"] = rendered
+    _merge_newer_render(result, rendered, keep_story=False)
+    return finalize_rewind_landing_reply(result, landing)
+
+
+def _navigation_state(ctx):
+    if type(getattr(ctx.client, "cursor", None)) is int:
+        try:
+            with private_read(ctx.client):
+                return ctx.client.state() or {}
+        except Exception:
+            pass
+    return {}
+
+
+def _undelivered_story_count(ctx: HandlerContext, state=None) -> int:
+    """Story rows waiting for delivery (held, or retained past delivery).
+
+    Navigation tools move the game and wait() delivers story, so this is
+    simply the shared delivery rule applied to story rows. Rows poll()
+    drops (restored snapshots) are never delivered and never count.
+    """
+    if type(getattr(ctx.client, "cursor", None)) is not int:
+        return 0  # Legacy clients without stream coordinates.
+    if state is None:
+        state = _navigation_state(ctx)
+    rows = {}
+    for row in ((state or {}).get("transcript") if isinstance(state, dict) else None) or ():
+        if isinstance(row, dict) and type(row.get("_seq")) is int:
+            rows[row["_seq"]] = row
+    for event in getattr(ctx.client, "_prefetched_events", None) or ():
+        if isinstance(event, dict) and type(event.get("_seq")) is int:
+            rows.setdefault(event["_seq"], event)
+    generation = state.get("reset_generation") if isinstance(state, dict) else None
+    return sum(1 for row in rows.values()
+               if row.get("type") in _VISIBLE_STORY_EVENT_TYPES and not row.get("restored_snapshot")
+               and not _story_row_delivered(ctx, row, generation))
+
+
+def _recover_advance_menu_race(
+    ctx: HandlerContext,
+    result: dict,
+    params: dict,
+    *,
+    command_name: str,
+) -> dict:
+    """Attach the choice that became active while advance was queued."""
+    if command_name != "advance" or not isinstance(result, dict):
+        return result
+    error = str(result.get("error") or "")
+    if (result.get("success") is not False
+            or result.get("reason") != "choice_active"):
+        # Only a choice that became active is that refusal's cause. A game
+        # menu or a modal panel covers any request beneath it: attaching that
+        # request rendered numbers that are not on screen.
+        return result
+
+    # The command-result poll and its final authoritative /state lookup both
+    # cache the pending request they observed.  Prefer that exact snapshot:
+    # the command may have consumed the entire caller deadline, but rendering
+    # already-observed state costs no I/O and closes the race that caused the
+    # refusal in the first place.
+    cached_pending = None
+    fresh_pending = getattr(ctx.client, "_fresh_cached_pending", None)
+    if callable(fresh_pending):
+        try:
+            cached_pending = fresh_pending()
+        except Exception:
+            cached_pending = None
+    current = None
+    # A cached request proves what exists, not that its preceding story reached
+    # the caller. Only reuse it after the stream passed its position, with no
+    # earlier story still held in prefetch. Otherwise use the normal state path.
+    cursor = getattr(ctx.client, "cursor", None)
+    if isinstance(cached_pending, dict) and type(cursor) is int:
+        sequence = cached_pending.get("_seq")
+        if (type(sequence) is not int or not 0 < sequence <= cursor
+                or not _decision_prefix_delivered(ctx, {"pending_request": cached_pending})):
+            cached_pending = None
+    if isinstance(cached_pending, dict):
+        raw = {
+            "status": "waiting_for_input",
+            "pending_request": cached_pending,
+        }
+        data = _build_decision_state_data(raw)
+        cached = getattr(ctx.client, "last_presentation", {})
+        if (isinstance(cached, dict) and isinstance(cached.get("decision"), dict)
+                and cached["decision"].get("request_id") == request_decision_id(cached_pending)):
+            set_presentation(data, snapshot=cached.get("snapshot"), decision=cached["decision"])
+        if ctx.hooks.after_state:
+            data = ctx.hooks.after_state(data)
+        current = format_state_text(
+            data,
+            verbose=True,
+            fmt=params.get("format", ctx.output_format),
+            anomalies=ctx.anomaly_visibility,
+            footer_only=True,
+        )
+        current["_data"] = data
+        if not _has_actionable_rendered_state(current):
+            # A request alone cannot show the other controls a menu of only
+            # disabled options leaves; read the whole state.
+            current = None
+
+    deadline = params.get("_transport_deadline")
+    if not isinstance(deadline, (int, float)):
+        deadline = params.get("_result_deadline")
+    if not isinstance(deadline, (int, float)):
+        deadline = time.monotonic() + 2.0
+    if current is None and time.monotonic() >= float(deadline):
+        result["pacing_guidance"] = "Call {} to read the story and receive the current menu in order.".format(
+            tool_ref("wait"))
+        return result
+
+    if current is None:
+        state_params = {
+            "brief": False,
+            "_result_deadline": float(deadline),
+        }
+        if "format" in params:
+            state_params["format"] = params["format"]
+        try:
+            current = handle_state(ctx, state_params)
+        except Exception:
+            return result
+    if current.get("unread_story"):
+        result["unread_story"] = True
+        result["pacing_guidance"] = current["pacing_guidance"]
+        return result
+    if not current.get("pending"):
+        return result
+
+    # The refusal remains a refusal: advance did not mutate the game. Expose
+    # only the live decision that caused it so the next numeric act is bound to
+    # the authoritative request rather than forcing a separate state() call.
+    _merge_newer_render(result, current, keep_story=False)
+    publish(ctx, result, kind="read")
+    disabled_only = _disabled_options_state(current) if result.get("reason") == "choice_active" else None
+    if disabled_only:
+        # "Use act()" alone sent the agent back to the greyed-out options.
+        error = "Nothing advances here. " + _all_options_disabled_hint(disabled_only)
+    result["error"] = error
+    result["ok"] = False
+    result["success"] = False
+    result["_advance_menu_race_exposed"] = True
+    return result
+
+
+def _transport_timeout_before_submission() -> dict:
+    # (intra-package import stripped by build)
+    pass
+    return transport_timeout_before_submission()
+
+
+def _command_nonce_argument_error(params: dict) -> dict | None:
+    if 'command_nonce' in params and (not isinstance(params['command_nonce'], str)
+                                      or not params['command_nonce'].strip()):
+        return refusal('invalid_command_nonce',
+                       'command_nonce must be a nonempty string when supplied; omit it for a new command.',
+                       accepted=False, submission_attempted=False)
+    return None
+
+
+def _run_transport_bounded_command(
+    ctx: HandlerContext, command_name: str, params: dict, **args: Any,
+) -> dict:
+    invalid = _command_nonce_argument_error(params)
+    if invalid is not None:
+        return invalid
+    deadline = params.get("_transport_deadline")
+    command_nonce = params.get("command_nonce")
+    if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
+        result = _transport_timeout_before_submission()
+        if command_nonce and command_name != 'save':
+            return _command_observation_unavailable(result, command_nonce)
+        return _save_preflight_refusal(result, command_nonce) if command_name == "save" else result
+    command = ctx.client.command
+    try:
+        supports_deadline = any(
+            parameter.name == "_deadline"
+            or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in inspect.signature(command).parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_deadline = True
+    command_args = dict(args)
+    if command_nonce:
+        command_args["_nonce"] = command_nonce
+    if supports_deadline and isinstance(deadline, (int, float)):
+        return command(
+            command_name,
+            _deadline=deadline,
+            **command_args,
+        )
+    if isinstance(deadline, (int, float)):
+        result = {
+            **_transport_timeout_before_submission(),
+            "error": "Did not mutate the game - bounded command unsupported.",
+        }
+        if command_nonce and command_name != 'save':
+            return _command_observation_unavailable(result, command_nonce)
+        return _save_preflight_refusal(result, command_nonce) if command_name == "save" else result
+    return command(command_name, **command_args)
+
+
+def handle_advance(ctx: HandlerContext, params: dict) -> dict:
+    """Advance one dialogue interaction without enabling auto-forward."""
+    return _handle_story_navigation_command(
+        ctx,
+        params,
+        tool_name="advance",
+        command_name="advance",
+    )
+
+
+def handle_rewind(ctx: HandlerContext, params: dict) -> dict:
+    """Move one normal Ren'Py rollback/checkpoint backward, or to the last choice."""
+    to = (params or {}).get("to")
+    if to not in (None, "choice"):
+        return refusal("invalid_arguments", 'The to argument of rewind accepts only "choice".')
+    counted = "count" in (params or {})
+    count = params["count"] if counted else 1
+    if type(count) is not int or count < 1 or (counted and to != "choice"):
+        return refusal("invalid_arguments",
+                       'count is a whole number of choices, 1 or more, used with to="choice".')
+    result = _handle_story_navigation_command(
+        ctx,
+        params,
+        tool_name="rewind",
+        command_name="rewind",
+    )
+    # (intra-package import stripped by build)
+    pass
+    # (intra-package import stripped by build)
+    pass
+    reachable = result.get("reachable") if isinstance(result, dict) else None
+    if (isinstance(result, dict) and result.get("reason") == "fewer_earlier_choices"
+            and type(reachable) is int and reachable > 0):
+        # In the caller's own syntax: the CLI takes the count after --to-choice.
+        retry = (tool_ref("rewind", to="choice", count=reachable) if _TEXT_INTERFACE[0] == "mcp"
+                 else "the CLI `rewind --to-choice {}` command".format(reachable))
+        result["error"] = "{} Use {} to go back to the earliest of them.".format(
+            str(result.get("error") or "").rstrip(), retry)
+    if isinstance(result, dict) and action_outcome(result) == "applied":
+        message = _rewind_outcome_message(result, params, to, count)
+        if message:
+            result.setdefault("message", message)
+    return result
+
+
+def handle_replay(ctx: HandlerContext, params: dict) -> dict:
+    """Roll forward after a prior story rollback."""
+    return _handle_story_navigation_command(
+        ctx,
+        params,
+        tool_name="replay",
+        command_name="replay",
+    )
+
+
+def handle_save(ctx: HandlerContext, params: dict) -> dict:
+    """Save the game."""
+    refused = _validate_slot_command_arguments(params, 'save')
+    if refused is not None:
+        return refused
+    if 'name' in params and not isinstance(params['name'], str):
+        return _slot_argument_refusal("save", "Save name must be text. Nothing was saved.")
+    if isinstance(params.get('name'), str) and not params['name'].strip():
+        # A blank name is not a bare (quick) save, which rotates quick saves.
+        return _slot_argument_refusal(
+            "save", "Save name must not be blank; omit name for a quick save. Nothing was saved.")
+    overwrite = params.get("overwrite")
+    if "overwrite" in params and not isinstance(overwrite, bool):
+        return _slot_argument_refusal("save", "overwrite must be a boolean. Nothing was saved.")
+    kwargs = {"overwrite": overwrite} if overwrite is not None else {}
+    if "other" in params and not isinstance(params["other"], bool):
+        return _slot_argument_refusal("save", "other must be a boolean. Nothing was saved.")
+    if params.get("other") is True:
+        # Shared saves: replacing the player's or another vnflight slot's, by choice.
+        kwargs["other"] = True
+    slot = params.get("slot")
+    display_name = params.get("name")
+    if (params.get("other") is False and params.get("command_nonce")
+            and not slot and not display_name and overwrite is None):
+        # A nonce alone can resend a lost save, including its overwrite permission.
+        kwargs["other"] = False
+    if isinstance(slot, str) and slot.startswith("_") and not slot.startswith("_vnf_dbg_"):
+        # Engine-internal slots ("_reload-N") start with "_" and saves never
+        # lists them: an agent save there would be hidden or clobber one.
+        return _slot_argument_refusal(
+            "save", "Save slots starting with '_' are reserved for the engine. "
+                    "Choose another slot or use name. Nothing was saved.")
+    if slot or display_name:
+        # A name without a slot is a named save — honor it instead of
+        # silently dropping the name and falling through to the default slot.
+        if not slot and display_name:
+            slot = _save_slot_from_display_name(str(display_name))
+            kwargs["name_derived"] = True
+        if slot:
+            kwargs["slot"] = str(slot)
+        if display_name:
+            kwargs["name"] = display_name
+        result = _run_transport_bounded_command(
+            ctx, "save", params, **kwargs)
+        if kwargs.get("name_derived") and isinstance(result, dict):
+            # The slot came from the name, so load(name=...) finds it (F-2).
+            result["_load_name"] = display_name
+    else:
+        result = _run_transport_bounded_command(ctx, "save", params, **kwargs)
+    if result.get("reason") == "transport_timeout_before_submission":
+        return result
+    if ctx.hooks.after_command:
+        result = ctx.hooks.after_command("save", result)
+    return result
+
+
+def _slot_argument_refusal(command: str, error: str) -> dict:
+    """A save/load argument the host refuses before anything is sent."""
+    return refusal("invalid_save_arguments" if command == "save" else "invalid_load_arguments",
+                   error, command=command, mutation_may_have_applied=False, retry_safe=True)
+
+
+def _validate_slot_argument(params: dict, command: str) -> dict | None:
+    if "slot" not in params or (isinstance(params["slot"], str) and params["slot"].strip()):
+        return None
+    return _slot_argument_refusal(
+        command, "slot must be non-empty text; omit it to use the default. Nothing was "
+                 + ("loaded" if command == "load" else "saved") + ".")
+
+
+def _validate_load_arguments(params: Any, *, internal: bool = True) -> dict | None:
+    refused = _validate_slot_command_arguments(params, 'load', internal=internal)
+    if refused is not None:
+        return refused
+    if "name" in params:
+        if "slot" in params:
+            return _slot_argument_refusal("load", "Use either slot or name, not both. Nothing was loaded.")
+        if not isinstance(params["name"], str) or not params["name"].strip():
+            return _slot_argument_refusal("load", "Load name must be non-empty text. Nothing was loaded.")
+    if "other" in params and not isinstance(params["other"], bool):
+        return _slot_argument_refusal("load", "other must be a boolean. Nothing was loaded.")
+    return None
+
+
+def _validate_slot_command_arguments(params: Any, command: str, *, internal: bool = True) -> dict | None:
+    # An unsupported selector must not silently become "load latest". The
+    # frontend owns its underscore bookkeeping keys (deadlines, the reply
+    # format); MCP drops any a caller sends, so none is a game-side argument.
+    # A raw command's own args (internal=False) may carry none of them.
+    allowed = {"slot", "name", "other", "command_nonce", "format"}
+    if command == 'save':
+        allowed.add('overwrite')
+    unknown = (sorted(str(key) for key in params if key not in allowed
+                      and not (internal and str(key).startswith("_")))
+               if isinstance(params, dict) else None)
+    if unknown == []:
+        return _validate_slot_argument(params, command)
+    detail = ("Unknown {} argument(s): {}.".format(command, ", ".join(unknown))
+              if unknown is not None else command.title() + " arguments must be an object.")
+    guidance = (" Nothing was loaded. Use slot returned by save or the name used to save it; "
+                "omit both only to load the newest quick save." if command == 'load' else
+                " Nothing was saved. Use slot for the physical save slot or name for a named save.")
+    return _slot_argument_refusal(command, detail + guidance)
+
+
+def handle_load(ctx: HandlerContext, params: dict) -> dict:
+    """Load a saved game."""
+    refused = _validate_load_arguments(params)
+    if refused is not None:
+        return refused
+    slot = params.get("slot")
+    named = {}
+    if "name" in params:
+        slot = _save_slot_from_display_name(params["name"])
+        named = {"name_derived": True, "display_name": params["name"]}
+    if params.get("other") is True:
+        # Shared saves: the player's or another vnflight slot's, loaded by choice.
+        named["other"] = True
+    elif params.get("other") is False and params.get("command_nonce") and not slot:
+        # A nonce can redeliver a lost submission. Keep an explicit refusal
+        # of shared-save permission until the client rules out such a send.
+        named["other"] = False
+    if "slot" in params or "name" in params:
+        result = _run_transport_bounded_command(
+            ctx, "load", params, slot=slot, **named)
+    else:
+        result = _run_transport_bounded_command(ctx, "load", params, **named)
+    # _result_succeeded counts an unknown acceptance as success; an
+    # unconfirmed load must not reconcile as a completed timeline jump
+    # A resumed nonce whose budget or
+    # read failed is unknown too: the shared verdict decides.
+    # (intra-package import stripped by build)
+    pass
+    unknown = action_outcome(result) in {"pending", "unconfirmed"}
+    if not unknown and result.get("reason") == "transport_timeout_before_submission":
+        return result
+    if result.pop("_load_observed", False):
+        return result
+    if not unknown and _result_succeeded(result):
+        restored_state = result.pop("_load_state", None)
+        reconcile = getattr(ctx.client, "reconcile_after_load", None)
+        if callable(reconcile):
+            reconcile(result)
+        _reconcile_applied_timeline_jump(ctx)
+        if (isinstance(restored_state, dict) or result.get("left_before_ready")
+                or result.get("left_after_ready")):
+            # Rows collected between the authoritative begin and ready frame
+            # belong before its decision. Deliver these occurrences once;
+            # static screen context must not stand in for consuming them.
+            # A load the game left before its first frame (a return to the
+            # title) has no frame: its rows tell what the game did next.
+            take_held = getattr(ctx.client, "_take_held_events", None)
+            # Unread story the load dropped is reported here, as for a load
+            # the game made itself: one notice, counted before the
+            # held rows are taken (its read holds what follows the boundary).
+            take_notice = getattr(ctx.client, "take_load_skip_notice", None)
+            notice = take_notice() if callable(take_notice) else None
+            fresh_events = take_held() if callable(take_held) else []
+            if isinstance(notice, dict):
+                fresh_events = [notice] + list(fresh_events)
+            if fresh_events:
+                fresh = format_wait_text(build_wait_data(fresh_events, None, False),
+                                         fmt=params.get("format", ctx.output_format))
+                _merge_newer_render(result, fresh, keep_story=True)
+        if isinstance(restored_state, dict):
+            # This is the exact atomic frame that proved readiness. Rendering
+            # another state read could silently bind a later, unseen menu.
+            data = _build_decision_state_data(restored_state)
+            if ctx.hooks.after_state:
+                data = ctx.hooks.after_state(data)
+            # Historical screen text is not fresh story, but the current
+            # modal's question is necessary to interpret its restored controls.
+            gs = restored_state.get("game_state") or {}
+            modal_texts = gs.get("modal_texts_by_screen") or {}
+            owned = [(tag, text) for tag in prompt_screens(gs)
+                     for text in modal_texts.get(tag, ())]
+            prompts = [text for _, text in owned]
+            if prompts:
+                data["_screen_texts"] = prompts
+                data["_screen_text_owners"] = [tag for tag, _ in owned]
+            else:
+                data.pop("_screen_texts", None)
+            restored = format_state_text(data, verbose=True,
+                                         fmt=params.get("format", ctx.output_format),
+                                         anomalies=ctx.anomaly_visibility, footer_only=True)
+            restored["_data"] = data
+            _merge_newer_render(result, restored, keep_story=True)
+            publish(ctx, result, kind="read")
+            # As state and back do: a custom-screen decision this reply
+            # shows lets the next wait confirm that same screen promptly.
+            _remember_delivered_actionable_screen(ctx, result, restored_state.get("screen"))
+    elif unknown:
+        # The old menu/automatic transaction is no longer safe to act on, but
+        # uncertainty is not permission to discard unread story. A later
+        # authoritative generation change will retire that held output.
+        _reset_timeline_context(ctx, clear_client_prefetch=False,
+                                clear_client_action_delivery=False)
+    if ctx.hooks.after_command:
+        result = ctx.hooks.after_command("load", result)
+    return result
+
+
+def handle_auto_skip(ctx: HandlerContext, params: dict) -> dict:
+    """Toggle auto-skip for single-choice menus."""
+    enabled = params.get("enabled")
+    if enabled is None and params.get("command_nonce"):
+        # A recovery repeats the original call. Run as a read-only query, it
+        # would report an unconfirmed change as nothing applied.
+        return refusal("invalid_arguments", "Did not run: recover an unconfirmed auto_skip by repeating "
+                       "the same call, with its enabled value and the same command_nonce.")
+    if enabled is None:
+        # Query mode is implemented by the shim's "set" command when value
+        # is omitted; there is no generic "get" command.
+        result = _run_readonly_command(
+            ctx, "set", params, key="auto_skip_single_choice")
+        mode = "query"
+    else:
+        result = _run_transport_bounded_command(
+            ctx, "set", params, key="auto_skip_single_choice", value=enabled)
+        mode = "update"
+
+    # ``set`` is the shim transport primitive, not the public operation. Keep
+    # it for diagnostics without making a read-only auto_skip() call look like
+    # a mutation to agents and API consumers.
+    if isinstance(result, dict):
+        result = dict(result)
+        result["transport_command"] = result.get("command", "set")
+        result["command"] = "auto_skip"
+        result["mode"] = mode
+    return result
+
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
+
+# ======================================================================
+# Module: lifecycle_handlers.py
+# ======================================================================
+
+
+
+
+
+def handle_launch(ctx: HandlerContext, params: dict) -> dict:
+    """Launch a visual novel game."""
+    game_id = params.get("game_id")
+    if not game_id:
+        return refusal("invalid_arguments", "Missing 'game_id' parameter")
+    raw_timeout = params.get("timeout")
+    try:
+        timeout = (
+            max(0.0, float(raw_timeout))
+            if raw_timeout is not None else None
+        )
+    except (TypeError, ValueError):
+        timeout = None
+    if timeout is not None and timeout <= 0:
+        return refusal("invalid_arguments", "Launch timeout must be greater than zero.")
+    deadline = params.get("_transport_deadline")
+    # Keep the receipt-producing child and the parent-owned profile command
+    # inside one transport budget. The child needs the startup reserve
+    # (bridge readiness + setup) beyond its connect window; the parent needs
+    # one bounded profile POST. Without a transport deadline (CLI, tests)
+    # the budget is simply what the requested connect window needs.
+    parent_profile_headroom = _LAUNCH_PARENT_HEADROOM_S
+    startup_reserve = _launch_startup_reserve(ctx)
+    remaining = (
+        float(deadline) - time.monotonic()
+        if isinstance(deadline, (int, float))
+        else (
+            (timeout if timeout is not None else _LAUNCHER_DEFAULT_CONNECT_S)
+            + startup_reserve + 5.0 + parent_profile_headroom
+        )
+    )
+    if remaining <= _LAUNCH_SETUP_RESERVE_S + parent_profile_headroom:
+        return _transport_timeout_before_submission()
+    # A child killed during bridge readiness never prints its receipt, and
+    # a connect bound cannot protect that phase: refuse up front when the
+    # startup reserve the launch actually needs cannot fit the budget.
+    if remaining - parent_profile_headroom < startup_reserve + 1.0:
+        return refusal(
+            "launch_startup_reserve_exceeds_budget",
+            f"Only {display_number(remaining)}s of response budget remain and this "
+            f"launch needs about {display_number(startup_reserve)}s of startup before "
+            "it can even connect. Retry with a fresh call, or ask the operator to "
+            "launch the game from the CLI and delegate its session to you, "
+            "then restart this MCP server with that session file.")
+    stop_result = None
+    if params.get("_stop_existing") and ctx.client.slot_prefix:
+        if timeout is not None and timeout > remaining - parent_profile_headroom - startup_reserve:
+            return refusal("launch_timeout_exceeds_transport_window",
+                           "Requested launch timeout exceeds the remaining synchronous transport window.")
+        # The private MCP replaces its selected game. Validate with the same
+        # local preflight as CLI launch before surrendering that live process.
+        # (intra-package import stripped by build)
+        pass
+        # (intra-package import stripped by build)
+        pass
+        try:
+            runtime = getattr(ctx.client, "session_runtime", None)
+            if runtime is None:
+                raise CredentialError("Private replacement requires its provisioned session")
+            prepared = prepare_session_launch(game_id, ctx.games_dir, timeout, isolated=bool(params.get("save_slot")))
+            prepare_launch_options(prepared, ctx.client.bridge_url,
+                save_slot=params.get("save_slot"), debug=params.get("debug"),
+                isolation_root=runtime.data_dir)
+            # Launch checks again after stop. An existing refusal must not
+            # cost the user the game currently bound to this session.
+            check_install_handoff(runtime, prepared.get("install_root"))
+        except (CredentialError, OSError, ValueError, TypeError) as exc:
+            return refusal("launch_preflight_failed", str(exc))
+        if startup_reserve > _LAUNCH_SETUP_RESERVE_S:
+            # The readiness probe already failed. Preserve the current game
+            # and binding; replacing it cannot repair a dead private bridge.
+            return _bridge_unavailable_reply()
+        # Stop the bound game: only the call's internal deadlines pass on,
+        # not the launch's own arguments.
+        stop_result = handle_stop(ctx, {key: value for key, value in params.items()
+                                        if str(key).startswith("_")})
+        # (intra-package import stripped by build)
+        pass
+        stop_kind = action_verdict(stop_result).kind
+        cleanup_unconfirmed = isinstance(stop_result, dict) and stop_result.get("cleanup_unconfirmed") is True
+        if stop_kind != "applied" or not _result_succeeded(stop_result) or cleanup_unconfirmed:
+            stop_summary = (
+                "The prior game's exit is unconfirmed; it may still be running. Stop it again "
+                "once it has exited before launching."
+                if cleanup_unconfirmed else
+                "The prior game's stop is not confirmed; it may already have stopped."
+                if stop_kind in {"pending", "unconfirmed"} else
+                "The prior game's stop failed or was refused."
+            )
+            return {
+                **stop_result,
+                "ok": False,
+                "success": False,
+                "prior_stop": dict(stop_result),
+                "reason": stop_result.get("reason") or "launch_pre_stop_failed",
+                "error": (
+                    "Did not launch the new game. {} {}"
+                ).format(
+                    stop_summary,
+                    stop_result.get("error")
+                    or stop_result.get("output")
+                    or "unknown stop failure"
+                ),
+            }
+        _reconcile_applied_timeline_jump(ctx, detach_slot=True)
+        # Stopping the old game can take its bridge down too, and it spent
+        # budget: measure the startup reserve again and re-check it.
+        startup_reserve = _launch_startup_reserve(ctx)
+        if isinstance(deadline, (int, float)):
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= _LAUNCH_SETUP_RESERVE_S + parent_profile_headroom:
+                return {
+                    "ok": False,
+                    "success": False,
+                    "prior_stop": dict(stop_result),
+                    "reason": "transport_timeout_after_pre_stop",
+                    "error": (
+                        "The prior game was stopped, but the response budget "
+                        "expired before the new game could be launched."
+                    ),
+                }
+    # The child must finish slot registration before its subprocess timeout,
+    # and the subprocess must return before the MCP transport deadline. This
+    # keeps a timeout unambiguous: it cannot kill the CLI after the game was
+    # launched but before the successful launch receipt was printed.
+    if remaining - parent_profile_headroom < startup_reserve + 1.0:
+        # Reached only after a pre-stop (the first check refused earlier
+        # otherwise): the stop consumed budget or took the bridge down.
+        return {
+            "ok": False,
+            "success": False,
+            "prior_stop": dict(stop_result),
+            "reason": "launch_startup_reserve_exceeds_budget_after_pre_stop",
+            "error": (
+                f"The prior game was stopped, but only {display_number(remaining)}s of "
+                f"response budget remain and the new launch needs about "
+                f"{display_number(startup_reserve)}s of startup before it can connect. "
+                "Retry with a fresh call."
+            ),
+        }
+    launch_timeout = min(
+        (timeout if timeout is not None else _LAUNCHER_DEFAULT_CONNECT_S)
+        + startup_reserve + 5.0,
+        remaining - parent_profile_headroom,
+    )
+    # launch_game's connect timer starts after bridge/game startup (up to
+    # BRIDGE_READINESS_TIMEOUT_S for the bridge alone when it must be
+    # started) and is followed by a bounded setup phase. Reserve enough
+    # child process time for all of it instead of making the connect and
+    # subprocess deadlines coincide under a slow bridge bootstrap.
+    max_connect_timeout = max(0.0, launch_timeout - startup_reserve)
+    if timeout is not None and timeout > max_connect_timeout:
+        error = (
+            f"Requested launch timeout {display_number(timeout)}s exceeds the "
+            f"{display_number(int(max_connect_timeout * 1000) / 1000)}s remaining synchronous transport window. "
+            "Request a shorter timeout, or ask the operator to launch the game "
+            "from the CLI and delegate its session to you, "
+            "then restart this MCP server with that session file.")
+        if stop_result is None:
+            return refusal("launch_timeout_exceeds_transport_window", error)
+        # The prior game's stop ran: this call did part of its work.
+        return {"ok": False, "success": False, "prior_stop": dict(stop_result),
+                "reason": "launch_timeout_exceeds_transport_window",
+                "error": "The prior game was stopped. The new game was not launched. " + error}
+    # An omitted timeout keeps the launcher's own default connect window
+    # unless a transport deadline makes that window longer than the child
+    # may live; then the child gets the bounded window explicitly (floored
+    # at one second, so a short budget still starts the game and returns
+    # its slot receipt instead of being killed mid-connect).
+    game_timeout = timeout
+    if (
+        timeout is None
+        and isinstance(deadline, (int, float))
+        and max_connect_timeout < _LAUNCHER_DEFAULT_CONNECT_S
+    ):
+        game_timeout = max(1.0, max_connect_timeout)
+    # Pass the client's bridge URL so the game connects to the right bridge.
+    ba = _bridge_args(ctx)
+    cli_args = [
+        "--yes", "--quiet", "--json", *ba,
+        "launch",
+        # The parent owns all MCP profile work. The child must publish its
+        # slot receipt before a potentially slow profile command.
+        "--defer-default-profile",
+    ]
+    if game_timeout is not None:
+        cli_args.extend(("--timeout", str(game_timeout)))
+    if params.get("save_slot") is not None:
+        cli_args.append("--save-slot=" + str(params["save_slot"]))
+    debug_flag = params.get("debug")
+    if debug_flag is True:
+        cli_args.append("--debug")
+    elif debug_flag is False:
+        cli_args.append("--no-debug")
+    cli_args.extend(("--", game_id))
+    result = _run_cli(ctx, *cli_args, timeout=launch_timeout, bridge_authority=True)
+
+    def with_prior_stop(failure: dict) -> dict:
+        # A replacement's completed stop stays reported when the new launch fails.
+        if stop_result is None:
+            return failure
+        prefix = "The prior game was stopped. "
+        if not (failure.get("partial_launch") or failure.get("mutation_may_have_applied")):
+            prefix += "The new game was not launched. "
+        return {**failure, "prior_stop": dict(stop_result),
+                "error": (prefix + str(failure.get("error") or "")).strip()}
+
+    def attach_slot(slot) -> tuple[str, str] | None:
+        """Point this client at the child's slot and adopt that launch's
+        exact credential; the failure's reason and text when it cannot."""
+        _reconcile_applied_timeline_jump(ctx, detach_slot=True)
+        # Bind locally to the exact slot named by the child receipt. This
+        # performs no bridge read and cannot race another game's registration.
+        ctx.client.slot_prefix = f"/{slot}"
+        try:
+            ctx.client._dynamic_slot_selector = None
+            ctx.client._dynamic_slot_resolved_at = None
+        except Exception:
+            pass
+        if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
+            return ("launch_attachment_timeout",
+                    "the client attachment budget expired")
+        # Token resolution is local persistent-state I/O; a failure is
+        # reported rather than falling through to a possibly wrong token.
+        try:
+            # The child persists the exact reservation before publishing its receipt.
+            runtime = ctx.client.session_runtime
+            runtime.refresh()
+            ctx.client.bind_credential(runtime.client(selector=str(slot)).credential)
+        except Exception as exc:
+            return "launch_token_adoption_failed", f"its token could not be adopted: {exc}"
+        return None
+
+    import json
+    raw_receipt = result.get("output") or result.get("error")
+    try:
+        receipt = json.loads(raw_receipt) if raw_receipt else None
+    except (TypeError, ValueError):
+        receipt = None
+    if isinstance(receipt, dict):
+        if receipt.get("success"):
+            result = {"ok": True, **receipt}
+        else:
+            partial_slot = receipt.get("slot_id")
+            attach_error = None
+            if receipt.get("partial_launch") and partial_slot is not None:
+                attached = attach_slot(partial_slot)
+                receipt = {**receipt, "recovery_attached": attached is None}
+                if attached is not None:
+                    attach_error = f"This session could not attach to slot {partial_slot}: {attached[1]}."
+                    receipt["attachment_error"] = attach_error
+            if isinstance(receipt.get("slow_start"), dict) and isinstance(receipt.get("error"), str):
+                # The launch child words this for the CLI; say it in this
+                # interface's syntax, keeping any later lines.
+                # (intra-package import stripped by build)
+                pass
+                rest = receipt["error"].split("\n")[1:]
+                first = slow_start_message(receipt["slow_start"], attached=attach_error is None)
+                receipt = {**receipt, "error": "\n".join([first] + rest)}
+            if attach_error:
+                receipt["error"] = (str(receipt.get("error") or "") + " " + attach_error).strip()
+            return with_prior_stop(receipt)
+    if not result.get("ok"):
+        if result.get("reason") == "cli_timeout":
+            return with_prior_stop({
+                "ok": False,
+                "success": False,
+                "partial_launch": True,
+                "slot_id": None,
+                "game_id": game_id,
+                "mutation_may_have_applied": True,
+                "retry_safe": False,
+                "reason": "launch_acceptance_unknown",
+                "session_file": str(ctx.client.session_runtime.path),
+                "error": (
+                    "The launch process exceeded its response budget after "
+                    "it may have started the game. Do not retry launch yet: "
+                    "{} ends that launch and its reservation; then launch again."
+                ).format(tool_ref("stop", game=game_id)),
+            })
+        return with_prior_stop(result)
+
+    slot_id = result.get("slot_id")
+    if slot_id is None:
+        return {
+            "error": "Launch succeeded without a slot receipt.",
+            "reason": "launch_slot_receipt_missing",
+        }
+
+    def partial_launch(error: str, reason: str) -> dict:
+        return with_prior_stop({
+            "ok": False,
+            "success": False,
+            "partial_launch": True,
+            "slot_id": slot_id,
+            "error": error,
+            "reason": reason,
+        })
+
+    # Adopt the exact launch credential before any profile command.
+    attached = attach_slot(slot_id)
+    if attached is not None:
+        reason, text = attached
+        return partial_launch(
+            f"Game launched in slot {slot_id}, but {text}.", reason)
+
+    if result.get("profile_error"):
+        profile_name = result.get("profile_name") or "default"
+        return partial_launch(
+            f"Game launched in slot {slot_id}, but profile {profile_name!r} "
+            f"failed: {result['profile_error']}",
+            "launch_profile_failed",
+        )
+
+    profile = params.get("profile")
+    if not profile:
+        config = ctx.config if ctx.config is not None else (
+            _load_config(ctx.games_dir) if ctx.games_dir is not None else _load_config()) or {}
+        game_config = (config.get("games") or {}).get(game_id) or {}
+        profile = game_config.get("default_profile")
+    if profile and result.get("profile_applied") == profile:
+        # The quiet JSON child applied the default before emitting its single
+        # launch receipt. Do not send the same profile a second time.
+        result["profile"] = profile
+    elif profile:
+        profile_params = {"profile": profile}
+        if not params.get("profile"):
+            # Like CLI launch: the game's default profile must not switch off
+            # the auto-advance this launch turns on. An explicitly
+            # requested profile still wins.
+            profile_params["_profile_skip_keys"] = {
+                "auto_advance": LAUNCH_AUTO_ADVANCE_REASON,
+                "auto_advance_on_start": LAUNCH_AUTO_ADVANCE_REASON}
+        if isinstance(deadline, (int, float)):
+            if time.monotonic() >= deadline:
+                return partial_launch(
+                    f"Game launched in slot {slot_id}, but profile "
+                    f"{profile!r} was not applied before timeout.",
+                    "launch_profile_timeout",
+                )
+            profile_params["_transport_deadline"] = deadline
+        pr = handle_set_profile(ctx, profile_params)
+        if pr.get("ok"):
+            result["profile"] = profile
+        else:
+            return partial_launch(
+                f"Game launched in slot {slot_id}, but profile {profile!r} "
+                f"failed: {pr.get('error', 'unknown error')}",
+                "launch_profile_failed",
+            )
+    return result
+
+
+def _bridge_args(ctx: HandlerContext) -> list[str]:
+    """Return --bridge URL args so CLI subprocess uses the same bridge."""
+    bridge_url = getattr(ctx.client, "bridge_url", None)
+    if bridge_url:
+        return ["--bridge", bridge_url]
+    return []
+
+
+def _unconfirmed_launch_identity(ctx: HandlerContext) -> str | None:
+    """The session's selected launch whose reservation was never confirmed.
+
+    It has no slot to bind, so a bare stop() names it by its launch identity.
+    """
+    runtime = getattr(ctx.client, "session_runtime", None)
+    try:
+        document = runtime.refresh() if runtime is not None else None
+    except Exception:
+        return None
+    if not isinstance(document, dict):
+        return None
+    identity = document.get("active_reservation")
+    record = (document.get("reservations") or {}).get(identity) if isinstance(identity, str) else None
+    if isinstance(record, dict) and record.get("slot_id") is None and record.get("status") == "pending":
+        return identity
+    return None
+
+
+def handle_stop(ctx: HandlerContext, params: dict) -> dict:
+    """Stop a running game."""
+    # A misspelled selector (game_id=, slot=) must not fall through to
+    # stopping the bound game.
+    unknown = sorted(key for key in params
+                     if not str(key).startswith("_") and key not in ("game", "format"))
+    if unknown:
+        return refusal("invalid_arguments", "Did not stop anything: unknown argument {}; name the game "
+                       "or slot with game.".format(", ".join(repr(key) for key in unknown)))
+    game = params.get("game")
+    if "game" in params and not (isinstance(game, str) and game.strip()):
+        # Only an omitted selector means the bound game; an empty one is a
+        # mistake, not a choice.
+        return refusal("invalid_arguments", "Did not stop anything: game is empty; name a game or slot, "
+                       "or omit game to stop the bound one.")
+    if not game:
+        game = getattr(ctx.client, "slot_prefix", "").strip("/") or _unconfirmed_launch_identity(ctx)
+        if not game and params.get("_attach_error"):
+            # The session's selection could not be bound (several games, an
+            # unreadable session): its reason names what is there to stop.
+            return refusal("stop_target_unresolved", "Did not stop anything: " + str(params["_attach_error"]))
+        if not game:
+            return refusal("no_game_bound", "No game bound; specify a game or slot to stop.")
+    cmd_args = ["--yes", "--json", *_bridge_args(ctx), "stop"]
+    if game:
+        cmd_args.extend(("--", game))
+    deadline = params.get("_transport_deadline")
+    remaining = (
+        float(deadline) - time.monotonic()
+        if isinstance(deadline, (int, float)) else 90.0
+    )
+    if remaining <= 0:
+        return _transport_timeout_before_submission()
+    result = _run_cli(ctx, *cmd_args, timeout=min(90.0, remaining))
+    if result.get('reason') == 'cli_timeout':
+        # The receipt-producing child may have stopped the game before it was
+        # interrupted. Keep the binding and cleanup identity for inspection.
+        return dict(result, ok=False, success=False, outcome_unconfirmed=True,
+            mutation_may_have_applied=True, retry_safe=False,
+            warning='Stop confirmation timed out; the game may already have stopped. '
+                    'Inspect the current session before launching another game.')
+    output = result.get("output", "")
+    receipts = []
+    if isinstance(output, str):
+        # A CLI diagnostic may precede the JSON receipt. Only a unique
+        # successful stop result can authorize detaching this binding.
+        for start in re.finditer(r'(?m)^\s*\{', output):
+            try:
+                body, _end = json.JSONDecoder().raw_decode(output[start.end() - 1:])
+            except ValueError:
+                continue
+            if isinstance(body, dict) and (
+                    isinstance(body.get('game_launch_id'), str)
+                    or isinstance(body.get('error'), str)):
+                receipts.append(body)
+    receipt = receipts[0] if len(receipts) == 1 else {}
+    if result.get("ok"):
+        binding = getattr(getattr(ctx.client, 'credential', None), 'binding', None)
+        stopped = receipt.get('game_launch_id') if isinstance(receipt, dict) else None
+        if stopped and stopped == getattr(binding, 'game_launch_id', None):
+            # An unconfirmed cleanup keeps the binding: its receipt says to
+            # stop again, and a plain second stop() must still find the slot.
+            _reconcile_applied_timeline_jump(
+                ctx, detach_slot=receipt.get('cleanup_unconfirmed') is not True)
+        if receipt:
+            result = dict(receipt, ok=True)
+    elif isinstance(receipt.get('error'), str):
+        # A nonzero CLI exit remains a failure, even if a malformed body claims
+        # success. Never detach a binding on this path.
+        result = dict(receipt, ok=False, success=False)
+    return result
+
+
+def handle_games(ctx: HandlerContext, params: dict) -> dict:
+    """List available games."""
+    result = _run_cli(ctx, "--json", "games", timeout=10)
+    if result.get("ok"):
+        import json
+        try:
+            parsed = json.loads(result["output"])
+            return parsed if isinstance(parsed, dict) and isinstance(parsed.get('games'), list) else {"games": parsed}
+        except Exception:
+            return {"games": result["output"]}
+    # Listing games ran nothing in a game: its failure is a refusal (R1-7).
+    return refusal(result.get("reason") or "games_unavailable", str(result.get("error") or "Command failed"),
+                   **{key: result[key] for key in ("output", "stderr") if result.get(key)})
+
+
+def handle_set_act_wait(ctx: HandlerContext, params: dict) -> dict:
+    """Toggle whether act() automatically follows up with wait()."""
+    if "enabled" in params:
+        ctx.act_wait = _coerce_bool(params["enabled"])
+    return {"act_wait": ctx.act_wait}
+
+
+def handle_set_profile(ctx: HandlerContext, params: dict) -> dict:
+    """Apply a timing profile to the current game."""
+    profile = params.get("profile")
+    if not profile:
+        return refusal("invalid_arguments", "Missing 'profile' parameter")
+    config = ctx.config if ctx.config is not None else (
+        _load_config(ctx.games_dir) if ctx.games_dir is not None else _load_config()) or {}
+    profiles = config.get("profiles") or {}
+    if profile == "default":
+        # A caller-supplied nonce identifies the mutating profile attempt.
+        # Do not let the prerequisite query claim it: bridge idempotency binds
+        # each nonce to one exact command signature, so reusing it here would
+        # make the subsequent set look like a conflicting command.
+        defaults_params = {
+            key: value for key, value in params.items()
+            if key != "command_nonce"
+        }
+        defaults_result = _run_transport_bounded_command(
+            ctx, "get_defaults", defaults_params)
+        if defaults_result.get("reason") == (
+            "transport_timeout_before_submission"
+        ):
+            return defaults_result
+        if not defaults_result.get("success") and not defaults_result.get("ok"):
+            error = (
+                defaults_result.get("error")
+                or defaults_result.get("message")
+                or "get_defaults_unsupported"
+            )
+            # The read-only query failed: no profile setting was sent.
+            return refusal("profile_defaults_unavailable", f"Cannot query defaults: {error}",
+                           profile=profile)
+        defaults = defaults_result.get("defaults") or {}
+        if not isinstance(defaults, dict):
+            return refusal("profile_defaults_unavailable", "Invalid defaults receipt", profile=profile)
+        defaults = dict(defaults)
+        profile_keys = set()
+        for values in profiles.values():
+            if isinstance(values, dict):
+                profile_keys.update(values.keys())
+        if profile_keys:
+            defaults = {k: v for k, v in defaults.items() if k in profile_keys}
+        if not defaults:
+            return {
+                "ok": True,
+                "profile": profile,
+                "applied": [],
+                "message": "No profile-relevant defaults to restore.",
+            }
+        changes = defaults
+    elif profile not in profiles:
+        available = ", ".join(sorted(profiles)) or "(none)"
+        return refusal("invalid_arguments", f"Unknown profile: {profile!r}. Available: {available}")
+    else:
+        changes = dict(profiles.get(profile) or {})
+        if not changes:
+            return {
+                "ok": True,
+                "profile": profile,
+                "applied": [],
+                "message": f"Profile {profile!r} has nothing to apply.",
+            }
+
+    skip_keys = dict(params.get("_profile_skip_keys") or {})
+    # The launch's auto-advance is kept only against a profile that would
+    # turn it off; one that also turns it on agrees, so it is applied and
+    # no "kept" note is shown (CLI and MCP launches alike).
+    skip_keys = {key: reason for key, reason in skip_keys.items()
+                 if not (reason == LAUNCH_AUTO_ADVANCE_REASON and changes.get(key) is True)}
+    skip_keys.update(OPERATOR_SETTING_REASONS)
+    if profile == "default":
+        # Images (and their capture size, budget and timing) are the
+        # operator's choice from a game's profile, not timing: restoring the
+        # engine defaults must not switch them off or resize them.
+        skip_keys.update({key: "the operator's visual settings" for key in changes
+                          if key == "see_visuals" or key.startswith(("visual_", "screenshot_"))})
+    # A default-profile row's value is the engine default it did not apply,
+    # not the setting that was kept; leave it out there.
+    skipped = [{"key": k, "reason": skip_keys[k], **({} if profile == "default" else {"value": v})}
+               for k, v in changes.items() if k in skip_keys]
+    changes = playback_profile_settings({k: v for k, v in changes.items() if k not in skip_keys})
+    # What was kept, and why, is the result's `skipped` rows (the text
+    # renders them as one "Kept:" line); the message does not repeat them.
+    if not changes:
+        message = ("No defaults to restore" if profile == "default"
+                   else f"Profile {profile!r} has nothing to apply")
+        return {"ok": True, "profile": profile, "applied": [], "skipped": skipped,
+                "message": message + "."}
+
+    # Use the live client instead of shelling out to the CLI. Provisioned
+    # MCP servers already hold the per-slot token used by act()/wait(); a CLI
+    # subprocess may not, which made manual set_profile fail on locked slots.
+    result = _run_transport_bounded_command(
+        ctx, "set", params, changes=changes)
+    if result.get("reason") == "transport_timeout_before_submission":
+        return result
+    success = bool(result.get("success") or result.get("ok"))
+    if not success:
+        errors = result.get("errors")
+        if isinstance(errors, list) and errors:
+            error = "; ".join(str(e) for e in errors)
+        else:
+            error = result.get("error") or result.get("message") or "Set failed"
+        # (intra-package import stripped by build)
+        pass
+        if result.get("reason") == "settings_partly_applied":
+            # The game answered: its error names what applied and what
+            # failed, and the applied rows stay. Nothing is unconfirmed.
+            return {**result, "profile": profile}
+        if action_outcome(result) == "unconfirmed":
+            # Sent but not confirmed is not a failure: say so, and name the
+            # nonce the error refers to.
+            nonce = result.get("command_nonce")
+            return {
+                **result,
+                "error": "Profile {!r} was sent, but the game did not confirm it{}: {}".format(
+                    profile, " (command_nonce {})".format(nonce) if nonce else "", error),
+                "profile": profile,
+            }
+        return {
+            **result,
+            "error": f"Set failed: {error}",
+            "profile": profile,
+        }
+
+    # The bulk set already runs each setting's native side effects. A
+    # receipt recovery must only observe it, never submit another activation.
+    applied, receipt_error = _validated_setting_application_receipt(
+        result.get("applied"), changes)
+    if receipt_error:
+        return {
+            **result,
+            "ok": False,
+            "success": False,
+            "profile": profile,
+            "applied": result.get("applied"),
+            "reason": "invalid_application_receipt",
+            "mutation_may_have_applied": True,
+            "error": (
+                "Set was confirmed successful but returned an invalid "
+                "application receipt: {}. Inspect current settings before "
+                "retrying.".format(receipt_error)
+            ),
+        }
+    changed = [
+        entry for entry in applied
+        if entry.get("old_value") != entry.get("value")
+    ]
+    change_label = "setting" if len(changed) == 1 else "settings"
+    if profile == "default":
+        message = (
+            f"Restored {len(changed)} {change_label} to defaults"
+            if changed else "All settings already at defaults"
+        )
+    else:
+        message = (
+            f"Applied profile {profile!r} ({len(changed)} {change_label} changed)"
+            if changed
+            else f"Profile {profile!r} already applied"
+        )
+    out = {**result, "ok": True, "profile": profile, "applied": applied,
+           "skipped": skipped, "message": message}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Debug handlers (inspect, command)
+# ---------------------------------------------------------------------------
+
+def handle_inspect(ctx: HandlerContext, params: dict) -> dict:
+    """Return raw game state for debugging."""
+    deadline = params.get("_transport_deadline")
+    if isinstance(deadline, (int, float)):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _transport_timeout_before_submission()
+        st = ctx.client.state(timeout=min(5.0, remaining))
+    else:
+        st = ctx.client.state()
+    read_error = getattr(ctx.client, "state_error", None)
+    if not st and isinstance(read_error, dict):
+        return dict(read_error)
+    out: dict[str, Any] = {}
+    out["status"] = st.get("status", "unknown")
+    out["config"] = st.get("config", {})
+    pending = st.get("pending_request")
+    if pending:
+        out["pending_request"] = pending
+    inv = st.get("inventory")
+    if inv:
+        out["inventory"] = inv
+    screen = st.get("screen") or {}
+    game_state = st.get("game_state") or {}
+    # /state carries stats only inside game_state.
+    stats = game_state.get("stats")
+    if stats:
+        out["stats"] = stats
+    screens = st.get("screens") or screen.get("screens")
+    if screens:
+        out["screens"] = screens
+    interactions = st.get("interactions") or game_state.get("interactions") or screen.get("interactions")
+    if interactions:
+        out["interactions"] = interactions
+    # The shim's bounded failure records live only in its inspect receipt.
+    # Best effort: a read-only query, skipped when time or transport is short.
+    # (intra-package import stripped by build)
+    pass
+    command = getattr(ctx.client, "command", None)
+    budget = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 5.0
+    if callable(command) and budget > 0.5:
+        try:
+            receipt = command("inspect", _deadline=time.monotonic() + min(5.0, budget - 0.25))
+        except Exception:
+            receipt = None
+        if isinstance(receipt, dict) and receipt.get("success"):
+            for key in INSPECT_FAILURE_KEYS:
+                if receipt.get(key):
+                    out[key] = receipt[key]
+    # Client diagnostics.
+    out["slot_prefix"] = getattr(ctx.client, "slot_prefix", None)
+    out["bridge_url"] = getattr(ctx.client, "bridge_url", None)
+    out["last_request_id"] = getattr(ctx.client, "last_request_id", None)
+    return out
+
+
+def handle_recover_transport(ctx: HandlerContext, params: dict) -> dict:
+    """Inspect or resume receipt delivery without submitting a game action."""
+    code, state = ctx.client._get("/transport", timeout=2.0)
+    if code != 200 or not isinstance(state, dict):
+        if code == 0:
+            return _bridge_unavailable_reply(
+                detail=state.get("error") if isinstance(state, dict) else None)
+        return refusal("transport_status_unavailable",
+                       "Transport status could not be read; nothing was changed. Retry the read.")
+    if not _coerce_bool(params.get("retry")):
+        return {"transport": state}
+    health = transport_health(state)
+    if health["recovery"] != "manual":
+        # Nothing was retried: say so, never report an applied retry.
+        # A visible state's own line comes from the transport report.
+        restart = health["recovery"] == "restart"
+        # The restart wording (bridge restart, or fix and relaunch) is the
+        # health message's own; the note only says nothing was retried.
+        note = {"none": "Delivery is healthy; nothing needed a retry.",
+                "automatic": "Nothing was retried here; delivery retries on its own.",
+                }.get(health["recovery"], "Nothing was retried.")
+        return refusal("transport_requires_restart" if restart else "transport_retry_not_needed",
+                       note, transport=state, message=health["message"], recovery=health["recovery"])
+    code, result = ctx.client._post("/transport/retry", {
+        "suspension_id": state.get("suspension_id"),
+    }, timeout=2.0)
+    if code == 0:
+        return _bridge_unavailable_reply(
+            detail=result.get("error") if isinstance(result, dict) else None)
+    if code == 409 and isinstance(result, dict):
+        # The bridge refused before setting the retry flag.
+        reason = str(result.get("error") or "transport_recovery_refused")
+        report = result.get("transport")
+        if reason == "transport_suspension_changed":
+            return refusal(reason, "Transport status changed before the retry; nothing was retried. "
+                                   "Call {} to read it again.".format(tool_ref("recover_transport")))
+        report = report if isinstance(report, dict) else state
+        return refusal(reason, transport_health(report)["message"], transport=report)
+    if not isinstance(result, dict):
+        result = {"error": "transport_recovery_unconfirmed"}
+    return {**result, "transport": state}
+
+
+def _run_readonly_command(ctx: HandlerContext, command: str, params: dict, **args) -> dict:
+    """A lost query reply is a failed read, never an uncertain mutation."""
+    # (intra-package import stripped by build)
+    pass
+    result = _run_transport_bounded_command(ctx, command, params, **args)
+    if not isinstance(result, dict):
+        return result
+    if action_verdict(result).kind in {"pending", "unconfirmed"}:
+        return dict(ok=False, success=False, command=command, read_only=True,
+                    transaction_state="read_unavailable", _tool_error=True,
+                    reason="query_unavailable", query_reason=result.get("reason"),
+                    mutation_may_have_applied=False, retry_safe=True,
+                    error="The query result was not received. Retry the same read-only query.",
+                    retry_guidance="Retry this query; no command_nonce is needed.")
+    return dict(result, read_only=True)
+
+
+def handle_progress(ctx: HandlerContext, params: dict) -> dict:
+    """Query game progress — story beats, key choices, current phase."""
+    return _run_readonly_command(ctx, "progress", params)
+
+
+def _save_time_text(value) -> str:
+    """When the slot was saved, in local time like the game's own slots."""
+    if type(value) not in (int, float):
+        return ""
+    try:
+        return time.strftime(", saved %Y-%m-%d %H:%M:%S", time.localtime(value))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _other_copies_note(owner) -> str:
+    """A slot whose shown save is yours, but an older copy in another save folder is not."""
+    whose = {"player": "the player's", "slot": "another vnflight slot's"}.get(owner)
+    if whose is None:
+        return ""
+    return " (an older copy in another save folder is {}; {} replaces it too)".format(
+        whose, tool_ref("save", slot=..., overwrite=True, other=True, phrase=False))
+
+
+def handle_saves(ctx: HandlerContext, params: dict) -> dict:
+    """List bounded metadata from the game's current save namespace."""
+    offset, limit = params.get("offset", 0), params.get("limit", 50)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        return refusal("invalid_arguments", "Use integer offset >= 0 and limit between 1 and 100.",
+                       read_only=True)
+    result = _run_readonly_command(ctx, "saves", params, offset=offset, limit=limit)
+    if not isinstance(result, dict):
+        return dict(success=False, read_only=True, reason="invalid_save_list",
+                    error="The save-list reply could not be read.", _tool_error=True)
+    if result.get("success") is True:
+        rows = result.get("saves", [])
+        if (not isinstance(rows, list) or len(rows) > limit
+                or any(not isinstance(row, dict) or not isinstance(row.get("slot"), str)
+                       or not isinstance(row.get("name", ""), str) for row in rows)):
+            return dict(success=False, read_only=True, reason="invalid_save_list",
+                        error="The save-list reply could not be read.", _tool_error=True)
+        quick_load = result.get("quick_load_slot")
+        # A shared save store lists this slot's saves, then other vnflight
+        # slots', then the player's; an isolated one has no such split.
+        shared = type(result.get("own_total")) is int
+        load_other = tool_ref("load", slot=..., other=True, phrase=False)
+        headings = {"own": "Your saves (pass slot to load):",
+                    "slot": "Other vnflight slots' saves (load one with {}):".format(load_other),
+                    "player": "The player's saves (load one with {}):".format(load_other)}
+        quick_other = shared and result.get("quick_load_owner") not in (None, "own")
+        # A load without slot loads the newest quick save; another's needs other.
+        bare_load = tool_ref("load", other=True) if quick_other else tool_ref("load")
+        marker = " (newest quick save: {} without slot loads it)".format(bare_load)
+        lines = [] if shared else ["Save slots (pass slot to load):"]
+        if shared and offset == 0:
+            lines.append(headings["own"])
+            if result["own_total"] == 0:
+                lines.append("(none yet)")
+        group = "own" if shared and offset == 0 else None
+        for row in rows:
+            if shared and row.get("owner") in headings and row["owner"] != group:
+                group = row["owner"]
+                lines.append(headings[group])
+            lines.append("{} — {}{}{}{}".format(json.dumps(row["slot"], ensure_ascii=False),
+                                                render_game_label(row.get("name") or "(unnamed)"),
+                                                _save_time_text(row.get("time")),
+                                                marker if row.get("quick_load") is True else "",
+                                                _other_copies_note(row.get("other_copies"))))
+        if not rows:
+            lines.append("(no saves on this page)")
+        if isinstance(quick_load, str) and quick_load and not any(
+                row.get("quick_load") is True for row in rows):
+            # The slot a bare load picks, also when another page lists it.
+            lines.append("Without a slot, {} loads the newest quick save, {}.".format(
+                bare_load, json.dumps(quick_load, ensure_ascii=False)))
+        if result.get("next_offset") is not None:
+            lines.append("More saves: next page at offset {}.".format(result["next_offset"]))
+        result = dict(result, text="\n".join(lines))
+    return result
+
+
+def handle_save_scan(ctx: HandlerContext, params: dict) -> dict:
+    """Read-only scan for saves that may contain vnflight shim references."""
+    path = params.get("path")
+    if not path:
+        return refusal("invalid_arguments", "Missing 'path' parameter")
+    try:
+        # (intra-package import stripped by build)
+        pass
+        from pathlib import Path
+    except Exception as exc:
+        return refusal("save_scan_unavailable", f"save scan unavailable: {exc}")
+    if not isinstance(path, str) or path.replace("\\", "/").startswith(("//", "/??/")):
+        return refusal("invalid_arguments", "Provide a local save folder without a network or device prefix.")
+    root = Path(path).expanduser()
+    recursive = bool(params.get("recursive", False))
+    return bounded_save_scan(root, recursive)
+
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
+
+# ======================================================================
 # Module: handlers.py
 # ======================================================================
 
@@ -48316,12 +50997,16 @@ def _rewind_outcome_message(result: dict[str, Any], params: dict[str, Any] | Non
 
 _TRANSIENT_ACT_RECOVERY_WAIT_CAP = 10
 
+
 # How long act(wait=True) peeks for the shim's resolution of an accepted
 # transaction before falling back to a client-side prediction.  Short on
 # purpose: the shim answers on its next command poll in the normal case, and
 # the whole point of the transaction is that a slow apply must not block.
 _ACT_APPLY_PROBE_SECONDS = 2.0
+
+
 _ACT_APPLY_PROBE_POLL_SECONDS = 0.1
+
 
 # Fields the bridge owns on a transaction record.  Everything else on a
 # settled/applied record is the shim's resolution metadata, which the act
@@ -48522,6 +51207,8 @@ class HandlerContext:
     def _reset_binding_presentation(self) -> None:
         self.overlay.reset()
         self.overlay.timeline_source_sequences = {}
+
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -50124,6 +52811,8 @@ def _forget_auto_taken_at_decision(ctx: HandlerContext, data: dict) -> None:
 # panel's screen_content and its game_state come from the same shim frame --
 # so this is a bound on a race, not a budget anyone is expected to spend.
 _MODAL_PANEL_SCREEN_POLL_SECONDS = 1.5
+
+
 _MODAL_PANEL_SCREEN_POLL_INTERVAL = 0.15
 
 
@@ -50514,6 +53203,7 @@ def _settle_act_until_verdict(
         time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
     return current
 
+
 def _drain_story_entry_wait_after_action(
     ctx: HandlerContext,
     result: dict,
@@ -50693,365 +53383,6 @@ def _mark_rendered_receipt(ctx, result) -> None:
         return
     shown.append(nonce)
     del shown[:-64]
-
-
-def render_tool_result_text(result: dict) -> str:
-    """Join rendered handler sections into the text agents expect.
-
-    error and warning lead the output: a swallowed error renders as
-    "(no new events)" and a dropped recovery warning tells the agent
-    its act succeeded cleanly when it may not have executed at all —
-    both are silent-failure modes.
-    """
-    sections = []
-    if result.get("surface_current") is False:
-        # Keep captured story and execution evidence, but do not present an
-        # interrupted observation's old controls as another live decision.
-        # JSON retains those historical rows with surface_current=False.
-        # A status rendered from consumed stat/inventory deltas (a dict in
-        # _data) is delivered once and kept; a live status line is not,
-        # also after a promotion replaced that _data.
-        consumed = _consumed_status(result)
-        result = {key: value for key, value in result.items() if key not in {
-            "pending", "buttons", "brief", "_footer", "stream_closed",
-            "input_guidance", "screen_open", "pacing_guidance",
-            "timer_guidance", "binding_guidance", "status",
-        }}
-        if consumed:
-            result["status"] = consumed
-        # What to do next depends on the server's tools and on what the
-        # recovery still owes: the recovery notice above this says it.
-        sections.append("Recovered observation; this is not the current screen.")
-    transport = result.get("transport")
-    if isinstance(transport, dict) and transport_health(transport)["visible"]:
-        sections.append("Transport: " + transport_health(transport)["message"])
-    err = result.get("error")
-    # A refusal provably did not run: its reason reads as one plain line,
-    # without the error glyph, the "Command failed" message, or the bare
-    # transaction status (driver view, Nov 2 2026). JSON keeps all of them.
-    refused = False
-    if err:
-        # Coerce non-string errors (dict/exception) rather than dropping
-        # them into "(no new events)" — never swallow a failure.
-        # (intra-package import stripped by build)
-        pass
-        kind = action_verdict(result).kind
-        refused = kind == 'refused'
-        prefix = ("Outcome unconfirmed: " if kind == 'unconfirmed'
-                  else "" if refused else "✗ ERROR: ")
-        sections.append(prefix + render_game_text(err))
-    if err and not refused and result.get("message") and result["message"] != err:
-        sections.append(render_game_text(result["message"]))
-    command_nonce = result.get("command_nonce")
-    if not (isinstance(command_nonce, str) and command_nonce) or result.get("action_nonce"):
-        command_nonce = None
-    if err and command_nonce and command_nonce not in render_game_text(err):
-        # (intra-package import stripped by build)
-        pass
-        # A retired command's nonce has nothing more to say (recovery: state).
-        if action_verdict(result).kind == 'unconfirmed' and action_recovery(result) == 'wait':
-            # The recovery advice names the nonce; text must carry its value.
-            sections.append("Recover using the same command_nonce={} on the same tool call.".format(
-                json.dumps(command_nonce, ensure_ascii=False)))
-            if isinstance(result.get("nonce_guidance"), str):
-                sections.append(result["nonce_guidance"])
-    warning = result.get("warning")
-    # The story hand-back hint follows the story it hands back: above it,
-    # agents read "No choice yet" below the story as "nothing happened".
-    handback_note = (warning if isinstance(warning, str) and warning.startswith((
-        "No choice yet", "Every listed option is disabled", "The action ran. Do not repeat it.",
-        "The action ran; more story may still follow.", "The transaction is still settling.",
-        "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
-        "The choice resolved, but its successor menu is still settling.",
-        "The successor menu is visible, but the prior action is still settling.")) else None)
-    title_hint = isinstance(warning, str) and warning.startswith(_TITLE_WAIT_PREFIX)
-    if warning and handback_note is None and not title_hint:
-        # A warning is guidance for a normal condition ("story is still
-        # arriving"); the alarm glyph stays reserved for game errors.
-        sections.append("Note: " + render_game_text(warning))
-    after_progress = result.get("auto_confirm_after_progress") is True
-    if result.get("auto_confirm_error") and after_progress:
-        # The story moved past the input; what failed is the adapter's own
-        # confirm step, which may still have had effects.
-        receipt = result.get("auto_confirm_receipt") if isinstance(result.get("auto_confirm_receipt"), dict) else {}
-        detail = receipt.get("error") or result.get("auto_confirm_reason")
-        sections.append("Your input was taken and the story moved on, but the game adapter's "
-                        "confirm step failed" + (": " + render_game_text(str(detail)) if detail else "")
-                        + ". Do not repeat the input.")
-    elif result.get("auto_confirm_error"):
-        sections.append("Input was entered, but automatic confirmation failed: "
-                        + render_game_text(result["auto_confirm_error"]) + " Read state before continuing.")
-    late_confirmation = _late_input_confirmation(result)
-    late_receipt = result.get("auto_confirm_late_receipt")
-    if result.get("auto_confirm_unconfirmed") and after_progress and late_confirmation is None:
-        if isinstance(late_receipt, dict) and late_receipt.get("success") is False:
-            detail = late_receipt.get("error") or late_receipt.get("reason")
-            sections.append("Your input was taken and the story moved on, but the game adapter's "
-                            "confirm step failed" + (": " + render_game_text(str(detail)) if detail else "")
-                            + ". Do not repeat the input.")
-        else:
-            sections.append("Your input was taken and the story moved on; the game adapter's confirm "
-                            "step has not reported its result. Do not repeat the input.")
-    elif late_confirmation is not None:
-        # The confirmation hook of this same input succeeded late: the
-        # input was submitted, and that is the whole headline.
-        sections.append("Submitted.")
-    elif result.get("auto_confirm_unconfirmed"):
-        sections.append("Input was entered, but automatic confirmation is unconfirmed. "
-                        "Read state before continuing; do not submit the input again.")
-    if isinstance(result.get("binding_guidance"), str):
-        sections.append(result["binding_guidance"])
-    if isinstance(result.get("retry_note"), str):
-        sections.append(result["retry_note"])
-    transaction = result.get("transaction")
-    transaction = transaction if isinstance(transaction, dict) else result
-    # (intra-package import stripped by build)
-    pass
-    before_receipt, after_receipt = split_sections_at_sequence(
-        _story_render_sections(result), transaction.get("accepted_event_seq"))
-    if before_receipt:
-        sections.append(_render_story_section_plan(before_receipt))
-    receipt_label = None
-    if _receipt_renderable(result) and not result.get("_receipt_rendered_before"):
-        label = transaction.get("resolved_label") or transaction.get("label")
-        # A native index is a game value, not the number shown by the frontend.
-        # Only this invocation's verified selector supplies a presented number.
-        number = result.get("presented_number")
-        if isinstance(label, str) and label:
-            receipt_label = label
-            sections.append("{} {}{}".format(
-                "Selected" if transaction.get("resolved_as") == "choice" else "Clicked",
-                str(number) + ": " if type(number) is int and number > 0 else "", render_game_label(label)))
-    if isinstance(result.get("input_guidance"), str):
-        sections.append(result["input_guidance"])
-    ended_while_typing = result.get("ended_while_typing") and result.get("confirmed")
-    if ended_while_typing:
-        sections.append("The game ended the input during typing. Acceptance is unknown.")
-    elif result.get("text_altered") is True and result.get("masked") and result.get("confirmed"):
-        sections.append("The game accepted a different value from the hidden text you submitted.")
-    accepted_value, typed = result.get("value"), result.get("submitted_text")
-    if (not ended_while_typing and _input_resolved_by_agent(result)
-            and isinstance(accepted_value, str) and isinstance(typed, str)
-            and accepted_value != typed and result.get("masked") is not True):
-        # The game's allow/exclude/length filters kept something else.
-        sections.append("The game accepted: " + json.dumps(render_game_label(accepted_value), ensure_ascii=False))
-    if result.get("screen_open"):
-        sections.append(str(result.get("next_step") or
-            "The text is entered, but the input screen is still open. "
-            "Act on its confirm control to continue; do not type the text again."))
-    if result.get("input_pending") and result.get("accepted"):
-        sections.append(render_game_text(result.get("message") or
-            "Input accepted; native completion is still pending. Use wait to observe it; do not submit different text."))
-    if isinstance(result.get("delivery_note"), str):
-        sections.append(result["delivery_note"])
-    if late_confirmation is not None:
-        # (intra-package import stripped by build)
-        pass
-        others = [row for row in result.get("command_results") or ()
-                  if isinstance(row, dict) and row is not late_confirmation
-                  and _late_command_result_shown(row)]
-        if others:
-            sections.append("\n".join(_late_command_result_text(row) for row in others))
-    elif isinstance(result.get("command_result_note"), str):
-        sections.append(result["command_result_note"])
-    if isinstance(result.get("control_notice"), str):
-        sections.append(result["control_notice"])
-    if result.get("external_link_returned"):
-        sections.extend("External URL (not opened): " + render_game_label(url) for url in result.get("urls", ())
-                        if isinstance(url, str))
-    if result.get("timer_released"):
-        sections.append("The countdown was released. Its timeout is a separate game event; wait to observe the outcome.")
-    if result.get("binding_validation") == "unverified" and (
-            err or result.get("success", result.get("ok")) is False):
-        # Under the default policy most clicks are unverified; on a success
-        # the line only taught agents to ignore it. A failure keeps it
-        # as a clue. JSON always carries binding_validation.
-        sections.append("Binding validation: unverified (compatibility policy).")
-    if result.get("operation") == "drag":
-        if result.get("gesture_completed") is True and result.get("release_delivered") is True:
-            computed = result.get("computed_target_control_id")
-            requested = result.get("target_control_id")
-            if result.get("target_matched") is False:
-                sections.append("Drag input completed, but the requested target was not reached: landed on {} instead of {}. Read state before another action.".format(
-                    render_game_label(result.get("computed_target_label") or computed or "no drop target"),
-                    render_game_label(result.get("target_label") or requested)))
-            else:
-                sections.append("Drag gesture completed; native target: {}. This does not assert game acceptance.".format(
-                    render_game_label(computed or result.get("computed_target_status", "unavailable"))))
-        elif result.get("execution_applied") is True or result.get("input_started") is True:
-            sections.append("Drag input started; release delivered: {}. Read state before a new action; do not repeat this drag.".format(
-                result.get("release_delivered") is True))
-        elif (result.get("execution_applied") is False
-              and (result.get("transaction_state") in {"failed", "rejected"}
-                   or (result.get("transaction_state") is None and not result.get("action_nonce")
-                       and result.get("success") is False))
-              and result.get("input_started") is not True):
-            sections.append("Drag refused before any effect; nothing was moved.")
-        elif result.get("execution_applied") is False:
-            sections.append("No drag input effect has been observed yet; the operation is still pending. Continue with wait.")
-        else:
-            sections.append("Drag requested; input delivery and completion are not yet confirmed. Continue with wait.")
-        if result.get("readback_status") == "observed":
-            sections.append("Observed final drag position: {} ({}).".format(
-                result.get("final_position"), result.get("coordinate_space")))
-        elif result.get("readback_reason") == "drag_snap_in_progress":
-            sections.append("The game is moving the dragged item (for example back to its start); its "
-                            "final position is not known yet. Read state before relying on where it ended.")
-        if result.get("callback_observation_status") in {"truncated", "unavailable"}:
-            sections.append("Drag callback observations: {}.".format(result["callback_observation_status"]))
-    if result.get("operation") == "adjust":
-        requested = result.get("requested_value")
-        if result.get("readback_status") == "observed":
-            sections.append("Adjustment: requested {}; applied {}; observed position {}.".format(
-                requested, result.get("applied_value"), result.get("observed_value")))
-        elif result.get("execution_applied"):
-            sections.append("Adjustment applied at position {}; rebuilt readback is {}.".format(
-                result.get("applied_value"), result.get("readback_status") or "unconfirmed"))
-        elif not err and result.get("transaction_state") in {"accepted", "applied", "acceptance_unknown"}:
-            sections.append("Adjustment requested at position {}; execution is not yet confirmed. Continue with wait.".format(requested))
-    elif result.get('operation') != 'drag' and not err:
-        # (intra-package import stripped by build)
-        pass
-        verdict = action_verdict(result)
-        if verdict.kind == 'pending' and verdict.recovery == 'wait' and not result.get('input_pending'):
-            if command_nonce:
-                sections.append(
-                    "Command accepted; execution is not yet confirmed. Check its "
-                    "outcome using the same command_nonce={} on the same tool call.".format(
-                        json.dumps(command_nonce, ensure_ascii=False)))
-                if isinstance(result.get("nonce_guidance"), str):
-                    sections.append(result["nonce_guidance"])
-            else:
-                nonce = result.get("action_nonce") or transaction.get("action_nonce")
-                continuation = (tool_ref("wait", action_nonce=nonce, phrase=False)
-                                if isinstance(nonce, str) and nonce else tool_ref("wait", phrase=False))
-                if warning != _unconfirmed_submission_warning(nonce):
-                    sections.append('Action accepted; execution is not yet confirmed. Continue with ' + continuation + '.')
-    # The default operator policy is silent in text (driver view, Nov 2
-    # 2026); JSON always carries it. Only a non-default choice the agent
-    # must know about is named: strict bindings explain refusals, and
-    # opening links has effects outside the game.
-    policy = result.get("operator_policy")
-    if isinstance(policy, dict) and policy.get("strict_action_bindings") is True:
-        sections.append("Action binding policy: strict (unverified bindings refuse).")
-    if isinstance(policy, dict) and policy.get("external_links") == "open":
-        sections.append("External links: opening enabled by the operator.")
-    # A crashed game is not story: it leads, like error/warning, because
-    # every later section (buttons, stats) looks normal on the exception
-    # screen and an agent cannot tell the difference from them alone.
-    anomaly_note = result.get("anomaly_note")
-    if anomaly_note:
-        sections.append(
-            "⚠ " + render_game_text(anomaly_note))
-    render_sections = after_receipt
-    pending_text = result.get("pending")
-    pending_text = pending_text if isinstance(pending_text, str) else ""
-    # Lines that only repeat the picked option or the menu's caption are shown
-    # once (display only; VNFLIGHT_DEDUPE_ECHOES=0 turns this off).
-    # (intra-package import stripped by build)
-    pass
-    # (intra-package import stripped by build)
-    pass
-    at_choice = bool(pending_text) and pending_requires_choice(result.get("_pending_raw"))
-    told = [section for section in (_story_render_sections(result) or ())
-            if isinstance(section, dict) and str(section.get("text") or "").strip()]
-    if told and (told[-1].get("panel_row") or told[-1].get("channel") == "screen_text"):
-        # The last rows are a panel or list, not a caption told again: the
-        # caption echo rule leaves them alone.
-        at_choice = False
-    if before_receipt or (result.get(_STORY_RENDER_SECTIONS_KEY) and render_sections):
-        story_text = dedupe_echoed_lines(
-            _render_story_section_plan(render_sections),
-            selected_label=receipt_label, at_choice=at_choice) if render_sections else ""
-        if story_text:
-            sections.append(story_text)
-        story_keys = ()
-    else:
-        story_keys = ("screen_text", "text") if result.get(
-            _SCREEN_TEXT_BEFORE_STORY_KEY
-        ) else ("text", "screen_text")
-    for key in (
-        *story_keys, "status", "_guidance", "rewind_history", "pending", "overlay_note", "buttons", "brief",
-    ):
-        if key == "_guidance":
-            if title_hint:
-                sections.append("Note: " + render_game_text(warning))
-            # Pause and timer hints follow the action's result and the story,
-            # beside the decision they describe.
-            for name in ("pacing_guidance", "timer_guidance"):
-                guidance = result.get(name)
-                if isinstance(guidance, str):
-                    sections.append("Note: " + guidance if guidance == act_story_handback_hint() else guidance)
-            continue
-        val = result.get(key)
-        if key == "text" and isinstance(val, str):
-            if result.get("reason") in ("reservation_pending", "unsupported_engine") and val == err:
-                continue  # This is the same diagnostic as the error above.
-            val = dedupe_echoed_lines(val, selected_label=receipt_label, at_choice=at_choice)
-        if val and isinstance(val, str):
-            # An admission acknowledgement is obsolete once the operation has
-            # finished. Keep the final receipt and any uncertainty warning.
-            if (key == "status" and val in {"accepted", "submitted"}
-                    and transaction.get("transaction_state") in {"accepted", "settled", "failed", "rejected"}):
-                continue
-            if key == "status" and val == "ended" and result.get("stream_closed"):
-                continue
-            if key == "status" and refused and val in {"failed", "rejected", "refused"}:
-                continue
-            if (key == "status" and val == "resolved" and result.get("input_nonce")
-                    and _input_resolved_by_agent(result)):
-                # An input outcome's receipt reads as the input's own line.
-                if ended_while_typing or "Submitted." in sections:
-                    continue
-                val = "Submitted."
-            # ``(no new events)`` is a fallback sentinel, not an event. If
-            # another surface contributes output, including a story render
-            # plan or footer, never present the sentinel beside it. When it
-            # is the only value, the empty section list below still returns
-            # the same sentinel.
-            if val.strip() == "(no new events)":
-                continue
-            if key == "status" and re.fullmatch(r"[a-z][a-z_]*", val):
-                # A lifecycle or receipt word ("playing", "accepted") is a
-                # fact about the game, never a bare line among the story.
-                val = "status: " + val
-            # Choice rendering includes categorized trailing actions inside
-            # the pending block. A late state merge can also retain the same
-            # formatted button block as a top-level section; render it once,
-            # based on the complete presentation block rather than raw labels.
-            if (
-                key == "buttons"
-                and val.strip()
-                and val.strip() in pending_text
-            ):
-                continue
-            sections.append(val)
-    if handback_note is not None:
-        sections.append("Note: " + render_game_text(handback_note))
-    if isinstance(result.get("closure_note"), str):
-        sections.append(result["closure_note"])
-    if (result.get("stream_closed") and not result.get("closure_note") and result.get("status") != "ended"
-            and result.get("reason") != "reservation_ended") and not any(
-            row.get("type") in ("process_exiting", "process_gone", "reservation_ended")
-            for row in result.get("lifecycle") or ()):
-        # The closing row was delivered earlier; say why nothing follows.
-        process = result.get("process") or (result.get("_data") or {}).get("process") or "unconfirmed"
-        sections.append(_session_ended_text(process))
-    if not sections and not err and result.get("success") is True:
-        # A successful navigation command (rewind, replay, advance) carries no
-        # story of its own; say what it did instead of "(no new events)".
-        if isinstance(result.get("message"), str) and result["message"].strip():
-            sections.append(render_game_text(result["message"]))
-        if result.get("command") == "rewind":
-            sections.append(rewind_landing_unread_note())
-        elif result.get("command") in {"replay", "advance"}:
-            sections.append(story_landed_note())
-    footer = result.get("_footer")
-    if footer and isinstance(footer, str):
-        sections.append(footer)
-    if sections:
-        return "\n\n".join(sections)
-    return "(no new events)"
 
 
 def strip_internal_result_fields(result: dict) -> dict:
@@ -51282,10 +53613,6 @@ def _act_invocation_from_params(
     }
 
 
-
-
-
-
 def _fail_act_with_no_pending(result: dict, target: object) -> dict:
     """Rewrite a failed act into an explicit did-not-act error."""
     failed = dict(result)
@@ -51301,14 +53628,6 @@ def _fail_act_with_no_pending(result: dict, target: object) -> dict:
         "a current interaction.".format(target, tool_ref("wait"))
     )
     return failed
-
-
-
-
-
-
-
-
 
 
 def _recover_failed_act_after_advance(
@@ -51847,6 +54166,8 @@ def _bind_returned_pending(
                 _adopt_live_decision(ctx, rendered, live_state, live_pending,
                                      live_choices, live_snapshot)
                 return
+
+
         # A mismatch: the visible response and the live decision cannot
         # safely be joined, so the binding stays on what the reply showed.
         # (The read itself never moves it.)
@@ -52538,20 +54859,6 @@ def _drain_same_pending_after_choice(
         return None
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 @presentation_wait
 def _probe_act_resolution(
     ctx: HandlerContext,
@@ -52663,12 +54970,6 @@ def _predicted_act_resolution(
         ):
             return "button"
     return "choice"
-
-
-
-
-
-
 
 
 @presentation_wait
@@ -53347,6 +55648,8 @@ def _settle_wait_after_action(
         )
         if _state_signature(state_result) != pre_state_sig:
             _adopt_settle_render(result, state_result, stale_scrape_risk=True)
+
+
 # _post_action_min_wait (3 s plain button / 5 s choice / 8 s wait-after-action
 # or story entry) lived here.  It was a May-2026 stand-in for "the post-action
 # scrape has landed", from before events carried provenance, and it is now E2
@@ -53416,6 +55719,8 @@ def _mark_scene_unchanged_after_settle(
 # spends a small, bounded slice of the caller's OWN budget confirming
 # admission, and says so plainly when it could not.
 _ADMISSION_WAIT_CAP_SECONDS = 3.0
+
+
 _ADMISSION_POLL_INTERVAL_SECONDS = 0.25
 
 
@@ -54136,7 +56441,6 @@ def _refresh_missing_screen_text_from_state(
     if result_labels and state_labels and result_labels != state_labels:
         return
     result["screen_text"] = screen_text
-
 
 
 @dataclass
@@ -55139,8 +57443,14 @@ def handle_act(ctx: HandlerContext, params: dict) -> dict:
 # refuse before any submission; stale_surface counts only with a
 # delivery="not_sent" receipt for the same attempt.
 _ACT_PRE_SUBMISSION_REFUSALS = frozenset({"stale_numbered_surface", "stale_presented_surface"})
+
+
 _ACT_RETRY_BACKOFF_S = 0.3
+
+
 _ACT_DRAIN_PREVIOUS_S = 15.0
+
+
 _ACT_RETRY_MIN_REMAINING_S = 2.0
 
 
@@ -55793,425 +58103,6 @@ def _input_prompt_preflight(ctx: HandlerContext, deadline: Any) -> tuple[bool, s
             seen_id if isinstance(seen_id, str) and seen_id else None)
 
 
-def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
-    """Type text for an input prompt."""
-    invalid = _timeout_argument_error(params)
-    if invalid is not None:
-        return invalid
-    text = params.get("text")
-    if text is None:
-        return refusal("invalid_arguments", "Missing 'text' parameter")
-    # Omitting request_id is how a caller answers the current prompt; a
-    # supplied but blank one is a retry that names no input, so it must
-    # not fall through to whichever prompt is live now.
-    request_id = params.get("request_id")
-    request_id = str(request_id).strip() if request_id is not None else None
-    if request_id == "":
-        return refusal(
-            "invalid_arguments",
-            "request_id is blank. Omit request_id to answer the current prompt; "
-            "pass it only to retry a pending input with the request_id that input returned.")
-    do_wait = _coerce_bool(params.get("wait"), True)
-    transport_deadline = params.get("_transport_deadline")
-    end = _reply_deadline(params)
-    if end is not None:
-        transport_deadline = min(end, transport_deadline) if transport_deadline is not None else end
-    withheld, seen_request_id = (_input_prompt_preflight(ctx, transport_deadline)
-                                 if request_id is None else (False, None))
-    if withheld:
-        # The current prompt is the one state() shows; while its lead-up is
-        # unread, state withholds it, so typing must not answer it either.
-        return refusal("unread_story",
-                       "Did not type: unread story comes first. Call {} before answering.".format(
-                           tool_ref("wait")))
-    hook_payload = {"text": text, "wait": do_wait}
-    if isinstance(transport_deadline, (int, float)):
-        hook_payload["_transport_deadline"] = transport_deadline
-    if ctx.hooks.before_action:
-        ctx.hooks.before_action("input_text", hook_payload)
-    if (
-        isinstance(transport_deadline, (int, float))
-        and time.monotonic() >= transport_deadline
-    ):
-        return _transport_timeout_before_submission()
-    input_method = ctx.client.input_text
-    try:
-        input_parameters = inspect.signature(input_method).parameters
-        supports_deadline = "deadline" in input_parameters
-    except (TypeError, ValueError):
-        input_parameters = {}
-        supports_deadline = True
-    input_kwargs: dict[str, Any] = {}
-    if supports_deadline and isinstance(transport_deadline, (int, float)):
-        input_kwargs["deadline"] = transport_deadline
-    if request_id:
-        input_kwargs["request_id"] = request_id
-    if request_id is None and "expected_request_id" in input_parameters:
-        # An empty expectation allows an existing pinned continuation to be
-        # observed, but cannot authorize a fresh submission after a failed read.
-        input_kwargs["expected_request_id"] = seen_request_id or ""
-    if "wait" in input_parameters:
-        # Native confirmation is distinct from reading subsequent story.
-        input_kwargs["wait"] = do_wait or params.get("_confirm_input") is True
-    if "timeout" in input_parameters:
-        input_kwargs["timeout"] = 5.0
-    if "timeout" in input_parameters and params.get("timeout") is not None:
-        input_kwargs["timeout"] = max(0.0, float(params["timeout"]))
-    # Both submission and the adapter hook can prefetch the successor's
-    # story and advance the cursor before the internal wait begins.
-    capture = getattr(ctx.client, "screen_decision_boundary", None)
-    boundary = capture() if do_wait and callable(capture) else None
-    result = _with_input_guidance(input_method(text, **input_kwargs))
-    native_confirmed = result.get("confirmed") is True and _result_succeeded(result)
-    fresh_outcome = native_confirmed and not result.get("_input_outcome_replayed")
-    if (fresh_outcome and _input_resolved_by_agent(result)
-            and not result.get("masked") and not result.get("ended_while_typing")):
-        with private_read(ctx.client):
-            _run_after_input_text_hook(
-                ctx, result, result.get("value", text), deadline=transport_deadline)
-    if do_wait and fresh_outcome and "wait" not in result:
-        wait_params: dict[str, Any] = {
-            "format": params.get("format", ctx.output_format),
-            "_min_wait": 5.0,
-            "_after_input": True,
-            "_answered_requests": (result.get("request_id"),),
-            "timeout": STORY_CAP_SECONDS,
-        }
-        if params.get("timeout") is not None:
-            wait_params["timeout"] = params["timeout"]
-        if isinstance(transport_deadline, (int, float)):
-            wait_params["_result_deadline"] = transport_deadline
-        if boundary is not None:
-            wait_params["_input_boundary"] = boundary
-        wait_result = handle_wait(ctx, wait_params)
-        idle_after_input = wait_result.pop("_input_idle", False)
-        result["wait"] = wait_result
-        _clear_input_confirm_alarm_after_progress(result, wait_result)
-        _merge_newer_render(result, wait_result, keep_story=False)
-        if (wait_result.get("_outage_reported")
-                or wait_result.get("transaction_state") == "read_unavailable"
-                or wait_result.get("reason") == "bridge_unavailable"):
-            # The input already succeeded. Only the subsequent read failed.
-            detail = ("The bridge denied access. Restore access first. "
-                      if wait_result.get("reason") == "access_denied" else
-                      "The bridge could not finish reading the story. ")
-            note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
-                detail, tool_ref("wait", verb="Call"))
-            result["warning"] = " ".join(filter(None, (result.get("warning"), note)))
-            result["_outage_reported"] = True
-        elif not wait_result.get("_interrupted"):
-            if (_input_resolved_by_agent(result)
-                    and not result.get("auto_confirm_unconfirmed") and not result.get("auto_confirm_error")
-                    and (idle_after_input or not wait_reached_stop(wait_result))
-                    and not _consumed_delivery(wait_result)):
-                # The empty follow-up replaced the prompt's status. Keep its
-                # confirmed receipt even when the caller's read budget expired.
-                if result.get("input_nonce"):
-                    result["status"] = "resolved"
-                if not result.get("warning") and not result.get("pacing_guidance"):
-                    note_wait_again(result, act_story_handback_hint())
-            _mark_story_only_act_result_continues(result)
-            if wait_result.get("_ended_by"):
-                result["_ended_by"] = wait_result["_ended_by"]
-    return result
-
-
-_INPUT_HOOK_TEXTS_KEPT = 16
-
-
-def _remember_input_hook_text(ctx: HandlerContext, nonce: str, text: object) -> None:
-    """Keep the typed text a confirmation hook ran for, so its late row can name it.
-
-    Masked inputs never run the hook, so nothing secret is kept. A
-    process-local CLI context forgets it, and the row stays generic.
-    """
-    kept = getattr(ctx, "_input_hook_texts", None)
-    if not isinstance(kept, dict):
-        return
-    kept[nonce] = str(text)
-    while len(kept) > _INPUT_HOOK_TEXTS_KEPT:
-        kept.pop(next(iter(kept)))
-
-
-def _name_input_hook_rows(ctx: HandlerContext, data: dict) -> None:
-    kept = getattr(ctx, "_input_hook_texts", None) or {}
-    for row in data.get("command_results") or ():
-        if (isinstance(row, dict) and row.get("command") == "after_input_text"
-                and row.get("nonce") in kept):
-            row["_input_text"] = kept[row["nonce"]]
-
-
-def _run_after_input_text_hook(
-    ctx: HandlerContext,
-    result: dict,
-    text: object,
-    *,
-    deadline: float | None = None,
-) -> None:
-    """Run a game-mod post-input hook when the shim advertises one."""
-    if result.get("masked"):
-        return  # Adapter command arguments are observable and may be logged.
-    command_name = "after_input_text"
-    remaining = deadline - time.monotonic() if deadline is not None else 3.0
-    if remaining <= 0:
-        return
-    try:
-        raw = _call_with_timeout(ctx.client.state, min(3.0, remaining)) or {}
-    except Exception:
-        raw = {}
-    custom_commands = raw.get("custom_commands")
-    if custom_commands is None:
-        game_state = raw.get("game_state")
-        if isinstance(game_state, dict):
-            custom_commands = game_state.get("custom_commands")
-    if (
-        isinstance(custom_commands, list)
-        and command_name not in custom_commands
-    ):
-        return
-    stop_at = time.monotonic() + 5.0
-    if deadline is not None:
-        stop_at = min(stop_at, deadline)
-    hook_result: dict | None = None
-    hook_attempt = 0
-
-    def unconfirmed(receipt):
-        return any(receipt.get(key) is True for key in (
-            "pending", "execution_pending", "acceptance_unknown", "mutation_may_have_applied",
-        )) or receipt.get("transaction_state") in {"accepted", "acceptance_unknown", "executing"}
-
-    def input_progressed(state):
-        pending = state.get("pending_request") or {}
-        if (isinstance(pending, dict)
-                and pending.get("type") == "choice_request") or state.get("status") == "ended":
-            return True
-        # A dialogue decision drawn as screen buttons (Roadwarden TOPICS) that
-        # nothing modal covers: no confirm screen can still be coming (an
-        # answer followed by narration kept the hook probing for 5 s).
-        game_state = state.get("game_state")
-        game_state = game_state if isinstance(game_state, dict) else state
-        if game_state.get("modal_screens"):
-            return False
-        return any(isinstance(btn, dict) and not btn.get("is_disabled") and _is_story_decision_button(btn)
-                   for btn in game_state.get("screen_buttons") or ())
-
-    while time.monotonic() < stop_at:
-        hook_nonce = ("input-hook-{}-{}".format(result["input_nonce"], hook_attempt)
-                      if result.get("input_nonce") else None)
-        if hook_nonce:
-            _remember_input_hook_text(ctx, hook_nonce, text)
-        try:
-            candidate = _run_transport_bounded_command(
-                ctx,
-                command_name,
-                {"_transport_deadline": stop_at},
-                _fresh_nonce=hook_nonce,
-                text=str(text),
-            )
-        except Exception as exc:
-            candidate = {"success": False, "acceptance_unknown": True, "error": str(exc)}
-        # A proved no-op remains the last result if a later readiness probe
-        # was never submitted. An accepted/unknown probe must stay visible.
-        if (isinstance(candidate, dict)
-                and candidate.get("reason") == "transport_timeout_before_submission"
-                and not unconfirmed(candidate)
-                and hook_result and hook_result.get("success") is True
-                and hook_result.get("auto_confirm_skipped") == "no_confirm_screen"):
-            break
-        hook_result = candidate
-        if not isinstance(hook_result, dict):
-            hook_result = {}
-        if (unconfirmed(hook_result) or hook_result.get("success") is not True
-                or hook_result.get("auto_confirm_skipped") != "no_confirm_screen"):
-            break
-        if input_progressed(raw):
-            hook_result = dict(hook_result, auto_confirm_skipped="input_progressed")
-            break
-        # A native no-op receipt permits the next bounded readiness probe.
-        hook_attempt += 1
-        if not hasattr(ctx.client, "poll"):
-            break
-        remaining = stop_at - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            poll_preserving_events(
-                ctx.client,
-                timeout=min(0.2, remaining),
-            )
-            remaining = stop_at - time.monotonic()
-            if remaining > 0:
-                raw = _call_with_timeout(ctx.client.state, min(0.2, remaining)) or {}
-                if input_progressed(raw):
-                    hook_result = dict(hook_result, auto_confirm_skipped="input_progressed")
-                    break
-        except Exception:
-            break
-    result["_after_input_text"] = hook_result
-    if hook_result is None:
-        return
-    if unconfirmed(hook_result):
-        result["auto_confirm_unconfirmed"] = True
-        result["auto_confirm_message"] = (
-            "Input confirmation has not been observed. Inspect the current state; "
-            "do not repeat the input.")
-        if hook_result.get("command_nonce"):
-            result["auto_confirm_nonce"] = hook_result["command_nonce"]
-        return
-    if hook_result.get("click_executed") is True and hook_result.get("success") is True:
-        # Paired API6 adapters defer this command until its own located click
-        # completes. A scheduling acknowledgement is handled as unconfirmed.
-        result["auto_confirmed"] = True
-        result["auto_confirm_nonce"] = hook_result.get("nonce")
-        _settle_after_input_text_hook_action(ctx, deadline=deadline)
-        return
-    skipped = hook_result.get("auto_confirm_skipped")
-    if skipped and hook_result.get("success") is True:
-        result["_auto_confirm_skipped"] = skipped
-        result["auto_confirm_skipped"] = skipped
-        return
-    if not hook_result.get("success", hook_result.get("ok")):
-        error = str(hook_result.get("error") or "")
-        # A shim without this adapter command. Exact prose for older shims
-        # that send no reason: "unknown command failure" is a failed handler.
-        if (hook_result.get("reason") == "unknown_command"
-                or (hook_result.get("reason") is None
-                    and error.strip().lower() == "unknown command")):
-            result.pop("_after_input_text", None)
-            return
-        # The hook finds no confirm control once the game has already taken
-        # the input. If that input is no longer pending, nothing failed: the
-        # story moved on (Roadwarden reported "failed ... do not repeat"
-        # beside the next scene).
-        try:
-            remaining = (deadline - time.monotonic()) if deadline is not None else 1.0
-            latest = (_call_with_timeout(ctx.client.state, min(1.0, remaining)) or {}) if remaining > 0 else {}
-        except Exception:
-            latest = {}
-        pending = latest.get("pending_request") if isinstance(latest, dict) else None
-        status = latest.get("status") if isinstance(latest, dict) else None
-        input_gone = (isinstance(status, str) and status not in ("", "blocked_on_input", "unknown")
-                      and not (isinstance(pending, dict)
-                               and pending.get("type") in ("input", "input_request")))
-        # Only a proven no-op qualifies: the hook found no confirm control and
-        # queued nothing. Any other failure, or one with effects applied,
-        # stays visible.
-        noop = (hook_result.get("reason") == "confirmation_unavailable"
-                and hook_result.get("execution_applied") is not True
-                and not hook_result.get("click_executed"))
-        if noop and (input_gone or (isinstance(latest, dict) and latest and input_progressed(latest))):
-            result["_auto_confirm_skipped"] = "input_progressed"
-            result["auto_confirm_skipped"] = "input_progressed"
-            return
-        result["_after_input_text_error"] = (
-            error or "after_input_text hook failed"
-        )
-        result["auto_confirm_error"] = (
-            "The input confirmation hook failed. Inspect the current state and "
-            "use its visible confirm control if needed. Do not repeat the input.")
-        if hook_result.get("reason"):
-            result["auto_confirm_reason"] = hook_result["reason"]
-        if "execution_applied" in hook_result:
-            result["auto_confirm_execution_applied"] = hook_result["execution_applied"]
-            result["auto_confirm_retry_safe"] = False
-
-
-def _settle_after_input_text_hook_action(
-    ctx: HandlerContext, *, deadline: float | None = None,
-) -> None:
-    """Give queued mod actions one interaction cycle before follow-up wait."""
-    if not hasattr(ctx.client, "poll"):
-        return
-    stop_at = time.monotonic() + 1.2
-    if deadline is not None:
-        stop_at = min(stop_at, deadline)
-    while time.monotonic() < stop_at:
-        remaining = stop_at - time.monotonic()
-        if remaining <= 0:
-            return
-        try:
-            raw = _call_with_timeout(
-                ctx.client.state, min(3.0, remaining)) or {}
-        except Exception:
-            raw = {}
-        pending = raw.get("pending_request") or {}
-        if pending.get("type") in ("choice_request", "choices", "input_request"):
-            _preserve_late_post_input_events(ctx, deadline=deadline)
-            return
-        remaining = stop_at - time.monotonic()
-        if remaining <= 0:
-            return
-        try:
-            poll_preserving_events(
-                ctx.client,
-                timeout=min(0.2, remaining),
-            )
-        except Exception:
-            return
-
-
-def _preserve_late_post_input_events(
-    ctx: HandlerContext, *, deadline: float | None = None,
-) -> None:
-    """Roadwarden can push input-answer narration after the next prompt.
-
-    Native input confirmation can precede answer narration, so the next
-    wait() must still see any answer narration that arrives just after the
-    confirm action exposes a fresh choice_request.
-    """
-    story_types = {"narration", "dialogue", "auto_skipped"}
-    prefetched = getattr(ctx.client, "_prefetched_events", []) or []
-    if any(event.get("type") in story_types for event in prefetched):
-        return
-    stop_at = time.monotonic() + 1.0
-    if deadline is not None:
-        stop_at = min(stop_at, deadline)
-    while time.monotonic() < stop_at:
-        remaining = stop_at - time.monotonic()
-        if remaining <= 0:
-            return
-        try:
-            events = poll_preserving_events(
-                ctx.client,
-                timeout=min(0.2, remaining),
-            )
-        except Exception:
-            return
-        if any(event.get("type") in story_types for event in events or []):
-            return
-
-
-def handle_screenshot(ctx: HandlerContext, params: dict) -> dict:
-    """Take a screenshot of the current game screen."""
-    timeout = 10.0
-    for key in ("_result_deadline", "_transport_deadline"):
-        deadline = params.get(key)
-        if isinstance(deadline, (int, float)):
-            timeout = min(timeout, max(0.0, deadline - time.monotonic()))
-    if timeout <= 0:
-        return refusal("screenshot_deadline_expired", "No screenshot: the call's time budget expired.")
-    img = (_call_with_timeout(ctx.client.screenshot, timeout) if params.get("marks", True)
-           else ctx.client.screenshot(timeout=timeout, marks=False))
-    if not img:
-        # Name the cause, as the CLI does: bridge down, paused
-        # delivery, a busy reservation or a failed capture in the game.
-        failure = getattr(ctx.client, "last_screenshot_failure", None)
-        failure = failure if isinstance(failure, dict) else {}
-        if failure.get("reason") == "bridge_unavailable":
-            return _bridge_unavailable_reply()
-        error = failure.get("error")
-        reason = failure.get("reason") or "screenshot_unavailable"
-        message = ("No screenshot: {}".format(error) if isinstance(error, str) and error
-                   else "No screenshot available")
-        if failure.get("sent"):
-            # The capture was requested; only its frame is missing.
-            return {"ok": False, "success": False, "reason": reason, "error": message}
-        return refusal(reason, message)
-    if ctx.hooks.format_screenshot:
-        img = ctx.hooks.format_screenshot(img)
-    return {"screenshot_base64": img}
-
-
 def _bridge_unavailable_reply(**fields):
     """The one refusal for a bridge that did not answer (R1-1).
 
@@ -56577,6 +58468,8 @@ def handle_back(ctx: HandlerContext, params: dict) -> dict:
 # bridge answers, and for bridge readiness plus that phase when the bridge
 # still has to be started (see handle_launch and _launch_startup_reserve).
 _LAUNCH_SETUP_RESERVE_S = 15.0
+
+
 _LAUNCH_STARTUP_RESERVE_S = BRIDGE_READINESS_TIMEOUT_S + _LAUNCH_SETUP_RESERVE_S
 
 
@@ -56595,8 +58488,12 @@ def _launch_startup_reserve(ctx: HandlerContext) -> float:
     except Exception:
         up = False
     return _LAUNCH_SETUP_RESERVE_S if up else _LAUNCH_STARTUP_RESERVE_S
+
+
 # One bounded profile POST the parent sends after the child's receipt.
 _LAUNCH_PARENT_HEADROOM_S = 10.0
+
+
 # Room for JSON-RPC dispatch and the 1 s readiness probe before handle_launch
 # checks remaining budget, so passing the advertised integer maximum succeeds.
 _LAUNCH_ADVERTISED_HEADROOM_S = 2.0
@@ -56621,7 +58518,10 @@ def launch_timeout_limit(budget: float) -> float:
 # The CLI launcher's own connect window when no --timeout is passed.
 _LAUNCHER_DEFAULT_CONNECT_S = 90.0
 
+
 _BACK_ALL_MAX_STEPS = 8
+
+
 # Let a queued Hide/Return run (screen timer, ~10 ms) before the next
 # back re-checks what is showing; without it the second step sees the
 # same overlay and queues a duplicate.
@@ -56634,6 +58534,8 @@ _BACK_ALL_VERDICT = {
     (True, "refused"): "partial", (True, "failed"): "partial",
     (False, "refused"): "refused", (False, "failed"): "failed",
 }
+
+
 _BACK_ALL_STOP_LINE = {"refused": "Stopped by a refusal", "failed": "Stopped by a failure"}
 
 
@@ -56652,967 +58554,6 @@ def _classify_back_all_step(result: dict) -> str:
     if reason in ("nothing_to_close", "choice_active", "custom_called_screen", "custom_modal"):
         return reason
     return "refusal" if verdict.kind == "refused" else "failure"
-
-
-def handle_back_all(ctx: HandlerContext, params: dict) -> dict:
-    """Close overlay/menu screens until the world screen is back.
-
-    A bounded loop over the shim's ``back`` with ``overlays_only`` set, so
-    the shim refuses (``nothing_to_close``) instead of sending a bare
-    Return() into a say interaction once nothing dismissable is showing.
-    A called screen, a modal the shim cannot safely close, or a live choice
-    is a clean batch boundary; its individual back refusal is retained as
-    guidance. Unexpected refusals and uncertain execution fail the batch.
-    Reverses navigation only: it never runs a forward action.
-    """
-    if ctx.hooks.before_action:
-        ctx.hooks.before_action("back_all", dict(params or {}))
-    step_params = dict(params or {})
-    step_params.pop("command_nonce", None)
-    closed = 0
-    stopped_by = "max_steps"
-    refusal: dict | None = None
-    boundary: dict | None = None
-    deadlines = [params[key] for key in ("_result_deadline", "_transport_deadline")
-                 if isinstance(params.get(key), (int, float))]
-    deadline = min(deadlines) if deadlines else None
-    if deadline is not None:
-        # _run_transport_bounded_command reads _transport_deadline only.
-        step_params["_transport_deadline"] = deadline
-
-    def _remaining() -> float | None:
-        return None if deadline is None else deadline - time.monotonic()
-
-    for _ in range(_BACK_ALL_MAX_STEPS):
-        remaining = _remaining()
-        if remaining is not None and remaining <= 0:
-            stopped_by = "deadline"
-            break
-        result = _run_transport_bounded_command(
-            ctx, "back", step_params, overlays_only=True)
-        outcome = _classify_back_all_step(result)
-        if outcome != "closed":
-            stopped_by = outcome
-            if outcome in ("outcome_unconfirmed", "refusal", "failure"):
-                refusal = result
-            else:
-                boundary = result
-            break
-        closed += 1
-        if _BACK_ALL_SETTLE_S:
-            remaining = _remaining()
-            time.sleep(_BACK_ALL_SETTLE_S if remaining is None
-                       else max(0.0, min(_BACK_ALL_SETTLE_S, remaining)))
-    remaining = _remaining()
-    if remaining is not None and remaining <= 0:
-        # No fresh state read past the deadline: report what was done.
-        out = {"ok": True, "success": True}
-        deadline_note = (
-            "back_all ran out of its time budget; the current screen was "
-            "not re-read. Call {} to see where you are.".format(tool_ref("state")))
-    else:
-        state_params = {"brief": True}
-        if deadline is not None:
-            state_params["_result_deadline"] = deadline
-        out = handle_state(ctx, state_params)
-        deadline_note = None
-        if out.get("error"):
-            # The closes happened; only the follow-up read failed.
-            followup = dict(out)
-            deadline_note = ("back_all closed what it could, but the follow-up state "
-                             "read failed: {}. Call {} to see where you are.".format(
-                                 str(out["error"]).rstrip(". "), tool_ref("state")))
-            out = {"state_read_failure": followup}
-    # Without a refusal the loop ended where it should (nothing left to
-    # close, or a bound); the state read alone carries no success flag.
-    out["ok"] = True
-    out["success"] = True
-    out["closed"] = closed
-    out["stopped_by"] = stopped_by
-    summary = "back_all: closed {} screen{}.".format(
-        closed, "" if closed == 1 else "s")
-    # (intra-package import stripped by build)
-    pass
-    step_kind = action_verdict(refusal).kind if refusal is not None else None
-    batch = (None if refusal is None or stopped_by == "outcome_unconfirmed"
-             else _BACK_ALL_VERDICT[(closed > 0, step_kind)])
-    if refusal is not None:
-        # A fresh state read cannot prove what the last command did: keep
-        # its complete receipt.
-        out["stopped_command"] = dict(refusal)
-        stop_line = _BACK_ALL_STOP_LINE.get(step_kind, "Stopped")
-    if batch == "partial":
-        # Screens closed before the step stopped: partial progress, not
-        # "nothing ran". The step's evidence stays in its receipt.
-        out["partial"] = True
-        summary += " {}: {}".format(stop_line, render_game_label(
-            str(refusal.get("error") or refusal.get("reason") or "back did not close")))
-    elif batch is not None:
-        # Nothing closed: the batch reads as its step's verdict.
-        out["success"] = False
-        out["ok"] = False
-        out["reason"] = refusal.get("reason")
-        if batch == "refused":
-            out["execution_applied"] = False
-        out["error"] = str(refusal.get("error") or "back refused")
-        summary += " {}.".format(stop_line)
-    elif refusal is not None:
-        out["success"] = False
-        out["ok"] = False
-        # The recovery fields public clients use for an unconfirmed step.
-        for key in ("reason", "confirmed", "accepted", "applied",
-                    "acceptance_unknown", "outcome_unknown", "outcome_unconfirmed",
-                    "mutation_may_have_applied", "retry_safe", "transaction_state",
-                    "command_nonce", "nonce", "execution_pending", "execution_started",
-                    "execution_applied"):
-            if key in refusal:
-                out[key] = refusal[key]
-        # The step's generic retry advice does not apply to this batch:
-        # back_all does not accept a nonce for resuming the whole climb.
-        # Keep the original advice only in its exact stopped receipt.
-        out["error"] = (
-            "The last close command executed; its completion is unconfirmed."
-            if refusal.get("execution_applied") else
-            "The last close may have executed; its outcome is unconfirmed.")
-        summary += " The last close is unconfirmed and is not included in this count."
-        nonce = refusal.get("command_nonce") or refusal.get("nonce")
-        if nonce:
-            out["command_nonce"] = nonce
-            out["nonce_kind"] = "command"
-            out["error"] += " Last back step command nonce: {}.".format(nonce)
-        out["error"] += " Inspect state; rerunning back_all would submit new close commands."
-    elif boundary is not None:
-        # The individual back correctly refused to choose a story branch.
-        # Retain that receipt and guidance without failing the safe climb.
-        out["stopped_command"] = dict(boundary)
-        if stopped_by != "nothing_to_close":
-            # The refusal can quote game-authored names; the hint shares the
-            # summary's one row in both MCP and CLI output.
-            out["hint"] = render_game_label(
-                boundary.get("error") or "Use the visible control to continue.")
-            summary += " " + out["hint"]
-    elif stopped_by == "max_steps":
-        out["warning"] = (
-            "back_all reached its {}-step limit. Inspect the current state "
-            "before deciding whether another screen needs closing.".format(_BACK_ALL_MAX_STEPS))
-    if deadline_note and batch not in ("refused", "failed"):
-        # Nothing closed and the step refused or failed: the batch is that
-        # step's verdict, not partial progress whose screen went unread.
-        out["warning"] = (out["warning"] + "\n" if out.get("warning") else "") + deadline_note
-        out["partial"] = True
-    previous_text = out.get("text")
-    out["text"] = summary if not previous_text else (
-        summary + "\n\n" + str(previous_text))
-    if ctx.hooks.after_command:
-        out = ctx.hooks.after_command("back_all", out)
-    return out
-
-
-def _handle_story_navigation_command(
-    ctx: HandlerContext,
-    params: dict,
-    *,
-    tool_name: str,
-    command_name: str,
-) -> dict:
-    """Run one normal story navigation command through the shim."""
-    unread = 0
-    held_line = False
-    deadline = _reply_deadline(params or {})
-    budget_left = not isinstance(deadline, (int, float)) or deadline - time.monotonic() > 1.0
-    if (command_name in ("rewind", "replay", "advance") and not (params or {}).get("command_nonce")
-            and budget_left):
-        # One rollback steps back one checkpoint from the game's real
-        # position, not from the last line the agent read. Advance likewise
-        # dismisses the line showing now, which may be one the agent has not
-        # received yet.
-        if command_name == "advance":
-            # (intra-package import stripped by build)
-            pass
-            raw = _navigation_state(ctx)
-            held_line = bool(raw and (held_for_advance(raw) or line_held_for_click(raw)))
-            unread = _undelivered_story_count(ctx, raw)
-        else:
-            unread = _undelivered_story_count(ctx)
-    if ctx.hooks.before_action:
-        ctx.hooks.before_action(tool_name, dict(params or {}))
-    extra = {}
-    if command_name == "rewind" and (params or {}).get("to"):
-        extra["to"] = params["to"]
-        if "count" in params:
-            extra["count"] = params["count"]
-    result = _run_transport_bounded_command(ctx, command_name, params, **extra)
-    if (held_line and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
-            and result.get("success") is True
-            and not result.get("pending") and not result.get("execution_pending")
-            and not result.get("outcome_unconfirmed")):
-        budget = STORY_READ_SECONDS if deadline is None else deadline - time.monotonic()
-        if budget > 0 and not cancellation_requested():
-            waited = handle_wait(ctx, dict(timeout=budget, _result_deadline=deadline, _min_wait=.3,
-                                           format=(params or {}).get("format", ctx.output_format)))
-            waited = _split_earlier_action(result, waited)
-            result["wait"] = waited
-            _merge_newer_render(result, waited, keep_story=False)
-    if unread and isinstance(result, dict) and result.get("success") is True:
-        if command_name == "rewind" or "wait" not in result:
-            result["unread_story"] = True
-        if command_name == "rewind" or "wait" in result:
-            # The follow-up read owns any remaining unread flag. Preserve
-            # its guidance as well as the earlier position of the reader.
-            note = ("{} story line(s) were waiting to be delivered when you "
-                    "called {}; it moved from the game's current position, which was past what you "
-                    "had received.".format(unread, tool_name))
-            result["warning"] = " ".join(filter(None, (note, result.get("warning"))))
-        else:
-            result.setdefault("warning", "{} story line(s) were waiting to be delivered when you called {}; "
-                "it moved from the game's current position, which is past what you have received. Call "
-                "{} to read them and see where it landed.".format(unread, tool_name, tool_ref("wait")))
-    result = _recover_advance_menu_race(
-        ctx, result, params, command_name=command_name)
-    if command_name == "rewind":
-        result = _read_rewind_landing(ctx, result, params)
-        if unread and isinstance(result, dict) and result.get("success") is True:
-            # The landing read's render clears the flag; the game was still
-            # ahead of the reader when the rewind was asked.
-            result["unread_story"] = True
-    if (
-        isinstance(result, dict)
-        and result.get("nonce")
-        and not result.get("action_nonce")
-    ):
-        result.setdefault("command_nonce", result["nonce"])
-        result.setdefault("nonce_kind", "command")
-        result.setdefault(
-            "nonce_guidance",
-            "This command nonce can only recover the same {} call; it is not an "
-            "act transaction nonce and must not be passed to "
-            "{}.".format(tool_name, tool_ref("wait", action_nonce=...)),
-        )
-    if ctx.hooks.after_command:
-        result = ctx.hooks.after_command(command_name, result)
-    return result
-
-
-REWIND_LANDING_TIMEOUT = 5.0
-
-
-def _release_rewind_hold(ctx: HandlerContext, deadline: float | None = None, *,
-                         hold: int | None = None) -> bool:
-    """A caller's wait, or an act that ran, after a rewind resumes the game's pacing.
-
-    The landing holds auto-advance, auto-forward and single-choice auto-skip
-    so a rewind reads, and repeats, from where it landed. The rewind's own
-    landing read keeps the hold; the agent's next wait or applied act lets
-    them run again if they were on. Only the hold this call saw is released
-    (a newer rewind's stays), and only before ``deadline``. ``hold`` names
-    the one serial the caller may release (an act's: the hold it was
-    admitted on); another hold is left alone. True once it was released.
-    """
-    def held_serial(until: float):
-        # The bridge's cached state, not a game round trip: a CLI call is a
-        # new process without the last poll's view. A private read: it
-        # delivers nothing to the caller.
-        remaining = until - time.monotonic()
-        if remaining <= 0 or cancellation_requested():
-            return None
-        with private_read(ctx.client):
-            raw = _call_with_timeout(ctx.client.state, remaining)
-        status = ((raw.get("game_state") or {}).get("playback_status")
-                  if isinstance(raw, dict) else None)
-        if not isinstance(status, dict) or status.get("pause_reason") != "held_for_advance":
-            return None
-        return status.get("rewind_hold")
-
-    if deadline is None:
-        deadline = time.monotonic() + 2.0
-    try:
-        serial = held_serial(deadline)
-        if serial is None or (hold is not None and serial != hold):
-            return False  # Not held, a hold without a name, or another rewind's hold.
-        released = _run_transport_bounded_command(
-            ctx, "release_rewind_hold", {"_transport_deadline": deadline}, hold=serial)
-        if not (isinstance(released, dict) and released.get("released")):
-            return False  # Still held: advance() continues, and the reply says so.
-        # The wait must not return on the held sample published before the
-        # release: give the next published state a moment to show it.
-        until = min(deadline, time.monotonic() + 1.5)
-        while held_serial(until) == serial:
-            time.sleep(min(0.05, max(0.0, until - time.monotonic())))
-        return True
-    except Exception:
-        return False
-
-
-def _reply_deadline(params: dict) -> float | None:
-    """The earliest of the caller's result and response deadlines, or None."""
-    deadlines = [(params or {}).get(key) for key in ("_result_deadline", "_response_deadline")]
-    deadlines = [value for value in deadlines if isinstance(value, (int, float))]
-    return min(deadlines) if deadlines else None
-
-
-def _read_rewind_landing(ctx: HandlerContext, result: dict, params: dict) -> dict:
-    """An applied rewind's reply shows where it landed.
-
-    The bridge keeps each rewind's landing on its command, as the game showed
-    it: the rolled-back notice, the page up to the frame held for that rewind,
-    and that frame's hold. Every reply about this rewind is rendered from that
-    record, never from what the game shows now, so the same nonce always
-    describes the same landing. The original reply waits for it within its
-    budget and delivers its rows; a read back by command_nonce delivers
-    nothing. Without a record (not kept in time, evicted, or abandoned: the
-    hold was released or another rollback came first) the receipt stands and
-    its reply points to state().
-    """
-    # (intra-package import stripped by build)
-    pass
-    if not isinstance(result, dict) or action_outcome(result) != "applied":
-        return result
-    nonce = result.get("nonce")
-    if not isinstance(nonce, str) or not nonce:
-        return result
-    deadline = _reply_deadline(params)
-    if (params or {}).get("command_nonce"):
-        until = time.monotonic() + 2.0
-        if deadline is not None:
-            until = min(until, deadline - 0.5)
-        landing = _kept_rewind_landing(ctx, nonce, until)
-        if landing is None or landing.get("abandoned"):
-            return result
-        return _render_rewind_landing(ctx, result, nonce, landing, params, original=False)
-    timeout = REWIND_LANDING_TIMEOUT
-    if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic() - 0.5)
-    if timeout <= 0:
-        return result
-    until = time.monotonic() + timeout
-    while True:
-        landing = _kept_rewind_landing(ctx, nonce, until)
-        if landing is not None:
-            if landing.get("abandoned"):
-                return result
-            return _deliver_rewind_landing(ctx, result, nonce, landing, params)
-        if time.monotonic() >= until or cancellation_requested():
-            return result
-        time.sleep(min(0.05, max(0.0, until - time.monotonic())))
-
-
-def _deliver_rewind_landing(ctx: HandlerContext, result: dict, nonce: str, landing: dict,
-                            params: dict) -> dict:
-    """The original reply: one wait delivers, from the reader's position.
-
-    The wait delivers in stream order whatever the reader has not read
-    (story from before the rewind, the rolled-back notice, the landing, its
-    status rows, a later screen under the same hold) and binds the controls
-    it may offer. It reads on until it has delivered the stream through the
-    landing's frame (a rolled-back notice read early is not the landing),
-    within the caller's deadline. It does not release the hold. What the
-    rewind did (its hold, whether it came back, its cursor) is the kept
-    landing's.
-    """
-    # (intra-package import stripped by build)
-    pass
-    # What the rewind did is known now; the read below adds what it can.
-    _state_landing_outcome(result, landing)
-    outcome_guidance = result.get("pacing_guidance")
-    # The read gets its own budget: waiting for the kept landing (a slow or
-    # loaded game) must not leave it too little time to deliver the landing.
-    read_until = time.monotonic() + REWIND_LANDING_TIMEOUT
-    deadline = _reply_deadline(params)
-    if deadline is not None:
-        read_until = min(read_until, deadline - 0.5)
-    if read_until <= time.monotonic():
-        return result  # What the rewind did stands; state() shows the screen.
-    wait_params = {"timeout": read_until - time.monotonic(), "_result_deadline": read_until}
-    if type(landing.get("frame_seq")) is int:
-        wait_params["_deliver_through"] = landing["frame_seq"]
-    if "format" in params:
-        wait_params["format"] = params["format"]
-    # Every row the read hands over, so none is lost if the reply cannot
-    # use the read: they go back to the next wait().
-    consumed = []
-    hook = ctx.hooks.on_event
-
-    def on_events(batch):
-        consumed.extend(event for event in batch if isinstance(event, dict))
-        return hook(batch) if hook else None
-
-    wait_params["_on_events"] = on_events
-    try:
-        waited = handle_wait(ctx, wait_params)
-    except Exception:
-        # (intra-package import stripped by build)
-        pass
-        preserve_prefetched_events(ctx.client, consumed)
-        return result
-    if not isinstance(waited, dict):
-        # (intra-package import stripped by build)
-        pass
-        preserve_prefetched_events(ctx.client, consumed)
-        return result
-    # An earlier act's verdict the read drained is that act's, told on its
-    # own line; it does not decide what the rewind's read delivered.
-    waited = _split_earlier_action(result, waited)
-    ended = False
-    if action_outcome(waited) in ("refused", "unconfirmed", "failed"):
-        ended = "reservation_ended" in (waited.get("reason"), (waited.get("transaction") or {}).get("reason"))
-        if ended:
-            # The game is gone: what the rewind did is history, not a hold.
-            _drop_landing_hold(result, landing)
-            if isinstance(waited.get("error"), str):
-                result.setdefault("warning", waited["error"])
-            if not (consumed or waited.get("_delivered_output")):
-                return result
-        elif not (consumed or waited.get("_delivered_output")):
-            return result  # Nothing read: what the rewind did stands; state() shows the screen.
-        # The read failed after it consumed story (an outage): what it read
-        # is delivered, and the landing is not claimed as shown.
-        waited = {key: value for key, value in waited.items() if key not in _ACTION_VERDICT_KEYS}
-        waited["_delivered_through"] = False
-    result["wait"] = waited
-    _merge_newer_render(result, waited, keep_story=False)
-    if ended or _landing_screen_gone(waited, landing):
-        # The read reached a closure or the title: its rows say so, and no
-        # hold is left to describe.
-        for rendered in (result, waited):
-            _drop_landing_hold(rendered, landing)
-    elif waited.get("_delivered_through") is False:
-        # The read stopped (deadline, outage) before the landing: what it
-        # delivered stands (it may end before the rolled-back notice, so it
-        # is not where the game is), with what the rewind did and state()
-        # for the screen. wait() would release the hold.
-        kept = landing.get("status") if isinstance(landing.get("status"), dict) else {}
-        stopped = ("The game rolled back; this reply stopped before showing where it landed. "
-                   "Call {} for the current screen.".format(tool_ref("state")))
-        if kept.get("rewind_returned") is True:
-            stopped = "This rewind came back to where it started. " + stopped
-        for rendered in (result, waited):
-            rendered.pop("unread_story", None)
-            rendered["playback_status"] = dict(kept)
-            rendered["pacing_guidance"] = stopped
-    else:
-        _apply_landing_status(result, landing, nonce, outcome_guidance)
-    _attach_landing_cursor(result, landing)
-    return result
-
-
-def _kept_rewind_landing(ctx: HandlerContext, nonce: str, until: float) -> dict | None:
-    """The bridge's record of this rewind's landing, or its abandoned mark
-    (a private receipt read)."""
-    remaining = until - time.monotonic()
-    read = getattr(ctx.client, "rewind_landing", None)
-    if remaining <= 0 or read is None:
-        return None
-    try:
-        with private_read(ctx.client):
-            landing = _call_with_timeout(functools.partial(read, nonce), remaining)
-    except Exception:
-        return None
-    if isinstance(landing, dict) and landing.get("abandoned") is True:
-        return landing  # No landing will be kept for this rewind.
-    if not (isinstance(landing, dict) and isinstance(landing.get("rows"), list) and landing["rows"]
-            and isinstance(landing["rows"][0], dict)):
-        return None
-    return landing
-
-
-def _render_rewind_landing(ctx: HandlerContext, result: dict, nonce: str, landing: dict, params: dict,
-                           *, original: bool = False) -> dict:
-    """A rewind read back by its nonce: the kept landing, delivering nothing."""
-    # (intra-package import stripped by build)
-    pass
-    rendered = build_rewind_landing_render(
-        landing, fmt=handler_format(params.get("format", ctx.output_format))
-    )
-    result["wait"] = rendered
-    _merge_newer_render(result, rendered, keep_story=False)
-    return finalize_rewind_landing_reply(result, landing)
-
-
-def _navigation_state(ctx):
-    if type(getattr(ctx.client, "cursor", None)) is int:
-        try:
-            with private_read(ctx.client):
-                return ctx.client.state() or {}
-        except Exception:
-            pass
-    return {}
-
-
-def _undelivered_story_count(ctx: HandlerContext, state=None) -> int:
-    """Story rows waiting for delivery (held, or retained past delivery).
-
-    Navigation tools move the game and wait() delivers story, so this is
-    simply the shared delivery rule applied to story rows. Rows poll()
-    drops (restored snapshots) are never delivered and never count.
-    """
-    if type(getattr(ctx.client, "cursor", None)) is not int:
-        return 0  # Legacy clients without stream coordinates.
-    if state is None:
-        state = _navigation_state(ctx)
-    rows = {}
-    for row in ((state or {}).get("transcript") if isinstance(state, dict) else None) or ():
-        if isinstance(row, dict) and type(row.get("_seq")) is int:
-            rows[row["_seq"]] = row
-    for event in getattr(ctx.client, "_prefetched_events", None) or ():
-        if isinstance(event, dict) and type(event.get("_seq")) is int:
-            rows.setdefault(event["_seq"], event)
-    generation = state.get("reset_generation") if isinstance(state, dict) else None
-    return sum(1 for row in rows.values()
-               if row.get("type") in _VISIBLE_STORY_EVENT_TYPES and not row.get("restored_snapshot")
-               and not _story_row_delivered(ctx, row, generation))
-
-
-def _recover_advance_menu_race(
-    ctx: HandlerContext,
-    result: dict,
-    params: dict,
-    *,
-    command_name: str,
-) -> dict:
-    """Attach the choice that became active while advance was queued."""
-    if command_name != "advance" or not isinstance(result, dict):
-        return result
-    error = str(result.get("error") or "")
-    if (result.get("success") is not False
-            or result.get("reason") != "choice_active"):
-        # Only a choice that became active is that refusal's cause. A game
-        # menu or a modal panel covers any request beneath it: attaching that
-        # request rendered numbers that are not on screen.
-        return result
-
-    # The command-result poll and its final authoritative /state lookup both
-    # cache the pending request they observed.  Prefer that exact snapshot:
-    # the command may have consumed the entire caller deadline, but rendering
-    # already-observed state costs no I/O and closes the race that caused the
-    # refusal in the first place.
-    cached_pending = None
-    fresh_pending = getattr(ctx.client, "_fresh_cached_pending", None)
-    if callable(fresh_pending):
-        try:
-            cached_pending = fresh_pending()
-        except Exception:
-            cached_pending = None
-    current = None
-    # A cached request proves what exists, not that its preceding story reached
-    # the caller. Only reuse it after the stream passed its position, with no
-    # earlier story still held in prefetch. Otherwise use the normal state path.
-    cursor = getattr(ctx.client, "cursor", None)
-    if isinstance(cached_pending, dict) and type(cursor) is int:
-        sequence = cached_pending.get("_seq")
-        if (type(sequence) is not int or not 0 < sequence <= cursor
-                or not _decision_prefix_delivered(ctx, {"pending_request": cached_pending})):
-            cached_pending = None
-    if isinstance(cached_pending, dict):
-        raw = {
-            "status": "waiting_for_input",
-            "pending_request": cached_pending,
-        }
-        data = _build_decision_state_data(raw)
-        cached = getattr(ctx.client, "last_presentation", {})
-        if (isinstance(cached, dict) and isinstance(cached.get("decision"), dict)
-                and cached["decision"].get("request_id") == request_decision_id(cached_pending)):
-            set_presentation(data, snapshot=cached.get("snapshot"), decision=cached["decision"])
-        if ctx.hooks.after_state:
-            data = ctx.hooks.after_state(data)
-        current = format_state_text(
-            data,
-            verbose=True,
-            fmt=params.get("format", ctx.output_format),
-            anomalies=ctx.anomaly_visibility,
-            footer_only=True,
-        )
-        current["_data"] = data
-        if not _has_actionable_rendered_state(current):
-            # A request alone cannot show the other controls a menu of only
-            # disabled options leaves; read the whole state.
-            current = None
-
-    deadline = params.get("_transport_deadline")
-    if not isinstance(deadline, (int, float)):
-        deadline = params.get("_result_deadline")
-    if not isinstance(deadline, (int, float)):
-        deadline = time.monotonic() + 2.0
-    if current is None and time.monotonic() >= float(deadline):
-        result["pacing_guidance"] = "Call {} to read the story and receive the current menu in order.".format(
-            tool_ref("wait"))
-        return result
-
-    if current is None:
-        state_params = {
-            "brief": False,
-            "_result_deadline": float(deadline),
-        }
-        if "format" in params:
-            state_params["format"] = params["format"]
-        try:
-            current = handle_state(ctx, state_params)
-        except Exception:
-            return result
-    if current.get("unread_story"):
-        result["unread_story"] = True
-        result["pacing_guidance"] = current["pacing_guidance"]
-        return result
-    if not current.get("pending"):
-        return result
-
-    # The refusal remains a refusal: advance did not mutate the game. Expose
-    # only the live decision that caused it so the next numeric act is bound to
-    # the authoritative request rather than forcing a separate state() call.
-    _merge_newer_render(result, current, keep_story=False)
-    publish(ctx, result, kind="read")
-    disabled_only = _disabled_options_state(current) if result.get("reason") == "choice_active" else None
-    if disabled_only:
-        # "Use act()" alone sent the agent back to the greyed-out options.
-        error = "Nothing advances here. " + _all_options_disabled_hint(disabled_only)
-    result["error"] = error
-    result["ok"] = False
-    result["success"] = False
-    result["_advance_menu_race_exposed"] = True
-    return result
-
-
-def _transport_timeout_before_submission() -> dict:
-    # (intra-package import stripped by build)
-    pass
-    return transport_timeout_before_submission()
-
-
-def _command_nonce_argument_error(params: dict) -> dict | None:
-    if 'command_nonce' in params and (not isinstance(params['command_nonce'], str)
-                                      or not params['command_nonce'].strip()):
-        return refusal('invalid_command_nonce',
-                       'command_nonce must be a nonempty string when supplied; omit it for a new command.',
-                       accepted=False, submission_attempted=False)
-    return None
-
-
-def _run_transport_bounded_command(
-    ctx: HandlerContext, command_name: str, params: dict, **args: Any,
-) -> dict:
-    invalid = _command_nonce_argument_error(params)
-    if invalid is not None:
-        return invalid
-    deadline = params.get("_transport_deadline")
-    command_nonce = params.get("command_nonce")
-    if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
-        result = _transport_timeout_before_submission()
-        if command_nonce and command_name != 'save':
-            return _command_observation_unavailable(result, command_nonce)
-        return _save_preflight_refusal(result, command_nonce) if command_name == "save" else result
-    command = ctx.client.command
-    try:
-        supports_deadline = any(
-            parameter.name == "_deadline"
-            or parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in inspect.signature(command).parameters.values()
-        )
-    except (TypeError, ValueError):
-        supports_deadline = True
-    command_args = dict(args)
-    if command_nonce:
-        command_args["_nonce"] = command_nonce
-    if supports_deadline and isinstance(deadline, (int, float)):
-        return command(
-            command_name,
-            _deadline=deadline,
-            **command_args,
-        )
-    if isinstance(deadline, (int, float)):
-        result = {
-            **_transport_timeout_before_submission(),
-            "error": "Did not mutate the game - bounded command unsupported.",
-        }
-        if command_nonce and command_name != 'save':
-            return _command_observation_unavailable(result, command_nonce)
-        return _save_preflight_refusal(result, command_nonce) if command_name == "save" else result
-    return command(command_name, **command_args)
-
-
-def handle_advance(ctx: HandlerContext, params: dict) -> dict:
-    """Advance one dialogue interaction without enabling auto-forward."""
-    return _handle_story_navigation_command(
-        ctx,
-        params,
-        tool_name="advance",
-        command_name="advance",
-    )
-
-
-def handle_rewind(ctx: HandlerContext, params: dict) -> dict:
-    """Move one normal Ren'Py rollback/checkpoint backward, or to the last choice."""
-    to = (params or {}).get("to")
-    if to not in (None, "choice"):
-        return refusal("invalid_arguments", 'The to argument of rewind accepts only "choice".')
-    counted = "count" in (params or {})
-    count = params["count"] if counted else 1
-    if type(count) is not int or count < 1 or (counted and to != "choice"):
-        return refusal("invalid_arguments",
-                       'count is a whole number of choices, 1 or more, used with to="choice".')
-    result = _handle_story_navigation_command(
-        ctx,
-        params,
-        tool_name="rewind",
-        command_name="rewind",
-    )
-    # (intra-package import stripped by build)
-    pass
-    # (intra-package import stripped by build)
-    pass
-    reachable = result.get("reachable") if isinstance(result, dict) else None
-    if (isinstance(result, dict) and result.get("reason") == "fewer_earlier_choices"
-            and type(reachable) is int and reachable > 0):
-        # In the caller's own syntax: the CLI takes the count after --to-choice.
-        retry = (tool_ref("rewind", to="choice", count=reachable) if _TEXT_INTERFACE[0] == "mcp"
-                 else "the CLI `rewind --to-choice {}` command".format(reachable))
-        result["error"] = "{} Use {} to go back to the earliest of them.".format(
-            str(result.get("error") or "").rstrip(), retry)
-    if isinstance(result, dict) and action_outcome(result) == "applied":
-        message = _rewind_outcome_message(result, params, to, count)
-        if message:
-            result.setdefault("message", message)
-    return result
-
-
-def handle_replay(ctx: HandlerContext, params: dict) -> dict:
-    """Roll forward after a prior story rollback."""
-    return _handle_story_navigation_command(
-        ctx,
-        params,
-        tool_name="replay",
-        command_name="replay",
-    )
-
-
-def handle_save(ctx: HandlerContext, params: dict) -> dict:
-    """Save the game."""
-    refused = _validate_slot_command_arguments(params, 'save')
-    if refused is not None:
-        return refused
-    if 'name' in params and not isinstance(params['name'], str):
-        return _slot_argument_refusal("save", "Save name must be text. Nothing was saved.")
-    if isinstance(params.get('name'), str) and not params['name'].strip():
-        # A blank name is not a bare (quick) save, which rotates quick saves.
-        return _slot_argument_refusal(
-            "save", "Save name must not be blank; omit name for a quick save. Nothing was saved.")
-    overwrite = params.get("overwrite")
-    if "overwrite" in params and not isinstance(overwrite, bool):
-        return _slot_argument_refusal("save", "overwrite must be a boolean. Nothing was saved.")
-    kwargs = {"overwrite": overwrite} if overwrite is not None else {}
-    if "other" in params and not isinstance(params["other"], bool):
-        return _slot_argument_refusal("save", "other must be a boolean. Nothing was saved.")
-    if params.get("other") is True:
-        # Shared saves: replacing the player's or another vnflight slot's, by choice.
-        kwargs["other"] = True
-    slot = params.get("slot")
-    display_name = params.get("name")
-    if (params.get("other") is False and params.get("command_nonce")
-            and not slot and not display_name and overwrite is None):
-        # A nonce alone can resend a lost save, including its overwrite permission.
-        kwargs["other"] = False
-    if isinstance(slot, str) and slot.startswith("_") and not slot.startswith("_vnf_dbg_"):
-        # Engine-internal slots ("_reload-N") start with "_" and saves never
-        # lists them: an agent save there would be hidden or clobber one.
-        return _slot_argument_refusal(
-            "save", "Save slots starting with '_' are reserved for the engine. "
-                    "Choose another slot or use name. Nothing was saved.")
-    if slot or display_name:
-        # A name without a slot is a named save — honor it instead of
-        # silently dropping the name and falling through to the default slot.
-        if not slot and display_name:
-            slot = _save_slot_from_display_name(str(display_name))
-            kwargs["name_derived"] = True
-        if slot:
-            kwargs["slot"] = str(slot)
-        if display_name:
-            kwargs["name"] = display_name
-        result = _run_transport_bounded_command(
-            ctx, "save", params, **kwargs)
-        if kwargs.get("name_derived") and isinstance(result, dict):
-            # The slot came from the name, so load(name=...) finds it (F-2).
-            result["_load_name"] = display_name
-    else:
-        result = _run_transport_bounded_command(ctx, "save", params, **kwargs)
-    if result.get("reason") == "transport_timeout_before_submission":
-        return result
-    if ctx.hooks.after_command:
-        result = ctx.hooks.after_command("save", result)
-    return result
-
-
-def _slot_argument_refusal(command: str, error: str) -> dict:
-    """A save/load argument the host refuses before anything is sent."""
-    return refusal("invalid_save_arguments" if command == "save" else "invalid_load_arguments",
-                   error, command=command, mutation_may_have_applied=False, retry_safe=True)
-
-
-def _validate_slot_argument(params: dict, command: str) -> dict | None:
-    if "slot" not in params or (isinstance(params["slot"], str) and params["slot"].strip()):
-        return None
-    return _slot_argument_refusal(
-        command, "slot must be non-empty text; omit it to use the default. Nothing was "
-                 + ("loaded" if command == "load" else "saved") + ".")
-
-
-def _validate_load_arguments(params: Any, *, internal: bool = True) -> dict | None:
-    refused = _validate_slot_command_arguments(params, 'load', internal=internal)
-    if refused is not None:
-        return refused
-    if "name" in params:
-        if "slot" in params:
-            return _slot_argument_refusal("load", "Use either slot or name, not both. Nothing was loaded.")
-        if not isinstance(params["name"], str) or not params["name"].strip():
-            return _slot_argument_refusal("load", "Load name must be non-empty text. Nothing was loaded.")
-    if "other" in params and not isinstance(params["other"], bool):
-        return _slot_argument_refusal("load", "other must be a boolean. Nothing was loaded.")
-    return None
-
-
-def _validate_slot_command_arguments(params: Any, command: str, *, internal: bool = True) -> dict | None:
-    # An unsupported selector must not silently become "load latest". The
-    # frontend owns its underscore bookkeeping keys (deadlines, the reply
-    # format); MCP drops any a caller sends, so none is a game-side argument.
-    # A raw command's own args (internal=False) may carry none of them.
-    allowed = {"slot", "name", "other", "command_nonce", "format"}
-    if command == 'save':
-        allowed.add('overwrite')
-    unknown = (sorted(str(key) for key in params if key not in allowed
-                      and not (internal and str(key).startswith("_")))
-               if isinstance(params, dict) else None)
-    if unknown == []:
-        return _validate_slot_argument(params, command)
-    detail = ("Unknown {} argument(s): {}.".format(command, ", ".join(unknown))
-              if unknown is not None else command.title() + " arguments must be an object.")
-    guidance = (" Nothing was loaded. Use slot returned by save or the name used to save it; "
-                "omit both only to load the newest quick save." if command == 'load' else
-                " Nothing was saved. Use slot for the physical save slot or name for a named save.")
-    return _slot_argument_refusal(command, detail + guidance)
-
-
-def handle_load(ctx: HandlerContext, params: dict) -> dict:
-    """Load a saved game."""
-    refused = _validate_load_arguments(params)
-    if refused is not None:
-        return refused
-    slot = params.get("slot")
-    named = {}
-    if "name" in params:
-        slot = _save_slot_from_display_name(params["name"])
-        named = {"name_derived": True, "display_name": params["name"]}
-    if params.get("other") is True:
-        # Shared saves: the player's or another vnflight slot's, loaded by choice.
-        named["other"] = True
-    elif params.get("other") is False and params.get("command_nonce") and not slot:
-        # A nonce can redeliver a lost submission. Keep an explicit refusal
-        # of shared-save permission until the client rules out such a send.
-        named["other"] = False
-    if "slot" in params or "name" in params:
-        result = _run_transport_bounded_command(
-            ctx, "load", params, slot=slot, **named)
-    else:
-        result = _run_transport_bounded_command(ctx, "load", params, **named)
-    # _result_succeeded counts an unknown acceptance as success; an
-    # unconfirmed load must not reconcile as a completed timeline jump
-    # A resumed nonce whose budget or
-    # read failed is unknown too: the shared verdict decides.
-    # (intra-package import stripped by build)
-    pass
-    unknown = action_outcome(result) in {"pending", "unconfirmed"}
-    if not unknown and result.get("reason") == "transport_timeout_before_submission":
-        return result
-    if result.pop("_load_observed", False):
-        return result
-    if not unknown and _result_succeeded(result):
-        restored_state = result.pop("_load_state", None)
-        reconcile = getattr(ctx.client, "reconcile_after_load", None)
-        if callable(reconcile):
-            reconcile(result)
-        _reconcile_applied_timeline_jump(ctx)
-        if (isinstance(restored_state, dict) or result.get("left_before_ready")
-                or result.get("left_after_ready")):
-            # Rows collected between the authoritative begin and ready frame
-            # belong before its decision. Deliver these occurrences once;
-            # static screen context must not stand in for consuming them.
-            # A load the game left before its first frame (a return to the
-            # title) has no frame: its rows tell what the game did next.
-            take_held = getattr(ctx.client, "_take_held_events", None)
-            # Unread story the load dropped is reported here, as for a load
-            # the game made itself: one notice, counted before the
-            # held rows are taken (its read holds what follows the boundary).
-            take_notice = getattr(ctx.client, "take_load_skip_notice", None)
-            notice = take_notice() if callable(take_notice) else None
-            fresh_events = take_held() if callable(take_held) else []
-            if isinstance(notice, dict):
-                fresh_events = [notice] + list(fresh_events)
-            if fresh_events:
-                fresh = format_wait_text(build_wait_data(fresh_events, None, False),
-                                         fmt=params.get("format", ctx.output_format))
-                _merge_newer_render(result, fresh, keep_story=True)
-        if isinstance(restored_state, dict):
-            # This is the exact atomic frame that proved readiness. Rendering
-            # another state read could silently bind a later, unseen menu.
-            data = _build_decision_state_data(restored_state)
-            if ctx.hooks.after_state:
-                data = ctx.hooks.after_state(data)
-            # Historical screen text is not fresh story, but the current
-            # modal's question is necessary to interpret its restored controls.
-            gs = restored_state.get("game_state") or {}
-            modal_texts = gs.get("modal_texts_by_screen") or {}
-            owned = [(tag, text) for tag in prompt_screens(gs)
-                     for text in modal_texts.get(tag, ())]
-            prompts = [text for _, text in owned]
-            if prompts:
-                data["_screen_texts"] = prompts
-                data["_screen_text_owners"] = [tag for tag, _ in owned]
-            else:
-                data.pop("_screen_texts", None)
-            restored = format_state_text(data, verbose=True,
-                                         fmt=params.get("format", ctx.output_format),
-                                         anomalies=ctx.anomaly_visibility, footer_only=True)
-            restored["_data"] = data
-            _merge_newer_render(result, restored, keep_story=True)
-            publish(ctx, result, kind="read")
-            # As state and back do: a custom-screen decision this reply
-            # shows lets the next wait confirm that same screen promptly.
-            _remember_delivered_actionable_screen(ctx, result, restored_state.get("screen"))
-    elif unknown:
-        # The old menu/automatic transaction is no longer safe to act on, but
-        # uncertainty is not permission to discard unread story. A later
-        # authoritative generation change will retire that held output.
-        _reset_timeline_context(ctx, clear_client_prefetch=False,
-                                clear_client_action_delivery=False)
-    if ctx.hooks.after_command:
-        result = ctx.hooks.after_command("load", result)
-    return result
-
-
-def handle_auto_skip(ctx: HandlerContext, params: dict) -> dict:
-    """Toggle auto-skip for single-choice menus."""
-    enabled = params.get("enabled")
-    if enabled is None and params.get("command_nonce"):
-        # A recovery repeats the original call. Run as a read-only query, it
-        # would report an unconfirmed change as nothing applied.
-        return refusal("invalid_arguments", "Did not run: recover an unconfirmed auto_skip by repeating "
-                       "the same call, with its enabled value and the same command_nonce.")
-    if enabled is None:
-        # Query mode is implemented by the shim's "set" command when value
-        # is omitted; there is no generic "get" command.
-        result = _run_readonly_command(
-            ctx, "set", params, key="auto_skip_single_choice")
-        mode = "query"
-    else:
-        result = _run_transport_bounded_command(
-            ctx, "set", params, key="auto_skip_single_choice", value=enabled)
-        mode = "update"
-
-    # ``set`` is the shim transport primitive, not the public operation. Keep
-    # it for diagnostics without making a read-only auto_skip() call look like
-    # a mutation to agents and API consumers.
-    if isinstance(result, dict):
-        result = dict(result)
-        result["transport_command"] = result.get("command", "set")
-        result["command"] = "auto_skip"
-        result["mode"] = mode
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -57703,705 +58644,10 @@ def _run_cli(ctx: HandlerContext, *args: str, timeout: float = 90,
     except Exception as e:
         return {"error": str(e)}
 
-
-def handle_launch(ctx: HandlerContext, params: dict) -> dict:
-    """Launch a visual novel game."""
-    game_id = params.get("game_id")
-    if not game_id:
-        return refusal("invalid_arguments", "Missing 'game_id' parameter")
-    raw_timeout = params.get("timeout")
-    try:
-        timeout = (
-            max(0.0, float(raw_timeout))
-            if raw_timeout is not None else None
-        )
-    except (TypeError, ValueError):
-        timeout = None
-    if timeout is not None and timeout <= 0:
-        return refusal("invalid_arguments", "Launch timeout must be greater than zero.")
-    deadline = params.get("_transport_deadline")
-    # Keep the receipt-producing child and the parent-owned profile command
-    # inside one transport budget. The child needs the startup reserve
-    # (bridge readiness + setup) beyond its connect window; the parent needs
-    # one bounded profile POST. Without a transport deadline (CLI, tests)
-    # the budget is simply what the requested connect window needs.
-    parent_profile_headroom = _LAUNCH_PARENT_HEADROOM_S
-    startup_reserve = _launch_startup_reserve(ctx)
-    remaining = (
-        float(deadline) - time.monotonic()
-        if isinstance(deadline, (int, float))
-        else (
-            (timeout if timeout is not None else _LAUNCHER_DEFAULT_CONNECT_S)
-            + startup_reserve + 5.0 + parent_profile_headroom
-        )
-    )
-    if remaining <= _LAUNCH_SETUP_RESERVE_S + parent_profile_headroom:
-        return _transport_timeout_before_submission()
-    # A child killed during bridge readiness never prints its receipt, and
-    # a connect bound cannot protect that phase: refuse up front when the
-    # startup reserve the launch actually needs cannot fit the budget.
-    if remaining - parent_profile_headroom < startup_reserve + 1.0:
-        return refusal(
-            "launch_startup_reserve_exceeds_budget",
-            f"Only {display_number(remaining)}s of response budget remain and this "
-            f"launch needs about {display_number(startup_reserve)}s of startup before "
-            "it can even connect. Retry with a fresh call, or ask the operator to "
-            "launch the game from the CLI and delegate its session to you, "
-            "then restart this MCP server with that session file.")
-    stop_result = None
-    if params.get("_stop_existing") and ctx.client.slot_prefix:
-        if timeout is not None and timeout > remaining - parent_profile_headroom - startup_reserve:
-            return refusal("launch_timeout_exceeds_transport_window",
-                           "Requested launch timeout exceeds the remaining synchronous transport window.")
-        # The private MCP replaces its selected game. Validate with the same
-        # local preflight as CLI launch before surrendering that live process.
-        # (intra-package import stripped by build)
-        pass
-        # (intra-package import stripped by build)
-        pass
-        try:
-            runtime = getattr(ctx.client, "session_runtime", None)
-            if runtime is None:
-                raise CredentialError("Private replacement requires its provisioned session")
-            prepared = prepare_session_launch(game_id, ctx.games_dir, timeout, isolated=bool(params.get("save_slot")))
-            prepare_launch_options(prepared, ctx.client.bridge_url,
-                save_slot=params.get("save_slot"), debug=params.get("debug"),
-                isolation_root=runtime.data_dir)
-            # Launch checks again after stop. An existing refusal must not
-            # cost the user the game currently bound to this session.
-            check_install_handoff(runtime, prepared.get("install_root"))
-        except (CredentialError, OSError, ValueError, TypeError) as exc:
-            return refusal("launch_preflight_failed", str(exc))
-        if startup_reserve > _LAUNCH_SETUP_RESERVE_S:
-            # The readiness probe already failed. Preserve the current game
-            # and binding; replacing it cannot repair a dead private bridge.
-            return _bridge_unavailable_reply()
-        # Stop the bound game: only the call's internal deadlines pass on,
-        # not the launch's own arguments.
-        stop_result = handle_stop(ctx, {key: value for key, value in params.items()
-                                        if str(key).startswith("_")})
-        # (intra-package import stripped by build)
-        pass
-        stop_kind = action_verdict(stop_result).kind
-        cleanup_unconfirmed = isinstance(stop_result, dict) and stop_result.get("cleanup_unconfirmed") is True
-        if stop_kind != "applied" or not _result_succeeded(stop_result) or cleanup_unconfirmed:
-            stop_summary = (
-                "The prior game's exit is unconfirmed; it may still be running. Stop it again "
-                "once it has exited before launching."
-                if cleanup_unconfirmed else
-                "The prior game's stop is not confirmed; it may already have stopped."
-                if stop_kind in {"pending", "unconfirmed"} else
-                "The prior game's stop failed or was refused."
-            )
-            return {
-                **stop_result,
-                "ok": False,
-                "success": False,
-                "prior_stop": dict(stop_result),
-                "reason": stop_result.get("reason") or "launch_pre_stop_failed",
-                "error": (
-                    "Did not launch the new game. {} {}"
-                ).format(
-                    stop_summary,
-                    stop_result.get("error")
-                    or stop_result.get("output")
-                    or "unknown stop failure"
-                ),
-            }
-        _reconcile_applied_timeline_jump(ctx, detach_slot=True)
-        # Stopping the old game can take its bridge down too, and it spent
-        # budget: measure the startup reserve again and re-check it.
-        startup_reserve = _launch_startup_reserve(ctx)
-        if isinstance(deadline, (int, float)):
-            remaining = float(deadline) - time.monotonic()
-            if remaining <= _LAUNCH_SETUP_RESERVE_S + parent_profile_headroom:
-                return {
-                    "ok": False,
-                    "success": False,
-                    "prior_stop": dict(stop_result),
-                    "reason": "transport_timeout_after_pre_stop",
-                    "error": (
-                        "The prior game was stopped, but the response budget "
-                        "expired before the new game could be launched."
-                    ),
-                }
-    # The child must finish slot registration before its subprocess timeout,
-    # and the subprocess must return before the MCP transport deadline. This
-    # keeps a timeout unambiguous: it cannot kill the CLI after the game was
-    # launched but before the successful launch receipt was printed.
-    if remaining - parent_profile_headroom < startup_reserve + 1.0:
-        # Reached only after a pre-stop (the first check refused earlier
-        # otherwise): the stop consumed budget or took the bridge down.
-        return {
-            "ok": False,
-            "success": False,
-            "prior_stop": dict(stop_result),
-            "reason": "launch_startup_reserve_exceeds_budget_after_pre_stop",
-            "error": (
-                f"The prior game was stopped, but only {display_number(remaining)}s of "
-                f"response budget remain and the new launch needs about "
-                f"{display_number(startup_reserve)}s of startup before it can connect. "
-                "Retry with a fresh call."
-            ),
-        }
-    launch_timeout = min(
-        (timeout if timeout is not None else _LAUNCHER_DEFAULT_CONNECT_S)
-        + startup_reserve + 5.0,
-        remaining - parent_profile_headroom,
-    )
-    # launch_game's connect timer starts after bridge/game startup (up to
-    # BRIDGE_READINESS_TIMEOUT_S for the bridge alone when it must be
-    # started) and is followed by a bounded setup phase. Reserve enough
-    # child process time for all of it instead of making the connect and
-    # subprocess deadlines coincide under a slow bridge bootstrap.
-    max_connect_timeout = max(0.0, launch_timeout - startup_reserve)
-    if timeout is not None and timeout > max_connect_timeout:
-        error = (
-            f"Requested launch timeout {display_number(timeout)}s exceeds the "
-            f"{display_number(int(max_connect_timeout * 1000) / 1000)}s remaining synchronous transport window. "
-            "Request a shorter timeout, or ask the operator to launch the game "
-            "from the CLI and delegate its session to you, "
-            "then restart this MCP server with that session file.")
-        if stop_result is None:
-            return refusal("launch_timeout_exceeds_transport_window", error)
-        # The prior game's stop ran: this call did part of its work.
-        return {"ok": False, "success": False, "prior_stop": dict(stop_result),
-                "reason": "launch_timeout_exceeds_transport_window",
-                "error": "The prior game was stopped. The new game was not launched. " + error}
-    # An omitted timeout keeps the launcher's own default connect window
-    # unless a transport deadline makes that window longer than the child
-    # may live; then the child gets the bounded window explicitly (floored
-    # at one second, so a short budget still starts the game and returns
-    # its slot receipt instead of being killed mid-connect).
-    game_timeout = timeout
-    if (
-        timeout is None
-        and isinstance(deadline, (int, float))
-        and max_connect_timeout < _LAUNCHER_DEFAULT_CONNECT_S
-    ):
-        game_timeout = max(1.0, max_connect_timeout)
-    # Pass the client's bridge URL so the game connects to the right bridge.
-    ba = _bridge_args(ctx)
-    cli_args = [
-        "--yes", "--quiet", "--json", *ba,
-        "launch",
-        # The parent owns all MCP profile work. The child must publish its
-        # slot receipt before a potentially slow profile command.
-        "--defer-default-profile",
-    ]
-    if game_timeout is not None:
-        cli_args.extend(("--timeout", str(game_timeout)))
-    if params.get("save_slot") is not None:
-        cli_args.append("--save-slot=" + str(params["save_slot"]))
-    debug_flag = params.get("debug")
-    if debug_flag is True:
-        cli_args.append("--debug")
-    elif debug_flag is False:
-        cli_args.append("--no-debug")
-    cli_args.extend(("--", game_id))
-    result = _run_cli(ctx, *cli_args, timeout=launch_timeout, bridge_authority=True)
-
-    def with_prior_stop(failure: dict) -> dict:
-        # A replacement's completed stop stays reported when the new launch fails.
-        if stop_result is None:
-            return failure
-        prefix = "The prior game was stopped. "
-        if not (failure.get("partial_launch") or failure.get("mutation_may_have_applied")):
-            prefix += "The new game was not launched. "
-        return {**failure, "prior_stop": dict(stop_result),
-                "error": (prefix + str(failure.get("error") or "")).strip()}
-
-    def attach_slot(slot) -> tuple[str, str] | None:
-        """Point this client at the child's slot and adopt that launch's
-        exact credential; the failure's reason and text when it cannot."""
-        _reconcile_applied_timeline_jump(ctx, detach_slot=True)
-        # Bind locally to the exact slot named by the child receipt. This
-        # performs no bridge read and cannot race another game's registration.
-        ctx.client.slot_prefix = f"/{slot}"
-        try:
-            ctx.client._dynamic_slot_selector = None
-            ctx.client._dynamic_slot_resolved_at = None
-        except Exception:
-            pass
-        if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
-            return ("launch_attachment_timeout",
-                    "the client attachment budget expired")
-        # Token resolution is local persistent-state I/O; a failure is
-        # reported rather than falling through to a possibly wrong token.
-        try:
-            # The child persists the exact reservation before publishing its receipt.
-            runtime = ctx.client.session_runtime
-            runtime.refresh()
-            ctx.client.bind_credential(runtime.client(selector=str(slot)).credential)
-        except Exception as exc:
-            return "launch_token_adoption_failed", f"its token could not be adopted: {exc}"
-        return None
-
-    import json
-    raw_receipt = result.get("output") or result.get("error")
-    try:
-        receipt = json.loads(raw_receipt) if raw_receipt else None
-    except (TypeError, ValueError):
-        receipt = None
-    if isinstance(receipt, dict):
-        if receipt.get("success"):
-            result = {"ok": True, **receipt}
-        else:
-            partial_slot = receipt.get("slot_id")
-            attach_error = None
-            if receipt.get("partial_launch") and partial_slot is not None:
-                attached = attach_slot(partial_slot)
-                receipt = {**receipt, "recovery_attached": attached is None}
-                if attached is not None:
-                    attach_error = f"This session could not attach to slot {partial_slot}: {attached[1]}."
-                    receipt["attachment_error"] = attach_error
-            if isinstance(receipt.get("slow_start"), dict) and isinstance(receipt.get("error"), str):
-                # The launch child words this for the CLI; say it in this
-                # interface's syntax, keeping any later lines.
-                # (intra-package import stripped by build)
-                pass
-                rest = receipt["error"].split("\n")[1:]
-                first = slow_start_message(receipt["slow_start"], attached=attach_error is None)
-                receipt = {**receipt, "error": "\n".join([first] + rest)}
-            if attach_error:
-                receipt["error"] = (str(receipt.get("error") or "") + " " + attach_error).strip()
-            return with_prior_stop(receipt)
-    if not result.get("ok"):
-        if result.get("reason") == "cli_timeout":
-            return with_prior_stop({
-                "ok": False,
-                "success": False,
-                "partial_launch": True,
-                "slot_id": None,
-                "game_id": game_id,
-                "mutation_may_have_applied": True,
-                "retry_safe": False,
-                "reason": "launch_acceptance_unknown",
-                "session_file": str(ctx.client.session_runtime.path),
-                "error": (
-                    "The launch process exceeded its response budget after "
-                    "it may have started the game. Do not retry launch yet: "
-                    "{} ends that launch and its reservation; then launch again."
-                ).format(tool_ref("stop", game=game_id)),
-            })
-        return with_prior_stop(result)
-
-    slot_id = result.get("slot_id")
-    if slot_id is None:
-        return {
-            "error": "Launch succeeded without a slot receipt.",
-            "reason": "launch_slot_receipt_missing",
-        }
-
-    def partial_launch(error: str, reason: str) -> dict:
-        return with_prior_stop({
-            "ok": False,
-            "success": False,
-            "partial_launch": True,
-            "slot_id": slot_id,
-            "error": error,
-            "reason": reason,
-        })
-
-    # Adopt the exact launch credential before any profile command.
-    attached = attach_slot(slot_id)
-    if attached is not None:
-        reason, text = attached
-        return partial_launch(
-            f"Game launched in slot {slot_id}, but {text}.", reason)
-
-    if result.get("profile_error"):
-        profile_name = result.get("profile_name") or "default"
-        return partial_launch(
-            f"Game launched in slot {slot_id}, but profile {profile_name!r} "
-            f"failed: {result['profile_error']}",
-            "launch_profile_failed",
-        )
-
-    profile = params.get("profile")
-    if not profile:
-        config = ctx.config if ctx.config is not None else (
-            _load_config(ctx.games_dir) if ctx.games_dir is not None else _load_config()) or {}
-        game_config = (config.get("games") or {}).get(game_id) or {}
-        profile = game_config.get("default_profile")
-    if profile and result.get("profile_applied") == profile:
-        # The quiet JSON child applied the default before emitting its single
-        # launch receipt. Do not send the same profile a second time.
-        result["profile"] = profile
-    elif profile:
-        profile_params = {"profile": profile}
-        if not params.get("profile"):
-            # Like CLI launch: the game's default profile must not switch off
-            # the auto-advance this launch turns on. An explicitly
-            # requested profile still wins.
-            profile_params["_profile_skip_keys"] = {
-                "auto_advance": LAUNCH_AUTO_ADVANCE_REASON,
-                "auto_advance_on_start": LAUNCH_AUTO_ADVANCE_REASON}
-        if isinstance(deadline, (int, float)):
-            if time.monotonic() >= deadline:
-                return partial_launch(
-                    f"Game launched in slot {slot_id}, but profile "
-                    f"{profile!r} was not applied before timeout.",
-                    "launch_profile_timeout",
-                )
-            profile_params["_transport_deadline"] = deadline
-        pr = handle_set_profile(ctx, profile_params)
-        if pr.get("ok"):
-            result["profile"] = profile
-        else:
-            return partial_launch(
-                f"Game launched in slot {slot_id}, but profile {profile!r} "
-                f"failed: {pr.get('error', 'unknown error')}",
-                "launch_profile_failed",
-            )
-    return result
-
-
-def _bridge_args(ctx: HandlerContext) -> list[str]:
-    """Return --bridge URL args so CLI subprocess uses the same bridge."""
-    bridge_url = getattr(ctx.client, "bridge_url", None)
-    if bridge_url:
-        return ["--bridge", bridge_url]
-    return []
-
-
-def _unconfirmed_launch_identity(ctx: HandlerContext) -> str | None:
-    """The session's selected launch whose reservation was never confirmed.
-
-    It has no slot to bind, so a bare stop() names it by its launch identity.
-    """
-    runtime = getattr(ctx.client, "session_runtime", None)
-    try:
-        document = runtime.refresh() if runtime is not None else None
-    except Exception:
-        return None
-    if not isinstance(document, dict):
-        return None
-    identity = document.get("active_reservation")
-    record = (document.get("reservations") or {}).get(identity) if isinstance(identity, str) else None
-    if isinstance(record, dict) and record.get("slot_id") is None and record.get("status") == "pending":
-        return identity
-    return None
-
-
-def handle_stop(ctx: HandlerContext, params: dict) -> dict:
-    """Stop a running game."""
-    # A misspelled selector (game_id=, slot=) must not fall through to
-    # stopping the bound game.
-    unknown = sorted(key for key in params
-                     if not str(key).startswith("_") and key not in ("game", "format"))
-    if unknown:
-        return refusal("invalid_arguments", "Did not stop anything: unknown argument {}; name the game "
-                       "or slot with game.".format(", ".join(repr(key) for key in unknown)))
-    game = params.get("game")
-    if "game" in params and not (isinstance(game, str) and game.strip()):
-        # Only an omitted selector means the bound game; an empty one is a
-        # mistake, not a choice.
-        return refusal("invalid_arguments", "Did not stop anything: game is empty; name a game or slot, "
-                       "or omit game to stop the bound one.")
-    if not game:
-        game = getattr(ctx.client, "slot_prefix", "").strip("/") or _unconfirmed_launch_identity(ctx)
-        if not game and params.get("_attach_error"):
-            # The session's selection could not be bound (several games, an
-            # unreadable session): its reason names what is there to stop.
-            return refusal("stop_target_unresolved", "Did not stop anything: " + str(params["_attach_error"]))
-        if not game:
-            return refusal("no_game_bound", "No game bound; specify a game or slot to stop.")
-    cmd_args = ["--yes", "--json", *_bridge_args(ctx), "stop"]
-    if game:
-        cmd_args.extend(("--", game))
-    deadline = params.get("_transport_deadline")
-    remaining = (
-        float(deadline) - time.monotonic()
-        if isinstance(deadline, (int, float)) else 90.0
-    )
-    if remaining <= 0:
-        return _transport_timeout_before_submission()
-    result = _run_cli(ctx, *cmd_args, timeout=min(90.0, remaining))
-    if result.get('reason') == 'cli_timeout':
-        # The receipt-producing child may have stopped the game before it was
-        # interrupted. Keep the binding and cleanup identity for inspection.
-        return dict(result, ok=False, success=False, outcome_unconfirmed=True,
-            mutation_may_have_applied=True, retry_safe=False,
-            warning='Stop confirmation timed out; the game may already have stopped. '
-                    'Inspect the current session before launching another game.')
-    output = result.get("output", "")
-    receipts = []
-    if isinstance(output, str):
-        # A CLI diagnostic may precede the JSON receipt. Only a unique
-        # successful stop result can authorize detaching this binding.
-        for start in re.finditer(r'(?m)^\s*\{', output):
-            try:
-                body, _end = json.JSONDecoder().raw_decode(output[start.end() - 1:])
-            except ValueError:
-                continue
-            if isinstance(body, dict) and (
-                    isinstance(body.get('game_launch_id'), str)
-                    or isinstance(body.get('error'), str)):
-                receipts.append(body)
-    receipt = receipts[0] if len(receipts) == 1 else {}
-    if result.get("ok"):
-        binding = getattr(getattr(ctx.client, 'credential', None), 'binding', None)
-        stopped = receipt.get('game_launch_id') if isinstance(receipt, dict) else None
-        if stopped and stopped == getattr(binding, 'game_launch_id', None):
-            # An unconfirmed cleanup keeps the binding: its receipt says to
-            # stop again, and a plain second stop() must still find the slot.
-            _reconcile_applied_timeline_jump(
-                ctx, detach_slot=receipt.get('cleanup_unconfirmed') is not True)
-        if receipt:
-            result = dict(receipt, ok=True)
-    elif isinstance(receipt.get('error'), str):
-        # A nonzero CLI exit remains a failure, even if a malformed body claims
-        # success. Never detach a binding on this path.
-        result = dict(receipt, ok=False, success=False)
-    return result
-
-
-def handle_games(ctx: HandlerContext, params: dict) -> dict:
-    """List available games."""
-    result = _run_cli(ctx, "--json", "games", timeout=10)
-    if result.get("ok"):
-        import json
-        try:
-            parsed = json.loads(result["output"])
-            return parsed if isinstance(parsed, dict) and isinstance(parsed.get('games'), list) else {"games": parsed}
-        except Exception:
-            return {"games": result["output"]}
-    # Listing games ran nothing in a game: its failure is a refusal (R1-7).
-    return refusal(result.get("reason") or "games_unavailable", str(result.get("error") or "Command failed"),
-                   **{key: result[key] for key in ("output", "stderr") if result.get(key)})
-
-
-def handle_set_act_wait(ctx: HandlerContext, params: dict) -> dict:
-    """Toggle whether act() automatically follows up with wait()."""
-    if "enabled" in params:
-        ctx.act_wait = _coerce_bool(params["enabled"])
-    return {"act_wait": ctx.act_wait}
-
-
-def handle_set_profile(ctx: HandlerContext, params: dict) -> dict:
-    """Apply a timing profile to the current game."""
-    profile = params.get("profile")
-    if not profile:
-        return refusal("invalid_arguments", "Missing 'profile' parameter")
-    config = ctx.config if ctx.config is not None else (
-        _load_config(ctx.games_dir) if ctx.games_dir is not None else _load_config()) or {}
-    profiles = config.get("profiles") or {}
-    if profile == "default":
-        # A caller-supplied nonce identifies the mutating profile attempt.
-        # Do not let the prerequisite query claim it: bridge idempotency binds
-        # each nonce to one exact command signature, so reusing it here would
-        # make the subsequent set look like a conflicting command.
-        defaults_params = {
-            key: value for key, value in params.items()
-            if key != "command_nonce"
-        }
-        defaults_result = _run_transport_bounded_command(
-            ctx, "get_defaults", defaults_params)
-        if defaults_result.get("reason") == (
-            "transport_timeout_before_submission"
-        ):
-            return defaults_result
-        if not defaults_result.get("success") and not defaults_result.get("ok"):
-            error = (
-                defaults_result.get("error")
-                or defaults_result.get("message")
-                or "get_defaults_unsupported"
-            )
-            # The read-only query failed: no profile setting was sent.
-            return refusal("profile_defaults_unavailable", f"Cannot query defaults: {error}",
-                           profile=profile)
-        defaults = defaults_result.get("defaults") or {}
-        if not isinstance(defaults, dict):
-            return refusal("profile_defaults_unavailable", "Invalid defaults receipt", profile=profile)
-        defaults = dict(defaults)
-        profile_keys = set()
-        for values in profiles.values():
-            if isinstance(values, dict):
-                profile_keys.update(values.keys())
-        if profile_keys:
-            defaults = {k: v for k, v in defaults.items() if k in profile_keys}
-        if not defaults:
-            return {
-                "ok": True,
-                "profile": profile,
-                "applied": [],
-                "message": "No profile-relevant defaults to restore.",
-            }
-        changes = defaults
-    elif profile not in profiles:
-        available = ", ".join(sorted(profiles)) or "(none)"
-        return refusal("invalid_arguments", f"Unknown profile: {profile!r}. Available: {available}")
-    else:
-        changes = dict(profiles.get(profile) or {})
-        if not changes:
-            return {
-                "ok": True,
-                "profile": profile,
-                "applied": [],
-                "message": f"Profile {profile!r} has nothing to apply.",
-            }
-
-    skip_keys = dict(params.get("_profile_skip_keys") or {})
-    # The launch's auto-advance is kept only against a profile that would
-    # turn it off; one that also turns it on agrees, so it is applied and
-    # no "kept" note is shown (CLI and MCP launches alike).
-    skip_keys = {key: reason for key, reason in skip_keys.items()
-                 if not (reason == LAUNCH_AUTO_ADVANCE_REASON and changes.get(key) is True)}
-    skip_keys.update(OPERATOR_SETTING_REASONS)
-    if profile == "default":
-        # Images (and their capture size, budget and timing) are the
-        # operator's choice from a game's profile, not timing: restoring the
-        # engine defaults must not switch them off or resize them.
-        skip_keys.update({key: "the operator's visual settings" for key in changes
-                          if key == "see_visuals" or key.startswith(("visual_", "screenshot_"))})
-    # A default-profile row's value is the engine default it did not apply,
-    # not the setting that was kept; leave it out there.
-    skipped = [{"key": k, "reason": skip_keys[k], **({} if profile == "default" else {"value": v})}
-               for k, v in changes.items() if k in skip_keys]
-    changes = playback_profile_settings({k: v for k, v in changes.items() if k not in skip_keys})
-    # What was kept, and why, is the result's `skipped` rows (the text
-    # renders them as one "Kept:" line); the message does not repeat them.
-    if not changes:
-        message = ("No defaults to restore" if profile == "default"
-                   else f"Profile {profile!r} has nothing to apply")
-        return {"ok": True, "profile": profile, "applied": [], "skipped": skipped,
-                "message": message + "."}
-
-    # Use the live client instead of shelling out to the CLI. Provisioned
-    # MCP servers already hold the per-slot token used by act()/wait(); a CLI
-    # subprocess may not, which made manual set_profile fail on locked slots.
-    result = _run_transport_bounded_command(
-        ctx, "set", params, changes=changes)
-    if result.get("reason") == "transport_timeout_before_submission":
-        return result
-    success = bool(result.get("success") or result.get("ok"))
-    if not success:
-        errors = result.get("errors")
-        if isinstance(errors, list) and errors:
-            error = "; ".join(str(e) for e in errors)
-        else:
-            error = result.get("error") or result.get("message") or "Set failed"
-        # (intra-package import stripped by build)
-        pass
-        if result.get("reason") == "settings_partly_applied":
-            # The game answered: its error names what applied and what
-            # failed, and the applied rows stay. Nothing is unconfirmed.
-            return {**result, "profile": profile}
-        if action_outcome(result) == "unconfirmed":
-            # Sent but not confirmed is not a failure: say so, and name the
-            # nonce the error refers to.
-            nonce = result.get("command_nonce")
-            return {
-                **result,
-                "error": "Profile {!r} was sent, but the game did not confirm it{}: {}".format(
-                    profile, " (command_nonce {})".format(nonce) if nonce else "", error),
-                "profile": profile,
-            }
-        return {
-            **result,
-            "error": f"Set failed: {error}",
-            "profile": profile,
-        }
-
-    # The bulk set already runs each setting's native side effects. A
-    # receipt recovery must only observe it, never submit another activation.
-    applied, receipt_error = _validated_setting_application_receipt(
-        result.get("applied"), changes)
-    if receipt_error:
-        return {
-            **result,
-            "ok": False,
-            "success": False,
-            "profile": profile,
-            "applied": result.get("applied"),
-            "reason": "invalid_application_receipt",
-            "mutation_may_have_applied": True,
-            "error": (
-                "Set was confirmed successful but returned an invalid "
-                "application receipt: {}. Inspect current settings before "
-                "retrying.".format(receipt_error)
-            ),
-        }
-    changed = [
-        entry for entry in applied
-        if entry.get("old_value") != entry.get("value")
-    ]
-    change_label = "setting" if len(changed) == 1 else "settings"
-    if profile == "default":
-        message = (
-            f"Restored {len(changed)} {change_label} to defaults"
-            if changed else "All settings already at defaults"
-        )
-    else:
-        message = (
-            f"Applied profile {profile!r} ({len(changed)} {change_label} changed)"
-            if changed
-            else f"Profile {profile!r} already applied"
-        )
-    out = {**result, "ok": True, "profile": profile, "applied": applied,
-           "skipped": skipped, "message": message}
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Debug handlers (inspect, command)
-# ---------------------------------------------------------------------------
-
-def handle_inspect(ctx: HandlerContext, params: dict) -> dict:
-    """Return raw game state for debugging."""
-    deadline = params.get("_transport_deadline")
-    if isinstance(deadline, (int, float)):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return _transport_timeout_before_submission()
-        st = ctx.client.state(timeout=min(5.0, remaining))
-    else:
-        st = ctx.client.state()
-    read_error = getattr(ctx.client, "state_error", None)
-    if not st and isinstance(read_error, dict):
-        return dict(read_error)
-    out: dict[str, Any] = {}
-    out["status"] = st.get("status", "unknown")
-    out["config"] = st.get("config", {})
-    pending = st.get("pending_request")
-    if pending:
-        out["pending_request"] = pending
-    inv = st.get("inventory")
-    if inv:
-        out["inventory"] = inv
-    screen = st.get("screen") or {}
-    game_state = st.get("game_state") or {}
-    # /state carries stats only inside game_state.
-    stats = game_state.get("stats")
-    if stats:
-        out["stats"] = stats
-    screens = st.get("screens") or screen.get("screens")
-    if screens:
-        out["screens"] = screens
-    interactions = st.get("interactions") or game_state.get("interactions") or screen.get("interactions")
-    if interactions:
-        out["interactions"] = interactions
-    # The shim's bounded failure records live only in its inspect receipt.
-    # Best effort: a read-only query, skipped when time or transport is short.
-    # (intra-package import stripped by build)
-    pass
-    command = getattr(ctx.client, "command", None)
-    budget = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 5.0
-    if callable(command) and budget > 0.5:
-        try:
-            receipt = command("inspect", _deadline=time.monotonic() + min(5.0, budget - 0.25))
-        except Exception:
-            receipt = None
-        if isinstance(receipt, dict) and receipt.get("success"):
-            for key in INSPECT_FAILURE_KEYS:
-                if receipt.get(key):
-                    out[key] = receipt[key]
-    # Client diagnostics.
-    out["slot_prefix"] = getattr(ctx.client, "slot_prefix", None)
-    out["bridge_url"] = getattr(ctx.client, "bridge_url", None)
-    out["last_request_id"] = getattr(ctx.client, "last_request_id", None)
-    return out
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
 
 
 def handle_command(ctx: HandlerContext, params: dict) -> dict:
@@ -58435,165 +58681,6 @@ def handle_command(ctx: HandlerContext, params: dict) -> dict:
         handler = {"save": handle_save, "load": handle_load, "rewind": handle_rewind}[name]
         return handler(ctx, forwarded)
     return _run_transport_bounded_command(ctx, name, params, **args)
-
-
-def handle_recover_transport(ctx: HandlerContext, params: dict) -> dict:
-    """Inspect or resume receipt delivery without submitting a game action."""
-    code, state = ctx.client._get("/transport", timeout=2.0)
-    if code != 200 or not isinstance(state, dict):
-        if code == 0:
-            return _bridge_unavailable_reply(
-                detail=state.get("error") if isinstance(state, dict) else None)
-        return refusal("transport_status_unavailable",
-                       "Transport status could not be read; nothing was changed. Retry the read.")
-    if not _coerce_bool(params.get("retry")):
-        return {"transport": state}
-    health = transport_health(state)
-    if health["recovery"] != "manual":
-        # Nothing was retried: say so, never report an applied retry.
-        # A visible state's own line comes from the transport report.
-        restart = health["recovery"] == "restart"
-        # The restart wording (bridge restart, or fix and relaunch) is the
-        # health message's own; the note only says nothing was retried.
-        note = {"none": "Delivery is healthy; nothing needed a retry.",
-                "automatic": "Nothing was retried here; delivery retries on its own.",
-                }.get(health["recovery"], "Nothing was retried.")
-        return refusal("transport_requires_restart" if restart else "transport_retry_not_needed",
-                       note, transport=state, message=health["message"], recovery=health["recovery"])
-    code, result = ctx.client._post("/transport/retry", {
-        "suspension_id": state.get("suspension_id"),
-    }, timeout=2.0)
-    if code == 0:
-        return _bridge_unavailable_reply(
-            detail=result.get("error") if isinstance(result, dict) else None)
-    if code == 409 and isinstance(result, dict):
-        # The bridge refused before setting the retry flag.
-        reason = str(result.get("error") or "transport_recovery_refused")
-        report = result.get("transport")
-        if reason == "transport_suspension_changed":
-            return refusal(reason, "Transport status changed before the retry; nothing was retried. "
-                                   "Call {} to read it again.".format(tool_ref("recover_transport")))
-        report = report if isinstance(report, dict) else state
-        return refusal(reason, transport_health(report)["message"], transport=report)
-    if not isinstance(result, dict):
-        result = {"error": "transport_recovery_unconfirmed"}
-    return {**result, "transport": state}
-
-
-def _run_readonly_command(ctx: HandlerContext, command: str, params: dict, **args) -> dict:
-    """A lost query reply is a failed read, never an uncertain mutation."""
-    # (intra-package import stripped by build)
-    pass
-    result = _run_transport_bounded_command(ctx, command, params, **args)
-    if not isinstance(result, dict):
-        return result
-    if action_verdict(result).kind in {"pending", "unconfirmed"}:
-        return dict(ok=False, success=False, command=command, read_only=True,
-                    transaction_state="read_unavailable", _tool_error=True,
-                    reason="query_unavailable", query_reason=result.get("reason"),
-                    mutation_may_have_applied=False, retry_safe=True,
-                    error="The query result was not received. Retry the same read-only query.",
-                    retry_guidance="Retry this query; no command_nonce is needed.")
-    return dict(result, read_only=True)
-
-
-def handle_progress(ctx: HandlerContext, params: dict) -> dict:
-    """Query game progress — story beats, key choices, current phase."""
-    return _run_readonly_command(ctx, "progress", params)
-
-
-def _save_time_text(value) -> str:
-    """When the slot was saved, in local time like the game's own slots."""
-    if type(value) not in (int, float):
-        return ""
-    try:
-        return time.strftime(", saved %Y-%m-%d %H:%M:%S", time.localtime(value))
-    except (OverflowError, OSError, ValueError):
-        return ""
-
-
-def _other_copies_note(owner) -> str:
-    """A slot whose shown save is yours, but an older copy in another save folder is not."""
-    whose = {"player": "the player's", "slot": "another vnflight slot's"}.get(owner)
-    if whose is None:
-        return ""
-    return " (an older copy in another save folder is {}; {} replaces it too)".format(
-        whose, tool_ref("save", slot=..., overwrite=True, other=True, phrase=False))
-
-
-def handle_saves(ctx: HandlerContext, params: dict) -> dict:
-    """List bounded metadata from the game's current save namespace."""
-    offset, limit = params.get("offset", 0), params.get("limit", 50)
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
-        return refusal("invalid_arguments", "Use integer offset >= 0 and limit between 1 and 100.",
-                       read_only=True)
-    result = _run_readonly_command(ctx, "saves", params, offset=offset, limit=limit)
-    if not isinstance(result, dict):
-        return dict(success=False, read_only=True, reason="invalid_save_list",
-                    error="The save-list reply could not be read.", _tool_error=True)
-    if result.get("success") is True:
-        rows = result.get("saves", [])
-        if (not isinstance(rows, list) or len(rows) > limit
-                or any(not isinstance(row, dict) or not isinstance(row.get("slot"), str)
-                       or not isinstance(row.get("name", ""), str) for row in rows)):
-            return dict(success=False, read_only=True, reason="invalid_save_list",
-                        error="The save-list reply could not be read.", _tool_error=True)
-        quick_load = result.get("quick_load_slot")
-        # A shared save store lists this slot's saves, then other vnflight
-        # slots', then the player's; an isolated one has no such split.
-        shared = type(result.get("own_total")) is int
-        load_other = tool_ref("load", slot=..., other=True, phrase=False)
-        headings = {"own": "Your saves (pass slot to load):",
-                    "slot": "Other vnflight slots' saves (load one with {}):".format(load_other),
-                    "player": "The player's saves (load one with {}):".format(load_other)}
-        quick_other = shared and result.get("quick_load_owner") not in (None, "own")
-        # A load without slot loads the newest quick save; another's needs other.
-        bare_load = tool_ref("load", other=True) if quick_other else tool_ref("load")
-        marker = " (newest quick save: {} without slot loads it)".format(bare_load)
-        lines = [] if shared else ["Save slots (pass slot to load):"]
-        if shared and offset == 0:
-            lines.append(headings["own"])
-            if result["own_total"] == 0:
-                lines.append("(none yet)")
-        group = "own" if shared and offset == 0 else None
-        for row in rows:
-            if shared and row.get("owner") in headings and row["owner"] != group:
-                group = row["owner"]
-                lines.append(headings[group])
-            lines.append("{} — {}{}{}{}".format(json.dumps(row["slot"], ensure_ascii=False),
-                                                render_game_label(row.get("name") or "(unnamed)"),
-                                                _save_time_text(row.get("time")),
-                                                marker if row.get("quick_load") is True else "",
-                                                _other_copies_note(row.get("other_copies"))))
-        if not rows:
-            lines.append("(no saves on this page)")
-        if isinstance(quick_load, str) and quick_load and not any(
-                row.get("quick_load") is True for row in rows):
-            # The slot a bare load picks, also when another page lists it.
-            lines.append("Without a slot, {} loads the newest quick save, {}.".format(
-                bare_load, json.dumps(quick_load, ensure_ascii=False)))
-        if result.get("next_offset") is not None:
-            lines.append("More saves: next page at offset {}.".format(result["next_offset"]))
-        result = dict(result, text="\n".join(lines))
-    return result
-
-
-def handle_save_scan(ctx: HandlerContext, params: dict) -> dict:
-    """Read-only scan for saves that may contain vnflight shim references."""
-    path = params.get("path")
-    if not path:
-        return refusal("invalid_arguments", "Missing 'path' parameter")
-    try:
-        # (intra-package import stripped by build)
-        pass
-        from pathlib import Path
-    except Exception as exc:
-        return refusal("save_scan_unavailable", f"save scan unavailable: {exc}")
-    if not isinstance(path, str) or path.replace("\\", "/").startswith(("//", "/??/")):
-        return refusal("invalid_arguments", "Provide a local save folder without a network or device prefix.")
-    root = Path(path).expanduser()
-    recursive = bool(params.get("recursive", False))
-    return bounded_save_scan(root, recursive)
 
 
 # ---------------------------------------------------------------------------
@@ -58660,10 +58747,6 @@ def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check
     return finalize_action_result(result)
 
 
-
-
-
-
 def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
     """On a game-menu page, point at its controls, not at wait or advance.
 
@@ -58699,6 +58782,8 @@ def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
 
 
 _REFUSAL_LOG_TOOLS = frozenset({"act", "drag", "adjust", "input_text"})
+
+
 # Per-call refusal evidence: {"shown": table chosen from, "preread": surface
 # the act checked}. Set by public_handler inside the presentation lane.
 _ACT_REFUSAL_CAPTURE = ContextVar("vnflight_act_refusal_capture", default=None)
@@ -62637,12 +62722,15 @@ pass
 # (intra-package import stripped by build)
 pass
 
+
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
 
 _ACT_PROCESS_CLOCK_FIELDS = ACT_PROCESS_CLOCK_FIELDS
+
+
 _DECISION_DEADLINE_UNSET = object()
 
 
@@ -62652,6 +62740,8 @@ def _bridge_expiry_deadline(expires):
 
 
 _transaction_without_process_clocks = transaction_without_process_clocks
+
+
 _command_replay_signature = command_replay_signature
 
 
@@ -62669,6 +62759,7 @@ _ANOMALY_RESOLVING_EVENTS = frozenset({
     "dialogue", "narration", "choice_request", "input_request", "game_started", "game_resumed",
     "left_to_title", "gameplay_confirmed", "process_exiting", "process_gone",
 })
+
 
 # Rows a restart carries from its last decision on: every row the format layer
 # renders as story or status. Passive snapshots and bookkeeping stay behind.
@@ -67328,6 +67419,63 @@ class GameState:
                 "infer_endings": self.infer_endings,
             }
 
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="vnflight bridge server",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host to bind to (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8385,
+        help="Port to bind to (default: 8385)",
+    )
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        default=True,
+        help="Enable verbose request logging (default: True)",
+    )
+    parser.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        default=False,
+        help="Suppress request logging",
+    )
+    parser.add_argument(
+        "--max-slots",
+        type=int,
+        default=16,
+        help="Maximum concurrent game slots (default: 16)",
+    )
+    reject_token_arguments(parser, sys.argv[1:])
+    args = parser.parse_args()
+    verbose = args.verbose and not args.quiet
+
+    run_bridge_server(host=args.host, port=args.port, verbose=verbose,
+               max_slots=args.max_slots)
+
+
+
+# ======================================================================
+# Module: slot_manager.py
+# ======================================================================
+
+
+
+
 
 # ---------------------------------------------------------------------------
 # Slot Manager
@@ -68774,6 +68922,16 @@ class SlotManager:
         # Game ID, case-insensitive. Duplicate game ids are ambiguous;
         # callers must use a numeric slot id then.
         return self._unique_slot_id_for_game_locked(hint)
+
+# (intra-package import stripped by build)
+pass
+
+# ======================================================================
+# Module: bridge_http.py
+# ======================================================================
+
+
+
 
 
 def _schedule_shutdown(server: "ThreadedHTTPServer") -> None:
@@ -70764,94 +70922,16 @@ def run_bridge_server(host: str = "127.0.0.1", port: int = 8385, verbose: bool =
         server.server_close()
     return slots.admin_token
 
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="vnflight bridge server",
-    )
-    parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="Host to bind to (default: 127.0.0.1)",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=8385,
-        help="Port to bind to (default: 8385)",
-    )
-    parser.add_argument(
-        "--verbose",
-        "-v",
-        action="store_true",
-        default=True,
-        help="Enable verbose request logging (default: True)",
-    )
-    parser.add_argument(
-        "--quiet",
-        "-q",
-        action="store_true",
-        default=False,
-        help="Suppress request logging",
-    )
-    parser.add_argument(
-        "--max-slots",
-        type=int,
-        default=16,
-        help="Maximum concurrent game slots (default: 16)",
-    )
-    reject_token_arguments(parser, sys.argv[1:])
-    args = parser.parse_args()
-    verbose = args.verbose and not args.quiet
-
-    run_bridge_server(host=args.host, port=args.port, verbose=verbose,
-               max_slots=args.max_slots)
-
-
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
 
 # ======================================================================
-# Module: cli.py
+# Module: cli_install.py
 # ======================================================================
 
 
-
-
-for _stream in (sys.stdout, sys.stderr):
-    _reconfigure = getattr(_stream, "reconfigure", None)
-    if callable(_reconfigure):
-        try:
-            _reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-# (intra-package import stripped by build)
-pass
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-VERSION = __version__   # one constant, src/vnflight/__init__.py
 
 
 
@@ -71556,6 +71636,835 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
         f"for '{display_id}'."
     ))
     return 0
+
+# (intra-package import stripped by build)
+pass
+
+# ======================================================================
+# Module: cli_parser.py
+# ======================================================================
+
+
+
+
+
+# Subcommands that must not receive the common override copies: they
+# define their own --bridge/--slot with distinct semantics.
+_NO_COMMON_OVERRIDE_SUBCOMMANDS = {"mcp", "bridge"}
+
+
+# (sub_dest, global_dest) pairs for post-subcommand copies of common
+# global flags.  Distinct dests are load-bearing (the 3c17347 pattern):
+# a subparser argument sharing the global dest would apply its default
+# and clobber the value the main parser already parsed
+# ("vnflight.py --slot 1 state" must keep working).
+_COMMON_OVERRIDE_DESTS = (
+    ("sub_target_slot", "target_slot"),
+    ("sub_bridge", "bridge"),
+    ("sub_quiet", "quiet"),
+    ("sub_json", "json"),
+    ("sub_debug_json", "debug_json"),
+    ("sub_yes", "yes"),
+)
+
+
+def _add_common_override_args(
+    sub_parser: argparse.ArgumentParser,
+    *,
+    bridge: bool = True,
+) -> None:
+    """Accept the common global flags AFTER the subcommand too.
+
+    `vnflight.py state --slot 1` was an argparse error ("unrecognized
+    arguments") because --slot & friends were global-only — an
+    ergonomics trap since flags usually work in either position.
+    """
+    sub_parser.add_argument("--yes", dest="sub_yes", action="store_true", default=None,
+                            help="Answer yes to confirmations (same as global --yes)")
+    sub_parser.add_argument(
+        "--slot",
+        dest="sub_target_slot",
+        default=None,
+        help="Target a specific game slot (same as the global --slot)",
+    )
+    if bridge:
+        sub_parser.add_argument(
+            "--bridge",
+            dest="sub_bridge",
+            default=None,
+            help="Bridge server URL (same as the global --bridge)",
+        )
+    sub_parser.add_argument(
+        "--quiet",
+        dest="sub_quiet",
+        action="store_true",
+        default=None,
+        help="Suppress confirmation headers (same as the global --quiet)",
+    )
+    sub_parser.add_argument(
+        "--json",
+        dest="sub_json",
+        action="store_true",
+        default=None,
+        help="Output structured JSON (same as the global --json)",
+    )
+    sub_parser.add_argument(
+        "--debug-json",
+        dest="sub_debug_json",
+        action="store_true",
+        default=None,
+        help="Output the full JSON envelope (same as the global --debug-json)",
+    )
+
+
+def _merge_subcommand_override_flags(args: argparse.Namespace) -> None:
+    """Fold post-subcommand flag copies into the global dests."""
+    for sub_dest, dest in _COMMON_OVERRIDE_DESTS:
+        value = getattr(args, sub_dest, None)
+        if value is not None:
+            setattr(args, dest, value)
+    if getattr(args, "debug_json", False):
+        # The full envelope is JSON output: every --json path applies.
+        args.json = True
+
+
+# Top-level help groups, mirroring docs/CLI.md.  Every registered verb must
+# appear in exactly one group (tests/test_cli.py pins that); a verb left
+# out lands in an "Ungrouped" section so it can never vanish from --help.
+COMMAND_GROUPS: list = [
+    ("Setup", ["games", "briefing", "install-shim", "fetch-mods", "launch",
+               "stop", "delegate", "prompt", "mcp", "bridge"]),
+    ("Playing", ["wait", "act", "adjust", "drag", "input", "state", "info", "sections", "choices", "saves", "save",
+                 "load"]),
+    ("Navigation and extras", ["back", "back_all", "advance", "rewind",
+                               "replay", "autoplay", "cmd", "set", "history",
+                               "screenshot", "progress"]),
+    ("Diagnostics", ["slots", "claims", "poll", "reset", "resync", "inspect",
+                     "save-scan", "recover"]),
+]
+
+
+def _format_command_groups(sub: argparse._SubParsersAction) -> str:
+    """Render the registered verbs under COMMAND_GROUPS, argparse-aligned."""
+    import textwrap
+
+    helps = {action.dest: (action.help or "") for action in sub._choices_actions}
+    grouped = {verb for _title, verbs in COMMAND_GROUPS for verb in verbs}
+    groups = list(COMMAND_GROUPS)
+    leftovers = [verb for verb in sub.choices if verb not in grouped]
+    if leftovers:
+        groups.append(("Ungrouped", leftovers))
+    lines = ["commands:"]
+    for title, verbs in groups:
+        lines.append(f"  {title}:")
+        for verb in verbs:
+            if verb not in sub.choices:
+                continue
+            text = helps.get(verb, "")
+            head = f"    {verb:<18}"
+            if len(head) > 24:
+                lines.append(head.rstrip())
+                head = " " * 24
+            lines.append(textwrap.fill(
+                text, width=79, initial_indent=head,
+                subsequent_indent=" " * 24) if text else head.rstrip())
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vnflight.py",
+        usage="%(prog)s [global options] <command> ...",
+        description="CLI tool for LLM agents to play Ren'Py visual novels.",
+        epilog="Exit codes: 0 completed or accepted/pending; 1 refused/failed; 2 invalid CLI usage; 3 outcome unconfirmed. Never repeat an unconfirmed operation with a new identity.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    connection = parser.add_argument_group("Connection")
+    output = parser.add_argument_group("Output")
+    behaviour = parser.add_argument_group("Behaviour")
+
+    connection.add_argument(
+        "--bridge",
+        default=None,
+        help=f"Bridge server URL (default: {DEFAULT_BRIDGE_URL})",
+    )
+    connection.add_argument(
+        "--slot",
+        default=None,
+        dest="target_slot",
+        help=(
+            "Target a specific game slot (slot ID or game_id). Use "
+            "a game launch id already provisioned in the selected session."
+        ),
+    )
+    for option in ("session-file", "admin-token-file", "launcher-token-file", "slot-token-file"):
+        connection.add_argument("--" + option, default=None)
+    connection.add_argument("--admin-override", action="store_true", help="Explicit audited operator override")
+    connection.add_argument(
+        "--games-dir", help="Project root holding vnflight.json (default: found next to the code)"
+    )
+
+    output.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "Output structured JSON instead of human-readable text for the "
+            "play and query verbs; setup verbs (install-shim, fetch-mods) "
+            "always print text"
+        ),
+    )
+    output.add_argument(
+        "--debug-json",
+        action="store_true",
+        help=(
+            "Like --json, but tool results keep the full JSON envelope "
+            "(nonces, fingerprints, the transaction and the nested wait)"
+        ),
+    )
+    output.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress confirmation headers and titles for a more serene experience",
+    )
+    output.add_argument(
+        "--no-state", action="store_true",
+        help="Don't persist the cursor or continuations, and skip the per-slot lock"
+    )
+
+    behaviour.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Automatically confirm all prompts (non-interactive mode)",
+    )
+    behaviour.add_argument(
+        "--version", action="version", version=f"vnflight {VERSION}")
+    behaviour.add_argument(
+        "--trace-wait",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    # A child run by the MCP server words its guidance for the agent reading it.
+    behaviour.add_argument(
+        "--text-interface", choices=("cli", "mcp"), default=None, help=argparse.SUPPRESS)
+
+    # The verb list is rendered grouped in the epilog (see COMMAND_GROUPS);
+    # argparse's own flat listing is suppressed.  An unknown verb still gets
+    # the standard "invalid choice ... (choose from ...)" error.
+    sub = parser.add_subparsers(
+        dest="command", metavar="<command>", help=argparse.SUPPRESS)
+
+    # -- Game management --
+
+    sub.add_parser("games", help="List available games")
+    p_delegate = sub.add_parser("delegate", help="Provision an agent session from an operator reservation")
+    p_delegate.add_argument("game")
+    p_delegate.add_argument("--out-session-file", required=True)
+    p_slots = sub.add_parser("slots", help="List active game slots on the bridge")
+    p_slots.add_argument(
+        "--reap-stale",
+        action="store_true",
+        help="Free ended slots and slots whose recorded game PID is no longer alive",
+    )
+
+    p_briefing = sub.add_parser("briefing", help="Show the spoiler-free briefing for a game")
+    p_briefing.add_argument("game", help="Game ID (directory name)")
+
+    p_launch = sub.add_parser("launch", help="Start the bridge server + Ren'Py game (a copy of the game "
+                              "this session is already running is quit first; save before relaunching)")
+    p_launch.add_argument(
+        "game", help="Game ID (from vnflight.json or directory name)"
+    )
+    p_launch.add_argument(
+        "--fast-forward",
+        action="store_true",
+        help="Enable fast-forward mode (instant text, no delays)",
+    )
+    p_launch.add_argument(
+        "--no-auto",
+        dest="auto",
+        action="store_false",
+        help="Leave auto-advance to the game's profile, for line-by-line play with advance",
+    )
+    p_launch.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait for the game to reach a choice after launching",
+    )
+    p_launch.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Connection window in seconds, at most 900 (default: 30 direct, 90 store); --wait uses the remaining budget",
+    )
+    p_launch.add_argument(
+        "--save-slot",
+        default=None,
+        help="Name for this playthrough's saves (e.g. 'agent_alice'): isolated saves, or for a Steam/GOG "
+             "launch without isolated_launch, the owner of its saves in the shared folder",
+    )
+    p_launch.add_argument(
+        "--debug",
+        dest="shim_debug",
+        action="store_true",
+        default=None,
+        help="Turn on the shim's command/action log for this launch "
+             "(overrides the game's 'debug' config; files go to its "
+             "'debug_logs' directory, with bounded files reused across launches)",
+    )
+    p_launch.add_argument(
+        "--no-debug",
+        dest="shim_debug",
+        action="store_false",
+        help="Turn the shim's debug log off for this launch",
+    )
+    p_launch.add_argument(
+        "--defer-default-profile",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+
+    p_claims = sub.add_parser('claims', help='Operator: inspect launch claims or release a proven-dead owner')
+    p_claims.add_argument('--all', action='store_true', help='Show individual claims across this OS account')
+    p_claims.add_argument('--release', metavar='CLAIM_ID')
+    p_claims.add_argument('--prune-project', metavar='PRIVATE_ROOT',
+        help='Remove unclaimed generated project inputs while retaining saves and persistent data')
+    p_claims.add_argument('--remove-storage', metavar='PRIVATE_ROOT',
+                          help='Permanently remove this recorded, unclaimed private container, including its checkpoints')
+    p_claims.add_argument('--abandon-unverified', action='store_true',
+                          help='Operator assertion: an unidentifiable old launch is stopped; never releases a known-live owner')
+    p_stop = sub.add_parser("stop", help="Stop an explicitly selected game or an owned empty bridge")
+    p_stop.add_argument('--abandon-unverified', action='store_true',
+                        help='Operator only: abandon one unverified cleanup obligation without signalling; releases its install claim')
+    p_stop.add_argument("--bridge-only", action="store_true",
+                        help="Stop this client's recorded bridge, only if it has no slots")
+    p_stop.add_argument(
+        "game",
+        nargs="?",
+        default=None,
+        help="Game ID or slot to stop; omission never stops games",
+    )
+
+    p_fetch = sub.add_parser(
+        "fetch-mods",
+        help=(
+            "Download a hash-verified adapter snapshot (with no URL and no "
+            "--sha256: the one pinned under mods_snapshot in vnflight.json)"
+        ),
+    )
+    p_fetch.add_argument(
+        "url", nargs="?", default=None,
+        help="HTTPS manifest URL from a trusted repository (default: the pinned snapshot)",
+    )
+    p_fetch.add_argument(
+        "--sha256", default=None,
+        help="Trusted manifest SHA-256 digest (required with a URL)",
+    )
+    p_fetch.add_argument("--output", required=True, help="New snapshot directory (must not exist)")
+
+    p_install = sub.add_parser(
+        "install-shim", help="Install the vnflight.rpy shim into a game"
+    )
+    p_install.add_argument(
+        "game", help="Game ID (from vnflight.json or directory name/path)"
+    )
+    p_install.add_argument(
+        "--always-on",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="Patch the shim to be always enabled (for GOG/platforms without env-var support)",
+    )
+    p_install.add_argument(
+        "--no-mods",
+        action="store_true",
+        help="Install only the core shim, skip game-specific mods",
+    )
+    p_install.add_argument(
+        "--create-game-dir",
+        action="store_true",
+        help=(
+            "Create the game/ directory if the target has none. Without "
+            "this flag a directory without game/ is refused, since it "
+            "usually means the path is wrong."
+        ),
+    )
+
+    p_prompt = sub.add_parser("prompt", help="Print a system prompt for an LLM agent")
+    p_prompt.add_argument("game", help="Game ID (directory name)")
+
+    # -- Gameplay --
+
+    p_wait = sub.add_parser(
+        "wait", help="Watch the story; stop when a choice is needed"
+    )
+    p_wait.add_argument("--action-nonce", help="Observe an existing action without resubmitting it (unconfirmed: exit 3)")
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Total budget in seconds (plain wait defaults to the story cap, normally 240 s)",
+    )
+    p_wait.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Include scene/show/hide and metadata events",
+    )
+    p_wait.add_argument(
+        "--diag",
+        action="store_true",
+        help="With --json, also include raw current-window events as diag_events",
+    )
+    p_wait.add_argument(
+        "--continue-after-ending",
+        action="store_true",
+        help="Keep watching after an ending is delivered (a closed stream still stops)",
+    )
+
+    p_autoplay = sub.add_parser(
+        "autoplay", help="Enable auto-advance and watch the story unfold"
+    )
+    p_autoplay.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Event-wait budget in seconds; final screen settling may add time (default: none)",
+    )
+
+    p_poll = sub.add_parser(
+        "poll",
+        help="Diagnostic raw bridge event poll since last cursor",
+        description=(
+            "Poll raw bridge events since the CLI cursor. This is a "
+            "diagnostic surface; use 'wait' for agent-facing play output."
+        ),
+    )
+    p_poll.add_argument(
+        "--wait",
+        dest="wait_timeout",
+        type=float,
+        default=0,
+        help="Block up to N seconds for new events",
+    )
+    p_poll.add_argument(
+        "--all",
+        action="store_true",
+        help="Show all raw events (ignore cursor)",
+    )
+    p_poll.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Include scene/show/hide and metadata events",
+    )
+
+    p_act = sub.add_parser(
+        "act",
+        help="Pick a visible choice or screen button by number or label",
+    )
+    p_act.add_argument(
+        "target",
+        help=("Choice/button number, label, or choice ID. Numbers refer to the menu "
+              "you last read; to make several choices in one shell line, use labels"),
+    )
+    p_act.add_argument("--by", choices=("auto", "number", "label"), default="auto",
+                       help="Read the target as a displayed number only, a label only, or either (default)")
+    p_act.add_argument(
+        "--wait",
+        action="store_true",
+        default=True,
+        help="Wait for next interaction after acting (default: on)",
+    )
+    p_act.add_argument(
+        "--no-wait",
+        action="store_false",
+        dest="wait",
+        help="Don't wait after acting",
+    )
+    p_act.add_argument(
+        "--timeout", type=float, default=None,
+        help="Action lifecycle timeout (up to 240 seconds with a 20-second story idle limit)"
+    )
+    # A reservation_busy refusal says "retry with the same action_nonce";
+    # MCP act, CLI drag and CLI adjust already take one.
+    p_act.add_argument("--action-nonce", help="Retry the same act occurrence")
+
+    p_drag = sub.add_parser("drag", help="Drag a listed source onto a listed target")
+    p_drag.add_argument("source", help="Source number, exact label or numbered row ID")
+    p_drag.add_argument("--to", required=True, help="Target number, exact label or numbered row ID from the same state")
+    p_drag.add_argument("--by", choices=("auto", "number", "label"), default="auto",
+                        help="Read both endpoints as numbers only, labels only, or either (default)")
+    p_drag.add_argument("--wait", action="store_true", default=True)
+    p_drag.add_argument("--no-wait", action="store_false", dest="wait")
+    p_drag.add_argument("--timeout", type=float, default=None,
+                        help="Action lifecycle timeout (default: 60 seconds)")
+    p_drag.add_argument("--action-nonce", help="Resume the same two-endpoint operation")
+
+    p_adjust = sub.add_parser("adjust", help="Set an operable slider's adjustment position")
+    p_adjust.add_argument("target", help="Slider number, label, or numbered row ID from state")
+    p_adjust.add_argument("value", type=float, help="Finite adjustment position in the displayed units")
+    p_adjust.add_argument("--by", choices=("auto", "number", "label"), default="auto",
+                          help="Read the target as a displayed number only, a label only, or either (default)")
+    p_adjust.add_argument("--wait", action="store_true", default=True,
+                          help="Wait for the rebuilt slider readback (default: on)")
+    p_adjust.add_argument("--no-wait", action="store_false", dest="wait")
+    p_adjust.add_argument("--timeout", type=float, default=None,
+                          help="Action lifecycle timeout (up to 240 seconds with a 20-second story idle limit)")
+    p_adjust.add_argument("--action-nonce", help="Retry the same adjustment occurrence")
+
+    sub.add_parser("choices", help="Show current choices")
+
+    p_input = sub.add_parser("input", help="Provide text input")
+    p_input.add_argument("text", nargs="+", help="Text to submit")
+    p_input.add_argument(
+        "--wait", action="store_true", help="Also wait for the next story interaction (input confirmation always waits)"
+    )
+    p_input.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_back = sub.add_parser("back", help="Close the current menu screen (Escape)")
+    p_back.add_argument("--wait", action="store_true", help="Wait for next interaction")
+    p_back.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_back_all = sub.add_parser(
+        "back_all",
+        help=(
+            "Close overlay/menu screens until the story screen is back "
+            "(bounded; a no-op when nothing is open)"
+        ),
+    )
+    p_back_all.add_argument(
+        "--wait", action="store_true", help="Wait for next interaction"
+    )
+    p_back_all.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_advance = sub.add_parser(
+        "advance",
+        help="Advance one dialogue interaction without auto-forward",
+    )
+    p_advance.add_argument("--wait", action="store_true", help="Wait for next interaction")
+    p_advance.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_rewind = sub.add_parser(
+        "rewind",
+        help="Move one dialogue/checkpoint backward, or to the last choice",
+    )
+    p_rewind.add_argument("--to-choice", nargs="?", type=int, const=1, default=None, metavar="N",
+                          help="Rewind to the last choice you made (N: that many choices back)")
+    p_rewind.add_argument("--wait", action="store_true", help="Wait for next interaction")
+    p_rewind.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_replay = sub.add_parser(
+        "replay",
+        help="Roll forward after rewind",
+    )
+    p_replay.add_argument("--wait", action="store_true", help="Wait for next interaction")
+    p_replay.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_cmd = sub.add_parser(
+        "cmd", help="Send a game command (next, auto_advance_on, etc.)"
+    )
+    p_cmd.add_argument(
+        "command_name",
+        metavar="name",
+        help="Command name (next, rollback, auto_advance_on/off, skip_toggle, save, load, start, quit)",
+    )
+    p_cmd.add_argument(
+        "command_args",
+        nargs="*",
+        metavar="key=value",
+        help="Command arguments as key=value pairs",
+    )
+    p_cmd.add_argument("--command-nonce", help="Reconcile an unconfirmed command using its original nonce and identical arguments")
+    p_cmd.add_argument("--wait", action="store_true", help="Wait for next interaction")
+    p_cmd.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_recover = sub.add_parser("recover", help="Inspect suspended receipt delivery")
+    p_recover.add_argument("--retry", action="store_true", help="Retry delivery of the original receipt; never replay a game action")
+
+    p_set = sub.add_parser(
+        "set", help="Get or set a runtime config value (e.g. auto_skip_single_choice)"
+    )
+    p_set.add_argument("key", nargs="?", default=None, help="Config key name")
+    p_set.add_argument(
+        "value", nargs="?", default=None, help="New value (omit to query current)"
+    )
+    p_set.add_argument(
+        "--profile",
+        "-p",
+        default=None,
+        help=("Apply a named profile from vnflight.json; the name \"default\" restores built-in values, "
+              "keeping launch policy and visual settings"),
+    )
+
+    sub.add_parser("state", help="Show the current screen, its choices and the status line")
+
+    p_info = sub.add_parser(
+        "info",
+        help="Show the game's status, stats, inventory and other information blocks",
+        description=("Read-only game information the game shows outside the current screen. "
+                     "`info` lists every block (large ones folded to a summary line); "
+                     "`info INVENTORY` or `info STATS/Skills` shows one block in full. "
+                     "Clicks nothing."))
+    p_info.add_argument("node", nargs="?", metavar="NODE",
+                        help="The block to show in full, as its header reads")
+
+    p_sections = sub.add_parser(
+        "sections",
+        help="Show a screen section's rows, or set which sections replies fold",
+        description=("Replies (act, wait, state, load, ...) may fold a long section into a "
+                     "'--- NAME (closed) ---' header with an item count. `sections show NAME` lists "
+                     "its rows and their numbers without clicking anything; `sections open NAME` and "
+                     "`sections close NAME` set which sections later replies fold (open also lists "
+                     "the rows)."),
+    )
+    p_sections.add_argument("action", choices=("show", "open", "close"),
+                            help="show: list the rows now; open/close: replies show or fold them from now on")
+    p_sections.add_argument("names", nargs="+", metavar="NAME",
+                            help="Section name as its header reads, or its name without the hint in parentheses")
+
+    p_saves = sub.add_parser("saves", help="List physical save slots and display names")
+    p_saves.add_argument("--offset", type=int, default=0)
+    p_saves.add_argument("--limit", type=int, default=50)
+
+    p_save = sub.add_parser("save", help="Save the game to a save slot")
+    p_save.add_argument(
+        "slot", nargs="?", default=None,
+        help="Save slot, e.g. 1-1; existing saves require --overwrite; not the bridge --slot. "
+             "With no slot and no --name, writes the game's quick save, moving older quick saves down",
+    )
+    p_save.add_argument("--name", help="Optional name for the save")
+    p_save.add_argument("--overwrite", action="store_true", help="Explicitly replace an existing save in this slot")
+    p_save.add_argument("--other", action="store_true",
+                        help="Allow replacing a save that is not yours (the player's or another vnflight slot's)")
+
+    p_save_scan = sub.add_parser(
+        "save-scan",
+        help="Read-only scan for saves that may reference vnflight shim code",
+    )
+    p_save_scan.add_argument("path", help="Ren'Py .save file or directory to scan")
+    p_save_scan.add_argument(
+        "--recursive",
+        "-r",
+        action="store_true",
+        help="Recurse into subdirectories when scanning a directory",
+    )
+
+    p_load = sub.add_parser("load", help="Load the game from a save slot")
+    p_load.add_argument(
+        "slot", nargs="?", default=None,
+        help="Physical save slot, e.g. 1-1, not its display name or bridge --slot (default: the newest quick save, like the game's Quick Load; autosaves need their slot)",
+    )
+    p_load.add_argument("--name", help="Name used with save --name; cannot be combined with a slot")
+    p_load.add_argument("--other", action="store_true",
+                        help="Load a save that is not yours (the player's or another vnflight slot's)")
+    p_load.add_argument("--wait", action="store_true", help="Wait for next interaction")
+    p_load.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
+    )
+
+    p_history = sub.add_parser("history", help="Show recent transcript")
+    p_history.add_argument("--last", type=int, default=None, help="Show last N events")
+    p_history.add_argument(
+        "--first", type=int, default=None, help="Show first N events"
+    )
+    p_history.add_argument("--all", action="store_true", help="Show all events")
+    p_history.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Include scene/show/hide and metadata events",
+    )
+    p_history.add_argument(
+        "--diag",
+        action="store_true",
+        help="With --json, also include raw transcript events as diag_events",
+    )
+
+    p_screenshot = sub.add_parser("screenshot", help="Capture a screenshot of the game")
+    p_screenshot.add_argument("--no-marks", action="store_true", help="Leave the image unmarked")
+    p_screenshot.add_argument(
+        "--output",
+        "-o",
+        default="screenshot.png",
+        help="Output filename (default: screenshot.png)",
+    )
+
+    p_reset = sub.add_parser("reset", help="Reset client state")
+    p_reset.add_argument(
+        "--bridge",
+        dest="bridge_reset",
+        action="store_true",
+        help="Also reset the bridge server state",
+    )
+
+    sub.add_parser(
+        "resync", help="Re-push active choice menu to the bridge (desync recovery)"
+    )
+
+    p_inspect = sub.add_parser(
+        "inspect", help="Inspect game UI state (screens, focus, viewports)"
+    )
+    p_inspect.add_argument(
+        "--focus", action="store_true", help="Show only the focus/clickable list"
+    )
+    p_inspect.add_argument(
+        "--verify",
+        action="store_true",
+        help="Cross-reference scraped buttons vs focus list",
+    )
+
+    p_progress = sub.add_parser(
+        "progress", help="Query game progress (story beats, choices, endings)"
+    )
+    p_progress.add_argument(
+        "--graph",
+        action="store_true",
+        help="Show progress graph with visited/unvisited nodes",
+    )
+
+    p_mcp = sub.add_parser(
+        "mcp", allow_abbrev=False, help="Start an MCP server for AI agents (Claude Desktop, Cursor, etc.)"
+    )
+    # Distinct dests from the global --bridge: argparse subparser
+    # defaults would otherwise clobber a value parsed by the main parser
+    # (``vnflight.py --bridge URL mcp`` must keep working).
+    p_mcp.add_argument(
+        "--bridge",
+        dest="mcp_bridge",
+        default=None,
+        metavar="URL",
+        help=(
+            "Bridge server URL to connect this MCP session to "
+            "(omit both bridge and session to start a private bridge)"
+        ),
+    )
+    p_mcp.add_argument("--game", default=None, help="Game ID or slot to connect to")
+    p_mcp.add_argument(
+        "--slot",
+        default=None,
+        help="Specific bridge slot ID or game_id to bind this MCP session to",
+    )
+    p_mcp.add_argument(
+        "--capabilities",
+        default=None,
+        help=(
+            "Comma-separated MCP tool capabilities: play, lifecycle, "
+            "diagnostic, admin, or all. Default: play"
+        ),
+    )
+    p_mcp.add_argument(
+        "--tools",
+        default=None,
+        help=(
+            "Comma-separated exact MCP tool allowlist. Tools must also be "
+            "enabled by --capabilities."
+        ),
+    )
+    p_bridge = sub.add_parser(
+        "bridge", help="Start the bridge server (standalone, blocks until stopped)"
+    )
+    p_bridge.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
+    p_bridge.add_argument("--port", type=int, default=8385, help="Port to bind (default: 8385)")
+    p_bridge.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
+                         help="Suppress routine HTTP request logs; retain bridge diagnostics")
+    # Accept the common global flags after the subcommand too.  `reset`
+    # keeps its historical `--bridge` (= also reset the bridge server),
+    # so it only gets the non-conflicting copies.
+    for name, sub_parser in sub.choices.items():
+        if name in _NO_COMMON_OVERRIDE_SUBCOMMANDS:
+            continue
+        _add_common_override_args(sub_parser, bridge=(name != "reset"))
+
+    # Keep the exit-code contract set above under the verb list.
+    parser.epilog = _format_command_groups(sub) + "\n\n" + parser.epilog
+    for child in sub.choices.values():
+        for option in ("session-file", "admin-token-file", "launcher-token-file", "slot-token-file"):
+            child.add_argument("--" + option, default=argparse.SUPPRESS)
+        child.add_argument("--admin-override", action="store_true", default=argparse.SUPPRESS)
+    return parser
+
+# (intra-package import stripped by build)
+pass
+
+# ======================================================================
+# Module: cli.py
+# ======================================================================
+
+
+
+
+
+for _stream in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_stream, "reconfigure", None)
+    if callable(_reconfigure):
+        try:
+            _reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# (intra-package import stripped by build)
+pass
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+VERSION = __version__   # one constant, src/vnflight/__init__.py
 
 
 # ---------------------------------------------------------------------------
@@ -73077,6 +73986,8 @@ def _emit_cli_result(args: argparse.Namespace, result: Any, *, confirmation: boo
 # needs a click (auto-advance off), or one with no main menu, never reaches
 # one, so say once why the wait is still open instead of hanging silently.
 _WAIT_STALL_NOTICE_S = 30.0
+
+
 _WAIT_STALL_NOTICE = (
     "Still waiting: nothing new for {:.0f} s and no choice, prompt or menu yet. "
     "The game may be paused on a line that needs a click with auto-advance off, "
@@ -73428,8 +74339,6 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
     rc = _emit_cli_result(args, visible, json_tool="state")
     _save_session(session, args, client_state)
     return rc
-
-
 
 
 def cmd_sections(args: argparse.Namespace, client_state: ClientState) -> int:
@@ -74298,753 +75207,10 @@ def cmd_progress(args: argparse.Namespace, client_state: ClientState) -> int:
         print("\n".join(lines) if lines else "(no progress data)")
     return 0
 
-
-# Subcommands that must not receive the common override copies: they
-# define their own --bridge/--slot with distinct semantics.
-_NO_COMMON_OVERRIDE_SUBCOMMANDS = {"mcp", "bridge"}
-
-# (sub_dest, global_dest) pairs for post-subcommand copies of common
-# global flags.  Distinct dests are load-bearing (the 3c17347 pattern):
-# a subparser argument sharing the global dest would apply its default
-# and clobber the value the main parser already parsed
-# ("vnflight.py --slot 1 state" must keep working).
-_COMMON_OVERRIDE_DESTS = (
-    ("sub_target_slot", "target_slot"),
-    ("sub_bridge", "bridge"),
-    ("sub_quiet", "quiet"),
-    ("sub_json", "json"),
-    ("sub_debug_json", "debug_json"),
-    ("sub_yes", "yes"),
-)
-
-
-def _add_common_override_args(
-    sub_parser: argparse.ArgumentParser,
-    *,
-    bridge: bool = True,
-) -> None:
-    """Accept the common global flags AFTER the subcommand too.
-
-    `vnflight.py state --slot 1` was an argparse error ("unrecognized
-    arguments") because --slot & friends were global-only — an
-    ergonomics trap since flags usually work in either position.
-    """
-    sub_parser.add_argument("--yes", dest="sub_yes", action="store_true", default=None,
-                            help="Answer yes to confirmations (same as global --yes)")
-    sub_parser.add_argument(
-        "--slot",
-        dest="sub_target_slot",
-        default=None,
-        help="Target a specific game slot (same as the global --slot)",
-    )
-    if bridge:
-        sub_parser.add_argument(
-            "--bridge",
-            dest="sub_bridge",
-            default=None,
-            help="Bridge server URL (same as the global --bridge)",
-        )
-    sub_parser.add_argument(
-        "--quiet",
-        dest="sub_quiet",
-        action="store_true",
-        default=None,
-        help="Suppress confirmation headers (same as the global --quiet)",
-    )
-    sub_parser.add_argument(
-        "--json",
-        dest="sub_json",
-        action="store_true",
-        default=None,
-        help="Output structured JSON (same as the global --json)",
-    )
-    sub_parser.add_argument(
-        "--debug-json",
-        dest="sub_debug_json",
-        action="store_true",
-        default=None,
-        help="Output the full JSON envelope (same as the global --debug-json)",
-    )
-
-
-def _merge_subcommand_override_flags(args: argparse.Namespace) -> None:
-    """Fold post-subcommand flag copies into the global dests."""
-    for sub_dest, dest in _COMMON_OVERRIDE_DESTS:
-        value = getattr(args, sub_dest, None)
-        if value is not None:
-            setattr(args, dest, value)
-    if getattr(args, "debug_json", False):
-        # The full envelope is JSON output: every --json path applies.
-        args.json = True
-
-
-# Top-level help groups, mirroring docs/CLI.md.  Every registered verb must
-# appear in exactly one group (tests/test_cli.py pins that); a verb left
-# out lands in an "Ungrouped" section so it can never vanish from --help.
-COMMAND_GROUPS: list = [
-    ("Setup", ["games", "briefing", "install-shim", "fetch-mods", "launch",
-               "stop", "delegate", "prompt", "mcp", "bridge"]),
-    ("Playing", ["wait", "act", "adjust", "drag", "input", "state", "info", "sections", "choices", "saves", "save",
-                 "load"]),
-    ("Navigation and extras", ["back", "back_all", "advance", "rewind",
-                               "replay", "autoplay", "cmd", "set", "history",
-                               "screenshot", "progress"]),
-    ("Diagnostics", ["slots", "claims", "poll", "reset", "resync", "inspect",
-                     "save-scan", "recover"]),
-]
-
-
-def _format_command_groups(sub: argparse._SubParsersAction) -> str:
-    """Render the registered verbs under COMMAND_GROUPS, argparse-aligned."""
-    import textwrap
-
-    helps = {action.dest: (action.help or "") for action in sub._choices_actions}
-    grouped = {verb for _title, verbs in COMMAND_GROUPS for verb in verbs}
-    groups = list(COMMAND_GROUPS)
-    leftovers = [verb for verb in sub.choices if verb not in grouped]
-    if leftovers:
-        groups.append(("Ungrouped", leftovers))
-    lines = ["commands:"]
-    for title, verbs in groups:
-        lines.append(f"  {title}:")
-        for verb in verbs:
-            if verb not in sub.choices:
-                continue
-            text = helps.get(verb, "")
-            head = f"    {verb:<18}"
-            if len(head) > 24:
-                lines.append(head.rstrip())
-                head = " " * 24
-            lines.append(textwrap.fill(
-                text, width=79, initial_indent=head,
-                subsequent_indent=" " * 24) if text else head.rstrip())
-    return "\n".join(lines)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="vnflight.py",
-        usage="%(prog)s [global options] <command> ...",
-        description="CLI tool for LLM agents to play Ren'Py visual novels.",
-        epilog="Exit codes: 0 completed or accepted/pending; 1 refused/failed; 2 invalid CLI usage; 3 outcome unconfirmed. Never repeat an unconfirmed operation with a new identity.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    connection = parser.add_argument_group("Connection")
-    output = parser.add_argument_group("Output")
-    behaviour = parser.add_argument_group("Behaviour")
-
-    connection.add_argument(
-        "--bridge",
-        default=None,
-        help=f"Bridge server URL (default: {DEFAULT_BRIDGE_URL})",
-    )
-    connection.add_argument(
-        "--slot",
-        default=None,
-        dest="target_slot",
-        help=(
-            "Target a specific game slot (slot ID or game_id). Use "
-            "a game launch id already provisioned in the selected session."
-        ),
-    )
-    for option in ("session-file", "admin-token-file", "launcher-token-file", "slot-token-file"):
-        connection.add_argument("--" + option, default=None)
-    connection.add_argument("--admin-override", action="store_true", help="Explicit audited operator override")
-    connection.add_argument(
-        "--games-dir", help="Project root holding vnflight.json (default: found next to the code)"
-    )
-
-    output.add_argument(
-        "--json",
-        action="store_true",
-        help=(
-            "Output structured JSON instead of human-readable text for the "
-            "play and query verbs; setup verbs (install-shim, fetch-mods) "
-            "always print text"
-        ),
-    )
-    output.add_argument(
-        "--debug-json",
-        action="store_true",
-        help=(
-            "Like --json, but tool results keep the full JSON envelope "
-            "(nonces, fingerprints, the transaction and the nested wait)"
-        ),
-    )
-    output.add_argument(
-        "--quiet",
-        action="store_true",
-        help="Suppress confirmation headers and titles for a more serene experience",
-    )
-    output.add_argument(
-        "--no-state", action="store_true",
-        help="Don't persist the cursor or continuations, and skip the per-slot lock"
-    )
-
-    behaviour.add_argument(
-        "--yes",
-        "-y",
-        action="store_true",
-        help="Automatically confirm all prompts (non-interactive mode)",
-    )
-    behaviour.add_argument(
-        "--version", action="version", version=f"vnflight {VERSION}")
-    behaviour.add_argument(
-        "--trace-wait",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    # A child run by the MCP server words its guidance for the agent reading it.
-    behaviour.add_argument(
-        "--text-interface", choices=("cli", "mcp"), default=None, help=argparse.SUPPRESS)
-
-    # The verb list is rendered grouped in the epilog (see COMMAND_GROUPS);
-    # argparse's own flat listing is suppressed.  An unknown verb still gets
-    # the standard "invalid choice ... (choose from ...)" error.
-    sub = parser.add_subparsers(
-        dest="command", metavar="<command>", help=argparse.SUPPRESS)
-
-    # -- Game management --
-
-    sub.add_parser("games", help="List available games")
-    p_delegate = sub.add_parser("delegate", help="Provision an agent session from an operator reservation")
-    p_delegate.add_argument("game")
-    p_delegate.add_argument("--out-session-file", required=True)
-    p_slots = sub.add_parser("slots", help="List active game slots on the bridge")
-    p_slots.add_argument(
-        "--reap-stale",
-        action="store_true",
-        help="Free ended slots and slots whose recorded game PID is no longer alive",
-    )
-
-    p_briefing = sub.add_parser("briefing", help="Show the spoiler-free briefing for a game")
-    p_briefing.add_argument("game", help="Game ID (directory name)")
-
-    p_launch = sub.add_parser("launch", help="Start the bridge server + Ren'Py game (a copy of the game "
-                              "this session is already running is quit first; save before relaunching)")
-    p_launch.add_argument(
-        "game", help="Game ID (from vnflight.json or directory name)"
-    )
-    p_launch.add_argument(
-        "--fast-forward",
-        action="store_true",
-        help="Enable fast-forward mode (instant text, no delays)",
-    )
-    p_launch.add_argument(
-        "--no-auto",
-        dest="auto",
-        action="store_false",
-        help="Leave auto-advance to the game's profile, for line-by-line play with advance",
-    )
-    p_launch.add_argument(
-        "--wait",
-        action="store_true",
-        help="Wait for the game to reach a choice after launching",
-    )
-    p_launch.add_argument(
-        "--timeout",
-        type=float,
-        default=None,
-        help="Connection window in seconds, at most 900 (default: 30 direct, 90 store); --wait uses the remaining budget",
-    )
-    p_launch.add_argument(
-        "--save-slot",
-        default=None,
-        help="Name for this playthrough's saves (e.g. 'agent_alice'): isolated saves, or for a Steam/GOG "
-             "launch without isolated_launch, the owner of its saves in the shared folder",
-    )
-    p_launch.add_argument(
-        "--debug",
-        dest="shim_debug",
-        action="store_true",
-        default=None,
-        help="Turn on the shim's command/action log for this launch "
-             "(overrides the game's 'debug' config; files go to its "
-             "'debug_logs' directory, with bounded files reused across launches)",
-    )
-    p_launch.add_argument(
-        "--no-debug",
-        dest="shim_debug",
-        action="store_false",
-        help="Turn the shim's debug log off for this launch",
-    )
-    p_launch.add_argument(
-        "--defer-default-profile",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-
-    p_claims = sub.add_parser('claims', help='Operator: inspect launch claims or release a proven-dead owner')
-    p_claims.add_argument('--all', action='store_true', help='Show individual claims across this OS account')
-    p_claims.add_argument('--release', metavar='CLAIM_ID')
-    p_claims.add_argument('--prune-project', metavar='PRIVATE_ROOT',
-        help='Remove unclaimed generated project inputs while retaining saves and persistent data')
-    p_claims.add_argument('--remove-storage', metavar='PRIVATE_ROOT',
-                          help='Permanently remove this recorded, unclaimed private container, including its checkpoints')
-    p_claims.add_argument('--abandon-unverified', action='store_true',
-                          help='Operator assertion: an unidentifiable old launch is stopped; never releases a known-live owner')
-    p_stop = sub.add_parser("stop", help="Stop an explicitly selected game or an owned empty bridge")
-    p_stop.add_argument('--abandon-unverified', action='store_true',
-                        help='Operator only: abandon one unverified cleanup obligation without signalling; releases its install claim')
-    p_stop.add_argument("--bridge-only", action="store_true",
-                        help="Stop this client's recorded bridge, only if it has no slots")
-    p_stop.add_argument(
-        "game",
-        nargs="?",
-        default=None,
-        help="Game ID or slot to stop; omission never stops games",
-    )
-
-    p_fetch = sub.add_parser(
-        "fetch-mods",
-        help=(
-            "Download a hash-verified adapter snapshot (with no URL and no "
-            "--sha256: the one pinned under mods_snapshot in vnflight.json)"
-        ),
-    )
-    p_fetch.add_argument(
-        "url", nargs="?", default=None,
-        help="HTTPS manifest URL from a trusted repository (default: the pinned snapshot)",
-    )
-    p_fetch.add_argument(
-        "--sha256", default=None,
-        help="Trusted manifest SHA-256 digest (required with a URL)",
-    )
-    p_fetch.add_argument("--output", required=True, help="New snapshot directory (must not exist)")
-
-    p_install = sub.add_parser(
-        "install-shim", help="Install the vnflight.rpy shim into a game"
-    )
-    p_install.add_argument(
-        "game", help="Game ID (from vnflight.json or directory name/path)"
-    )
-    p_install.add_argument(
-        "--always-on",
-        action=argparse.BooleanOptionalAction, default=None,
-        help="Patch the shim to be always enabled (for GOG/platforms without env-var support)",
-    )
-    p_install.add_argument(
-        "--no-mods",
-        action="store_true",
-        help="Install only the core shim, skip game-specific mods",
-    )
-    p_install.add_argument(
-        "--create-game-dir",
-        action="store_true",
-        help=(
-            "Create the game/ directory if the target has none. Without "
-            "this flag a directory without game/ is refused, since it "
-            "usually means the path is wrong."
-        ),
-    )
-
-    p_prompt = sub.add_parser("prompt", help="Print a system prompt for an LLM agent")
-    p_prompt.add_argument("game", help="Game ID (directory name)")
-
-    # -- Gameplay --
-
-    p_wait = sub.add_parser(
-        "wait", help="Watch the story; stop when a choice is needed"
-    )
-    p_wait.add_argument("--action-nonce", help="Observe an existing action without resubmitting it (unconfirmed: exit 3)")
-    p_wait.add_argument(
-        "--timeout",
-        type=float,
-        default=None,
-        help="Total budget in seconds (plain wait defaults to the story cap, normally 240 s)",
-    )
-    p_wait.add_argument(
-        "--verbose",
-        "-v",
-        action="store_true",
-        help="Include scene/show/hide and metadata events",
-    )
-    p_wait.add_argument(
-        "--diag",
-        action="store_true",
-        help="With --json, also include raw current-window events as diag_events",
-    )
-    p_wait.add_argument(
-        "--continue-after-ending",
-        action="store_true",
-        help="Keep watching after an ending is delivered (a closed stream still stops)",
-    )
-
-    p_autoplay = sub.add_parser(
-        "autoplay", help="Enable auto-advance and watch the story unfold"
-    )
-    p_autoplay.add_argument(
-        "--timeout",
-        type=float,
-        default=None,
-        help="Event-wait budget in seconds; final screen settling may add time (default: none)",
-    )
-
-    p_poll = sub.add_parser(
-        "poll",
-        help="Diagnostic raw bridge event poll since last cursor",
-        description=(
-            "Poll raw bridge events since the CLI cursor. This is a "
-            "diagnostic surface; use 'wait' for agent-facing play output."
-        ),
-    )
-    p_poll.add_argument(
-        "--wait",
-        dest="wait_timeout",
-        type=float,
-        default=0,
-        help="Block up to N seconds for new events",
-    )
-    p_poll.add_argument(
-        "--all",
-        action="store_true",
-        help="Show all raw events (ignore cursor)",
-    )
-    p_poll.add_argument(
-        "--verbose",
-        "-v",
-        action="store_true",
-        help="Include scene/show/hide and metadata events",
-    )
-
-    p_act = sub.add_parser(
-        "act",
-        help="Pick a visible choice or screen button by number or label",
-    )
-    p_act.add_argument(
-        "target",
-        help=("Choice/button number, label, or choice ID. Numbers refer to the menu "
-              "you last read; to make several choices in one shell line, use labels"),
-    )
-    p_act.add_argument("--by", choices=("auto", "number", "label"), default="auto",
-                       help="Read the target as a displayed number only, a label only, or either (default)")
-    p_act.add_argument(
-        "--wait",
-        action="store_true",
-        default=True,
-        help="Wait for next interaction after acting (default: on)",
-    )
-    p_act.add_argument(
-        "--no-wait",
-        action="store_false",
-        dest="wait",
-        help="Don't wait after acting",
-    )
-    p_act.add_argument(
-        "--timeout", type=float, default=None,
-        help="Action lifecycle timeout (up to 240 seconds with a 20-second story idle limit)"
-    )
-    # A reservation_busy refusal says "retry with the same action_nonce";
-    # MCP act, CLI drag and CLI adjust already take one.
-    p_act.add_argument("--action-nonce", help="Retry the same act occurrence")
-
-    p_drag = sub.add_parser("drag", help="Drag a listed source onto a listed target")
-    p_drag.add_argument("source", help="Source number, exact label or numbered row ID")
-    p_drag.add_argument("--to", required=True, help="Target number, exact label or numbered row ID from the same state")
-    p_drag.add_argument("--by", choices=("auto", "number", "label"), default="auto",
-                        help="Read both endpoints as numbers only, labels only, or either (default)")
-    p_drag.add_argument("--wait", action="store_true", default=True)
-    p_drag.add_argument("--no-wait", action="store_false", dest="wait")
-    p_drag.add_argument("--timeout", type=float, default=None,
-                        help="Action lifecycle timeout (default: 60 seconds)")
-    p_drag.add_argument("--action-nonce", help="Resume the same two-endpoint operation")
-
-    p_adjust = sub.add_parser("adjust", help="Set an operable slider's adjustment position")
-    p_adjust.add_argument("target", help="Slider number, label, or numbered row ID from state")
-    p_adjust.add_argument("value", type=float, help="Finite adjustment position in the displayed units")
-    p_adjust.add_argument("--by", choices=("auto", "number", "label"), default="auto",
-                          help="Read the target as a displayed number only, a label only, or either (default)")
-    p_adjust.add_argument("--wait", action="store_true", default=True,
-                          help="Wait for the rebuilt slider readback (default: on)")
-    p_adjust.add_argument("--no-wait", action="store_false", dest="wait")
-    p_adjust.add_argument("--timeout", type=float, default=None,
-                          help="Action lifecycle timeout (up to 240 seconds with a 20-second story idle limit)")
-    p_adjust.add_argument("--action-nonce", help="Retry the same adjustment occurrence")
-
-    sub.add_parser("choices", help="Show current choices")
-
-    p_input = sub.add_parser("input", help="Provide text input")
-    p_input.add_argument("text", nargs="+", help="Text to submit")
-    p_input.add_argument(
-        "--wait", action="store_true", help="Also wait for the next story interaction (input confirmation always waits)"
-    )
-    p_input.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_back = sub.add_parser("back", help="Close the current menu screen (Escape)")
-    p_back.add_argument("--wait", action="store_true", help="Wait for next interaction")
-    p_back.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_back_all = sub.add_parser(
-        "back_all",
-        help=(
-            "Close overlay/menu screens until the story screen is back "
-            "(bounded; a no-op when nothing is open)"
-        ),
-    )
-    p_back_all.add_argument(
-        "--wait", action="store_true", help="Wait for next interaction"
-    )
-    p_back_all.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_advance = sub.add_parser(
-        "advance",
-        help="Advance one dialogue interaction without auto-forward",
-    )
-    p_advance.add_argument("--wait", action="store_true", help="Wait for next interaction")
-    p_advance.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_rewind = sub.add_parser(
-        "rewind",
-        help="Move one dialogue/checkpoint backward, or to the last choice",
-    )
-    p_rewind.add_argument("--to-choice", nargs="?", type=int, const=1, default=None, metavar="N",
-                          help="Rewind to the last choice you made (N: that many choices back)")
-    p_rewind.add_argument("--wait", action="store_true", help="Wait for next interaction")
-    p_rewind.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_replay = sub.add_parser(
-        "replay",
-        help="Roll forward after rewind",
-    )
-    p_replay.add_argument("--wait", action="store_true", help="Wait for next interaction")
-    p_replay.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_cmd = sub.add_parser(
-        "cmd", help="Send a game command (next, auto_advance_on, etc.)"
-    )
-    p_cmd.add_argument(
-        "command_name",
-        metavar="name",
-        help="Command name (next, rollback, auto_advance_on/off, skip_toggle, save, load, start, quit)",
-    )
-    p_cmd.add_argument(
-        "command_args",
-        nargs="*",
-        metavar="key=value",
-        help="Command arguments as key=value pairs",
-    )
-    p_cmd.add_argument("--command-nonce", help="Reconcile an unconfirmed command using its original nonce and identical arguments")
-    p_cmd.add_argument("--wait", action="store_true", help="Wait for next interaction")
-    p_cmd.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_recover = sub.add_parser("recover", help="Inspect suspended receipt delivery")
-    p_recover.add_argument("--retry", action="store_true", help="Retry delivery of the original receipt; never replay a game action")
-
-    p_set = sub.add_parser(
-        "set", help="Get or set a runtime config value (e.g. auto_skip_single_choice)"
-    )
-    p_set.add_argument("key", nargs="?", default=None, help="Config key name")
-    p_set.add_argument(
-        "value", nargs="?", default=None, help="New value (omit to query current)"
-    )
-    p_set.add_argument(
-        "--profile",
-        "-p",
-        default=None,
-        help=("Apply a named profile from vnflight.json; the name \"default\" restores built-in values, "
-              "keeping launch policy and visual settings"),
-    )
-
-    sub.add_parser("state", help="Show the current screen, its choices and the status line")
-
-    p_info = sub.add_parser(
-        "info",
-        help="Show the game's status, stats, inventory and other information blocks",
-        description=("Read-only game information the game shows outside the current screen. "
-                     "`info` lists every block (large ones folded to a summary line); "
-                     "`info INVENTORY` or `info STATS/Skills` shows one block in full. "
-                     "Clicks nothing."))
-    p_info.add_argument("node", nargs="?", metavar="NODE",
-                        help="The block to show in full, as its header reads")
-
-    p_sections = sub.add_parser(
-        "sections",
-        help="Show a screen section's rows, or set which sections replies fold",
-        description=("Replies (act, wait, state, load, ...) may fold a long section into a "
-                     "'--- NAME (closed) ---' header with an item count. `sections show NAME` lists "
-                     "its rows and their numbers without clicking anything; `sections open NAME` and "
-                     "`sections close NAME` set which sections later replies fold (open also lists "
-                     "the rows)."),
-    )
-    p_sections.add_argument("action", choices=("show", "open", "close"),
-                            help="show: list the rows now; open/close: replies show or fold them from now on")
-    p_sections.add_argument("names", nargs="+", metavar="NAME",
-                            help="Section name as its header reads, or its name without the hint in parentheses")
-
-    p_saves = sub.add_parser("saves", help="List physical save slots and display names")
-    p_saves.add_argument("--offset", type=int, default=0)
-    p_saves.add_argument("--limit", type=int, default=50)
-
-    p_save = sub.add_parser("save", help="Save the game to a save slot")
-    p_save.add_argument(
-        "slot", nargs="?", default=None,
-        help="Save slot, e.g. 1-1; existing saves require --overwrite; not the bridge --slot. "
-             "With no slot and no --name, writes the game's quick save, moving older quick saves down",
-    )
-    p_save.add_argument("--name", help="Optional name for the save")
-    p_save.add_argument("--overwrite", action="store_true", help="Explicitly replace an existing save in this slot")
-    p_save.add_argument("--other", action="store_true",
-                        help="Allow replacing a save that is not yours (the player's or another vnflight slot's)")
-
-    p_save_scan = sub.add_parser(
-        "save-scan",
-        help="Read-only scan for saves that may reference vnflight shim code",
-    )
-    p_save_scan.add_argument("path", help="Ren'Py .save file or directory to scan")
-    p_save_scan.add_argument(
-        "--recursive",
-        "-r",
-        action="store_true",
-        help="Recurse into subdirectories when scanning a directory",
-    )
-
-    p_load = sub.add_parser("load", help="Load the game from a save slot")
-    p_load.add_argument(
-        "slot", nargs="?", default=None,
-        help="Physical save slot, e.g. 1-1, not its display name or bridge --slot (default: the newest quick save, like the game's Quick Load; autosaves need their slot)",
-    )
-    p_load.add_argument("--name", help="Name used with save --name; cannot be combined with a slot")
-    p_load.add_argument("--other", action="store_true",
-                        help="Load a save that is not yours (the player's or another vnflight slot's)")
-    p_load.add_argument("--wait", action="store_true", help="Wait for next interaction")
-    p_load.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout (default: none)"
-    )
-
-    p_history = sub.add_parser("history", help="Show recent transcript")
-    p_history.add_argument("--last", type=int, default=None, help="Show last N events")
-    p_history.add_argument(
-        "--first", type=int, default=None, help="Show first N events"
-    )
-    p_history.add_argument("--all", action="store_true", help="Show all events")
-    p_history.add_argument(
-        "--verbose",
-        "-v",
-        action="store_true",
-        help="Include scene/show/hide and metadata events",
-    )
-    p_history.add_argument(
-        "--diag",
-        action="store_true",
-        help="With --json, also include raw transcript events as diag_events",
-    )
-
-    p_screenshot = sub.add_parser("screenshot", help="Capture a screenshot of the game")
-    p_screenshot.add_argument("--no-marks", action="store_true", help="Leave the image unmarked")
-    p_screenshot.add_argument(
-        "--output",
-        "-o",
-        default="screenshot.png",
-        help="Output filename (default: screenshot.png)",
-    )
-
-    p_reset = sub.add_parser("reset", help="Reset client state")
-    p_reset.add_argument(
-        "--bridge",
-        dest="bridge_reset",
-        action="store_true",
-        help="Also reset the bridge server state",
-    )
-
-    sub.add_parser(
-        "resync", help="Re-push active choice menu to the bridge (desync recovery)"
-    )
-
-    p_inspect = sub.add_parser(
-        "inspect", help="Inspect game UI state (screens, focus, viewports)"
-    )
-    p_inspect.add_argument(
-        "--focus", action="store_true", help="Show only the focus/clickable list"
-    )
-    p_inspect.add_argument(
-        "--verify",
-        action="store_true",
-        help="Cross-reference scraped buttons vs focus list",
-    )
-
-    p_progress = sub.add_parser(
-        "progress", help="Query game progress (story beats, choices, endings)"
-    )
-    p_progress.add_argument(
-        "--graph",
-        action="store_true",
-        help="Show progress graph with visited/unvisited nodes",
-    )
-
-    p_mcp = sub.add_parser(
-        "mcp", allow_abbrev=False, help="Start an MCP server for AI agents (Claude Desktop, Cursor, etc.)"
-    )
-    # Distinct dests from the global --bridge: argparse subparser
-    # defaults would otherwise clobber a value parsed by the main parser
-    # (``vnflight.py --bridge URL mcp`` must keep working).
-    p_mcp.add_argument(
-        "--bridge",
-        dest="mcp_bridge",
-        default=None,
-        metavar="URL",
-        help=(
-            "Bridge server URL to connect this MCP session to "
-            "(omit both bridge and session to start a private bridge)"
-        ),
-    )
-    p_mcp.add_argument("--game", default=None, help="Game ID or slot to connect to")
-    p_mcp.add_argument(
-        "--slot",
-        default=None,
-        help="Specific bridge slot ID or game_id to bind this MCP session to",
-    )
-    p_mcp.add_argument(
-        "--capabilities",
-        default=None,
-        help=(
-            "Comma-separated MCP tool capabilities: play, lifecycle, "
-            "diagnostic, admin, or all. Default: play"
-        ),
-    )
-    p_mcp.add_argument(
-        "--tools",
-        default=None,
-        help=(
-            "Comma-separated exact MCP tool allowlist. Tools must also be "
-            "enabled by --capabilities."
-        ),
-    )
-    p_bridge = sub.add_parser(
-        "bridge", help="Start the bridge server (standalone, blocks until stopped)"
-    )
-    p_bridge.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
-    p_bridge.add_argument("--port", type=int, default=8385, help="Port to bind (default: 8385)")
-    p_bridge.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
-                         help="Suppress routine HTTP request logs; retain bridge diagnostics")
-    # Accept the common global flags after the subcommand too.  `reset`
-    # keeps its historical `--bridge` (= also reset the bridge server),
-    # so it only gets the non-conflicting copies.
-    for name, sub_parser in sub.choices.items():
-        if name in _NO_COMMON_OVERRIDE_SUBCOMMANDS:
-            continue
-        _add_common_override_args(sub_parser, bridge=(name != "reset"))
-
-    # Keep the exit-code contract set above under the verb list.
-    parser.epilog = _format_command_groups(sub) + "\n\n" + parser.epilog
-    for child in sub.choices.values():
-        for option in ("session-file", "admin-token-file", "launcher-token-file", "slot-token-file"):
-            child.add_argument("--" + option, default=argparse.SUPPRESS)
-        child.add_argument("--admin-override", action="store_true", default=argparse.SUPPRESS)
-    return parser
+# (intra-package import stripped by build)
+pass
+# (intra-package import stripped by build)
+pass
 
 
 # ---------------------------------------------------------------------------

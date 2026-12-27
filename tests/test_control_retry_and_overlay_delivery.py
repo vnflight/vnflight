@@ -1,4 +1,5 @@
 """Focused presentation and retry checks with in-memory bridge samples."""
+from vnflight import navigation_handlers
 
 import time
 from types import SimpleNamespace
@@ -49,7 +50,7 @@ def test_post_input_wait_stops_only_for_an_offered_decision(monkeypatch, kind):
     c._get = read
     c._poll_pending = lambda **kwargs: state.get("pending_request")
     c.input_text = lambda *a, **k: dict(success=True, confirmed=True, value="Alice")
-    monkeypatch.setattr(h, "_run_after_input_text_hook", lambda *a, **k: None)
+    monkeypatch.setattr(navigation_handlers, "_run_after_input_text_hook", lambda *a, **k: None)
     out = h.handle_input_text(h.HandlerContext(c), dict(text="Alice", timeout=20, request_id="original"))
     text = h.render_tool_result_text(out)
     assert "First line" in text
@@ -89,8 +90,10 @@ def test_numeric_resync_checks_the_same_controls_within_the_result_budget(monkey
 
 
 def test_numeric_resync_stops_if_pending_read_used_the_budget(monkeypatch):
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
     now = [0.0]
-    monkeypatch.setattr(h, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    install_clock(monkeypatch, SimpleNamespace(monotonic=lambda: now[0]), HANDLER_CLOCK_MODULES)
     monkeypatch.setattr(h, "_run_resync_for_act_retry", lambda *a, **kw: {"ok": True})
     c = SimpleNamespace(pending=lambda timeout: now.__setitem__(0, timeout),
                         state=lambda **kw: pytest.fail("No time left to read state"))

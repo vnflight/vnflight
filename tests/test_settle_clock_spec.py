@@ -656,8 +656,10 @@ def test_c5_wait_caption_probe_modes_first_steady(monkeypatch):
     assert hb_probe.caption_received(None) is True
 
     # handlers._StoryWindow and handlers._WaitStoryHandback forward handlers.time.monotonic.
+    from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
+
     fake_now = [42.0]
-    monkeypatch.setattr(handlers, "time", SimpleNamespace(monotonic=lambda: fake_now[0]))
+    install_clock(monkeypatch, SimpleNamespace(monotonic=lambda: fake_now[0]), HANDLER_CLOCK_MODULES)
     hw = handlers._StoryWindow(42.0, 100.0, 10.0)
     assert hw.last_activity == 42.0
     token = handlers._STORY_READ.set(hw)

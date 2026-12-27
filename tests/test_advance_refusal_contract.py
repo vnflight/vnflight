@@ -1,4 +1,5 @@
 """Real advance producers carry structured ownership refusals into recovery."""
+from vnflight import navigation_handlers
 import time
 from types import SimpleNamespace as NS
 
@@ -63,9 +64,9 @@ def test_advance_refusal_recovers_menu_by_reason_only(monkeypatch, queued, owner
     def current_state(ctx, params):
         looked_up.append(True)
         return dict(pending='1: Owned choice', text='1: Owned choice')
-    monkeypatch.setattr(handlers, 'handle_state', current_state)
-    monkeypatch.setattr(handlers, '_merge_newer_render', lambda out, state, **_: out.update(state))
-    monkeypatch.setattr(handlers, 'publish', lambda *args, **kwargs: None)
+    monkeypatch.setattr(navigation_handlers, 'handle_state', current_state)
+    monkeypatch.setattr(navigation_handlers, '_merge_newer_render', lambda out, state, **_: out.update(state))
+    monkeypatch.setattr(navigation_handlers, 'publish', lambda *args, **kwargs: None)
     ctx = NS(client=NS(), hooks=NS(after_state=None), output_format='text', anomaly_visibility=None)
     # Display wording can change without affecting recovery, and unrelated
     # refusal reasons must not borrow a menu merely because state has one.
@@ -148,7 +149,7 @@ def test_advance_refused_under_a_cover_does_not_render_the_covered_menu(monkeypa
     # "A modal screen is open" used to be followed by the
     # covered menu numbered as CHOICE REQUIRED; acting on it was refused.
     looked_up = []
-    monkeypatch.setattr(handlers, 'handle_state', lambda ctx, params: looked_up.append(True) or {})
+    monkeypatch.setattr(navigation_handlers, 'handle_state', lambda ctx, params: looked_up.append(True) or {})
     ctx = NS(client=NS(), hooks=NS(after_state=None), output_format='text', anomaly_visibility=None)
     receipt = dict(success=False, ok=False, reason=reason, error='A modal screen is open.')
     result = handlers._recover_advance_menu_race(ctx, receipt,
