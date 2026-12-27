@@ -12,7 +12,7 @@ import time
 import pytest
 
 from vnflight import handlers, settle
-from scripted_game import _travel_rows, call, game, running_bridge  # noqa: F401
+from scripted_game import _travel_rows, call, game, running_bridge, virtual_clock, virtual_game  # noqa: F401
 
 
 @pytest.mark.parametrize("controls", [True, False])
@@ -142,63 +142,69 @@ def test_the_answered_menu_in_the_act_prefix_does_not_disarm_the_story_window(ga
 
 @pytest.mark.parametrize("redraw", [False, True])
 @pytest.mark.parametrize("ordinary", [False, True])
-def test_story_window_at_a_new_button_reads_its_late_caption(game, monkeypatch, redraw, ordinary):
+def test_story_window_at_a_new_button_reads_its_late_caption(virtual_game, monkeypatch, redraw, ordinary):
     if not ordinary:
         monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
         monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
-    g = game("caption-tail")
+    g = virtual_game("caption-tail")
     g.menu("intro", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]
-    ready = threading.Event()
-    fired = threading.Event()
+    rows, buttons = _travel_rows("castle")
+    fired = []
+    observed = []
+    sent = []
+
+    def schedule_question():
+        if fired:
+            return
+        fired.append(True)
+
+        def emit_question():
+            if redraw:
+                g.frame(rows[1:], buttons[1:], new=True, awaited_screens=["travel"])
+            sent.append(g.clock.monotonic())
+            g.ev("narration", text="Where now?")
+
+        g.after(0.3 if ordinary else 2.6, emit_question)
 
     class Window(handlers._WaitStoryHandback):
         def __call__(self, batch):
             verdict = super().__call__(batch)
             if self.fired:
-                assert ready.wait(5)
-                fired.set()
+                schedule_question()
             return verdict
 
     monkeypatch.setattr(handlers, "_WaitStoryHandback", Window)
-    observed = []
     original = handlers._read_caption_at_story_window
+
     def on_surface(ctx, result, params):
         if ordinary:
-            fired.set()
+            schedule_question()
         original(ctx, result, params)
-        observed.append(time.monotonic())
+        observed.append(g.clock.monotonic())
+
     monkeypatch.setattr(handlers, "_read_caption_at_story_window", on_surface)
-    sent = []
 
     def passage(g, command):
         g.ack_choice(command, "Begin")
         g.ev("narration", text="The sun sets.")
-        rows, buttons = _travel_rows("castle")
         g.frame(rows[:1], buttons[:1], new=True, awaited_screens=["travel"])
-        ready.set()
-        # A late question can arrive beyond the old two-second probe.
-        if not fired.wait(5) or g.stop.wait(.3 if ordinary else 2.6):
-            return
-        if redraw:
-            g.frame(rows[1:], buttons[1:], new=True, awaited_screens=["travel"])
-        sent.append(time.monotonic())
-        g.ev("narration", text="Where now?")
 
     g.script["act"] = passage
     result, text, _ = call(g.ctx, "act", {"target": "1", "result_timeout": 12})
     target = "Forest" if redraw else "Lake"
-    assert fired.is_set() and target in text, text
+    assert fired and target in text, text
     assert text.count("Where now?") == 1, text
     assert 0 <= observed[0] - sent[0] < 2, "caption should end the probe"
     assert text.index("The sun sets.") < text.index("Where now?") < text.index(target), text
     if redraw:
         assert "Lake" not in text, text
     number, = [row["number"] for row in result["controls"] if row["label"] == target]
-    pressed = threading.Event()
-    g.script["act"] = lambda game, command: pressed.set()
+    pressed = []
+    g.script["act"] = lambda game, command: pressed.append(True)
     again, response, _ = call(g.ctx, "act", {"target": str(number), "wait": False})
-    assert pressed.wait(3) and "Where now?" not in response, (response, again.get("reason"))
+    g.clock.sleep(0.05)
+    assert pressed and "Where now?" not in response, (response, again.get("reason"))
     assert g.log[-1]["args"]["id"] == "travel:" + target
 
 
@@ -318,23 +324,23 @@ def test_handback_keeps_only_the_specific_wait_guidance(monkeypatch, kind):
     assert ("unread story" if kind == "unread" else "discovery only") in text
 
 
-def test_caption_at_idle_boundary(game):
-    g = game("caption-idle")
+def test_caption_at_idle_boundary(virtual_game):
+    g = virtual_game("caption-idle")
     g.menu("intro", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]
+    rows, buttons = _travel_rows("castle")
 
     def passage(g, command):
         g.ack_choice(command, "Begin")
         g.ev("narration", text="The sun sets.")
         g.frame(new=True)
-        if g.stop.wait(19.5):
-            return
-        rows, buttons = _travel_rows("castle")
-        g.frame(rows[:1], buttons[:1], new=True, awaited_screens=["travel"])
-        if g.stop.wait(1.35):
-            return
-        g.frame(rows[1:], buttons[1:], new=True, awaited_screens=["travel"])
-        g.ev("narration", text="Where now?")
+        g.after(19.5, lambda: (
+            g.frame(rows[:1], buttons[:1], new=True, awaited_screens=["travel"]),
+            g.after(1.35, lambda: (
+                g.frame(rows[1:], buttons[1:], new=True, awaited_screens=["travel"]),
+                g.ev("narration", text="Where now?"),
+            )),
+        ))
 
     g.script["act"] = passage
     result, text, elapsed = call(g.ctx, "act", {"target": "1", "result_timeout": 35})
@@ -390,25 +396,17 @@ def test_late_story_resets_idle_without_cutting_the_caption_read(game, monkeypat
     (True, False), (False, False), (False, True),
 ])
 def test_provisional_caption_does_not_bind_the_lone_button(
-        game, monkeypatch, old_question_in_probe, delayed_ack):
-    g = game("provisional")
+        virtual_game, monkeypatch, old_question_in_probe, delayed_ack):
+    g = virtual_game("provisional")
     g.menu("intro", ["Begin", "Go back"])
     assert "Begin" in call(g.ctx, "wait", {"timeout": 3})[1]
-    probing = _probe_after_long_passage(monkeypatch)
-    ack_allowed = threading.Event()
     if delayed_ack:
-        # Force the choice receipt to arrive through settlement, even on a
-        # fast machine. The initial peek has ended before the game answers.
         probe = handlers._probe_act_resolution
-
-        def peek(ctx, result, *, timeout):
-            result = probe(ctx, result, timeout=min(timeout, 0.1))
-            ack_allowed.set()
-            return result
-
-        monkeypatch.setattr(handlers, "_probe_act_resolution", peek)
-    else:
-        ack_allowed.set()
+        monkeypatch.setattr(
+            handlers,
+            "_probe_act_resolution",
+            lambda ctx, result, *, timeout: probe(ctx, result, timeout=min(timeout, 0.1)),
+        )
     published = []
 
     def publish(revision):
@@ -417,23 +415,34 @@ def test_provisional_caption_does_not_bind_the_lone_button(
         published.append(rows[0])
         g.frame(rows[:1], buttons[:1], new=True, awaited_screens=["travel"])
 
-    def passage(g, command):
-        if not ack_allowed.wait(5):
-            return
-        g.ack_choice(command, "Begin")
-        g.ev("narration", text="The sun sets.")
-        if not old_question_in_probe:
-            g.ev("narration", text="Ready?")
-        publish(1)
-        if not probing.wait(6):
-            return
+    real_caption_read = handlers._read_caption_at_story_window
+
+    def on_caption_window(ctx, result, params):
+        clock = handlers._STORY_READ.get()
+        clock.started -= clock.idle_seconds - 2
         if old_question_in_probe:
             g.ev("narration", text="Ready?")
         g.ev("notification", text="+1 Energy")
-        if g.stop.wait(1.35):
-            return
-        publish(2)
-        g.ev("narration", text="Where now?")
+        g.after(1.35, lambda: (
+            publish(2),
+            g.ev("narration", text="Where now?"),
+        ))
+        real_caption_read(ctx, result, params)
+
+    monkeypatch.setattr(handlers, "_read_caption_at_story_window", on_caption_window)
+
+    def passage(g, command):
+        def emit_initial():
+            g.ack_choice(command, "Begin")
+            g.ev("narration", text="The sun sets.")
+            if not old_question_in_probe:
+                g.ev("narration", text="Ready?")
+            publish(1)
+
+        if delayed_ack:
+            g.after(0.15, emit_initial)
+        else:
+            emit_initial()
 
     g.script["act"] = passage
     _, text, _ = call(g.ctx, "act", {"target": "1", "result_timeout": 14})
@@ -441,10 +450,11 @@ def test_provisional_caption_does_not_bind_the_lone_button(
         assert text.count(part) == 1, text
     assert text.index("Ready?") < text.index("Where now?") < text.index("1: Lake"), text
     assert "wait(" not in text, text
-    pressed = threading.Event()
-    g.script["act"] = lambda game, command: pressed.set()
+    pressed = []
+    g.script["act"] = lambda game, command: pressed.append(True)
     _, follow, _ = call(g.ctx, "act", {"target": "1", "wait": False})
-    assert pressed.wait(3) and "Where now?" not in follow, follow
+    g.clock.sleep(0.05)
+    assert pressed and "Where now?" not in follow, follow
     from vnflight.decision import interaction_fingerprint
     assert g.log[-1]["args"]["id"] == "travel:Lake"
     assert g.log[-1]["args"]["expected_interaction"] == interaction_fingerprint(published[1])
@@ -498,7 +508,9 @@ def test_ordinary_lone_button_does_not_pay_the_idle_caption_grace(game, monkeypa
 def test_automatic_menu_preview_does_not_repeat_its_later_caption(game, monkeypatch, surface, follow):
     # A long caption can still be on screen at hand-back. Its narration
     # only reaches the bridge as the game takes the automatic option.
+    from vnflight import settle as settle_mod
     monkeypatch.setattr(handlers, "WAIT_IDLE_SECONDS", 1.0)
+    monkeypatch.setattr(settle_mod, "WAIT_IDLE_SECONDS", 1.0)
     g = game("automatic-caption")
     caption = "The first bend.\n\nBeyond the path.\n\nComing home."
     rows, buttons = _travel_rows("topics")
@@ -552,3 +564,13 @@ def test_automatic_menu_preview_does_not_repeat_its_later_caption(game, monkeypa
         assert reply.index("wait(") > reply.index("SCENE CONTINUES"), reply
         assert "numbers are not confirmed" not in reply, reply
     assert len(g.log) == 1
+
+
+def test_virtual_host_clock_delegates_perf_counter_and_clock_info(monkeypatch):
+    from scripted_game import install_virtual_host_clock
+
+    clock = install_virtual_host_clock(monkeypatch)
+    t0 = clock.perf_counter()
+    clock.sleep(1.25)
+    assert clock.perf_counter() == pytest.approx(t0 + 1.25)
+    assert clock.get_clock_info("monotonic").resolution > 0

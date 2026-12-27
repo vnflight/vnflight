@@ -30,11 +30,13 @@ from engine_visible_text import engine as visible_text_engine
 from native_input_submission_helpers import FIXTURES as INPUT_FIXTURES, SDK as INPUT_SDK, execute_sdk
 from native_screen_context import install_native_screen_context
 from sdk_action_bindings import install as install_sdk_actions
-from test_shim_static import (
+from shim_loader import (
     SHIM,
-    _nvl_occurrence_env,
+    _builtin_table,
     exec_shim_nodes,
     function_node,
+    install_fixture_menu_owner,
+    iter_python_blocks,
     load_shim_functions,
     parse_shim_python,
     shim_nodes,
@@ -2004,6 +2006,51 @@ def visual_capture_observe(ns, text="Owned panel", **extra):
     )
 
 
+def visual_capture_draw(ns):
+    return ns["_vnf_visual_selected_after_draw"](None)
+
+
+def postrender_screenshot_environment():
+    frames = []
+    iface = NS(
+        started=True,
+        surftree="old",
+        fullscreen_video=False,
+        frame_times=[],
+        first_frame=True,
+        after_first_frame=lambda: None,
+    )
+    context = object()
+    renpy = NS(
+        game=NS(interface=iface, context=lambda: context),
+        display=NS(interface=iface),
+        get_screen=lambda name: None,
+        redraw=lambda root, delay: None,
+    )
+    player = NS(enabled=True, screenshot_enabled=True, screenshot_on="both", debug=False)
+    runtime = NS(
+        _vnf_screenshot_pending=None,
+        _vnf_screenshot_capture_active=False,
+        key_event_frame=None,
+        timeline_serial=1,
+    )
+    ns = load_shim_functions(
+        "_vnf_request_screenshot",
+        "_vnf_screenshot_after_draw",
+        "_vnf_wrap_screenshot_draw",
+        "_vnf_screenshot_interact_callback",
+        namespace=dict(
+            renpy=renpy,
+            vnf_player=player,
+            _vnf_runtime=runtime,
+            _VNF_NATIVE_DICT_TYPE=dict,
+            _vnf_visual_live_screens=lambda: [],
+            _vnf_capture_screenshot=lambda: frames.append(iface.surftree),
+        ),
+    )
+    return ns, iface, frames
+
+
 _ADAPTER_CONTAINERS = (
     "_vnf_screen_transforms",
     "_vnf_input_control_transforms",
@@ -3159,3 +3206,1139 @@ def run_guard_choice_back_scenario(engine, back_args=None):
         return "queued %s %s" % back_actions[0]
     ev = events[-1]
     return "refused%s: %s" % (" [nothing_to_close]" if ev.get("nothing_to_close") else "", ev.get("error"))
+
+
+# ---------------------------------------------------------------------------
+# Decoupled shim helpers formerly imported from active test_*.py suites
+# ---------------------------------------------------------------------------
+
+LOAD_TRACE_RESUME = {
+    "type": "game_resumed",
+    "reason": "load",
+    "timestamp": 0.0,
+    "restore_id": "restore-1",
+    "command_nonce": "load-1",
+}
+LOAD_TRACE_APPLIED = {
+    "type": "command_result",
+    "command": "load",
+    "nonce": "load-1",
+    "success": True,
+    "slot": "1-checkpoint",
+    "restore_id": "restore-1",
+    "presentation_ready": False,
+    "execution_pending": False,
+}
+
+
+def queued_act(state, nonce="one"):
+    command = {
+        "name": "act",
+        "args": {"index": 1},
+        "nonce": nonce,
+        "reset_generation": state.reset_generation,
+    }
+    ok, message, _ack = state.submit_command_with_ack(command)
+    assert ok, message
+    return command
+
+
+def sdk_fixture(engine):
+    """Exact-class SDK fixture row for an engine: Curry up to 7.4, Partial from 7.5."""
+    return "6.99.12" if engine < "7.5" else "7.5.2" if engine.startswith("7") else "8.5.2"
+
+
+def decision_timer(engine, mode="hold", kind="menu"):
+    p = native_timer(engine)
+    context = object()
+    p.renpy.game.context = lambda: context
+    runtime = NS(
+        timeline_serial=1,
+        timer_clocks=None,
+        rewind_interact_scope={"kind": kind, "context": context},
+    )
+    player = NS(enabled=True, timed_choices=mode)
+    events, faults = [], []
+    ns = load_shim_functions(
+        "_vnf_wrap_timer_event",
+        "_vnf_wrap_timer_render",
+        "_vnf_autoskip_ready",
+        namespace={
+            "renpy": p.renpy,
+            "_vnf_runtime": runtime,
+            "vnf_player": player,
+            "_vnf_uuid_module": uuid,
+            "_vnf_client": NS(push_event=events.append),
+            "_vnf_log": faults.append,
+        },
+    )
+    owners = {
+        "menu": kind == "menu",
+        "called_screen": kind == "screen",
+        "input_screen": kind == "input",
+        "request": None,
+        "confirmation_screen": False,
+    }
+    ns["_vnf_interaction_owner"] = lambda: owners
+    ns["_vnf_timer_descriptions"] = {}
+    runtime.key_event_frame = (p.timer, context, runtime.timeline_serial)
+    event = ns["_vnf_wrap_timer_event"](type(p.timer).event)
+    render = ns["_vnf_wrap_timer_render"](type(p.timer).render)
+    return NS(
+        p=p,
+        ns=ns,
+        runtime=runtime,
+        player=player,
+        context=context,
+        owners=owners,
+        events=events,
+        faults=faults,
+        render=lambda st: render(p.timer, 800, 600, st, st),
+        tick=lambda st: event(p.timer, p.event, 0, 0, st),
+    )
+
+
+def alternate_scenario():
+    e = modal_engine()
+    scrape_fn = install_scraper(e)
+    root = e.add("panel", label="Item")
+
+    class _AltReturn:
+        def __init__(self, value):
+            self.value = value
+
+        def __call__(self):
+            e.calls.append(self.value)
+            return self.value
+
+    e.ns["_vnf_runtime"].action_binding_types[(False, id(_AltReturn))] = (_AltReturn, "Return")
+    root.child.alternate = _AltReturn("inspect")
+    e.ns["renpy"].exports.play = lambda sound: e.calls.append(("sound", sound)) if sound else None
+    e.ns["renpy"].end_interaction = e.p.ends.append
+
+    def publish():
+        scrape_fn()
+        return format_state_text(build_state_data(e.p.bridge.get_state()), fmt="json")["controls"]
+
+    return e, root, _AltReturn, publish
+
+
+def _nvl_occurrence_env():
+    pushed: list[dict] = []
+    occurrences: list[tuple[str | None, str, str | None]] = []
+    renpy = types.SimpleNamespace(
+        text=types.SimpleNamespace(
+            extras=types.SimpleNamespace(filter_text_tags=lambda value, allow=None: value)
+        ),
+    )
+    ns = load_shim_functions(
+        "_vnf_nvl_speaker_key",
+        "_vnf_nvl_event_key",
+        "_vnf_note_nvl_callback_event",
+        "_vnf_claim_nvl_callback_event",
+        "_vnf_nvl_entry_event",
+        "_vnf_publish_nvl_entry",
+        namespace={
+            "renpy": renpy,
+            "basestring": str,
+            "_vnf_nvl_callback_occurrences": occurrences,
+            "_vnf_clean_event_text": lambda value: str(value).strip(),
+            "_vnf_stringify": lambda value: None if value is None else str(value),
+            "_vnf_character_display_name_state": lambda who: (
+                ("ARIA>", True)
+                if who == "aria_nvl"
+                else (getattr(who, "name", None), True)
+                if who is not None
+                else (None, True)
+            ),
+            "_vnf_log": lambda *a, **kw: None,
+            "_vnf_client": types.SimpleNamespace(push_event=pushed.append),
+        },
+    )
+    return ns, pushed, occurrences
+
+
+class _FakeMenuNode:
+    """Stand-in for renpy.ast.Menu."""
+
+
+class _FakeSayNode:
+    """Stand-in for renpy.ast.Say."""
+
+
+class _FakeCharacter:
+    def __init__(self, name, kind=None):
+        self.name = name
+        self.mode = kind or "adv"
+        self.display_args = {"type": "nvl" if kind == "nvl" else "say"}
+
+
+def _character_callback_env(
+    node,
+    last_say_who,
+    last_say_what,
+    characters=None,
+    mode="adv",
+    string_types=str,
+    return_state=False,
+    prepublished=None,
+    engine_version=(7, 5, 2),
+    note_nvl_callback=None,
+):
+    pushed: list[dict] = []
+    characters = characters or {}
+    pending_menu_caption = [None]
+    state = types.SimpleNamespace(
+        node=node,
+        last_say_who=last_say_who,
+        last_say_what=last_say_what,
+        nvl_occurrences=[],
+    )
+    store = types.SimpleNamespace(
+        _last_say_who=last_say_who,
+        _last_say_what=last_say_what,
+        _mode=mode,
+    )
+    renpy = types.SimpleNamespace(
+        ast=types.SimpleNamespace(Menu=_FakeMenuNode, Say=_FakeSayNode),
+        game=types.SimpleNamespace(
+            context=lambda: types.SimpleNamespace(current=("script", 1)),
+            script=types.SimpleNamespace(lookup=lambda _name: state.node),
+            preferences=types.SimpleNamespace(afm_enable=False),
+        ),
+        store=store,
+        python=types.SimpleNamespace(py_eval=lambda expr: characters[expr]),
+        substitutions=types.SimpleNamespace(substitute=lambda raw: (raw, True)),
+        text=types.SimpleNamespace(
+            extras=types.SimpleNamespace(filter_text_tags=lambda value, allow=None: value)
+        ),
+    )
+    namespace = {
+        "renpy": renpy,
+        "_vnf_renpy_version": engine_version,
+        "basestring": string_types,
+        "vnf_player": types.SimpleNamespace(enabled=True, dialogue_dedup=True),
+        "_vnf_get_last_say": lambda: (state.last_say_who, state.last_say_what),
+        "_vnf_resolve_display_name_expr": lambda value: value,
+        "_vnf_substitute": lambda value: value,
+        "_vnf_log": lambda *a, **kw: None,
+        "_vnf_client": types.SimpleNamespace(push_event=pushed.append),
+        "_vnf_time": time,
+        "_vnf_mouse": types.SimpleNamespace(is_user_active=lambda: False),
+        "_vnf_last_shim_action_time": time.time(),
+        "_vnf_auto_advanced_flag": [False],
+        "_vnf_last_dialogue_push": [None, None, 0.0],
+        "_vnf_pending_menu_caption": pending_menu_caption,
+        "_vnf_last_scrape_text_pairs": [],
+        "_vnf_prompt_bodies_shown": [],
+        "_vnf_last_visible_scrape_hash": None,
+        "last_say_text": None,
+        "_vnf_note_nvl_callback_event": (
+            note_nvl_callback
+            or (lambda event, speaker_source=None: state.nvl_occurrences.append((event.copy(), speaker_source)))
+        ),
+        "_vnf_nvl_prepublished_callbacks": prepublished if prepublished is not None else [],
+        "_vnf_nvl_event_key": lambda event: (event.get("character"), event["text"]),
+    }
+    ns = load_shim_functions(
+        "_vnf_executing_menu_statement",
+        "_vnf_clean_event_text",
+        "_vnf_stringify",
+        "_vnf_character_display_name_state",
+        "_vnf_character_display_name",
+        "_vnf_claim_nvl_prepublished_callback_event",
+        "_vnf_stage_menu_caption",
+        "_vnf_attach_pending_menu_caption",
+        "_vnf_commit_pending_menu_caption",
+        "_vnf_flush_pending_menu_caption",
+        "_vnf_character_callback",
+        namespace=namespace,
+    )
+    state.pending_menu_caption = pending_menu_caption
+    state.attach_pending_menu_caption = ns["_vnf_attach_pending_menu_caption"]
+    state.commit_pending_menu_caption = ns["_vnf_commit_pending_menu_caption"]
+    state.flush_pending_menu_caption = ns["_vnf_flush_pending_menu_caption"]
+    if return_state:
+        return ns["_vnf_character_callback"], pushed, state
+    return ns["_vnf_character_callback"], pushed
+
+
+def _launch_file_namespace(gamedir):
+    import shim_loader
+    import traceback as tb_mod
+
+    shim_path = shim_loader.SHIM
+    source = shim_path.read_text(encoding="utf-8")
+    start = source.index("    _VNF_LAUNCH_FILE_NAME")
+    end = source.index("    # Inventory/Stats Capture", start)
+    sliced = textwrap.dedent(source[start:end])
+
+    class _RevertableDict(dict):
+        pass
+
+    class _RevertableList(list):
+        pass
+
+    namespace = {
+        "_vnf_os_module": os,
+        "_vnf_json_module": json,
+        "_vnf_time_module": time,
+        "_vnf_tb_module": tb_mod,
+        "basestring": str,
+        "dict": _RevertableDict,
+        "list": _RevertableList,
+        "renpy": types.SimpleNamespace(config=types.SimpleNamespace(gamedir=str(gamedir))),
+    }
+    helpers = load_shim_functions()
+    namespace["_vnf_stringify"] = helpers["_vnf_stringify"]
+    namespace["_vnf_text"] = helpers["_vnf_text"]
+    namespace["_vnf_native_str"] = helpers["_vnf_native_str"]
+    namespace["_VNF_NATIVE_OBJECT_TYPE"] = object
+    namespace["_VNF_NATIVE_LIST_TYPE"] = list
+    namespace["_vnf_runtime"] = types.SimpleNamespace()
+    exec(compile(sliced, str(shim_path), "exec"), namespace)
+    return namespace, sliced
+
+
+def _write_launch_json(gamedir, payload):
+    path = gamedir / "vnflight_launch.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _set_launch_env(monkeypatch, bridge, token, save):
+    monkeypatch.setenv("VNFLIGHT_ENABLED", "1")
+    monkeypatch.setenv("VNFLIGHT_BRIDGE_URL", bridge)
+    monkeypatch.setenv("VNFLIGHT_SHIM_TOKEN", token)
+    monkeypatch.setenv("VNFLIGHT_SAVE_SLOT", save)
+
+
+def _run_cmd_back(
+    *,
+    called_screen=None,
+    modal=None,
+    generic_game_menu=False,
+    screens=(),
+    registered=(),
+    passive=(),
+    panel_lookup=None,
+    rewind=True,
+):
+    events = []
+    ns = load_shim_functions(
+        "_vnf_cmd_back",
+        namespace={
+            "_vnf_native_action_queue": None,
+            "_vnf_queue_back_action": lambda action, _args, **kw: events.append(dict(queued=action, **kw)),
+            "_vnf_client": types.SimpleNamespace(push_event=events.append),
+            "_vnf_get_showing_screens": lambda: screens,
+            "_vnf_overlay_screens": set(registered),
+            "_vnf_passive_overlay_screens": set(passive),
+            "renpy": types.SimpleNamespace(
+                exports=types.SimpleNamespace(get_screen=panel_lookup or dict(screens).get)
+            ),
+            "_vnf_has_modal_overlay": lambda: modal,
+            "_vnf_has_transient_custom_screen": lambda: called_screen,
+            "_vnf_is_generic_game_menu_showing": lambda **_kwargs: generic_game_menu,
+            "_vnf_current_menu_context": [None],
+            "_vnf_game_allows_rewind": lambda: rewind,
+            "_vnf_text": lambda v, default="": str(v),
+            "Return": lambda *a, **k: ("Return", a, k),
+            "Hide": lambda *a, **k: ("Hide", a, k),
+        },
+    )
+    ns["_vnf_cmd_back"]("back", {})
+    return events
+
+# ---- Additional pure shim spec helpers (visual capture, key routing, pause prompts, command dispatch) ----
+
+def visual_capture_draw(ns):
+    return ns["_vnf_visual_selected_after_draw"](None)
+
+
+def postrender_environment():
+    frames = []
+    iface = types.SimpleNamespace(
+        started=True,
+        surftree="old",
+        fullscreen_video=False,
+        frame_times=[],
+        first_frame=True,
+        after_first_frame=lambda: None,
+    )
+    context = object()
+    renpy = types.SimpleNamespace(
+        game=types.SimpleNamespace(interface=iface, context=lambda: context),
+        display=types.SimpleNamespace(interface=iface),
+        get_screen=lambda name: None,
+        redraw=lambda root, delay: None,
+    )
+    player = types.SimpleNamespace(enabled=True, screenshot_enabled=True, screenshot_on="both", debug=False)
+    runtime = types.SimpleNamespace(
+        _vnf_screenshot_pending=None,
+        _vnf_screenshot_capture_active=False,
+        key_event_frame=None,
+        timeline_serial=1,
+    )
+    ns = load_shim_functions(
+        "_vnf_request_screenshot",
+        "_vnf_screenshot_after_draw",
+        "_vnf_wrap_screenshot_draw",
+        "_vnf_screenshot_interact_callback",
+        namespace=dict(
+            renpy=renpy,
+            vnf_player=player,
+            _vnf_runtime=runtime,
+            _VNF_NATIVE_DICT_TYPE=dict,
+            _vnf_visual_live_screens=lambda: [],
+            _vnf_capture_screenshot=lambda: frames.append(iface.surftree),
+        ),
+    )
+    return ns, iface, frames
+
+
+def visual_settling_transform(ns, alpha=0):
+    node = types.SimpleNamespace(state=types.SimpleNamespace(alpha=alpha), slow=False, children=[])
+    ns["_vnf_is_displayable"] = lambda n, kind: kind == "Transform" and hasattr(n, "state")
+    ns["_vnf_displayable_children"] = lambda n: getattr(n, "children", [])
+    return node
+
+
+def visual_settling_scene():
+    ns, iface, _ = postrender_environment()
+    now, captures, screens = [0.0], [], {}
+    ns["vnf_player"].see_visuals = True
+    ns["_vnf_clock"] = lambda: now[0]
+    ns["_vnf_client"] = types.SimpleNamespace(_visual_last_context=(1, 1))
+    ns["renpy"].get_screen = screens.get
+    ns["_vnf_visual_live_screens"] = lambda: list(screens.items())
+    ns["_vnf_capture_screenshot"] = lambda **kw: captures.append(kw) or True
+    ns["_vnf_request_screenshot"]("scene_change")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [dict(triggers=["scene_change"])]
+    return ns, iface, now, captures, screens
+
+
+class OwnedLiveScreen:
+    """Synthetic stand-in for the engine's ScreenDisplayable."""
+
+    def __init__(self, *children, phase=1):
+        self.children, self.phase = list(children), phase
+
+
+def visual_live_scene():
+    ns, iface, _ = postrender_environment()
+    now, captures, shown = [0.0], [], []
+    renpy = ns["renpy"]
+    renpy.config = types.SimpleNamespace(layers=["master", "screens"], top_layers=["overlay"])
+    renpy.display.screen = types.SimpleNamespace(ScreenDisplayable=OwnedLiveScreen, OLD=0, HIDE=2)
+    renpy.exports = types.SimpleNamespace(
+        scene_lists=lambda: types.SimpleNamespace(
+            layers={
+                "master": [],
+                "overlay": [],
+                "screens": [types.SimpleNamespace(tag=tag, displayable=root) for tag, root in shown],
+            }
+        )
+    )
+    real = load_shim_functions("_vnf_visual_live_screens")["_vnf_visual_live_screens"]
+    ns["_vnf_visual_live_screens"] = types.FunctionType(real.__code__, ns)
+    ns["vnf_player"].see_visuals = True
+    ns["_vnf_clock"] = lambda: now[0]
+    ns["_vnf_client"] = types.SimpleNamespace(_visual_last_context=(1, 1))
+    ns["_vnf_visual_screens"] = {}
+    ns["_VNF_VISIBLE_SCRAPE_SKIP"] = {"say", "choice", "quick_menu"}
+    ns["_vnf_slow_text_ids"] = lambda root: []
+    ns["_vnf_runtime"].key_event_frame = (object(), None, 1)
+    visual_settling_transform(ns)
+    ns["_vnf_capture_screenshot"] = lambda **kw: captures.append((now[0], kw)) or True
+    ns["_vnf_request_screenshot"]("scene_change")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert [kw for _, kw in captures] == [dict(triggers=["scene_change"])]
+    return ns, iface, now, captures, shown
+
+
+def visual_screenshot_outbox(mb=1):
+    tree = parse_shim_python()
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "VNFBridgeClient")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_queue_screenshot")
+    native = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_vnf_native_str")
+    ns = exec_shim_nodes([native, method], dict(_vnf_event=threading.Event))
+    client = types.SimpleNamespace(
+        _screenshot_outbox_condition=threading.Condition(),
+        _screenshot_source_serial=0,
+        _source_id="shim",
+        _screenshot_source_id="captures",
+        _screenshot_outbox=[],
+        _cfg=types.SimpleNamespace(screenshot_outbox_mb=mb),
+    )
+    return client, lambda data: ns["_queue_screenshot"](client, "/event", data)
+
+
+def visual_outbox_images(client):
+    return [item["data"]["image"][:16] for item in client._screenshot_outbox]
+
+
+class KeyRouteMultiBox:
+    def __init__(self, *children, reverse=False, layer=False):
+        self.children = list(children)
+        self.offsets = [(0, 0)] * len(children)
+        self.start_times = [None] * len(children)
+        self.first = False
+        self.layer_name = None
+        self.layers = {"screens": self} if layer else None
+        self.style = types.SimpleNamespace(order_reverse=reverse)
+
+    def event(self, *args):
+        raise AssertionError("prediction called event")
+
+
+class KeyRouteScreenDisplayable:
+    def __init__(self, child, modal=False, sensitive=True):
+        self.child, self.modal = child, modal
+        self.screen = types.SimpleNamespace(sensitive=sensitive)
+        self.phase = 1
+
+    def event(self, *args):
+        raise AssertionError("prediction called screen")
+
+
+class KeyRouteKeymap:
+    def __init__(self, capture=True):
+        self.keymap = {"i": object()}
+        self.capture = capture
+
+    def event(self, *args):
+        raise AssertionError("prediction dispatched")
+
+
+class KeyRouteTimer:
+    def __init__(self, next_event, started=True):
+        class TimerState:
+            pass
+
+        self.state = TimerState()
+        self.state.next_event, self.state.started = next_event, started
+
+    def event(self, *args):
+        raise AssertionError("prediction ran timer")
+
+
+class KeyRouteText:
+    def __init__(self, callback=None, embedded=()):
+        self.slow_done, self.displayable_offsets = callback, embedded
+
+    def event(self, *args):
+        raise AssertionError("prediction ran text")
+
+
+KEY_MATCHER_VERSIONS = ("6.99.12", "7.5.2", "8.5.2")
+_KEY_MATCHER_FIXTURES = json.loads((FIXTURES_DIR / "engine_key_matchers.json").read_text(encoding="utf-8"))["engines"]
+
+
+def key_descriptor_setup(version="8.5.2"):
+    def no_effect(*args, **kwargs):
+        raise AssertionError("prediction must not run an event/prelude callback")
+
+    pg = types.SimpleNamespace(
+        KEYDOWN=2,
+        KEYUP=3,
+        MOUSEBUTTONDOWN=4,
+        MOUSEBUTTONUP=5,
+        KMOD_ALT=0x300,
+        KMOD_META=0xC00,
+        KMOD_CTRL=0xC0,
+        KMOD_SHIFT=3,
+        KMOD_CAPS=0x2000,
+        KMOD_NUM=0x1000,
+    )
+    for char in "abcdefghijklmnopqrstuvwxyz0123456789":
+        setattr(pg, "K_" + char, ord(char))
+    pg.K_SEMICOLON = ord(";")
+    for name, code in (
+        ("RETURN", 13),
+        ("SPACE", 32),
+        ("ESCAPE", 27),
+        ("TAB", 9),
+        ("COLON", 58),
+        ("KP_ENTER", 0x40000058),
+        ("F1", 0x4000003A),
+        ("UP", 0x40000052),
+        ("LSHIFT", 0x400000E1),
+        ("CAPSLOCK", 0x40000039),
+    ):
+        setattr(pg, "K_" + name, code)
+    pg.constants = pg
+    pg.event = types.SimpleNamespace(Event=lambda typ, **fields: types.SimpleNamespace(type=typ, **fields), post=no_effect)
+    behavior = types.SimpleNamespace(pygame=pg, event_cache={}, skipping=no_effect)
+    context = object()
+    renpy = types.SimpleNamespace(
+        config=types.SimpleNamespace(keymap={"game_menu": ["K_q"]}, default_keymap={}, key_aliases={}, developer=False),
+        macintosh=False,
+        game=types.SimpleNamespace(context=lambda: context),
+        display=types.SimpleNamespace(
+            behavior=behavior,
+            interface=types.SimpleNamespace(event_time=100, restart_interaction=False, touch=False),
+            screen=types.SimpleNamespace(OLD=4, HIDE=3),
+            emulator=types.SimpleNamespace(emulator=no_effect),
+            controller=types.SimpleNamespace(event=no_effect),
+            focus=types.SimpleNamespace(mouse_handler=no_effect, get_focused=lambda: None),
+        ),
+    )
+    compiled = {"renpy": renpy, "pygame": pg}
+    exec(_KEY_MATCHER_FIXTURES[version]["compile_event"], compiled)
+    behavior.compile_event = compiled["compile_event"]
+    ns = load_shim_functions("_vnf_key_consumer_checked", namespace={"renpy": renpy})
+    ns["vnf_player"] = types.SimpleNamespace(enabled=True)
+    runtime = ns["_vnf_runtime"]
+    runtime.key_route_types = {
+        id(cls): (cls, alias, ns["_vnf_key_function"](cls.event))
+        for cls, alias in (
+            (KeyRouteMultiBox, "MultiBox"),
+            (KeyRouteScreenDisplayable, "ScreenDisplayable"),
+            (KeyRouteKeymap, "Keymap"),
+            (KeyRouteTimer, "Timer"),
+        )
+    }
+    runtime.key_matchers = {}
+    runtime.timeline_serial = 4
+    runtime.key_route_functions = ()
+    runtime.key_route_prelude = (
+        no_effect,
+        no_effect,
+        no_effect,
+        no_effect,
+        (None, None),
+        frozenset(renpy.config.keymap),
+    )
+
+    def frame(*widgets):
+        owner = KeyRouteScreenDisplayable(KeyRouteMultiBox(*widgets))
+        root = KeyRouteMultiBox(owner, layer=True)
+        root.start_times = [90]
+        runtime.key_event_frame = root, context, 4
+        return owner
+
+    def key(binding):
+        widget = KeyRouteKeymap()
+        widget.keymap = {binding: object()}
+        return widget
+
+    return types.SimpleNamespace(
+        ns=ns,
+        pg=pg,
+        renpy=renpy,
+        runtime=runtime,
+        frame=frame,
+        key=key,
+        event=ns["_vnf_key_event"],
+        match=ns["_vnf_key_match"],
+        consumer=ns["_vnf_key_consumer"],
+    )
+
+
+_DISPATCH_HELPER_NAMES = (
+    "_vnf_is_mapping",
+    "_vnf_add_command_handler",
+    "_vnf_command_refusal",
+    "_vnf_flow_command_refusal",
+    "_vnf_receipt",
+    "_vnf_remember_command_result",
+    "_vnf_buffer_polled_command",
+    "_vnf_reject_stale_polled_command",
+    "_vnf_execute_pending_command",
+)
+
+
+def shim_command_dispatcher(publish, *extra, **namespace):
+    runtime = types.ModuleType("shim_dispatch_runtime")
+    runtime.command_result_cache, runtime.command_result_order = {}, []
+    runtime.command_result_lock = threading.RLock()
+    runtime.command_poll_epoch = object()
+    runtime.native_command_pending = runtime._vnf_back_pending = None
+    runtime._vnf_native_action_queue = None
+    runtime.resync_read = None
+    runtime.timeline_serial = 1
+    client = types.SimpleNamespace(
+        push_event_sync=publish,
+        push_event=lambda event, **kw: publish(event),
+        has_pending_critical_events=lambda: False,
+    )
+    base = dict(
+        _VNF_NATIVE_DICT_TYPE=dict,
+        _VNF_NATIVE_LIST_TYPE=list,
+        _vnf_runtime=runtime,
+        _vnf_pending_command_box=[None],
+        _vnf_command_result_cache=runtime.command_result_cache,
+        _vnf_command_result_order=runtime.command_result_order,
+        _vnf_client=client,
+        vnf_player=types.SimpleNamespace(enabled=True, allow_user_override=True),
+        _vnf_command_handlers={},
+        _vnf_command_capabilities={},
+        _vnf_command_causal_boundaries={},
+        _vnf_flow_rules={},
+        _vnf_log=lambda *args: None,
+        _vnf_text=lambda value, *args: str(value),
+        _VNF_CONTROL_EXCEPTIONS=(),
+    )
+    base.update(namespace)
+    ns = load_shim_functions(*(_DISPATCH_HELPER_NAMES + extra), namespace=base)
+    ns["_vnf_remember_command_result"] = load_shim_functions(
+        "_vnf_remember_command_result", namespace=ns
+    )["_vnf_remember_command_result"]
+    return ns, runtime, client
+
+
+def run_dispatched_shim_command(ns, runtime, name, nonce, args=None):
+    command = dict(name=name, nonce=nonce, args=dict(args or {}))
+    assert ns["_vnf_buffer_polled_command"](command, runtime.command_poll_epoch)
+    ns["_vnf_execute_pending_command"]()
+
+
+def install_shim_resync_fixture(ns):
+    ctx = ns["_vnf_current_menu_context"][0]
+    ctx.update(
+        value_map={1: False, 2: 0},
+        choices=["First", "Second"],
+        req_kwargs=dict(choices=["First", "Second"]),
+    )
+    ns["_vnf_client"]._get = lambda path: {"pending": None}
+    ns["_vnf_client"].push_request = lambda kind, **kw: "new"
+    ns["_vnf_observe_rollback_resume"] = lambda: None
+    ns["_vnf_pending_vis_check"] = [None]
+    ns["_vnf_deferred_choice"] = [None]
+    ns["_vnf_log"] = lambda *args: None
+    names = ("_vnf_publish_request", "_vnf_cmd_resync", "_vnf_finish_resync_read", "_vnf_set_config_key")
+    exec(
+        compile(
+            ast.Module(body=[function_node(parse_shim_python(), name) for name in names], type_ignores=[]),
+            "<resync-recovery>",
+            "exec",
+        ),
+        ns,
+    )
+    ns["_vnf_validate_setting"] = lambda key, value, **kwargs: value
+    for name in (
+        "_vnf_restore_turbo",
+        "_vnf_disable_fast_forward",
+        "_vnf_pref_restore_all",
+        "_vnf_refresh_dialogue_advance_preferences",
+    ):
+        ns[name] = lambda: None
+    return ctx
+
+
+PAUSE_HUD = ("Owned gold 12", True)
+
+
+class PauseJump:
+    def __init__(self, label):
+        self.label = label
+
+    def __call__(self):
+        raise RuntimeError("owned jump")
+
+
+class PauseCall(PauseJump):
+    pass
+
+
+def pause_owned_jumps(label):
+    raise RuntimeError("owned ui.jumps")
+
+
+def pause_owned_call(label, *args):
+    raise RuntimeError("owned renpy.call")
+
+
+class PauseCurry:
+    def __init__(self, callable_, *args):
+        self.callable, self.args, self.kwargs = callable_, args, {}
+
+
+class PauseFunction(PauseCurry):
+    pass
+
+
+def pause_prompt_pipeline(*, with_jumps=False, with_functions=False):
+    s = prompt_pipeline(None)
+    s.called = [None]
+    s.ns["_vnf_called_screen_owner"] = lambda **kw: s.called[0]
+    s.ns["renpy"].game.interface = type("Interface", (), {"trans_pause": False})()
+    s.p.contexts[-1].info = types.SimpleNamespace()
+    if with_jumps or with_functions:
+        binding_types = s.ns["_vnf_runtime"].action_binding_types
+        for cls, name in ((PauseJump, "Jump"), (PauseCall, "Call"), (PauseCurry, "Curry")):
+            binding_types[(False, id(cls))] = (cls, name)
+        binding_types[("control_flow",)] = [(pause_owned_jumps, "jump")]
+        if with_functions:
+            binding_types[(False, id(PauseFunction))] = (PauseFunction, "Function")
+            binding_types[("control_flow",)] = [(pause_owned_jumps, "jump"), (pause_owned_call, "call")]
+            s.ns["_vnf_runtime"].pause_scopes = []
+    return s
+
+
+def pause_prompt_start(s, kind, called=None, with_transition=False):
+    s.called[0] = called
+    s.ns["renpy"].exports.current_interact_type = lambda: kind
+    s.ns["renpy"].game.interface.trans_pause = with_transition
+    prompt_interact(s)
+
+
+def pause_prompt_show(s, **screens):
+    for tag in list(s.p.screens):
+        if tag not in screens:
+            del s.p.screens[tag]
+    for tag, (text, button) in screens.items():
+        if tag not in s.p.screens:
+            s.p.screens[tag] = Container(
+                Text(text),
+                *([Button("Owned " + tag, Return(tag))] if button else []),
+            )
+        else:
+            s.p.screens[tag].children[0].text = [text]
+
+
+def pause_prompt_scrape(s):
+    post = len(s.wire)
+    s.ns["_vnf_scrape_visible_screens"](force=True)
+    rows = [r["texts"] for r in screen_text_rows(dict(wire=s.wire[post:]))]
+    return rows, prompt_published(s)
+
+# ---- Zero-sleep shim outbox client, resync dispatch fixture, and interaction guard matrix helpers ----
+
+import contextlib
+import os
+import threading
+import traceback
+import types
+import uuid
+
+_REAL_OS_YIELD = time.sleep
+
+
+@contextlib.contextmanager
+def shim_outbox_client():
+    """Real VNFBridgeClient outbox/screenshot worker with zero sockets and zero positive sleeps."""
+    (node,) = shim_nodes(classes=("VNFBridgeClient",))
+    zero_sleep_time = types.SimpleNamespace(
+        time=time.time,
+        monotonic=time.monotonic,
+        sleep=lambda _sec: _REAL_OS_YIELD(0),
+    )
+    ns = {
+        "os": os,
+        "threading": threading,
+        "time": zero_sleep_time,
+        "uuid": uuid,
+        "dict": type("RevertableDict", (dict,), {}),
+        "_vnf_log": lambda _message: None,
+    }
+    exec_shim_nodes([node], ns)
+    client = ns["VNFBridgeClient"](types.SimpleNamespace(enabled=True))
+    client.slot_id = 1
+    client._delivery_retry_delay = 0.0
+    client._delivery_status_interval = 0.01
+    client._post = lambda *_a, **_k: {"ok": True}
+    try:
+        yield client
+    finally:
+        client._closed = True
+        for condition in (client._outbox_condition, client._screenshot_outbox_condition):
+            with condition:
+                condition.notify_all()
+        client._outbox_worker_thread.join(2)
+        client._screenshot_worker_thread.join(2)
+        assert not client._outbox_worker_thread.is_alive()
+
+
+def wait_shim_outbox(predicate) -> None:
+    deadline = time.monotonic() + 2.0
+    while not predicate() and time.monotonic() < deadline:
+        _REAL_OS_YIELD(0)
+    assert predicate()
+
+
+def shim_resync_dispatch_namespace(publish, slow_read: bool):
+    ctx = dict(req_id="req-1", value_map={0: 1}, choices=["A"], req_kwargs={})
+    request = types.SimpleNamespace(request_id="req-1", value_map={0: 1}, state="observing")
+    release = threading.Event()
+
+    def get(_path):
+        if slow_read:
+            release.wait(5)
+        return {"pending": {"id": "req-1"}}
+
+    ns, runtime, client = shim_command_dispatcher(
+        publish,
+        "_vnf_cmd_resync",
+        "_vnf_finish_resync_read",
+        _vnf_pending_vis_check=[None],
+        _vnf_current_menu_context=[ctx],
+        _vnf_thread=threading.Thread,
+        _vnf_event=threading.Event,
+        _vnf_deferred_choice=[None],
+        _vnf_request=request,
+        _VNF_BUILTIN_COMMAND_NAMES=frozenset(["resync"]),
+        _VNFRequestState=types.SimpleNamespace(POLLING="polling"),
+    )
+    client._get = get
+    ns.update(
+        _vnf_menu_is_current=lambda _c=None: True,
+        _vnf_menu_request_scope=lambda _c: types.SimpleNamespace(publication_refused=False),
+        _vnf_set_active_choice_request=lambda *_a, **_k: None,
+    )
+    ns["_vnf_add_command_handler"]("resync", ns["_vnf_cmd_resync"], capability="remote")
+    return ns, runtime, release
+
+
+def guard_matrix_scr(transient: bool = False, modal: bool = False):
+    return types.SimpleNamespace(transient=transient, modal=modal)
+
+
+GUARD_MATRIX_SAY = ("say", guard_matrix_scr(True))
+
+
+class _GuardReturn(object):
+    def __init__(self, value=None):
+        self.value = value
+
+    def __repr__(self):
+        return "Return(%r)" % (self.value,)
+
+
+class _GuardHide(object):
+    def __init__(self, tag, _layer=None):
+        self.tag = tag
+
+    def __repr__(self):
+        return "Hide(%r)" % (self.tag,)
+
+
+class _GuardEndInteraction(Exception):
+    pass
+
+
+def run_interaction_guard_scenario(_name: str, sc: dict, engine: str, back_args=None) -> dict:
+    class _ScreenDisp(types.SimpleNamespace):
+        pass
+
+    showing = []
+    for tag, original in sc.get("screens", []):
+        screen = _ScreenDisp(
+            modal=original.modal,
+            tag=tag,
+            layer="screens",
+            phase=1,
+            scope={},
+            screen=types.SimpleNamespace(sensitive=True),
+        )
+        if engine != "6.99":
+            screen.transient = original.transient
+        showing.append((tag, screen))
+    by_tag = dict(showing)
+    for t in sc.get("extra_get", ()):
+        by_tag.setdefault(t, guard_matrix_scr())
+
+    def get_screen(tag, layer=None):
+        return by_tag.get(tag)
+
+    class _SL(object):
+        def __init__(self):
+            self.layers = {"screens": [types.SimpleNamespace(tag=tag, displayable=screen) for tag, screen in showing]}
+
+    what = sc.get("what", "Hello there.")
+    renpy = types.SimpleNamespace(
+        config=types.SimpleNamespace(layers=["screens"], top_layers=[]),
+        display=types.SimpleNamespace(screen=types.SimpleNamespace(ScreenDisplayable=_ScreenDisp, OLD=4, HIDE=3)),
+        python=types.SimpleNamespace(py_eval=lambda expression, **_kwargs: expression),
+        store=types.SimpleNamespace(main_menu=sc.get("main_menu", False), _last_say_what=what),
+        exports=types.SimpleNamespace(
+            get_screen=get_screen,
+            current_interact_type=lambda: sc.get("itype", "say"),
+            scene_lists=lambda: _SL(),
+            end_interaction=None,
+            restart_interaction=lambda: None,
+        ),
+        context=lambda: types.SimpleNamespace(_menu=sc.get("menu_ctx", False)),
+        game=types.SimpleNamespace(),
+    )
+    story_context = types.SimpleNamespace(label_name="day1", current="x")
+    renpy.game.context = lambda: story_context
+    renpy.game.contexts = [story_context]
+    ended = []
+    renpy.exports.end_interaction = ended.append
+    runtime = types.SimpleNamespace(
+        timeline_serial=0,
+        active_menu_serial=1,
+        _vnf_active_call_screen_name=None,
+        pause_scopes=(
+            [dict(context=story_context, source="bare", hard=False, dismiss_pause=True, resolved_delay=None)]
+            if sc.get("in_pause")
+            else []
+        ),
+        native_command_pending=None,
+        _vnf_native_action_queue=None,
+        _vnf_auto_advance_active=True,
+        _vnf_auto_advance_last_what=what if what else "__pause__",
+        _vnf_auto_advance_say_time=0.0,
+        _vnf_last_shim_action_time=None,
+        _vnf_current_interactions=[dict(screen="map", disabled=False)],
+    )
+    runtime.say_owner = dict(
+        serial=1, context=story_context, text=what, interactive=True, shown=True, shown_serial=1, started=0
+    )
+    events, back_actions = [], []
+    req = sc.get("request")
+    ns = dict(
+        _vnf_is_renpy6=engine == "6.99",
+        renpy=renpy,
+        vnf_player=types.SimpleNamespace(
+            enabled=True, debug=False, auto_advance=True, auto_advance_delay=0, reading_cps=0, text_cps=0, post_reveal_hold=0
+        ),
+        _vnf_runtime=runtime,
+        _vnf_request=types.SimpleNamespace(request_id=("r1" if req else None), is_input=(req == "input")),
+        _vnf_current_menu_context=[
+            dict(req_id="r1", native_input=(1, 0, story_context, 1, (), None)) if sc.get("menu") else None
+        ],
+        _vnf_autoskip=types.SimpleNamespace(pause_reasons=(["hold"] if sc.get("held") else []), resolve_native_input=None),
+        _vnf_overlay_screens=set(sc.get("overlays", ())),
+        _vnf_passive_overlay_screens=set(sc.get("passive", ())),
+        _VNF_VISIBLE_SCRAPE_SKIP={"say", "choice", "ctc", "notify", "skip_indicator", "_", "quick_menu", "text_input"},
+        _vnf_tb_module=traceback,
+        _VNF_NATIVE_DICT_TYPE=dict,
+        Return=_GuardReturn,
+        Hide=_GuardHide,
+        _vnf_client=types.SimpleNamespace(push_event=events.append),
+        _vnf_receipt=lambda **kw: dict(type="command_result", **kw),
+        _vnf_text=str,
+        _vnf_queue_back_action=lambda action, _args, **kw: back_actions.append((repr(action), kw)),
+        _vnf_effective_dialogue_advance_mode=lambda: "external",
+        _vnf_pref_sync_auto_advance=lambda: None,
+        _vnf_refresh_transform_pause_reasons=lambda: False,
+        _vnf_auto_advanced_flag=[False],
+        _vnf_EndInteraction=_GuardEndInteraction,
+        _VNF_CONTROL_EXCEPTIONS=(),
+        _vnf_time=time,
+        _vnf_time_module=time,
+    )
+    names = [
+        "_vnf_story_advance_block_reason",
+        "_vnf_has_transient_custom_screen",
+        "_vnf_has_modal_overlay",
+        "_vnf_is_generic_game_menu_showing",
+        "_vnf_get_showing_screens",
+        "_vnf_cmd_back",
+        "_vnf_periodic_auto_advance",
+        "_vnf_game_allows_rewind",
+        "_vnf_title_showing",
+        "_vnf_interaction_owner",
+    ]
+    if sc.get("legacy_menu"):
+        runtime.rewind_interact_scope = dict(legacy_menu=True)
+    f = load_shim_functions(*names, namespace=ns)
+    for k in (
+        "_vnf_pref_sync_auto_advance",
+        "_vnf_refresh_transform_pause_reasons",
+        "_vnf_effective_dialogue_advance_mode",
+        "_vnf_queue_back_action",
+    ):
+        f[k] = ns[k]
+    out = {}
+    out["advance"] = (f["_vnf_story_advance_block_reason"]() or {}).get("error")
+    f["_vnf_cmd_back"]("back", back_args or {"nonce": "b1"})
+    if back_actions:
+        out["back"] = "queued %s %s" % back_actions[0]
+    else:
+        ev = events[-1]
+        out["back"] = "refused%s: %s" % (" [nothing_to_close]" if ev.get("nothing_to_close") else "", ev.get("error"))
+    f["_vnf_periodic_auto_advance"]()
+    out["auto"] = "fired end_interaction(%r)" % ended[0] if ended else "held"
+    return out
+
+
+SAVES = "/saves/"
+
+
+class FileLocation:
+    """Stub for renpy.savelocation.FileLocation when the verified writer is stubbed."""
+
+    def save(self, slot, record):
+        raise AssertionError("the verified writer is stubbed in this fixture")
+
+    def scan(self):
+        pass
+
+    def filename(self, slot):
+        return SAVES + slot + ".save"
+
+
+def files_os(files):
+    """Stub os module over a slot dict where a save file holds its slot text."""
+    import errno
+    import posixpath
+
+    def slot_of(path):
+        return path[len(SAVES) : -len(".save")] if path.startswith(SAVES) and path.endswith(".save") else None
+
+    def stat(path):
+        if slot_of(path) not in files:
+            raise OSError(errno.ENOENT, "No such file", path)
+        return types.SimpleNamespace(st_size=len(files[slot_of(path)]), st_mtime=files[slot_of(path)])
+
+    def listdir(directory):
+        if directory.rstrip("/") + "/" != SAVES:
+            raise OSError(errno.ENOENT, "No such directory", directory)
+        return [slot + ".save" for slot in files]
+
+    return types.SimpleNamespace(
+        name="posix",
+        stat=stat,
+        listdir=listdir,
+        path=types.SimpleNamespace(
+            exists=lambda path: slot_of(path) in files,
+            samefile=lambda a, b: a == b,
+            abspath=posixpath.abspath,
+            basename=posixpath.basename,
+            dirname=posixpath.dirname,
+            isdir=lambda path: path.rstrip("/") + "/" == SAVES,
+        ),
+    )
+
+
+def rotation_failure(slots):
+    """Simulate an OSError midway through quick-save cycle_saves rotation."""
+    calls = []
+    files = {slot: "save in " + slot for slot in slots}
+
+    def broken_cycle(prefix, count):
+        calls.append("cycle")
+        files.pop("quick-3", None)
+        raise OSError("rename quick-2 -> quick-3 denied")
+
+    def verified(*args, **kwargs):
+        calls.append("save")
+
+    ns = load_shim_functions(
+        "_vnf_quick_save_write",
+        namespace={
+            "renpy": types.SimpleNamespace(
+                config=types.SimpleNamespace(quicksave_slots=3),
+                version_tuple=(8, 5, 2),
+                savelocation=types.SimpleNamespace(disk_lock=object(), FileLocation=FileLocation),
+                loadsave=types.SimpleNamespace(
+                    location=FileLocation(),
+                    cycle_saves=broken_cycle,
+                    slot_json=lambda slot: {"_save_name": "Player checkpoint"},
+                ),
+            ),
+            "_vnf_text": str,
+            "_vnf_os": files_os(files),
+            "_vnf_save_backend_refusal": lambda: None,
+            "_vnf_unescape_save_name": lambda value: value,
+            "_vnf_verified_save": verified,
+        },
+    )
+    ns["renpy"].loadsave.location.json = ns["renpy"].loadsave.slot_json
+    result, _fields = ns["_vnf_quick_save_write"]("quick-1", "", slots, ("quick-", 3))
+    return calls, result

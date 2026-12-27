@@ -2,17 +2,21 @@
 
 The peer supplies protocol events, not native game execution.
 """
-import threading
-import time
-
 import pytest
 
 from credential_helpers import provision
+from scripted_game import install_virtual_host_clock
 from test_input_retirement_http import bridge
 from vnflight import handlers
 from vnflight.action_outcome import ACTION_SUBMISSION, action_outcome
 from vnflight.client import BridgeClient
 from vnflight import format as vnflight_format
+
+
+@pytest.fixture(autouse=True)
+def _virtual_presentation_clock(monkeypatch, request):
+    srv = request.getfixturevalue("bridge") if "bridge" in request.fixturenames else None
+    return install_virtual_host_clock(monkeypatch, server=srv)
 
 
 def hub(bridge):
@@ -28,16 +32,14 @@ def hub(bridge):
 
 
 def act_with_peer(ctx, game, rows, *, target="1", event_type=None):
-    stopped = threading.Event()
-    sent, failures = [], []
+    sent = []
+    original_post = ctx.client._post
 
-    def peer():
-        try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and not stopped.wait(.01):
-                command = game.consume_command()
-                if command is None:
-                    continue
+    def post(path, body, **kwargs):
+        answer = original_post(path, body, **kwargs)
+        if path == "/command" and answer[0] == 200:
+            command = game.consume_command()
+            if command is not None:
                 assert command["name"] == "act", command
                 sent.append(command)
                 game.push_event(dict(type="command_result", command="act",
@@ -47,19 +49,13 @@ def act_with_peer(ctx, game, rows, *, target="1", event_type=None):
                     game.push_event(dict(type=event_type, text="Obtained: Rusty Key"))
                 game.push_event(dict(type="game_state", interactions=rows, screen_buttons=rows,
                                      screen_texts=["Gold: 4"]))
-                return
-        except BaseException as exc:
-            failures.append(exc)
+        return answer
 
-    worker = threading.Thread(target=peer)
-    worker.start()
+    ctx.client._post = post
     try:
         result = handlers.handle_tool(ctx, "act", dict(target=target, wait=True, timeout=5))
     finally:
-        stopped.set()
-        worker.join(3)
-        assert not worker.is_alive()
-    assert not failures
+        ctx.client._post = original_post
     assert len(sent) == 1, handlers.render_tool_result_text(result)
     assert sent[0]["args"]["id"] == "tavern"
     return result

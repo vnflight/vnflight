@@ -1,18 +1,42 @@
 """Read-only recovery, pinned load delivery and authoritative retry guidance."""
-from concurrent.futures import ThreadPoolExecutor
 import copy
-import time
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from credential_helpers import provision, shim_request
-from test_command_eviction_http import CounterPeer
-from test_input_retirement_http import bridge, retire, shim
+import credential_helpers
+from credential_helpers import provision
+from in_memory_bridge_transport import (
+    CounterPeer,
+    InMemoryBridgeTransport,
+    fresh_observer as fresh,
+    in_memory_retire_peer as retire,
+    in_memory_shim_call as shim,
+    load_command_payload as load_command,
+)
+from vnflight import client as client_mod
 from vnflight.admission_outcome import SlotLifecycle
 from vnflight.bridge import BridgeHandler
 from vnflight.client import BridgeClient
 from vnflight.handlers import HandlerContext, handle_tool
+
+
+@pytest.fixture
+def bridge(tmp_path, monkeypatch):
+    transport = InMemoryBridgeTransport(tmp_path / 'bridge', load_archives=False).install(monkeypatch)
+    try:
+        yield transport
+    finally:
+        transport.close()
+
+
+def shim_request(client, method, url, data=None, timeout=5.0):
+    return credential_helpers.shim_request(client, method, url, data=data, timeout=timeout)
+
+
+def _now():
+    return client_mod.time.monotonic()
 
 
 def fresh(peer):
@@ -43,7 +67,7 @@ def test_stateless_load_resume_after_reset_and_production_eviction_never_rebinds
     assert command['nonce'] not in peer.state._delivered_command_result_nonces
     observer = fresh(peer)
     result = handle_tool(HandlerContext(client=observer), 'load', dict(
-        command_nonce=command['nonce'], slot='1-owned', _transport_deadline=time.monotonic() + .3))
+        command_nonce=command['nonce'], slot='1-owned', _transport_deadline=_now() + .3))
     assert shim(peer.client, 'GET', 'command')[1]['command'] is None
     assert result['action_outcome'] == 'unconfirmed' and result['pending'] is False
     assert result['mutation_may_have_applied'] and not result['retry_safe']
@@ -54,7 +78,7 @@ def test_stateless_load_resume_after_reset_and_production_eviction_never_rebinds
 def test_unknown_load_resume_never_submits_latest_or_named_save(bridge, args):
     peer = CounterPeer(bridge)
     result = handle_tool(HandlerContext(client=fresh(peer)), 'load', dict(
-        args, command_nonce='unknown-load', _transport_deadline=time.monotonic() + .2))
+        args, command_nonce='unknown-load', _transport_deadline=_now() + .2))
     assert result['action_outcome'] == 'unconfirmed' and result['pending'] is False
     assert not peer.state.pending_commands
     assert 'unknown-load' not in peer.state._recent_command_nonces
@@ -92,7 +116,7 @@ def test_stateless_pending_load_observes_original_delivery_and_ready(bridge, mon
         return post(path, body, **kwargs)
 
     monkeypatch.setattr(observer, '_post', lookup)
-    pending = observer.command('load', _nonce=command['nonce'], _deadline=time.monotonic() + .15)
+    pending = observer.command('load', _nonce=command['nonce'], _deadline=_now() + .15)
     assert pending['pending'] and not pending['confirmed']
     assert peer.state._recent_command_nonces[command['nonce']] == before
     assert 'submission' not in observer._pending_load
@@ -107,7 +131,7 @@ def test_stateless_pending_load_observes_original_delivery_and_ready(bridge, mon
                                        'buttons': []}, game_state={}, pending_request=None)]:
         assert shim(peer.client, 'POST', 'event', event)[0] == 200
     result = observer.command('load', _nonce=command['nonce'], slot=command['args']['slot'],
-                              _deadline=time.monotonic() + .5)
+                              _deadline=_now() + .5)
     assert result['success'] and result['presentation_ready'] and result['slot'] == '1-owned'
     assert posts == ['/command-result'] and not peer.state.pending_commands
 
@@ -123,24 +147,18 @@ def test_retained_unknown_load_redelivers_only_original_envelope(bridge, monkeyp
         submissions.append(copy.deepcopy(body))
         if len(submissions) == 1:
             return 0, {'error': 'Owned lost transport before delivery'}
-        return post(path, body, **kwargs)
-
-    monkeypatch.setattr(observer, '_post', dropped_once)
-    first = observer.command('load', slot='1-owned', _deadline=time.monotonic() + .3)
-    assert first['acceptance_unknown'] and not first['retry_safe']
-    nonce = first['command_nonce']
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(observer.command, 'load', _nonce=nonce, _deadline=time.monotonic() + 2)
-        end = time.monotonic() + 1
-        while time.monotonic() < end:
-            delivered = shim(peer.client, 'GET', 'command')[1]['command']
-            if delivered:
-                break
-            time.sleep(.01)
+        reply = post(path, body, **kwargs)
+        delivered = shim(peer.client, 'GET', 'command')[1]['command']
         assert delivered == submissions[0]
         assert shim(peer.client, 'POST', 'event', dict(type='command_result', command='load',
-            nonce=nonce, success=False, error='Owned missing-save outcome'))[0] == 200
-        result = future.result(timeout=3)
+            nonce=body['nonce'], success=False, error='Owned missing-save outcome'))[0] == 200
+        return reply
+
+    monkeypatch.setattr(observer, '_post', dropped_once)
+    first = observer.command('load', slot='1-owned', _deadline=_now() + .3)
+    assert first['acceptance_unknown'] and not first['retry_safe']
+    nonce = first['command_nonce']
+    result = observer.command('load', _nonce=nonce, _deadline=_now() + 2)
     assert not result['success'] and result['error'] == 'Owned missing-save outcome'
     assert len(submissions) == 2 and submissions[0] == submissions[1]
     assert not peer.state.pending_commands
@@ -156,11 +174,23 @@ def test_authoritative_busy_refusal_guides_same_nonce_recovery(bridge, monkeypat
     def refuse_command(method, url, **kwargs):
         if method != 'POST' or not url.endswith('/command'):
             return original(method, url, **kwargs)
-        # Hold the real reservation gate while the HTTP worker tries to enter.
+        # Hold the real reservation gate from another thread while the handler tries to enter.
         # End the client's retry window only after it has received the 503.
-        with gate, monkeypatch.context() as worker:
-            worker.setattr(BridgeHandler, 'OPERATION_LOCK_TIMEOUT', 0)
-            code, reply = original(method, url, **kwargs)
+        locked, release = threading.Event(), threading.Event()
+        def _hold_gate():
+            with gate:
+                locked.set()
+                release.wait(2)
+        holder = threading.Thread(target=_hold_gate)
+        holder.start()
+        try:
+            assert locked.wait(2)
+            with monkeypatch.context() as worker:
+                worker.setattr(BridgeHandler, 'OPERATION_LOCK_TIMEOUT', 0)
+                code, reply = original(method, url, **kwargs)
+        finally:
+            release.set()
+            holder.join(2)
         assert code == 503 and reply['error'] == 'reservation_busy'
         busy.setattr('vnflight.client.time', SimpleNamespace(monotonic=lambda: kwargs['deadline']))
         return code, reply

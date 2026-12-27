@@ -185,7 +185,7 @@ def test_js1_stage_publish_bounded_retry_virtual_clock(tmp_path, monkeypatch):
         JsonlStore.publish("a", "b", clock=lambda: 0.0, sleep=lambda dt: pytest.fail("must not sleep"))
 
 
-def test_js2_tail_repair_missing_suffix_kmp_and_directory_sync(tmp_path, monkeypatch):
+def test_js2_tail_missing_file_empty_terminated_unterminated(tmp_path):
     # 1. Missing file, empty file, terminated file, unterminated valid/broken/UTF-8/large >8KB tails
     missing = JsonlStore(tmp_path / "missing.jsonl")
     missing.repair_tail()
@@ -241,6 +241,8 @@ def test_js2_tail_repair_missing_suffix_kmp_and_directory_sync(tmp_path, monkeyp
         s_nr.write('{"after":2}\n')
     assert p_norep.read_bytes().startswith(b'{"unterminated":1}{"after":2}')
 
+
+def test_js2_tail_kmp_missing_suffix_eof_prefix_matching(tmp_path, monkeypatch):
     # 2. KMP missing_suffix exact-EOF prefix matching (repeated patterns, mid-line window, CRLF)
     p_kmp = tmp_path / "kmp.jsonl"
     p_kmp.write_bytes(b'{"pre":"long-header-padding"}\r\n{"r":1}\n{"r":1}\r\n')
@@ -269,7 +271,7 @@ def test_js2_tail_repair_missing_suffix_kmp_and_directory_sync(tmp_path, monkeyp
     assert calls == [("open", str(tmp_path), 0), ("fsync", 77), ("close", 77)]
 
 
-def test_js3_bridge_part_1(tmp_path, monkeypatch):
+def test_js3_bridge_gamestate_write_bytes_replace(tmp_path, monkeypatch):
     j_path = tmp_path / "journal.jsonl"
     gs = GameState()
     gs._transaction_log_path = str(j_path)
@@ -547,7 +549,7 @@ def test_co1_store_helper_unit_checks_abandoned_at_expired_audit(tmp_path, monke
     assert not list((tmp_path / "retry_dir").glob(".seal-v2-*"))
 
 
-def test_co1_store_byte_bound_max_store_bytes_record_bound(tmp_path, monkeypatch):
+def test_co1_store_byte_bound_max_bytes_record_capacity(tmp_path, monkeypatch):
     # 4. Byte bound (_MAX_STORE_BYTES) & record bound (_CAPACITY) eviction priority: verified exits yield before audits; pending never yield!
     with monkeypatch.context() as mp:
         mp.setattr(cleanup_obligations, "_MAX_STORE_BYTES", 2400)
@@ -589,6 +591,8 @@ def test_co1_store_byte_bound_max_store_bytes_record_bound(tmp_path, monkeypatch
         with pytest.raises(OSError, match="capacity reached"):
             s_cap.retain("p4", "b1", 4, 4)
 
+
+def test_co1_store_pending_finish_verification_rules(tmp_path, monkeypatch):
     # 5. state(), pending(), and finish() verification rules
     now_w = [1000.0]
     s_fin = CleanupObligations(tmp_path / "fin_dir", wall_clock=lambda: now_w[0])
@@ -917,7 +921,7 @@ def test_ss1_iter_save_files_junctions_and_scan_summary_formatting(tmp_path, mon
     assert "! archive.save" in txt_mix and "? does_not_exist.save" in txt_mix and "...snip1..." in txt_mix
 
 
-def test_ss1_patterns_part_3():
+def test_ss1_patterns_scenario_a():
     assert SAVE_SCAN_RAW_LIMIT == SAVE_SCAN_ENTRY_LIMIT
     assert SAVE_SCAN_ARCHIVE_LIMIT > SAVE_SCAN_ENTRY_LIMIT
     assert SAVE_SCAN_MEMBER_LIMIT == 256
@@ -980,7 +984,7 @@ def test_ss2_bounded_save_scan_concurrency_prefixes_errors_and_timeouts(tmp_path
     assert ok_res["count"] == 2 and "error" not in ok_res
 
 
-def test_so_store_part_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_so_store_hexdigest_sha256_encode_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import errno
     from vnflight.jsonl_store import _stage_owner_tag
     import hashlib
@@ -1035,6 +1039,8 @@ def test_so_store_part_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     JsonlStore(p_b0).repair_tail()
     assert p_b0.read_bytes() == b"\n"
 
+
+def test_so_store_write_bytes_encode_repair(tmp_path: Path):
     p_big = tmp_path / "big.jsonl"
     big_key = "k" + ("1" * 9000)
     big_val = "2" * 8000
@@ -1063,18 +1069,7 @@ def test_so_store_part_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert JsonlStore(p_kmp).missing_suffix(kmp_batch) == "\n".join([ra, ra, ra, ra, rc]) + "\n"
 
 
-def test_so_store_max_store_bytes_load_fit_equality_short(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from vnflight.save_scan import (
-        SAVE_SCAN_ENTRY_LIMIT,
-        SAVE_SCAN_RAW_LIMIT,
-        format_save_scan_results,
-        iter_save_files,
-        printable_snippet,
-        scan_save_bytes,
-        scan_save_file,
-        summarize_save_scan_results,
-    )
-
+def test_so_store_max_bytes_load_fit_equality_short(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # --- CleanupObligations exact boundaries ---
     # 1. Exact _MAX_STORE_BYTES load & _fit boundary equality (short-circuits before _abandoned_at sort!)
     exact_payload = json.dumps({"version": 1, "records": {"d1": {"pending": False}, "p1": {"pending": True}}})
@@ -1132,6 +1127,19 @@ def test_so_store_max_store_bytes_load_fit_equality_short(tmp_path: Path, monkey
         # Calling finish again on non-pending returns deepcopy without error
         assert fin_co.finish("m_job")["pending"] is False
 
+
+def test_so_store_printable_snippet_byte_trailing_window_empty(tmp_path: Path):
+    from vnflight.save_scan import (
+        SAVE_SCAN_ENTRY_LIMIT,
+        SAVE_SCAN_RAW_LIMIT,
+        format_save_scan_results,
+        iter_save_files,
+        printable_snippet,
+        scan_save_bytes,
+        scan_save_file,
+        summarize_save_scan_results,
+    )
+
     # --- save_scan exact boundaries ---
     # 1. printable_snippet 48-byte trailing window, empty pattern skip, max_snippets exact cap
     snip = printable_snippet(b"A" * 10 + b"vnflight" + b"Z" * 48 + b"Q" * 10, 10, 8)
@@ -1147,7 +1155,7 @@ def test_so_store_max_store_bytes_load_fit_equality_short(tmp_path: Path, monkey
     lim_dir.mkdir()
 
 
-def test_so_store_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_so_store_write_bytes_zipfile_writestr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from vnflight.save_scan import (
         SAVE_SCAN_ENTRY_LIMIT,
         SAVE_SCAN_RAW_LIMIT,
@@ -1175,6 +1183,19 @@ def test_so_store_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert r_zip["complete"] is True and r_zip["matches"] and not r_zip["warnings"]
         mp.setattr(save_scan, "scan_save_bytes", lambda *_a, **_k: [{"entry": "<raw>", "pattern": "vnflight", "category": "", "count": 1, "snippets": []}])
         assert scan_save_file(raw_eq)["categories"] == ["current"]
+
+
+def test_so_store_iter_save_files_save_directory_skipped_non(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from vnflight.save_scan import (
+        SAVE_SCAN_ENTRY_LIMIT,
+        SAVE_SCAN_RAW_LIMIT,
+        format_save_scan_results,
+        iter_save_files,
+        printable_snippet,
+        scan_save_bytes,
+        scan_save_file,
+        summarize_save_scan_results,
+    )
 
     # 3. iter_save_files: .save directory skipped in non-recursive mode, unreadable subfolder continue, symlink/reparse & stat OSError continue
     iter_dir = tmp_path / "iter_saves"
@@ -1296,11 +1317,9 @@ def test_so_store_bounded_save_scan_busy_incomplete_true_daemon(tmp_path: Path, 
     assert "! risky.save" in txt_mixed and "? err_warn.save" in txt_mixed
 
 
-def test_so_durability_virtual_clock_backoff_and_ticket_age():
+def test_so_durability_release_wait_acquire_oserror():
     import threading
     from vnflight.durability import DurabilityWriter
-
-    # 1a. DurabilityWriter virtual-clock exponential backoff, ticket age, & burst suppression (zero time.sleep!).
     class _Owner:
         pass
 
@@ -1360,6 +1379,13 @@ def test_so_durability_virtual_clock_backoff_and_ticket_age():
     ticket.wait(3)
     w_flaky.close(timeout=1)
     assert attempts == [50.0, 50.05, 50.15] and waited_delays == [0.05, 0.1]
+
+
+def test_so_durability_live_worker_thread_close_timeout():
+    import threading
+    from vnflight.durability import DurabilityWriter
+    class _Owner:
+        pass
 
     # 1b. Live worker thread close(timeout=0) lifecycle (event-synchronized, zero time.sleep!).
     err_recorded = threading.Event()
@@ -1565,7 +1591,7 @@ def test_so_archive_free_isolation_and_index_pinning(
             assert rest_p.get_transaction_archive(sl_p).get_action_transaction("pending")["transaction_state"] == "failed"
 
 
-def test_so_part_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_so_slotmanager_arch_read_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _pending_slot = _make_pending_slot
 
     for damaged in (False, True):
@@ -1606,7 +1632,7 @@ def test_so_part_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     st_dir.mkdir()
 
 
-def test_so_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_so_slotmanager_pending_slot_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _pending_slot = _make_pending_slot
     st_dir = tmp_path / "stalled_arch"
     mgr_st = SlotManager(storage_dir=str(st_dir), load_archives=False)
@@ -1691,7 +1717,7 @@ def test_so_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert tgt_d.exists()
 
 
-def test_so_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_so_slotmanager_journal_assign_push(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def _mk_journal(root: Path, name: str = "transactions_fixture.jsonl", *, owner: Any = "dead", old: bool = True):
         root.mkdir(parents=True, exist_ok=True)
         t = root / name
@@ -1746,6 +1772,8 @@ def test_so_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mgr_l._prune_transaction_archives()
     assert not j_l.exists() and not mk_l.exists()
 
+
+def test_so_gamestate_configure_identity_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with monkeypatch.context() as mp:
         mp.setattr(owned_notes.JsonlStore, "stage", lambda _p: (_ for _ in ()).throw(PermissionError("read-only note")))
         opt_dir = tmp_path / "opt_note"
@@ -1839,18 +1867,20 @@ def test_so_cli_state_display_cache_and_stage_cleanup(
     # _owned_windows_handle error == 87 -> ProcessLookupError vs non-87 -> non-lookup OSError
     from vnflight import process_ownership as po_mod
     for err_code, expected_exc in ((87, ProcessLookupError), (5, OSError)):
+        open_calls = []
         fake_kernel = NS(
-            OpenProcess=lambda *_a: 0,
+            OpenProcess=lambda *args, calls=open_calls: calls.append(args) or 0,
             CloseHandle=lambda *_a: 1,
         )
         with monkeypatch.context() as mp:
-            mp.setattr(po_mod.ctypes, "WinDLL", lambda *_a, **_kw: fake_kernel, raising=False)
+            mp.setattr(po_mod, "_windows_ownership_kernel", lambda fk=fake_kernel: (fk, None))
             mp.setattr(po_mod.ctypes, "get_last_error", lambda ec=err_code: ec, raising=False)
             with pytest.raises(expected_exc) as exc_info:
                 with po_mod._owned_windows_handle(99999):
                     pass
             if err_code != 87:
                 assert not isinstance(exc_info.value, ProcessLookupError)
+        assert len(open_calls) == 1
 
 
 def test_so_game_stdout_retention_and_diagnostic_streams(
@@ -1921,7 +1951,7 @@ def test_so_cleanup_captured_lifetime_isolation_and_save_scan_unreadable_dirs(
     from inmem_bridge_helpers import _inmem_bridge_client
     from vnflight import cleanup_obligations, handlers, save_scan
     from vnflight.process_ownership import read_process_lifetime
-    from test_handlers import MockClient
+    from host_spec_helpers import MockClient
 
     for observed in ("alive", "dead", "unknown"):
         mgr, client, _, launch_id, _, _ = _inmem_bridge_client(tmp_path, f"cleanup-{observed}")
@@ -2003,7 +2033,7 @@ def test_so_cleanup_captured_lifetime_isolation_and_save_scan_unreadable_dirs(
 def test_so_compacting_drain_race_sealed_archive_ack_and_passive_delta_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test_bridge import TestActTransactionLifecycle
+    from host_spec_helpers import apply_act_transaction
     from vnflight.passive_storage import PassiveSnapshotStore, RowDelta, _encode_rows
 
     gs_sp = GameState(storage_dir=str(tmp_path / "spill"))
@@ -2011,7 +2041,7 @@ def test_so_compacting_drain_race_sealed_archive_ack_and_passive_delta_store(
         with monkeypatch.context() as mp:
             mp.setattr(GameState, "_MAX_ACT_TRANSACTION_EVENTS", 10)
             gs_sp.configure_identity(1, "spill-shared", 938)
-            TestActTransactionLifecycle()._apply(gs_sp, "shared")
+            apply_act_transaction(gs_sp, "shared")
             for i in range(40):
                 gs_sp.push_event({"type": "narration", "text": f"line {i}"})
             gs_sp.set_pending_request({"type": "choice_request", "id": "req-shared", "choices": ["On"]})

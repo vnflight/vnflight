@@ -139,7 +139,7 @@ def _make_visual_reader(tmp_path: Path, history: VisualHistory, *, clock=None, s
 # OV1: Passive-Overlay Differencing & Provenance Alignment (overlay.py)
 # ---------------------------------------------------------------------------
 
-def test_ov1_passive_provenance_alignment_across_equal_replace():
+def test_ov1_passive_provenance_alignment_and_rolling_panel_deltas():
     # Provenance alignment across equal, replace, insert, delete & mismatched provenance length
     assert align_row_provenance(["H", "old"], ["H", "new", "ADD"], [10, 20], 30) == [10, 30, 30]
     assert align_row_provenance(["H", "drop", "keep"], ["H", "keep"], [10, 20, 30], 40) == [10, 30]
@@ -199,6 +199,8 @@ def test_ov1_passive_provenance_alignment_across_equal_replace():
             ["HUD", after, "Old story one", "Old story two", "Footer", "Fresh story"],
         ) == ["Fresh story"]
 
+
+def test_ov1_passive_unequal_non_numeric_expansion_before():
     # Unequal non-numeric expansion BEFORE stable anchor returns None -> replays from common prefix!
     assert _delta_indices_after_in_place_refresh(
         ["H", "old1", "A1", "A2"], ["H", "new1", "new2", "A1", "A2"], 1
@@ -658,7 +660,7 @@ def test_vh1_handoff_staging_rescan_and_image_content_kwargs(tmp_path: Path, mon
     assert (h_dir / (sha_l0 + ".png")).is_file()
 
 
-def test_vh1_handoff_bound_image_reply_byte_budget_pydantic_model_dum():
+def test_vh1_bound_image_reply_exact_byte_budget_and_caption_offsets():
     # 3. _bound_image_reply exact byte budget, Pydantic model_dump, text-only fast path & annotate_image_batch boundaries
     assert _bound_image_reply([NS(type="text", text="only text")], 10) == [NS(type="text", text="only text")]
     from mcp.types import ImageContent, TextContent
@@ -704,6 +706,8 @@ def test_vh1_handoff_bound_image_reply_byte_budget_pydantic_model_dum():
     ])
     assert "vnflight/reply-text" not in ann_over_128k[-1].meta
 
+
+def test_vh1_handoff_bound_image_reply_annotate_image_batch_framecapt():
     # 3. _bound_image_reply & annotate_image_batch & FrameCaption omission pairing
     frames_dbg = [{"seq": i, "capture_sequence": i, "image": PNG_1X1} for i in (1, 2)]
     pieces = visual_content_items({"visual_frames": frames_dbg}, debug=True)
@@ -737,7 +741,7 @@ def test_vh1_handoff_bound_image_reply_byte_budget_pydantic_model_dum():
     assert visual_content_token(ep, 5, "   ") is None
 
 
-def test_vh2_vh3_retention_invalid_frames_ack_discard(monkeypatch: pytest.MonkeyPatch):
+def test_vh2_vh3_retention_invalid_frames_ack_keep_reply_tail(monkeypatch: pytest.MonkeyPatch):
     # 1. Retention, invalid frames, ack/discard/keep_reply_tail, observe_screen content tokens
     history = VisualHistory()
     for n in range(1, 81):
@@ -788,6 +792,8 @@ def test_vh2_vh3_retention_invalid_frames_ack_discard(monkeypatch: pytest.Monkey
         mp.setenv("VNFLIGHT_VISUAL_BUFFER_BYTES", "invalid-after-configured")
         h_cfg.configure()  # idempotent once configured!
 
+
+def test_vh2_vh3_capture_source_changed_captures_missing_seq():
     # Capture source changed & captures_missing exact seq == _source_seq + 1 vs + 2 vs duplicate <= _source_seq
     h_gap = VisualHistory(max_frames=3)
     h_gap.append({"type": "screenshot", "visual": "not-dict"})
@@ -826,7 +832,7 @@ def test_vh2_vh3_retention_invalid_frames_ack_discard(monkeypatch: pytest.Monkey
     assert w1 > vh._wire_size({"seq": 1}, False)
 
 
-def test_vh2_vh3_invalid_acknowledge_discard_through_cursors_igno():
+def test_vh2_vh3_invalid_cursors_ignored_and_screen_observation_bounds():
     h_tail = VisualHistory(max_response_bytes=4500)
     big_b64 = base64.b64encode(b"y" * 2400).decode("ascii")
     for n in range(1, 5):
@@ -866,6 +872,8 @@ def test_vh2_vh3_invalid_acknowledge_discard_through_cursors_igno():
         })
     assert len(h_obs._content_views) == 128 and f"{0:032x}" not in h_obs._content_views
 
+
+def test_vh2_vh3_snapshot_obsolete_motion_filtering_panel():
     # Snapshot obsolete motion filtering, panel+dialogue dual anchor, held_motion segment barrier & 8192 expiry
     seg_a, seg_b = "a" * 32, "b" * 32
     m_open_a = {"version": 2, "segment": seg_a, "kind": "sampled_motion", "frame": 1, "closed": False, "at": 0.0, "observed_seconds": 0.0}
@@ -1004,7 +1012,7 @@ def test_vh2_vh3_memory_visual_history_body_validation():
             gs_tr.get_visual_history(**bad_kw)
 
 
-def test_vh4_vh5_clock_injected_visualdelivery_begin_attach(tmp_path: Path):
+def test_vh4_vh5_clock_injected_visual_delivery_map_and_panel_view_grace(tmp_path: Path):
     # 1. Clock-injected VisualDelivery.begin & attach map/panel view-grace polling (0ms real sleep!)
     v_now = [100.0]
     v_sleeps: list[float] = []
@@ -1062,7 +1070,8 @@ def test_vh4_vh5_clock_injected_visualdelivery_begin_attach(tmp_path: Path):
     again_out = restarted_f.attach(restarted_ctx, {"text": "Current controls."}, restarted_f.scope(restarted_ctx.client), {})
     assert not again_out.get("_visual_observations", {}).get("visual_frames")
 
-    # 3. _drop_unpreparable_frames isolates one bad frame while keeping good frames
+
+def test_vh4_vh5_drop_unpreparable_frames_image():
     def picky_prepare(_tool: Any, _args: Any, _res: Any, trial: dict[str, Any]) -> str:
         for fr in trial["visual_frames"]:
             if fr.get("seq") == 1 and fr.get("image"):
@@ -1123,7 +1132,7 @@ def test_vh4_vh5_reader_continuation_envelope_attach_visualdelive(tmp_path: Path
     vd_chk._save(NS(credential=None, session_runtime=None))  # no-op when checkpoint is None
 
 
-def test_vh4_vh5_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_vh4_vh5_visualhistory_note_visuals_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ep = "e" * 32
 
     h_ck = VisualHistory()
@@ -1221,7 +1230,7 @@ def test_vh4_vh5_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert ctx_mr.reader_continuation is None
 
 
-def test_vh4_vh5_part_4(tmp_path: Path):
+def test_vh4_vh5_visualhistory_frame_make_visual(tmp_path: Path):
     h_pr = VisualHistory()
     h_pr.append(_frame(1))
     f_pr, ctx_pr = _make_visual_reader(tmp_path / "pr", h_pr)
@@ -1233,7 +1242,7 @@ def test_vh4_vh5_part_4(tmp_path: Path):
     assert "image" not in out_pr["_visual_observations"]["visual_frames"][0]
 
 
-def test_vh6_snapshot_visualhistory_defaults_wire_size_keep_reply_tail():
+def test_vh6_visual_history_wire_size_reply_tail_and_snapshot_bounds():
     # 1. VisualHistory defaults, exact wire_size, exact keep_reply_tail boundary & snapshot parameter boundaries
     h_def = VisualHistory(read_settings=False)
     assert h_def.max_bytes == 1536 * 1024**2 and h_def.max_response_bytes == 16 * 1024**2
@@ -1288,6 +1297,8 @@ def test_vh6_snapshot_visualhistory_defaults_wire_size_keep_reply_tail():
     g_emp = h_emp.snapshot(after=f"{h_emp.epoch}:1")
     assert g_emp["gap"] == {"reason": "retention", "unavailable_through": 3}
 
+
+def test_vh6_snapshot_order_ledger_capacity_carried_limit():
     # Out-of-order 8192 ledger capacity, carried > limit carry_over, selected view ranking & slots boundaries
     h_cap = VisualHistory(read_settings=False)
     for n in range(1, 5):
@@ -1315,7 +1326,7 @@ def test_vh6_snapshot_visualhistory_defaults_wire_size_keep_reply_tail():
     assert [f["seq"] for f in pg_le["visual_frames"]] == [1, 2, 3]
 
 
-def test_vh6_snapshot_selected_view_representative_priority_ranking(tmp_path: Path):
+def test_vh6_selected_view_representative_priority_ranking_and_limits():
     # Selected view representative & priority ranking (current_view > map/terminal > panel > non-view newest; closing > settled > sample)
     h_sel = VisualHistory(read_settings=False)
     va_occ, vb_pan, vc_map, vd_cur = "1" * 32, "2" * 32, "3" * 32, "4" * 32
@@ -1340,6 +1351,9 @@ def test_vh6_snapshot_selected_view_representative_priority_ranking(tmp_path: Pa
     vd = VisualDelivery()
     vd._note_origin(NS(credential=None, session_runtime=None))  # safe no-op when checkpoint is None!
     assert vd._origin is None
+
+
+def test_vh6_snapshot_visualhistory_frame_make_visual(tmp_path: Path):
     h_vd = VisualHistory(read_settings=False)
     h_vd.append(_frame(1, after_story_id="st-1"))
     f_vd, ctx_vd = _make_visual_reader(tmp_path / "vd", h_vd)
@@ -1381,6 +1395,9 @@ def test_vh6_snapshot_selected_view_representative_priority_ranking(tmp_path: Pa
 
     # attach with nested wait._visual_view, expired deadline, bad format_screenshot, global prepare failure & JSON _delivered_identities
     assert _delivered_identities({"story": [{}], "_story_rows": [{"_story_parts": [{"_story_id": "js-1"}, {"_story_id": 9}], "_visual_content_tokens": ["tok-j"]}]}) == ["js-1", "tok-j"]
+
+
+def test_vh6_snapshot_visualhistory_frame_make_visual_c(tmp_path: Path):
     h_at = VisualHistory(read_settings=False)
     h_at.append(_frame(1))
     t_at = [200.0]
@@ -1575,7 +1592,7 @@ def test_op3_op4_default_format_preserves_deferred_overlay(monkeypatch: pytest.M
     assert not ctx_f.overlay.pending_deliveries
 
 
-def test_op3_op4_claim_prefetched_screen_text_snapshot_drop_rende():
+def test_op3_op4_prefetched_screen_text_receipts_and_carried_deliveries():
     # 4. _claim_prefetched_screen_text_snapshot & _drop_rendered_screen_occurrence_events + overlay_presentation helper/edge contracts
     c_pf = BridgeClient()
     c_pf._hold_events([
@@ -1634,6 +1651,8 @@ def test_op3_op4_claim_prefetched_screen_text_snapshot_drop_rende():
     op._merge_overlay_delivery_records(empty_m, [])
     assert op._OVERLAY_DELIVERIES_KEY not in empty_m
 
+
+def test_op3_op4_passive_overlay_cursor_and_source_sequence_fences():
     # _passive_overlay_ahead_of_presentation & _passive_overlay_fence_still_active exhaustive branches
     ctx_af = handlers.HandlerContext(NS(cursor=0, _prefetched_events=[], _state_poll_serial=1))
     assert op._passive_overlay_ahead_of_presentation(ctx_af, None) is False
@@ -1811,7 +1830,7 @@ def test_op5_overlay_contributor_snapshot_booking_generation_rollover():
     assert op._confirm_passive_overlay_closed(ctx_c, deadline=105.0) is op._OVERLAY_CLOSE_UNKNOWN
 
 
-def test_op5_overlay_callback_mirror_bounds_sequence_ordering():
+def test_op5_callback_mirror_bounds_live_sampling_and_close_rescue():
     # 3. Callback mirror bounds (>128), sequence ordering & selective held-only mirror claiming
     ctx_cb = handlers.HandlerContext(NS(cursor=10, _prefetched_events=[], _state_poll_serial=1))
     op._remember_presented_callback_lines(ctx_cb, {
@@ -1862,6 +1881,8 @@ def test_op5_overlay_callback_mirror_bounds_sequence_ordering():
     op._merge_passive_overlay_text(ctx_lv, out_lv2, screen={"overlay_texts": []}, deadline=25.0, sample_live=False)
     assert out_lv2["screen_text"] == "Rescued at close"
 
+
+def test_op5_provisional_screen_key_and_recovered_occurrence_matching():
     # Provisional unsequenced screen_key matching + sequenced provisional pending transfer + recovered_occurrences pending transfer
     ctx_pv = handlers.HandlerContext(NS(cursor=0, _prefetched_events=[], _state_poll_serial=1))
     op._remember_provisional_overlay_deliveries(ctx_pv, [
@@ -1895,7 +1916,7 @@ def test_op5_overlay_callback_mirror_bounds_sequence_ordering():
     assert [r["id"] for r in (claimed_d2 or [])] == [5] and (11, "RecRow", 0) not in ctx_pv.overlay.recovered_occurrences
 
 
-def test_op5_overlay_book_drained_overlay_events_locked_transaction_s():
+def test_op5_drained_overlay_event_ordering_and_resume_generation_reset():
     # 5. _book_drained_overlay_events_locked: transaction _source_seq callbacks, stale vs fresh game_resumed, boundary flush & greatest_prior_seq sort
     ctx_dr = handlers.HandlerContext(NS(cursor=20, _prefetched_events=[], _state_poll_serial=1))
     ctx_dr.overlay.last_bridge_seq = 10
@@ -2101,7 +2122,7 @@ def test_ov2_overlay_autojunk_and_anchor_boundaries() -> None:
     ) == [1, 2, 3, 4, 5]
 
 
-def test_vh7_handoff_part_1(tmp_path: Path) -> None:
+def test_vh7_handoff_synthetic_png_bytes_hexdigest(tmp_path: Path) -> None:
     import hashlib
     from vnflight import visual_history as vh
     hdir = tmp_path / "nested" / "handoff"
@@ -2183,7 +2204,9 @@ def test_vh7_handoff_part_1(tmp_path: Path) -> None:
             res_re = vh.image_content_kwargs(b64_1, clock=lambda: 20.0, wall_clock=lambda: 1000.0)
             assert calls_pub == [f"{d1}.png"] and res_re["type"] == "image"
 
-    # 2. _bound_image_reply exact byte-budget arithmetic & model_dump(by_alias=True, exclude_none=True)
+
+def test_vh7_handoff_txtonly_bound_image_reply() -> None:
+    from vnflight import visual_history as vh
     class _TxtOnly:
         type = "text"
         text = "hello"
@@ -2191,7 +2214,7 @@ def test_vh7_handoff_part_1(tmp_path: Path) -> None:
     assert vh._bound_image_reply(no_img_list, 10) is no_img_list
 
 
-def test_vh7_handoff_compute_budget_expected_bound_image_reply_budget() -> None:
+def test_vh7_handoff_compute_budget_expected_bound_image_reply_keeps() -> None:
     from vnflight import visual_history as vh
     class _PydPart:
         def __init__(self, ptype: str, *, text: str | None = None, data: str | None = None, seq: int | None = None) -> None:
@@ -2237,6 +2260,10 @@ def test_vh7_handoff_compute_budget_expected_bound_image_reply_budget() -> None:
     eq_t = _PydPart("text", text="A" * (128 * 1024))
     assert len([p for p in vh._bound_image_reply([eq_t, im1, im2], exact_big_128) if p.type == "image"]) == 1
 
+
+def test_vh7_observe_screen_and_append_validation_boundaries() -> None:
+    from vnflight import visual_history as vh
+
     # 3. observe_screen, append & snapshot individual validation/boundary conditions
     ho = vh.VisualHistory()
     for invalid_obs in (
@@ -2278,7 +2305,7 @@ def test_vh7_handoff_compute_budget_expected_bound_image_reply_budget() -> None:
     assert "image" in hb._frames[0][0]
 
 
-def test_vh7_handoff_snapshot_len_after_raises_offset(tmp_path: Path) -> None:
+def test_vh7_handoff_snapshot_after_offset_floor_gap() -> None:
     from vnflight import visual_history as vh
 
     # snapshot: len(after)==80 ok vs 81 raises; offset+1==floor no gap; capacity 8192 barrier; carry_over; representative tie-breakers; spread boundaries
@@ -2339,6 +2366,10 @@ def test_vh7_handoff_snapshot_len_after_raises_offset(tmp_path: Path) -> None:
     hm_big.max_response_bytes = 10
     pg_mbig = hm_big.snapshot(automatic=True, eligibility={"anchors": [], "consumed": []})
     assert pg_mbig["visual_frames"] == [] and pg_mbig["held_frames"] == 1
+
+
+def test_vh7_handoff_visualdelivery_start_new_resume_restore_save(tmp_path: Path) -> None:
+    from vnflight import visual_history as vh
 
     # 4. VisualDelivery start_new / resume / _restore / _save / begin / save_pending / attach / _drop_unpreparable_frames
     bind = CredentialBinding("http://127.0.0.1:9", "bl", "gl", 1)
@@ -2568,7 +2599,7 @@ def test_vh7_handoff_map_view_readiness_poll_loop() -> None:
     assert len(vh.interleaved_visual_items("Body", {}, pg_err_off, enabled=False, debug=False)) == 2
 
 
-def test_vh7_handoff_part_7() -> None:
+def test_vh7_handoff_interleaved_visual_earlier_narration() -> None:
     from vnflight import visual_history as vh
     txt_iv = "Selected 1: Wait.\nWait. more\n[Rolled back 1]\nWait.\n[Loaded 2]\nNext."
     res_iv = {
@@ -2738,7 +2769,7 @@ def test_op6_durable_delta_reconciliation_fencing_and_drained_relocation() -> No
     assert [e.get("_seq") for e in dict_evs if e.get("type") in {"dialogue", "narration", "screen_text"}] == [6, 7, 8, 9]
 
 
-def test_op6_overlay_part_2() -> None:
+def test_op6_overlay_throw_assertionerror_handlercontext_merge() -> None:
     c_mg = NS(cursor=10, _prefetched_events=[], _state_poll_serial=1, _get=lambda path, timeout=2.0: (_ for _ in ()).throw(AssertionError("should not poll live screen")))
     ctx_mg = handlers.HandlerContext(c_mg, allow_live_overlay_lookahead=False)
     out_mg: dict[str, Any] = {}
@@ -2782,7 +2813,7 @@ def test_op6_overlay_part_2() -> None:
     assert len(res_drop.events) == 5
 
 
-def test_ov3_vh8_numeric_row_replace_post_common(tmp_path: Path) -> None:
+def test_ov3_vh8_numeric_replace_post_common_equal(tmp_path: Path) -> None:
     from vnflight import overlay as ov, visual_history as vh
 
     # --- OVERLAY L103, L106, L118, L120, L132, L133 ---
@@ -2837,7 +2868,10 @@ def test_ov3_vh8_numeric_row_replace_post_common(tmp_path: Path) -> None:
     # L207: non-image part without .data returns early without entering loop
     no_img_opaque = [NS(type="resource")]
     assert vh._bound_image_reply(no_img_opaque, 1) is no_img_opaque
-    # L220/230/235: non-ASCII text proves ensure_ascii=True in all 3 json.dumps calls!
+
+
+def test_ov3_vh8_asciipyd_encode_model_dump() -> None:
+    from vnflight import overlay as ov, visual_history as vh
     class _AsciiPyd:
         def __init__(self, ptype: str, *, text: str | None = None, data: str | None = None, seq: int | None = None) -> None:
             self.type = ptype
@@ -3142,7 +3176,7 @@ def test_op7_vh8_close_timeout_active_invocation_and_checkpoint_restore(tmp_path
     assert "previous" not in json.loads(vj_s.read_text(encoding="utf-8"))
 
 
-def test_ov3_vh8_part_4() -> None:
+def test_ov3_vh8_throw_assertionerror_visualdelivery_begin() -> None:
     from vnflight import overlay as ov, visual_history as vh
     c_bare = NS(bridge_url="u", slot_prefix="/1", credential=None, session_runtime=None,
                 visual_history=lambda **kw: (_ for _ in ()).throw(AssertionError("bare client must not fetch")))
@@ -3197,6 +3231,10 @@ def test_ov3_vh8_part_4() -> None:
                  res_top, vd_kw.scope(c_kw), {"_response_deadline": 20.4}, save=False)
     assert seen_kws[0]["view"] == "1" * 32 and seen_kws[1]["automatic"] is True and round(seen_kws[1]["timeout"], 2) == 0.35
     assert seen_kws[2]["automatic"] is True and round(seen_kws[2]["timeout"], 2) == 0.35 and vd_kw._unsaved is True
+
+
+def test_ov3_vh8_empty_anchor_view_eligibility_anchors() -> None:
+    from vnflight import overlay as ov, visual_history as vh
     # Empty str anchor ("") must NOT append 'view:' to eligibility['anchors'] (L1182 And->Or) + failing prepare without delivered/view_anchor -> _unsaved False!
     seen_elig: list[Any] = []
     c_nstr = NS(bridge_url="u", slot_prefix="/1", credential=None, session_runtime=None, see_visuals=True,
@@ -3495,7 +3533,7 @@ def test_vh_image_content_kwargs_compatible_with_positional_only_monkeypatches(
 
 def _paired_visual_reader_fixture(tmp_path: Path, name: str):
     from inmem_bridge_helpers import _inmem_bridge_client
-    from test_visual_history import frame
+    from host_spec_helpers import visual_frame as frame
     from vnflight.client import BridgeClient
     from vnflight.reader_continuation import attach_reader
 
@@ -3604,9 +3642,9 @@ def test_vh_unnamed_visual_mark_replays_and_fresh_reader_skips_both(
 def test_vo_recovered_archive_reader_checkpoints_and_visual_restart_recovery(
     tmp_path: Path,
 ) -> None:
-    from test_reader_continuation import context as rc_context, reply as rc_reply, row as rc_row, state_with
-    from test_visual_delivery_restart import deliver as vd_deliver, reader as vd_reader
-    from test_visual_history import frame as vh_frame, visual_story_result
+    from host_spec_helpers import continuation_context as rc_context, continuation_reply as rc_reply, continuation_row as rc_row, continuation_state_with as state_with
+    from host_spec_helpers import visual_deliver as vd_deliver, visual_delivery_reader as vd_reader
+    from host_spec_helpers import visual_frame as vh_frame, visual_story_result
     from vnflight.reader_continuation import attach_reader
 
     st_a = state_with(rc_row(1, "Synthetic line before restart."))
@@ -3803,11 +3841,8 @@ def test_vo_interleaved_whole_line_and_hidden_section_picture_anchors() -> None:
     ]
 
 
-def test_vo_late_visual_enable_switch_cursor_and_confirmed_off_attach() -> None:
+def test_vo_late_session_cap1_uuid4_call1() -> None:
     import uuid
-    from vnflight.bridge import GameState
-    from vnflight.reader_continuation import attach_reader
-
     def _session() -> tuple[vh.VisualHistory, Any, Any, Any]:
         hist = vh.VisualHistory()
         src = uuid.uuid4().hex
@@ -3861,6 +3896,10 @@ def test_vo_late_visual_enable_switch_cursor_and_confirmed_off_attach() -> None:
     fresh_dlv.start_new(cl2)
     assert fresh_dlv.cursor == hist2.snapshot(images=False, limit=1)["latest_cursor"]
 
+
+def test_vo_late_gamestate_push_enabled_cursor() -> None:
+    from vnflight.bridge import GameState
+
     gs = GameState()
     try:
         gs.push_event({"type": "game_state", "see_visuals": False, "interactions": []})
@@ -3876,6 +3915,43 @@ def test_vo_late_visual_enable_switch_cursor_and_confirmed_off_attach() -> None:
         assert "enabled_cursor" in gs.get_visual_history(status_only=True)
     finally:
         gs._durability.close()
+
+
+def test_vo_late_session_see_visuals_attach() -> None:
+    import uuid
+    from vnflight.reader_continuation import attach_reader
+    def _session() -> tuple[vh.VisualHistory, Any, Any, Any]:
+        hist = vh.VisualHistory()
+        src = uuid.uuid4().hex
+        cnt = [0]
+
+        def _cap(sid: str) -> None:
+            cnt[0] += 1
+            hist.append({"visual": {"sequence": cnt[0], "after_story_id": sid, "timeline_serial": 1}, "_source_id": src, "image": base64.b64encode(f"png-bytes-{cnt[0]}".encode()).decode()})
+
+        class _Cl:
+            bridge_url, slot_prefix, credential, session_runtime = "http://b", "slot-1", None, None
+            see_visuals, _see_visuals_observed = False, True
+
+            def visual_history(self, **opts: Any) -> dict[str, Any]:
+                opts.pop("timeout", None)
+                if opts.get("limit") is None:
+                    opts.pop("limit", None)
+                return hist.snapshot(**opts)
+
+        cl = _Cl()
+        dlv = vh.VisualDelivery()
+        ctx = types.SimpleNamespace(client=cl, hooks=types.SimpleNamespace(format_screenshot=None), reader_continuation=None, visual_reply_prepare=None, visual_delivery=dlv)
+
+        def _call(*ids: str) -> list[int]:
+            res = {"_story_render_sections": [{"channel": "text", "text": "line " + i[:4], "_story_parts": [{"_story_id": i}]} for i in ids]}
+            sc = dlv.scope(cl)
+            bnd = dlv.begin(cl, {})
+            out = dlv.attach(ctx, res, sc, {}, boundary=bnd, tool_name="wait")
+            return [f["seq"] for f in (out.get("_visual_observations") or {}).get("visual_frames", [])]
+
+        _call.ctx = ctx  # type: ignore[attr-defined]
+        return hist, cl, _cap, _call
 
     hist3, cl3, cap3, call3 = _session()
     rep = {"see_visuals": False}
@@ -4069,19 +4145,13 @@ def test_vo_late_previous_scene_precedence_and_visual_config_resilience(
             mp.setattr(diag_mod, "_default", None)
 
 
-def test_vo_reader_continuation_outage_reenable_and_screen_coverage_gating(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from vnflight.bridge import GameState
+def test_vo_reader_priv_dir_attach(tmp_path: Path) -> None:
     from vnflight.presentation_lane import run_public_tool
     from vnflight.reader_continuation import attach_reader
-
     def _row(seq: int, txt: str) -> dict[str, Any]:
         return {"type": "narration", "_seq": seq, "text": txt}
-
     def _st(*rows: dict[str, Any]) -> dict[str, Any]:
         return {"instance_id": "stream-a", "reset_generation": 0, "status": "running", "event_counter": max((r["_seq"] for r in rows), default=0), "transcript": list(rows), "transcript_floor": 1, "see_visuals": True}
-
     def _reply(ctx: Any) -> list[dict[str, Any]]:
         return run_public_tool(ctx, "wait", {}, lambda c, _: {"story": c.client.poll(timeout=0)})["story"]
 
@@ -4097,6 +4167,18 @@ def test_vo_reader_continuation_outage_reenable_and_screen_coverage_gating(
     attach_reader(off1)
     blk = run_public_tool(off1, "wait", {}, lambda *_: pytest.fail("Must not consume while pending"))
     assert blk["requested_tool_was_run"] is False and ckpt1.read_bytes() == before1
+
+
+def test_vo_reader_visualhistory_frame_visual_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight.bridge import GameState
+    from vnflight.presentation_lane import run_public_tool
+    from vnflight.reader_continuation import attach_reader
+    def _row(seq: int, txt: str) -> dict[str, Any]:
+        return {"type": "narration", "_seq": seq, "text": txt}
+    def _st(*rows: dict[str, Any]) -> dict[str, Any]:
+        return {"instance_id": "stream-a", "reset_generation": 0, "status": "running", "event_counter": max((r["_seq"] for r in rows), default=0), "transcript": list(rows), "transcript_floor": 1, "see_visuals": True}
+    def _reply(ctx: Any) -> list[dict[str, Any]]:
+        return run_public_tool(ctx, "wait", {}, lambda c, _: {"story": c.client.poll(timeout=0)})["story"]
 
     with monkeypatch.context() as mp:
         mp.delenv("VNFLIGHT_VISUAL_REPLY_BYTES", raising=False)
@@ -4220,20 +4302,13 @@ def test_vo_lifecycle_unknown_visual_setting_and_restart_outage_recovery(tmp_pat
         assert [r["text"] for r in _reply(rst)] == ["Unread during restart."] and rst.reader_attach_pending is None and _reply(rst) == []
 
 
-def test_vo_ended_archive_attach_and_capture_boundary_precedence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from vnflight import handlers
-    from vnflight.handlers import handle_tool
+def test_vo_ended_priv_dir_attach_reader(tmp_path: Path) -> None:
     from vnflight.presentation_lane import run_public_tool
     from vnflight.reader_continuation import attach_reader
-
     def _row(seq: int, txt: str) -> dict[str, Any]:
         return {"type": "narration", "_seq": seq, "text": txt}
-
     def _st(*rows: dict[str, Any]) -> dict[str, Any]:
         return {"instance_id": "stream-a", "reset_generation": 0, "status": "running", "event_counter": max((r["_seq"] for r in rows), default=0), "transcript": list(rows), "transcript_floor": 1, "see_visuals": True}
-
     def _reply(ctx: Any) -> list[dict[str, Any]]:
         return run_public_tool(ctx, "wait", {}, lambda c, _: {"story": c.client.poll(timeout=0)})["story"]
 
@@ -4268,6 +4343,13 @@ def test_vo_ended_archive_attach_and_capture_boundary_precedence(
         c_o.client._get = lambda *a, _c=cls_o, _on=on_o, _o=outage, **k: (_c.append(1), (503, {}) if _o and len(_c) == 2 else _on(*a, **k))[1]
         assert attach_reader(c_o) is (not outage) and c_o.reader_attach_pending is None
         assert [r["text"] for r in _reply(c_o)] == (["Old ending."] if outage else []) and not c_o.client.see_visuals
+
+
+def test_vo_ended_priv_dir_visualhistory_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight import handlers
+    from vnflight.handlers import handle_tool
+    def _st(*rows: dict[str, Any]) -> dict[str, Any]:
+        return {"instance_id": "stream-a", "reset_generation": 0, "status": "running", "event_counter": max((r["_seq"] for r in rows), default=0), "transcript": list(rows), "transcript_floor": 1, "see_visuals": True}
 
     for new_fr in (False, True):
         for pnl in (False, True):
@@ -4471,11 +4553,10 @@ def test_vo_grace_metadata_polling_expiry_and_corrupt_checkpoint_isolation(
                 gs_bad._durability.close()
 
 
-def test_vo_first_reply_after_late_visual_enable_and_confirmed_off_attach_carry_switch_pictures() -> None:
+def test_vo_first_make_session_cap1_uuid4() -> None:
     import base64
     import uuid
     from vnflight.reader_continuation import attach_reader, disable_reader
-
     def _make_session() -> tuple[vh.VisualHistory, Any, Any, Any]:
         hist = vh.VisualHistory()
         src = uuid.uuid4().hex
@@ -4532,6 +4613,53 @@ def test_vo_first_reply_after_late_visual_enable_and_confirmed_off_attach_carry_
     cap1(l3)
     assert call1(l3) == [4]
 
+
+def test_vo_first_make_session_see_visuals() -> None:
+    import base64
+    import uuid
+    from vnflight.reader_continuation import attach_reader, disable_reader
+    def _make_session() -> tuple[vh.VisualHistory, Any, Any, Any]:
+        hist = vh.VisualHistory()
+        src = uuid.uuid4().hex
+        cnt = [0]
+
+        def _cap(sid: str) -> None:
+            cnt[0] += 1
+            hist.append({
+                "visual": {"sequence": cnt[0], "after_story_id": sid, "timeline_serial": 1},
+                "_source_id": src,
+                "image": base64.b64encode(b"png-bytes-%d" % cnt[0]).decode("ascii"),
+            })
+
+        class _Cl:
+            bridge_url, slot_prefix, credential, session_runtime = "http://b", "slot-1", None, None
+            see_visuals, _see_visuals_observed = False, True
+
+            def visual_history(self, **opts: Any) -> dict[str, Any]:
+                opts.pop("timeout", None)
+                if opts.get("limit") is None:
+                    opts.pop("limit", None)
+                return hist.snapshot(**opts)
+
+        cl = _Cl()
+        dlv = vh.VisualDelivery()
+        ctx = NS(
+            client=cl,
+            hooks=NS(format_screenshot=None),
+            reader_continuation=None,
+            visual_reply_prepare=None,
+            visual_delivery=dlv,
+        )
+
+        def _call(*ids: str) -> list[int]:
+            res = {"_story_render_sections": [{"channel": "text", "text": "line " + i[:4], "_story_parts": [{"_story_id": i}]} for i in ids]}
+            sc = dlv.scope(cl)
+            bnd = dlv.begin(cl, {})
+            out = dlv.attach(ctx, res, sc, {}, boundary=bnd, tool_name="wait")
+            return [f["seq"] for f in (out.get("_visual_observations") or {}).get("visual_frames", [])]
+
+        return hist, cl, _cap, (ctx, _call)
+
     hist2, cl2, cap2, (ctx2, call2) = _make_session()
     rep = {"see_visuals": False}
     cl2._get = lambda path, *_a, **_k: (
@@ -4577,3 +4705,204 @@ def test_vo_retained_overlay_defaults_to_single_lifetime() -> None:
             assert ev_d["passive_overlay_delta"] == ["D"]
         finally:
             gs._durability.close()
+
+
+def test_vo_archived_slot_restart_and_interrupted_checkpoint_preserve_visual_narration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from in_memory_bridge_transport import InMemoryBridgeTransport
+    from vnflight import visual_history as vh
+    from vnflight.client import BridgeClient
+    from vnflight.handlers import HandlerContext, handle_tool
+    from vnflight.reader_continuation import ReaderContinuation, attach_reader
+
+    transport = InMemoryBridgeTransport(tmp_path / "bridge_vo_arch").install(monkeypatch)
+    try:
+        peer1, shim1, _ = transport.provision_slot("owned-archive-reader")
+        rt1 = NS(path=tmp_path / "agent1.json")
+
+        def _make1() -> HandlerContext:
+            cl = BridgeClient(peer1.bridge_url, credential=peer1.credential)
+            cl.session_runtime = rt1
+            ctx = HandlerContext(cl)
+            attach_reader(ctx)
+            return ctx
+
+        assert shim1.push_event({"type": "game_state", "see_visuals": True, "interactions": []})[0] == 200
+        assert shim1.push_event({"type": "narration", "text": "Synthetic line already read."})[0] == 200
+        handle_tool(_make1(), "wait", {"timeout": 0.1})
+        assert shim1.push_event({"type": "narration", "text": "Synthetic final narration."})[0] == 200
+        assert shim1.push_event({"type": "process_exiting", "reason": "quit"})[0] == 200
+        c_arch, archived = peer1._get("/state")
+        assert c_arch == 200 and archived.get("reservation_ended") is True
+        assert archived["game_state"] == {} and archived["see_visuals"] is None
+        restarted1 = _make1()
+        assert restarted1.client.see_visuals is True and (tmp_path / "agent1.reader.json").exists()
+        res1 = handle_tool(restarted1, "wait", {"timeout": 0.1})
+        assert "Synthetic final narration." in res1["text"] and "Synthetic line already read." not in res1["text"]
+
+        peer2, shim2, gs2 = transport.provision_slot("owned-checkpoint-crash")
+        assert gs2 is not None
+        rt2 = NS(path=tmp_path / "agent2.json")
+
+        def _make2() -> HandlerContext:
+            cl = BridgeClient(peer2.bridge_url, credential=peer2.credential)
+            cl.session_runtime = rt2
+            ctx = HandlerContext(cl, visual_delivery=vh.VisualDelivery(clock=transport.clock.monotonic, sleep=transport.clock.sleep))
+            attach_reader(ctx)
+            return ctx
+
+        def _seqs(res: dict[str, Any]) -> list[int]:
+            return [f["seq"] for f in (res.get("_visual_observations") or {}).get("visual_frames", [])]
+
+        assert shim2.push_event({"type": "game_state", "see_visuals": True, "interactions": []})[0] == 200
+        assert shim2.push_event({"type": "narration", "text": "Synthetic line already read."})[0] == 200
+        first2 = _make2()
+        handle_tool(first2, "wait", {"timeout": 0.1})
+        gs2.push_event(_frame(1))
+        assert shim2.push_event({"type": "narration", "text": "Synthetic line with a picture."})[0] == 200
+        orig_save = ReaderContinuation.save
+        monkeypatch.setattr(ReaderContinuation, "save", lambda _self, _ctx: None)
+        lost = handle_tool(first2, "wait", {"timeout": 0.1})
+        assert "Synthetic line with a picture." in lost["text"] and _seqs(lost) == [1]
+        monkeypatch.setattr(ReaderContinuation, "save", orig_save)
+        res2 = handle_tool(_make2(), "wait", {"timeout": 0.1})
+        assert "Synthetic line with a picture." in res2["text"] and _seqs(res2) == [1]
+        again2 = handle_tool(_make2(), "wait", {"timeout": 0.1})
+        assert "Synthetic line with a picture." not in again2["text"] and _seqs(again2) == []
+    finally:
+        transport.close()
+
+
+# ---- Closing view content requirements and acknowledged delivery retention across slot closure ----
+
+def _vo_closing_history() -> VisualHistory:
+    from host_spec_helpers import visual_terminal_screen, visual_view_frame
+
+    anchor = "a" * 32
+    history = VisualHistory()
+    visual_terminal_screen(history, ("Owned A",), (10,), anchor=anchor)
+    history.append(visual_view_frame(1, "terminal", anchor=anchor))
+    visual_terminal_screen(history, ("Owned A", "Owned B"), (10, 20), anchor=anchor)
+    closing = visual_view_frame(2, "terminal", anchor=anchor)
+    closing["visual"]["view_closing"] = True
+    history.append(closing)
+    return history
+
+
+def test_vo_closing_sample_waits_for_new_row_not_credited_anchor() -> None:
+    from host_spec_helpers import visual_eligible
+
+    anchor = "a" * 32
+    history = _vo_closing_history()
+    token_a = visual_content_token(history.epoch, 10, "Owned A")
+    token_b = visual_content_token(history.epoch, 20, "Owned B")
+    page = history.snapshot(automatic=True, eligibility=visual_eligible("view:" + anchor, token_a))
+    assert [f["seq"] for f in page["visual_frames"]] == [1]
+    page2 = history.snapshot(automatic=True, eligibility=visual_eligible("view:" + anchor, token_a, token_b))
+    assert [f["seq"] for f in page2["visual_frames"]] == [1, 2]
+
+
+def test_vo_closing_sample_without_content_rows_rides_its_view() -> None:
+    from host_spec_helpers import visual_eligible, visual_view_frame
+
+    anchor = "a" * 32
+    history = VisualHistory()
+    history.append(visual_view_frame(1, "terminal", anchor=anchor))
+    closing = visual_view_frame(2, "terminal", anchor=anchor)
+    closing["visual"]["view_closing"] = True
+    history.append(closing)
+    page = history.snapshot(automatic=True, eligibility=visual_eligible("view:" + anchor))
+    assert [f["seq"] for f in page["visual_frames"]] == [1, 2]
+
+
+def _vo_ack_eligibility(page: dict[str, Any] | None = None) -> dict[str, Any]:
+    page = page or {}
+    return dict(
+        anchors=[],
+        consumed=page.get("consumed_sequences", []),
+        deferred=page.get("deferred_sequences", []),
+        current_view="",
+    )
+
+
+def _vo_archived_kept_seqs(transport: Any, client: BridgeClient) -> list[int]:
+    archived = transport.manager.transaction_archives.get(client.credential.binding.slot_id)
+    return [f["seq"] for f, _ in archived._visual_history._frames]
+
+
+def test_vo_frame_left_out_by_reply_guard_survives_slot_closure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from in_memory_bridge_transport import InMemoryBridgeTransport
+
+    transport = InMemoryBridgeTransport(tmp_path / "vo_ack_guard").install(monkeypatch)
+    try:
+        client, shim_peer, game = transport.provision_slot("owned-ack-guard")
+        assert game is not None
+        game.push_event({"type": "game_state", "see_visuals": True, "interactions": []})
+        first = client.visual_history(automatic=True, eligibility=_vo_ack_eligibility())
+        for n in (1, 2, 3):
+            game.push_event(_frame(n))
+        page = client.visual_history(after=first["next_cursor"], automatic=True, eligibility=_vo_ack_eligibility())
+        assert [f["capture_sequence"] for f in page["visual_frames"]] == [1, 2, 3]
+        defer_reply_frames(page, {1, 2})
+        assert shim_peer.push_event({"type": "process_exiting", "reason": "quit"})[0] == 200
+        after = client.visual_history(after=page["next_cursor"], automatic=True, eligibility=_vo_ack_eligibility(page))
+        assert [f["capture_sequence"] for f in after["visual_frames"]] == [3]
+        assert not after.get("gap")
+        assert _vo_archived_kept_seqs(transport, client) == [3]
+    finally:
+        transport.close()
+
+
+def test_vo_archive_read_guarded_after_closure_survives_another_closure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from in_memory_bridge_transport import InMemoryBridgeTransport
+
+    transport = InMemoryBridgeTransport(tmp_path / "vo_ack_archive").install(monkeypatch)
+    try:
+        client, shim_peer, game = transport.provision_slot("owned-ack-archive")
+        assert game is not None
+        game.push_event({"type": "game_state", "see_visuals": True, "interactions": []})
+        for n in (1, 2):
+            game.push_event(_frame(n))
+        assert shim_peer.push_event({"type": "process_exiting", "reason": "quit"})[0] == 200
+        page = client.visual_history(automatic=True, eligibility=_vo_ack_eligibility())
+        assert [f["capture_sequence"] for f in page["visual_frames"]] == [1, 2]
+        defer_reply_frames(page, {1})
+        other, _, _ = transport.provision_slot("other")
+        assert transport.manager.free(other.credential.binding.slot_id)
+        after = client.visual_history(after=page["next_cursor"], automatic=True, eligibility=_vo_ack_eligibility(page))
+        assert [f["capture_sequence"] for f in after["visual_frames"]] == [2]
+        assert not after.get("gap")
+    finally:
+        transport.close()
+
+
+def test_vo_final_reply_stays_rereadable_until_acknowledged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from in_memory_bridge_transport import InMemoryBridgeTransport
+
+    transport = InMemoryBridgeTransport(tmp_path / "vo_ack_reread").install(monkeypatch)
+    try:
+        client, shim_peer, game = transport.provision_slot("owned-ack-reread")
+        assert game is not None
+        game.push_event({"type": "game_state", "see_visuals": True, "interactions": []})
+        first = client.visual_history(automatic=True, eligibility=_vo_ack_eligibility())
+        game.push_event(_frame(1))
+        final = client.visual_history(after=first["next_cursor"], automatic=True, eligibility=_vo_ack_eligibility())
+        game.push_event(_frame(2))
+        assert shim_peer.push_event({"type": "process_exiting", "reason": "quit"})[0] == 200
+        assert _vo_archived_kept_seqs(transport, client) == [1, 2]
+        other, _, _ = transport.provision_slot("other")
+        assert transport.manager.free(other.credential.binding.slot_id)
+        again = client.visual_history(after=first["next_cursor"], automatic=True, eligibility=_vo_ack_eligibility())
+        assert [f["capture_sequence"] for f in again["visual_frames"]] == [1, 2]
+        client.visual_history(after=final["next_cursor"], automatic=True, eligibility=_vo_ack_eligibility())
+        assert _vo_archived_kept_seqs(transport, client) == [2]
+    finally:
+        transport.close()

@@ -658,41 +658,91 @@ def record_plan_spawn(runtime, identity, process):
         _mutate_install_claim(runtime, identity, launcher=process)
 
 
-def record_plan_children(runtime, identity, children):
-    """Persist the exact identities the launcher started (capture_launched_children).
+def _merge_bounded_children(existing, additions):
+    known = list(existing or [])
+    added = []
+    for child in additions:
+        if not any(child['pid'] == old['pid'] and child['created_at'] == old['created_at']
+                   for old in known + added):
+            added.append(dict(child))
+    if len(known) + len(added) <= 32:
+        return known + added
+    if len(added) >= 32:
+        return added[-32:]
+    return known[-(32 - len(added)):] + added
 
-    They are this launch's processes as much as the launcher is: stop ends
-    them by these identities. Merged, never replaced: a child seen once stays
-    recorded after a later census no longer lists it.
+
+def record_plan_children(runtime, identity, children):
+    """Commit verified unclaimed launcher children as authorized stop targets.
+
+    Merged, never replaced: a child proven unclaimed once stays recorded after
+    a later census no longer lists it. When the bounded list fills, newly
+    discovered children are retained ahead of older ancestors.
     """
     if not children:
         return
     def merge(document):
         saved = document['reservations'][identity]
-        known = list(saved.get('launched_children') or [])
-        for child in children:
-            if not any(child['pid'] == old['pid'] and child['created_at'] == old['created_at'] for old in known):
-                known.append(dict(child))
-        saved['launched_children'] = known[:32]
+        saved['launched_children'] = _merge_bounded_children(
+            saved.get('launched_children'), children
+        )
+        if 'provisional_children' in saved:
+            committed = {(c['pid'], c['created_at']) for c in saved['launched_children']}
+            rem = [
+                c for c in saved['provisional_children']
+                if (c['pid'], c['created_at']) not in committed
+            ]
+            if rem:
+                saved['provisional_children'] = rem
+            else:
+                saved.pop('provisional_children', None)
     runtime.mutate(merge)
 
 
-def record_launcher_children(runtime, identity, launcher, *, handle_held):
-    """Record what the launcher provably started; return those identities.
+def stage_provisional_children(runtime, identity, children):
+    """Persist unverified child candidates separately when reservation status is unavailable.
 
-    The one capture rule for the launch's wait (handle_held: it holds the
-    launcher's spawn handle) and for a stop that ends a launcher still
-    running (no handle: the launcher must be alive after the census). A
-    failure records nothing, which grants nothing; the claim's census
-    still blocks reuse of the installation.
+    Provisional candidates grant zero termination authority until a matching
+    bridge confirms the reservation stayed unclaimed; a winning claim discards them.
+    """
+    if not children:
+        return
+    def stage(document):
+        saved = document['reservations'][identity]
+        if saved.get('was_claimed') or saved.get('status') == 'claimed':
+            saved.pop('provisional_children', None)
+            return
+        committed = {(c['pid'], c['created_at']) for c in (saved.get('launched_children') or [])}
+        pending = [c for c in children if (c['pid'], c['created_at']) not in committed]
+        if not pending:
+            return
+        saved['provisional_children'] = _merge_bounded_children(
+            saved.get('provisional_children'), pending
+        )
+    runtime.mutate(stage)
+
+
+def clear_provisional_children(runtime, identity):
+    """Discard staged provisional child candidates once a claim wins or resolves."""
+    def clear(document):
+        document['reservations'][identity].pop('provisional_children', None)
+    runtime.mutate(clear)
+
+
+def record_launcher_children(runtime, identity, launcher, *, handle_held):
+    """Capture-only enumeration of what the launcher provably started.
+
+    Shared by launch and stop: enumerates children by parentage without writing
+    to session storage. Callers must re-verify the matching reservation after
+    enumeration and explicitly commit via ``record_plan_children`` (if unclaimed),
+    ``stage_provisional_children`` (if verification is unavailable), or discard
+    on claim.
     """
     from .process_ownership import capture_launched_children
     try:
-        children = capture_launched_children(launcher, handle_held=handle_held)
-        record_plan_children(runtime, identity, children)
+        return capture_launched_children(launcher, handle_held=handle_held)
     except (CredentialError, OSError, ValueError):
         return []
-    return children
 
 
 def confirm_plan_process(runtime, identity, process):

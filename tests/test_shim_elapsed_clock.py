@@ -199,6 +199,7 @@ def test_all_elapsed_aliases_are_installed_before_engine_hooks():
 
 @pytest.mark.parametrize('always_on', [False, True])
 def test_missing_native_clock_disables_shim_without_aborting_game_init(tmp_path, monkeypatch, always_on):
+    import shim_loader
     import test_shim_static
     from vnflight.cli import _replace_installed_script
     logs = []
@@ -213,9 +214,11 @@ def test_missing_native_clock_disables_shim_without_aborting_game_init(tmp_path,
     monkeypatch.setenv('VNFLIGHT_ENABLED', '1')
     if always_on:
         installed = tmp_path / 'owned-installed-shim.rpy'
-        _replace_installed_script(test_shim_static.SHIM, installed, always_on=True)
+        _replace_installed_script(shim_loader.SHIM, installed, always_on=True)
+        monkeypatch.setattr(shim_loader, 'SHIM', installed)
         monkeypatch.setattr(test_shim_static, 'SHIM', installed)
-    config_ns, _ = test_shim_static._launch_file_namespace(tmp_path)
+    config_ns, sliced = test_shim_static._launch_file_namespace(tmp_path)
+    assert ('patched by install-shim --always-on' in sliced) is always_on
     config_ns['_vnf_elapsed_clock_error'] = ns['_vnf_elapsed_clock_error']
     config = config_ns['VNFPlayerConfig']()
     assert config.enabled is False

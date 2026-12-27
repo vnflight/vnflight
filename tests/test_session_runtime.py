@@ -414,7 +414,9 @@ def test_stop_uncertain_registered_child_retains_claim_after_releasing_slot(
     # A refusal keeps its own reason (here the claim's unknown format).
     expected = "claim format is unknown" if failure == "unknown_claim" else "identity is uncertain"
     assert len(warnings) == 1 and expected in warnings[0] and "no local signal was sent" in warnings[0]
-    assert runtime.selected()[1] == dict(before, status='ended', cleanup_pending=True, stop_requested=True)
+    assert runtime.selected()[1] == dict(
+        before, status='ended', cleanup_pending=True, stop_requested=True, was_claimed=True
+    )
     assert claim.read_text() == '{"owned": "cleanup proof must survive"}'
     assert owner.poll() is None and child.poll() is None
     assert running_bridge.slots.get(record['slot_id']) is None

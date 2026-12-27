@@ -225,7 +225,7 @@ def _inmem_bridge_server(tmp_path: Path, monkeypatch: Any):
     orig_req_once = BridgeClient._request_once
 
     def _patched_req_once(self, method, url, data=None, timeout=5.0, *, connect_probe=False, deadline=None):
-        if not str(url).startswith(base_url):
+        if (urlsplit(str(url)).scheme, urlsplit(str(url)).netloc) != (urlsplit(base_url).scheme, urlsplit(base_url).netloc):
             return orig_req_once(self, method, url, data=data, timeout=timeout, connect_probe=connect_probe, deadline=deadline)
         hdrs = {"Content-Type": "application/json"}
         if urlsplit(url).path.rstrip("/").endswith("/reset"):
@@ -248,7 +248,7 @@ def _inmem_bridge_server(tmp_path: Path, monkeypatch: Any):
     orig_shim_req = credential_helpers.shim_request
 
     def _patched_shim_req(client, method, url, data=None, timeout=5.0):
-        if not str(url).startswith(base_url):
+        if (urlsplit(str(url)).scheme, urlsplit(str(url)).netloc) != (urlsplit(base_url).scheme, urlsplit(base_url).netloc):
             return orig_shim_req(client, method, url, data=data, timeout=timeout)
         return dispatch(
             method,

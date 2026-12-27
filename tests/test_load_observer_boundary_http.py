@@ -1,12 +1,28 @@
 """Load recovery uses original admission, not the observer's retained history."""
-import time
-
 import pytest
 
-from test_command_eviction_http import CounterPeer
-from test_command_recovery_contract_http import fresh, load_command
-from test_input_retirement_http import bridge, shim
+from in_memory_bridge_transport import (
+    CounterPeer,
+    InMemoryBridgeTransport,
+    fresh_observer as fresh,
+    in_memory_shim_call as shim,
+    load_command_payload as load_command,
+)
+from vnflight import client as client_mod
 from vnflight.handlers import HandlerContext, handle_tool
+
+
+@pytest.fixture
+def bridge(tmp_path, monkeypatch):
+    transport = InMemoryBridgeTransport(tmp_path / 'bridge', load_archives=False).install(monkeypatch)
+    try:
+        yield transport
+    finally:
+        transport.close()
+
+
+def _now():
+    return client_mod.time.monotonic()
 
 
 def ready(peer, command):
@@ -22,9 +38,9 @@ def ready(peer, command):
 
 def observe(observer, command, entrypoint):
     if entrypoint == 'client':
-        return observer.command('load', _nonce=command['nonce'], _deadline=time.monotonic() + .15)
+        return observer.command('load', _nonce=command['nonce'], _deadline=_now() + .15)
     return handle_tool(HandlerContext(observer), 'load', dict(
-        command_nonce=command['nonce'], _transport_deadline=time.monotonic() + .15))
+        command_nonce=command['nonce'], _transport_deadline=_now() + .15))
 
 
 @pytest.mark.parametrize('prior', [None, 'start', 'rollback'])
@@ -91,7 +107,7 @@ def test_fresh_acceptance_ack_replaces_preflight_boundary_and_replay_preserves_i
         return post(path, body, **kwargs)
 
     monkeypatch.setattr(observer, '_post', after_preflight)
-    result = observer.command('load', slot='1-owned', _deadline=time.monotonic() + .2)
+    result = observer.command('load', slot='1-owned', _deadline=_now() + .2)
     assert result['pending'] and result['reason'] == 'load_confirmation_pending'
     assert observer._pending_load['start_seq'] == admissions[0]
     assert len(bodies) == 1
@@ -109,7 +125,7 @@ def test_missing_admission_evidence_does_not_invent_a_supersession_boundary(brid
     assert shim(peer.client, 'POST', 'event', dict(type='command_result', command='load',
         nonce='late-load', success=True, slot='1-owned'))[0] == 200
     observer = fresh(peer)
-    result = observer.command('load', _nonce='late-load', _deadline=time.monotonic() + .15)
+    result = observer.command('load', _nonce='late-load', _deadline=_now() + .15)
     assert result['pending'] and result['reason'] == 'load_presentation_pending'
     assert result['applied'] and not result['presentation_ready']
     assert 'submission' not in observer._pending_load

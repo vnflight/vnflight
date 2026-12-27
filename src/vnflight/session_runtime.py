@@ -711,6 +711,8 @@ class SessionRuntime:
         def reconcile(current):
             for identity, previous in retired.items():
                 if current['reservations'].get(identity) == previous:
+                    if previous.get('status') == 'claimed' or previous.get('was_claimed'):
+                        current['reservations'][identity]['was_claimed'] = True
                     current['reservations'][identity]['status'] = 'ended'
                     obligation = obligations.get(identity)
                     if obligation and obligation.get('pending'):
@@ -1270,28 +1272,144 @@ def _session_io(progress, call, *args):
         raise
 
 
+def _classify_post_capture_reservation(runtime, identity, *, status_reader=None, retries=2):
+    """Shared post-census reservation verifier for both launch and stop.
+
+    Re-verifies bridge identity and reservation claim state after enumerating
+    candidate children, retrying transient probe/503 hiccups while the caller
+    still holds the parent handle. Returns ``(verdict, code, reply)`` with
+    ``verdict`` in ``('unclaimed', 'claimed', 'uncertain')``.
+    """
+    for attempt in range(retries + 1):
+        try:
+            current = probe_bridge(runtime.binding.bridge_url)
+        except BridgeBusy:
+            if attempt < retries:
+                time.sleep(0.05)
+                continue
+            return "uncertain", 503, None
+        if current is None:
+            if attempt < retries:
+                time.sleep(0.05)
+                continue
+            return "uncertain", 0, None
+        if current.get("bridge_launch_id") != runtime.binding.bridge_launch_id:
+            return "uncertain", 0, None
+        code, reply = (
+            status_reader()
+            if status_reader is not None
+            else runtime.reservation_status(identity)
+        )
+        if code == 200 and isinstance(reply, dict):
+            if (
+                reply.get("state") == "claimed"
+                or reply.get("was_claimed") is True
+                or reply.get("game_pid") is not None
+            ):
+                return "claimed", code, reply
+            if (
+                not reply.get("was_claimed")
+                and reply.get("game_pid") is None
+                and reply.get("state") in ("pending", "cancelled", "expired")
+            ):
+                return "unclaimed", code, reply
+        if (
+            _reservation_terminal(code, reply)
+            and isinstance(reply, dict)
+            and reply.get("was_claimed") is False
+            and reply.get("game_pid") is None
+        ):
+            return "unclaimed", code, reply
+        if (
+            _reservation_terminal(code, reply)
+            and isinstance(reply, dict)
+            and (reply.get("was_claimed") is True or reply.get("game_pid") is not None)
+        ):
+            return "claimed", code, reply
+        if attempt < retries and code not in (401, 403):
+            time.sleep(0.05)
+            continue
+        return "uncertain", code, reply
+    return "uncertain", 0, None
+
+
 def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings, progress):
     from .lib import _remove_launch_file_if_owned
     identity, record = _session_io(progress, runtime.selected, selector)
+    was_claimed = bool(record.get("was_claimed") or record["status"] == "claimed")
+    known_unclaimed = False
     # Recorded before stop inspects any claim: a launch still preparing this
     # reservation checks it when it records its resources and again when it
     # admits its spawn, so a stop that finds no claim yet still wins, even
     # one issued before the claim exists.
-    _session_io(progress, runtime.mutate,
-                lambda document: document['reservations'][identity].update(stop_requested=True))
+    _session_io(
+        progress,
+        runtime.mutate,
+        lambda document: document['reservations'][identity].update(
+            {"stop_requested": True, **({"was_claimed": True} if was_claimed else {})}
+        ),
+    )
     cleanup_problem = None
     # Read-only exit evidence is not process-kill authority. In particular an
     # operator can hold a provisioned slot without owning its process.
     exit_observation = record.get('exit_observation')
+    owned = record.get("process")
+    launched_children = list(record.get("launched_children") or [])
+    raw_provisional_children = list(record.get("provisional_children") or [])
+    confirmed_dead_children = set()
+    provisional_children = []
+    for cand in raw_provisional_children:
+        cand_state = owned_process_state(cand)
+        if cand_state == "dead" or (
+            record["status"] in ("ended", "cancelled", "expired") and cand_state == "mismatch"
+        ):
+            confirmed_dead_children.add((cand["pid"], cand["created_at"]))
+        else:
+            provisional_children.append(cand)
+    had_dead_provisional = bool(raw_provisional_children) and not provisional_children
+    census_unresolved = False
     def retain_cleanup(reason, *, reservation_released=True):
         progress["retained"] = reason
         def pending(document):
             saved = document['reservations'][identity]
             saved['cleanup_pending'] = True
+            if was_claimed or saved.get('status') == 'claimed':
+                saved['was_claimed'] = True
+                saved.pop('provisional_children', None)
+            elif known_unclaimed and reservation_released and 'was_claimed' not in saved:
+                saved['was_claimed'] = False
             if reservation_released:
                 saved['status'] = 'ended'
             if exit_observation is not None:
                 saved['exit_observation'] = exit_observation
+            if launched_children:
+                existing = list(saved.get('launched_children') or [])
+                unresolved = [
+                    child for child in (launched_children + existing)
+                    if (child['pid'], child['created_at']) not in confirmed_dead_children
+                ]
+                merged = []
+                seen_keys = set()
+                for child in unresolved + launched_children + existing:
+                    key = (child['pid'], child['created_at'])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        merged.append(dict(child))
+                saved['launched_children'] = merged[:32]
+            if not (was_claimed or saved.get('was_claimed') or saved.get('status') == 'claimed'):
+                committed_keys = {(c['pid'], c['created_at']) for c in (saved.get('launched_children') or [])}
+                existing_prov = list(saved.get('provisional_children') or [])
+                merged_prov = []
+                seen_prov = set()
+                for child in provisional_children + existing_prov:
+                    key = (child['pid'], child['created_at'])
+                    if key not in committed_keys and key not in confirmed_dead_children and key not in seen_prov:
+                        seen_prov.add(key)
+                        merged_prov.append(dict(child))
+                if merged_prov:
+                    saved['provisional_children'] = merged_prov[:32]
+                else:
+                    saved.pop('provisional_children', None)
         _session_io(progress, runtime.mutate, pending)
         message = (('Reservation released. ' if reservation_released else 'Reservation retained. ') + reason + ' The session ownership record '
                    'was retained. Any remaining installation claim still blocks another '
@@ -1303,8 +1421,6 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             from .diagnostics import diagnostic
             diagnostic(message)
         return record['slot_id']
-    owned = record.get("process")
-    launched_children = list(record.get("launched_children") or [])
     process_state = owned_process_state(owned) if owned else None
     status = probe_bridge(runtime.binding.bridge_url)
     matching = status is not None and status["bridge_launch_id"] == runtime.binding.bridge_launch_id
@@ -1357,9 +1473,15 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
     blockers = {}
 
     def read_status(*, before_decision=True, deadline=None):
-        nonlocal shared, record, exit_observation, pending_seen
+        nonlocal shared, record, exit_observation, pending_seen, was_claimed
         code, reply = (runtime.reservation_status(identity) if deadline is None else
                        runtime.reservation_status(identity, deadline=deadline))
+        if code == 200 and isinstance(reply, dict) and (
+            reply.get('state') == 'claimed'
+            or reply.get('was_claimed') is True
+            or reply.get('game_pid') is not None
+        ):
+            was_claimed = True
         cleanup = reply.get('cleanup') if isinstance(reply, dict) else None
         if isinstance(cleanup, dict) and cleanup.get('pending'):
             pending_seen = True
@@ -1432,19 +1554,33 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                     pending_census = None
                     blockers.clear()
                     break
-        if matching and not terminal and code == 200 and live_status["state"] == "claimed":
-            registered_pid = live_status.get('game_pid')
+        def handle_claimed_status(claimed_status):
+            nonlocal owned, process_state, terminal, matching, cleanup_problem, exiting_since, was_claimed
+            was_claimed = True
+            provisional_children.clear()
+            if not record.get("was_claimed") or record.get("provisional_children"):
+                _session_io(
+                    progress,
+                    runtime.mutate,
+                    lambda doc: (
+                        doc['reservations'][identity].update(was_claimed=True),
+                        doc['reservations'][identity].pop('provisional_children', None),
+                    ),
+                )
+            registered_pid = claimed_status.get('game_pid')
             if record.get('launch_resources') and registered_pid is None and process_state != 'dead':
                 cleanup_problem = 'Registered game identity is uncertain; no local signal was sent.'
             if (record.get('launch_resources') and registered_pid is not None
                     and (not owned or owned['pid'] != registered_pid)):
                 from .launch_execution import confirm_plan_process, registered_plan_process
                 try:
-                    registered, registered_state = registered_plan_process(runtime, identity, live_status)
+                    registered, registered_state = registered_plan_process(runtime, identity, claimed_status)
                     if registered_state != 'dead':
+                        _session_io(progress, runtime.mutate, lambda doc: doc['reservations'][identity].update(
+                            process=registered, was_claimed=True))
                         confirm_plan_process(runtime, identity, registered)
                         _session_io(progress, runtime.mutate, lambda doc: doc['reservations'][identity].update(
-                            process=registered, status='claimed'))
+                            process=registered, status='claimed', was_claimed=True))
                     owned, process_state = registered, registered_state
                     if process_state == 'dead':
                         terminal = True
@@ -1489,6 +1625,9 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                         if not owned:
                             break
                     time.sleep(.1)
+
+        if matching and not terminal and code == 200 and live_status["state"] == "claimed":
+            handle_claimed_status(live_status)
     if owned and terminal and process_state == "mismatch":
         # The reservation is authoritatively ended. Retire stale cleanup metadata
         # without signalling the process that no longer matches it.
@@ -1501,41 +1640,312 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # verified offline handoff carries the same audit.
         shared_abandoned = read_cleanup_handoff(runtime, identity, record, warnings)
         handoff_imported = bool(shared_abandoned)
-    running_launcher = (not cleanup_problem and owned is not None and owned is record.get("process")
-                        and record["status"] == "pending" and process_state == "alive")
+    is_claimed = (
+        was_claimed
+        or bool(record.get("was_claimed"))
+        or record["status"] == "claimed"
+        or (
+            isinstance(live_status, dict)
+            and (
+                live_status.get("state") == "claimed"
+                or live_status.get("was_claimed") is True
+                or live_status.get("game_pid") is not None
+            )
+        )
+    )
+    known_unclaimed = (
+        not is_claimed
+        and (
+            record["slot_id"] is None
+            or record.get("was_claimed") is False
+            or (
+                matching
+                and isinstance(live_status, dict)
+                and (
+                    live_status.get("was_claimed") is False
+                    or (
+                        not live_status.get("was_claimed")
+                        and live_status.get("game_pid") is None
+                        and live_status.get("state") in ("pending", "cancelled", "expired")
+                    )
+                )
+            )
+        )
+    )
+    if is_claimed and provisional_children:
+        provisional_children.clear()
+        from .launch_execution import clear_provisional_children
+        try:
+            _session_io(progress, clear_provisional_children, runtime, identity)
+        except (CredentialError, OSError, ValueError):
+            pass
+    elif known_unclaimed and provisional_children:
+        for cand in provisional_children:
+            if not any(cand['pid'] == old['pid'] and cand['created_at'] == old['created_at']
+                       for old in launched_children):
+                launched_children.append(cand)
+        from .launch_execution import record_plan_children
+        try:
+            _session_io(progress, record_plan_children, runtime, identity, provisional_children)
+        except (CredentialError, OSError, ValueError):
+            pass
+        provisional_children.clear()
+    elif provisional_children and not cleanup_problem:
+        cleanup_problem = (
+            'Reservation state is unresolved; provisional child processes retained for verification on retry.'
+        )
 
-    def record_new_children(handle_held):
-        from .launch_execution import record_launcher_children
-        found = [child for child in record_launcher_children(runtime, identity, owned, handle_held=handle_held)
-                 if not any(child['pid'] == old['pid'] and child['created_at'] == old['created_at']
-                            for old in launched_children)]
-        launched_children.extend(found)
-        return found
+    unclaimed_launcher_chain = (
+        not cleanup_problem
+        and known_unclaimed
+        and (
+            record["status"] == "pending"
+            or bool(
+                (record.get("cleanup_pending") or bool(provisional_children))
+                and (
+                    launched_children
+                    or (owned is not None and owned is record.get("process") and process_state == "alive")
+                )
+            )
+        )
+    )
+    running_launcher = (
+        unclaimed_launcher_chain
+        and owned is not None
+        and owned is record.get("process")
+        and process_state == "alive"
+    )
+
+    permanently_unclaimed = (
+        not is_claimed
+        and (
+            record["slot_id"] is None
+            or record.get("was_claimed") is False
+            or (
+                matching
+                and terminal
+                and isinstance(live_status, dict)
+                and not live_status.get("was_claimed")
+                and live_status.get("game_pid") is None
+            )
+        )
+    )
+
+    def collect_unclaimed_descendants(parent, *, handle_held, is_root=False):
+        """Capture provisional children, re-verify reservation status, and commit or stage."""
+        nonlocal live_status, terminal, matching, cleanup_problem, was_claimed
+        nonlocal is_claimed, known_unclaimed, permanently_unclaimed
+        nonlocal unclaimed_launcher_chain, running_launcher, census_unresolved
+        from .launch_execution import (
+            clear_provisional_children,
+            record_launcher_children,
+            record_plan_children,
+            stage_provisional_children,
+        )
+        from .process_ownership import capture_launched_children
+        try:
+            if is_root:
+                provisional = record_launcher_children(
+                    runtime, identity, parent, handle_held=handle_held
+                )
+            else:
+                provisional = capture_launched_children(parent, handle_held=handle_held)
+        except (CredentialError, OSError, ValueError):
+            provisional = []
+        new_candidates = [
+            child for child in provisional
+            if not any(child['pid'] == old['pid'] and child['created_at'] == old['created_at']
+                       for old in launched_children)
+        ]
+        resolved_verdict = None
+        try:
+            if not permanently_unclaimed:
+                if slot_client is None:
+                    verdict, v_code, v_status = 'uncertain', 0, None
+                else:
+                    verdict, v_code, v_status = _classify_post_capture_reservation(
+                        runtime,
+                        identity,
+                        status_reader=lambda: read_status(before_decision=False),
+                        retries=2,
+                    )
+                if verdict == 'claimed':
+                    resolved_verdict = 'claimed'
+                    live_status = v_status
+                    was_claimed = True
+                    is_claimed = True
+                    known_unclaimed = False
+                    unclaimed_launcher_chain = False
+                    running_launcher = False
+                    provisional_children.clear()
+                    if _reservation_terminal(v_code, v_status):
+                        terminal = True
+                        try:
+                            _session_io(
+                                progress,
+                                runtime.mutate,
+                                lambda doc: (
+                                    doc['reservations'][identity].update(was_claimed=True),
+                                    doc['reservations'][identity].pop('provisional_children', None),
+                                ),
+                            )
+                        except (CredentialError, OSError, ValueError):
+                            pass
+                    elif isinstance(v_status, dict) and v_status.get('state') == 'claimed':
+                        handle_claimed_status(v_status)
+                    else:
+                        try:
+                            _session_io(progress, clear_provisional_children, runtime, identity)
+                        except (CredentialError, OSError, ValueError):
+                            pass
+                    return 'claimed'
+                if verdict != 'unclaimed':
+                    if v_code == 0:
+                        matching = False
+                    return 'uncertain'
+                live_status = v_status
+                if _reservation_terminal(v_code, v_status):
+                    terminal = True
+                    permanently_unclaimed = True
+            resolved_verdict = 'unclaimed'
+        finally:
+            if resolved_verdict is None:
+                census_unresolved = True
+                unclaimed_launcher_chain = False
+                running_launcher = False
+                for cand in new_candidates:
+                    if not any(cand['pid'] == old['pid'] and cand['created_at'] == old['created_at']
+                               for old in provisional_children):
+                        provisional_children.append(cand)
+                if new_candidates:
+                    try:
+                        _session_io(progress, stage_provisional_children, runtime, identity, new_candidates)
+                    except (CredentialError, OSError, ValueError):
+                        pass
+                cleanup_problem = (
+                    cleanup_problem
+                    or 'Reservation state could not be confirmed after process census; retain the session and retry stop.'
+                )
+        to_commit = list(provisional_children) + [
+            cand for cand in new_candidates
+            if not any(cand['pid'] == old['pid'] and cand['created_at'] == old['created_at']
+                       for old in provisional_children)
+        ]
+        provisional_children.clear()
+        added_now = [
+            cand for cand in to_commit
+            if not any(cand['pid'] == old['pid'] and cand['created_at'] == old['created_at']
+                       for old in launched_children)
+        ]
+        if added_now:
+            launched_children.extend(added_now)
+        if to_commit:
+            try:
+                _session_io(progress, record_plan_children, runtime, identity, to_commit)
+            except (CredentialError, OSError, ValueError):
+                pass
+        return 'unclaimed'
+
     if cleanup_problem:
         pass  # Still release the authenticated reservation; retain every cleanup record.
     elif owned or launched_children:
         try:
+            outcomes = []
+            signalled_identities = set()
+            child_index = 0
+
+            def reconcile_late_claim_target():
+                nonlocal cleanup_problem
+                if cleanup_problem:
+                    return
+                if owned and (owned["pid"], owned["created_at"]) not in signalled_identities:
+                    if not any(
+                        c["pid"] == owned["pid"] and c["created_at"] == owned["created_at"]
+                        for c in launched_children[child_index:]
+                    ):
+                        progress["signalled"] = True
+                        signalled_identities.add((owned["pid"], owned["created_at"]))
+                        outcomes.append(terminate_owned_process(owned))
+                elif isinstance(live_status, dict):
+                    reg_pid = live_status.get("game_pid")
+                    if reg_pid is not None and not terminal:
+                        already_covered = any(p == reg_pid for p, _ in signalled_identities) or any(
+                            c["pid"] == reg_pid for c in launched_children[child_index:]
+                        )
+                        if not already_covered:
+                            from .process_ownership import pid_state
+                            if pid_state(reg_pid) != "dead":
+                                cleanup_problem = (
+                                    "Native quit is unconfirmed; this session has no verified process identity for force-stop."
+                                )
+
             # The engine a launcher started is this launch's too: each exact
             # identity recorded at launch is checked again before its signal.
-            with (held_owned_process(owned) if running_launcher else nullcontext(False)) as pinned:
-                if running_launcher:
-                    # Freeze a Linux launcher before listing its children.
-                    # Registered games keep their own children.
-                    record_new_children(False)
-                progress["signalled"] = True
-                outcomes = [terminate_owned_process(process)
-                            for process in ([owned] if owned else []) + launched_children]
-                if pinned and outcomes[0]:
-                    # The launcher could start the engine between the census
-                    # above and its own end. Ended now, it starts nothing
-                    # more, and the held PID still names only it: one more
-                    # census by parentage finds what it started meanwhile.
-                    outcomes += [terminate_owned_process(process) for process in record_new_children(True)]
-            terminated = all(outcomes)
+            if owned:
+                root_owned = owned
+                with (held_owned_process(root_owned) if running_launcher else nullcontext(False)) as pinned:
+                    root_verdict = 'unclaimed'
+                     # Freeze a Linux launcher before listing its children.
+                     # Registered games keep their own children.
+                    if running_launcher:
+                        root_verdict = collect_unclaimed_descendants(
+                            root_owned, handle_held=False, is_root=True
+                        )
+                    if not cleanup_problem and root_verdict != 'uncertain' and owned:
+                        progress["signalled"] = True
+                        signalled_identities.add((owned["pid"], owned["created_at"]))
+                        first = terminate_owned_process(owned)
+                        outcomes.append(first)
+                        if pinned and first and unclaimed_launcher_chain and owned is root_owned:
+                            # The launcher could start the engine between the census
+                            # above and its own end. Ended now, it starts nothing
+                            # more, and the held PID still names only it: one more
+                            # provisional census validated against reservation status.
+                            post_verdict = collect_unclaimed_descendants(
+                                root_owned, handle_held=True, is_root=True
+                            )
+                            if post_verdict == 'claimed':
+                                reconcile_late_claim_target()
+            while child_index < len(launched_children) and not cleanup_problem:
+                child = launched_children[child_index]
+                child_index += 1
+                if (child["pid"], child["created_at"]) in signalled_identities:
+                    continue
+                # Pin and recheck each verified live intermediate in an
+                # unclaimed launcher chain independently of whether the root
+                # launcher is still running.
+                with (held_owned_process(child) if unclaimed_launcher_chain else nullcontext(False)) as child_pinned:
+                    child_verdict = 'unclaimed'
+                    if unclaimed_launcher_chain:
+                        child_verdict = collect_unclaimed_descendants(
+                            child, handle_held=bool(child_pinned)
+                        )
+                    if cleanup_problem or child_verdict == 'uncertain':
+                        break
+                    if child_verdict == 'claimed':
+                        reconcile_late_claim_target()
+                    if cleanup_problem:
+                        break
+                    if (child["pid"], child["created_at"]) not in signalled_identities:
+                        progress["signalled"] = True
+                        signalled_identities.add((child["pid"], child["created_at"]))
+                        child_outcome = terminate_owned_process(child)
+                        if child_outcome:
+                            confirmed_dead_children.add((child["pid"], child["created_at"]))
+                        outcomes.append(child_outcome)
+                    else:
+                        child_outcome = True
+                    if child_pinned and child_outcome and unclaimed_launcher_chain:
+                        post_child_verdict = collect_unclaimed_descendants(child, handle_held=True)
+                        if post_child_verdict == 'claimed':
+                            reconcile_late_claim_target()
+            terminated = bool(outcomes) and all(outcomes)
         except OSError as exc:
             progress["os_error"] = (exc, "The game process could not be terminated", False)
             raise
-        if not terminated:
+        if cleanup_problem:
+            progress["exited"] = False
+        elif not terminated:
             progress["exited"] = False
             cleanup_problem = 'Owned process exit is unconfirmed; the game may still be running.'
         else:
@@ -1565,18 +1975,26 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 progress["exited"] = True
         elif record.get('cleanup_pending'):
             from .launch_execution import check_plan_cleanup
-            try:
-                exit_confirmed = check_plan_cleanup(runtime, identity)
-            except (CredentialError, OSError):
-                exit_confirmed = False
+            if had_dead_provisional and not (record.get('launch_resources') or {}).get('claim'):
+                exit_confirmed = True
+            else:
+                try:
+                    exit_confirmed = check_plan_cleanup(runtime, identity)
+                except (CredentialError, OSError):
+                    exit_confirmed = False
             if not exit_confirmed:
                 cleanup_problem = 'Process exit is unconfirmed; no local signal was sent.'
         elif not matching:
             from .launch_execution import check_plan_cleanup
-            if not check_plan_cleanup(runtime, identity):
+            if not (had_dead_provisional and not (record.get('launch_resources') or {}).get('claim')) and not check_plan_cleanup(runtime, identity):
                 raise CredentialError("No proven-dead launch claim or owned process record for offline cleanup")
     # Recheck before freeing: never send control to a replacement bridge.
-    current = probe_bridge(runtime.binding.bridge_url)
+    try:
+        current = probe_bridge(runtime.binding.bridge_url)
+    except BridgeBusy:
+        current = None
+        if not (provisional_children or census_unresolved or cleanup_problem):
+            raise
     matching = current is not None and current["bridge_launch_id"] == runtime.binding.bridge_launch_id
     reservation_released = terminal
     # An obligation the bridge cannot observe: this client's own claim
@@ -1601,6 +2019,30 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             # The census still finds a game process: never "has probably exited".
             progress["exited"] = False
             retain_body = {'operation': 'retain', 'basis': 'installation'}
+    if provisional_children or census_unresolved:
+        # Unresolved provisional children or an unverified live-launcher census
+        # await authoritative claim-vs-unclaimed disambiguation on the next stop;
+        # keep an active reservation open rather than publishing a premature
+        # pid-less obligation or freeing the slot.
+        if terminal and matching and slot_client is not None:
+            basis_body = (
+                {'operation': 'retain', 'basis': 'installation'}
+                if not is_claimed
+                else {'operation': 'retain'}
+            )
+            slot_client._request(
+                'POST',
+                runtime.binding.bridge_url + '/reservations/' + quote(identity, safe='') + '/cleanup',
+                basis_body,
+            )
+        retain_cleanup(
+            cleanup_problem
+            or 'Reservation state is unresolved; provisional child processes retained for verification on retry.',
+            reservation_released=terminal,
+        )
+        raise CredentialError(
+            'Reservation state could not be confirmed after process census; reservation and provisional cleanup record retained'
+        )
     # Publish the obligation BEFORE releasing the reservation, so another
     # client cannot observe an empty bridge in between those operations.
     if cleanup_problem and matching and slot_client is not None:
@@ -1630,6 +2072,9 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 break
             if (final.get("state") == "claimed" and isinstance(live_status, dict)
                     and live_status.get("state") == "pending"):
+                if not record.get("was_claimed"):
+                    _session_io(progress, runtime.mutate,
+                                lambda doc: doc['reservations'][identity].update(was_claimed=True))
                 raise CredentialError("Game registered just before release; reservation retained. Retry stop.")
             ok, response = slot_client.free_slot(record["slot_id"])
             if ok:
@@ -1668,6 +2113,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         saved["status"] = "ended"
         saved.pop("process", None)
         saved.pop("launched_children", None)
+        saved.pop("provisional_children", None)
         saved.pop("launch_file", None)
         saved.pop("cleanup_pending", None)
         saved.pop("exit_observation", None)
@@ -1731,6 +2177,9 @@ def abandon_unverified_cleanup(runtime, selector, outcome=None):
     for field in ('process', 'exit_observation'):
         if record.get(field) and owned_process_state(record[field]) == 'alive':
             raise CredentialError('A matching game process is alive; cleanup cannot be abandoned')
+    for child_field in ('launched_children', 'provisional_children'):
+        if any(owned_process_state(child) == 'alive' for child in (record.get(child_field) or [])):
+            raise CredentialError('A matching game process is alive; cleanup cannot be abandoned')
     from .launch_execution import abandon_plan
     abandon_plan(runtime, identity, validate_only=True)
     status = probe_bridge(runtime.binding.bridge_url)
@@ -1741,7 +2190,12 @@ def abandon_unverified_cleanup(runtime, selector, outcome=None):
             raise CredentialError('Bridge reservation may be live; cleanup cannot be abandoned')
     # Persist the operator's assertion before either durable release. A disk
     # failure after claim unlink must still leave the explanation on the row.
-    audit = dict(at=time.time(), last_observation=record.get('exit_observation') or record.get('process'),
+    last_obs = (
+        record.get('exit_observation')
+        or record.get('process')
+        or ((record.get('launched_children') or record.get('provisional_children') or [None])[-1])
+    )
+    audit = dict(at=time.time(), last_observation=last_obs,
         reason='operator requested unverified cleanup abandonment; completion pending; game may still be running')
     runtime.mutate(lambda document: document['reservations'][identity].update(cleanup_abandoned=audit))
     if matching:
@@ -1758,6 +2212,8 @@ def abandon_unverified_cleanup(runtime, selector, outcome=None):
             reason='operator abandoned unverified cleanup; game may still be running')
         row.update(status='ended', cleanup_pending=False)
         row.pop('process', None)
+        row.pop('launched_children', None)
+        row.pop('provisional_children', None)
         row.pop('exit_observation', None)
         # The handshake belongs to the abandoned launch; the row no longer
         # owns it and must not hold its history back.
@@ -2314,29 +2770,82 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
                                   # store process. Its exit proves no game death.
                                   on_spawn=(None if store_launch else
                                       lambda record: record_plan_spawn(runtime, identity, record)))
-    def capture_children():
-        """Record the processes the launcher started while its handle is held.
+    def adopt_claimed_process(claimed_status):
+        nonlocal claimed, registered
+        claimed = True
+        cur_rec = runtime.refresh()["reservations"].get(identity, {})
+        if not cur_rec.get("was_claimed") or "provisional_children" in cur_rec:
+            runtime.mutate(lambda document: (
+                document["reservations"][identity].update(was_claimed=True),
+                document["reservations"][identity].pop("provisional_children", None),
+            ))
+        if registered is not None or not isinstance(claimed_status, dict) or claimed_status.get("state") != "claimed":
+            return
+        from .launch_execution import registered_plan_process
+        reported, process_state = registered_plan_process(runtime, identity, claimed_status)
+        if process_state != 'alive':
+            raise CredentialError(exited_after_claim)
+        # Store/venv launchers may report a child PID. The matching shim claim,
+        # not a shared PID file or game-name match, identifies that process.
+        # Recorded once: later polls only wait for the first state.
+        runtime.mutate(lambda document: (
+            document["reservations"][identity].update(process=reported, was_claimed=True),
+            document["reservations"][identity].pop("provisional_children", None),
+        ))
+        confirm_plan_process(runtime, identity, reported)
+        runtime.mutate(lambda document: document["reservations"][identity].update(
+            status="claimed", was_claimed=True))
+        registered = reported
 
-        A Ren'Py 6.99 renpy.exe starts the engine as its child and exits; a
-        game that never registers then runs on as that child, which stop
-        must be able to end. Only parentage proven under the held handle
-        counts; nothing is matched by name or folder.
+    def capture_children(*, abandoning=False):
+        """Capture launcher children while its handle is held, then verify reservation status.
+
+        Uses the same capture -> reservation verification -> explicit commit/stage
+        rule as stop so a claim arriving during a launch poll sleep never records
+        a registered game's own helper into ``launched_children``.
         """
-        if store_launch or not held_launcher:
+        nonlocal claimed
+        if store_launch or not held_launcher or claimed:
             return
         process = runtime.refresh()['reservations'].get(identity, {}).get('process')
-        if process:
-            from .launch_execution import record_launcher_children
-            record_launcher_children(runtime, identity, process, handle_held=True)
+        if not process:
+            return
+        from .launch_execution import (
+            clear_provisional_children,
+            record_launcher_children,
+            record_plan_children,
+            stage_provisional_children,
+        )
+        provisional = record_launcher_children(runtime, identity, process, handle_held=True)
+        resolved_verdict = None
+        try:
+            verdict, _v_code, v_status = _classify_post_capture_reservation(runtime, identity)
+            if verdict == "claimed":
+                resolved_verdict = "claimed"
+                claimed = True
+                try:
+                    adopt_claimed_process(v_status)
+                except (CredentialError, OSError):
+                    if not abandoning:
+                        raise
+                    clear_provisional_children(runtime, identity)
+                return
+            if verdict == "unclaimed":
+                resolved_verdict = "unclaimed"
+                record_plan_children(runtime, identity, provisional)
+                return
+        finally:
+            if resolved_verdict is None and provisional:
+                stage_provisional_children(runtime, identity, provisional)
 
     def abandon_registration(message):
         """The error for a launch that stops waiting for its registration.
 
         The run outlives this call, and the launcher's handle is released
-        with it: whatever the launcher started is recorded for stop first.
+        with it: whatever the launcher started is captured and verified first.
         """
         if not claimed:
-            capture_children()
+            capture_children(abandoning=True)
         return CredentialError(message)
 
     def launched_child_alive():
@@ -2346,7 +2855,8 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
         installation census may not look where it runs (a wrapper can start
         an engine anywhere), so its silence must not end the run.
         """
-        children = runtime.refresh()['reservations'].get(identity, {}).get('launched_children') or []
+        rec_now = runtime.refresh()['reservations'].get(identity, {})
+        children = (rec_now.get('launched_children') or []) + (rec_now.get('provisional_children') or [])
         return any(owned_process_state(child) != 'dead' for child in children)
 
     def launcher_run_ended():
@@ -2404,21 +2914,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
         if code == 200 and status["state"] == "claimed":
             claimed = True
             if registered is None:
-                from .launch_execution import registered_plan_process
-                try:
-                    reported, process_state = registered_plan_process(runtime, identity, status)
-                    if process_state != 'alive':
-                        raise CredentialError(exited_after_claim)
-                except Exception:
-                    capture_children()
-                    raise
-                # Store/venv launchers may report a child PID. The matching shim claim,
-                # not a shared PID file or game-name match, identifies that process.
-                # Recorded once: later polls only wait for the first state.
-                runtime.mutate(lambda document: document["reservations"][identity].update(process=reported))
-                confirm_plan_process(runtime, identity, reported)
-                runtime.mutate(lambda document: document["reservations"][identity].update(status="claimed"))
-                registered = reported
+                adopt_claimed_process(status)
             elif owned_process_state(registered) == 'dead':
                 deadline = time.monotonic()  # The deadline path reports it, with the game log.
                 continue
@@ -2449,7 +2945,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
                     # Its children exist by now: a launcher starts them before exiting.
                     launcher_exit_seen = True
                     capture_children()
-                if launcher_run_ended():
+                if not claimed and launcher_run_ended():
                     return exited_before_registering()
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
     else:

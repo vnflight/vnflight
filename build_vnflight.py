@@ -147,11 +147,13 @@ MODULE_ORDER = [
     "slot_admission.py",    # Zero-callback per-slot admission, command-replay, queue-lease & settle kernel.
     "drag_history.py", # Indexed replay evidence, committed before drag submission.
     "presented_table.py", # What a reply delivered: its numbered table, evidence and persisted form.
+    "client_decisions.py", # Zero-callback BridgeClient decision, continuation, snapshot & recovery kernel.
     "client.py",    # BridgeClient — HTTP bridge communication.
     "setting_types.py", # Declared setting receipt types, independent of prior values.
     "lib.py",       # Reusable utilities — game discovery, config, process management.
     "refusal_log.py", # Core evidence for refused or uncertain actions.
     "input_contract.py", # Public input privacy and completion projections.
+    "slot_ingest.py",    # Zero-callback per-slot event-ingest, overlay-delta, restoration & state-projection kernel.
     "format.py",
     "sections.py", # Collapsible screen sections in act replies.
     "settle.py",   # Zero-callback post-action settle observer, signatures & story handback policy.
@@ -160,6 +162,7 @@ MODULE_ORDER = [
     "overlay_presentation.py", # Stateful overlay/screen-text presentation ledger.
     "reader_continuation.py", # MCP narration/delivery position across process restarts.
     "presentation_lane.py", # Serialized presentation ownership for public calls.
+    "wait_reconcile.py", # Zero-callback wait reconciliation, render composition, input & rewind-landing kernel.
     "handlers.py",  # Shared CLI/MCP gameplay tool semantics.
     "result_json.py", # Friendly JSON per tool result (format="json"); tool_text reads its STORY_KEYS.
     "tool_text.py", # One readable text per tool result, shared by MCP and CLI.

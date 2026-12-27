@@ -8,9 +8,27 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from in_memory_bridge_transport import SimulatedTransportClock
 from test_shim_static import load_shim_functions
+from vnflight import (
+    act_settle,
+    bridge as bridge_mod,
+    client as client_mod,
+    handlers as handlers_mod,
+    presentation_lane,
+    settle,
+)
 from vnflight.bridge import GameState
 from vnflight.format import build_wait_data, format_wait_text
+
+
+@pytest.fixture(autouse=True)
+def _virtual_ending_clock(monkeypatch):
+    sim = SimulatedTransportClock()
+    for mod in (act_settle, bridge_mod, client_mod, handlers_mod, presentation_lane, settle):
+        if hasattr(mod, "time"):
+            monkeypatch.setattr(mod, "time", sim)
+    return sim
 
 
 def _types(gs, since=0):
@@ -491,11 +509,30 @@ def test_the_first_gameplay_line_settles_unknown_baselines_so_a_later_ending_cou
 
 
 def test_screen_action_settlement_keeps_endings_and_lifecycle_rows():
-    import inspect
+    from types import SimpleNamespace
     from vnflight.client import BridgeClient
-    source = inspect.getsource(BridgeClient.discard_rendered_action_transaction)
-    for kind in ("ending", "left_to_title", "process_exiting", "process_gone", "reservation_ended"):
-        assert '"%s"' % kind in source
+
+    client = BridgeClient("http://127.0.0.1:9")
+    kinds = [
+        "ending",
+        "left_to_title",
+        "process_exiting",
+        "process_gone",
+        "reservation_ended",
+        "dialogue",
+        "narration",
+        "screen_content",
+    ]
+    rows = [{"type": kind, "action_id": 9, "_seq": idx} for idx, kind in enumerate(kinds, 1)]
+    client._prefetched_events = list(rows)
+    client._wait_action_transaction = lambda *_a, **_kw: SimpleNamespace(
+        events=list(rows),
+        transaction={},
+    )
+    result = client.discard_rendered_action_transaction("n", action_id=9)
+    for source in (result.events, client._prefetched_events):
+        assert [row["type"] for row in source] == kinds[:-1]
+    assert client._action_event_was_delivered((9, 8))
 
 
 # ---------------------------------------------------------------- Loads and pending starts

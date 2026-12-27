@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-import test_shim_static as shim
+import shim_loader as shim
 
 
 def test_cached_compilation_executes_fresh_globals_classes_and_defaults():

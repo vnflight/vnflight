@@ -1,15 +1,21 @@
 # A later read cannot revoke execution or reorder unread story.
 import copy
-import http.client
-import threading
-import time
-from types import SimpleNamespace
 import pytest
 from credential_helpers import provision
-from test_input_retirement_http import bridge
-from vnflight import bridge as bridge_module, client as client_module, handlers
+from in_memory_bridge_transport import InMemoryBridgeTransport
+from vnflight import handlers
 from vnflight.action_outcome import action_outcome, action_recovery
 from vnflight import format as vnflight_format
+
+
+@pytest.fixture
+def bridge(tmp_path, monkeypatch):
+    transport = InMemoryBridgeTransport(tmp_path / 'bridge', load_archives=False).install(monkeypatch)
+    try:
+        yield transport
+    finally:
+        transport.close()
+
 
 def make_hub(bridge, name):
     client = provision(bridge, name)
@@ -19,34 +25,28 @@ def make_hub(bridge, name):
     game.push_event(dict(type='game_state', interactions=rows, screen_buttons=rows, screen_texts=['Gold: 5']))
     return (client, game, rows, handlers.HandlerContext(client))
 
-def peer_act(ctx, game, rows, *, successor=False):
-    stopped = threading.Event()
-    sent, failures = ([], [])
 
-    def worker():
-        try:
-            end = time.monotonic() + 10
-            while time.monotonic() < end and (not stopped.wait(0.01)):
-                command = game.consume_command()
-                if command is None:
-                    continue
-                sent.append(command)
-                game.push_event(dict(type='command_result', command='act', nonce=command['nonce'], success=True, resolved_as='button', interaction_type='shop', screen='hub', label='Tavern'))
-                game.push_event(dict(type='notification', text='NEW: The purchase is complete.'))
-                after_rows = list(reversed(rows)) if successor else rows
-                game.push_event(dict(type='game_state', interactions=after_rows, screen_buttons=after_rows, screen_texts=['Gold: 4']))
+def peer_act(bridge, ctx, game, rows, *, successor=False):
+    sent = []
+
+    def on_after_dispatch(method, path, status, _body):
+        if method == 'POST' and path.endswith('/command') and status == 200:
+            command = game.consume_command()
+            if command is None:
                 return
-        except BaseException as exc:
-            failures.append(str(exc))
-    thread = threading.Thread(target=worker)
-    thread.start()
+            sent.append(command)
+            game.push_event(dict(type='command_result', command='act', nonce=command['nonce'], success=True, resolved_as='button', interaction_type='shop', screen='hub', label='Tavern'))
+            game.push_event(dict(type='notification', text='NEW: The purchase is complete.'))
+            after_rows = list(reversed(rows)) if successor else rows
+            game.push_event(dict(type='game_state', interactions=after_rows, screen_buttons=after_rows, screen_texts=['Gold: 4']))
+
+    bridge.after_dispatch_hooks.append(on_after_dispatch)
     try:
         result = handlers.handle_tool(ctx, 'act', dict(target='1', wait=True, timeout=3))
     finally:
-        stopped.set()
-        thread.join(3)
-    assert not thread.is_alive() and (not failures)
+        bridge.after_dispatch_hooks.remove(on_after_dispatch)
     return (result, sent)
+
 
 @pytest.mark.parametrize('receipt_state', ['applied', 'settled'])
 def test_public_act_preserves_known_receipt_on_disconnect(bridge, monkeypatch, receipt_state):
@@ -54,34 +54,27 @@ def test_public_act_preserves_known_receipt_on_disconnect(bridge, monkeypatch, r
     handlers.handle_tool(ctx, 'state', {})
     original = client._get
     known = []
-    failed_reads = []
-    connect = http.client.HTTPConnection.connect
-
-    def connect_fault(connection):
-        if known and connection.port == bridge.server_port:
-            failed_reads.append([connection.host, connection.port])
-            raise ConnectionRefusedError('owned connection refusal after receipt')
-        return connect(connection)
-    monkeypatch.setattr(http.client.HTTPConnection, 'connect', connect_fault)
 
     def get(path, *args, **kwargs):
         answer = original(path, *args, **kwargs)
         tx = (answer[1] or {}).get('transaction', {}) if isinstance(answer[1], dict) else {}
         if path == '/transaction' and answer[0] == 200 and (tx.get('transaction_state') == receipt_state):
             known.append(copy.deepcopy(tx))
+            bridge.add_fault('connect_refused', count=64)
         return answer
     monkeypatch.setattr(client, '_get', get)
-    result, sent = peer_act(ctx, game, rows, successor=receipt_state == 'settled')
-    assert known and failed_reads
+    result, sent = peer_act(bridge, ctx, game, rows, successor=receipt_state == 'settled')
+    assert known and bridge.fault_log
     assert len(sent) == 1
     assert action_outcome(result) == 'applied', result
+
 
 def test_pre_action_ambient_text_precedes_action_output(bridge):
     client, game, rows, ctx = make_hub(bridge, 'owned-review-text-order')
     handlers.handle_tool(ctx, 'wait', dict(timeout=1))
     game.push_event(dict(type='notification', text='OLD: A bell rings in town.'))
     game.push_event(dict(type='game_state', interactions=rows, screen_buttons=rows, screen_texts=['Gold: 5']))
-    result, sent = peer_act(ctx, game, rows)
+    result, sent = peer_act(bridge, ctx, game, rows)
     after = handlers.handle_tool(ctx, 'wait', dict(timeout=0.1))
     texts = [handlers.render_tool_result_text(part) for part in (result, after)]
     assert len(sent) == 1, result
@@ -89,6 +82,7 @@ def test_pre_action_ambient_text_precedes_action_output(bridge):
     assert combined.count('OLD: A bell rings in town.') == 1
     assert combined.count('NEW: The purchase is complete.') == 1
     assert combined.index('OLD:') < combined.index('NEW:'), texts
+
 
 def test_repeat_stale_numeric_refusal_cannot_publish_unread_surface(bridge):
     client, game, rows, ctx = make_hub(bridge, 'owned-review-stale-repeat')
@@ -102,14 +96,8 @@ def test_repeat_stale_numeric_refusal_cannot_publish_unread_surface(bridge):
 
 
 @pytest.fixture
-def receipt_clock(simulated_story_time, monkeypatch):
-    # Only reader polling and transaction settlement share virtual elapsed
-    # time. HTTP, background workers and thread shutdown keep real sleeps.
-    clock = simulated_story_time
-    monkeypatch.setattr(client_module, 'time', clock)
-    monkeypatch.setattr(bridge_module, 'time', SimpleNamespace(
-        monotonic=clock.monotonic, time=time.time, sleep=time.sleep))
-    return clock
+def receipt_clock(bridge):
+    return bridge.clock
 
 
 def wait_past_expiry(ctx, nonce, expected_state, monkeypatch):

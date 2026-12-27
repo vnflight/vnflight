@@ -322,7 +322,7 @@ def test_t4_match_control_label_tiers_ties_and_digit_conflicts():
     assert digit_label_conflicts("1", controls) == [controls[1]]
 
 
-def test_t4_in_sanitized_ansi_control_labels_preserve():
+def test_t4_in_sanitized_ansi_control_labels_preserve_a():
     from vnflight.bridge import GameState
     def make_in_memory_ctx():
         import json
@@ -379,7 +379,48 @@ def test_t4_in_sanitized_ansi_control_labels_preserve():
         assert res.get("ok") and cmds[-1]["args"]["id"] == "exact-vault"
         assert cmds[-1]["args"]["expected_interaction"]["display_label"] == raw_label
 
-    # 2. Numeric-label menu ("5 / 3 / 1"): by="auto" refuses ambiguous digits, by="number" & by="label" disambiguate!
+
+def test_t4_in_act_numeric_menu_reason():
+    from vnflight.bridge import GameState
+    def make_in_memory_ctx():
+        import json
+        from vnflight.client import BridgeClient
+
+        gs = GameState()
+        gs.configure_identity(1, "target-spec")
+        gs.push_event({"type": "context", "context": "in_game"})
+        commands = []
+        bc = BridgeClient("http://127.0.0.1:1")
+
+        def get(path, **kwargs):
+            params = kwargs.get("params") or {}
+            if path == "/transaction":
+                nonce = params.get("action_nonce") or params.get("nonce")
+                if "ack" in params:
+                    gs.acknowledge_action_events(nonce, int(params["ack"]))
+                tx = gs.get_action_transaction(nonce, independent="ack" not in params)
+                return (200, {"transaction": tx}) if tx else (404, {})
+            st_raw = gs.get_state(since=int(params.get("since", 0)))
+            st = json.loads(json.dumps(st_raw, default=str))
+            return 200, {
+                "/state": st,
+                "/status": {"status": st["status"], "event_counter": st["event_counter"]},
+                "/screen": {"screen": st["screen"]},
+                "/pending": {"pending": st["pending_request"]},
+                "/game-state": {"game_state": st["game_state"]},
+            }[path]
+
+        def post(path, body, **kw):
+            if path != "/command":
+                return 200, {"ok": True}
+            accepted, message, receipt = gs.submit_command_with_ack(body)
+            if accepted:
+                commands.append(body)
+            return (200 if accepted else 409), dict(receipt or {}, ok=accepted, success=accepted, message=message)
+
+        bc._get = get
+        bc._post = post
+        return gs, handlers.HandlerContext(bc), commands
     def act_on_numeric_menu(target, by=None):
         gs, ctx, cmds = make_in_memory_ctx()
         labels = ["5", "3", "1"]
@@ -402,17 +443,261 @@ def test_t4_in_sanitized_ansi_control_labels_preserve():
     amb, sent = act_on_numeric_menu(1)
     assert sent is None and amb["reason"] == "ambiguous_digit_target"
     assert "--by number" in amb["error"] and "--by label" in amb["error"]
+
+
+def test_t4_in_act_numeric_menu():
+    from vnflight.bridge import GameState
+    def make_in_memory_ctx():
+        import json
+        from vnflight.client import BridgeClient
+
+        gs = GameState()
+        gs.configure_identity(1, "target-spec")
+        gs.push_event({"type": "context", "context": "in_game"})
+        commands = []
+        bc = BridgeClient("http://127.0.0.1:1")
+
+        def get(path, **kwargs):
+            params = kwargs.get("params") or {}
+            if path == "/transaction":
+                nonce = params.get("action_nonce") or params.get("nonce")
+                if "ack" in params:
+                    gs.acknowledge_action_events(nonce, int(params["ack"]))
+                tx = gs.get_action_transaction(nonce, independent="ack" not in params)
+                return (200, {"transaction": tx}) if tx else (404, {})
+            st_raw = gs.get_state(since=int(params.get("since", 0)))
+            st = json.loads(json.dumps(st_raw, default=str))
+            return 200, {
+                "/state": st,
+                "/status": {"status": st["status"], "event_counter": st["event_counter"]},
+                "/screen": {"screen": st["screen"]},
+                "/pending": {"pending": st["pending_request"]},
+                "/game-state": {"game_state": st["game_state"]},
+            }[path]
+
+        def post(path, body, **kw):
+            if path != "/command":
+                return 200, {"ok": True}
+            accepted, message, receipt = gs.submit_command_with_ack(body)
+            if accepted:
+                commands.append(body)
+            return (200 if accepted else 409), dict(receipt or {}, ok=accepted, success=accepted, message=message)
+
+        bc._get = get
+        bc._post = post
+        return gs, handlers.HandlerContext(bc), commands
+    def act_on_numeric_menu(target, by=None):
+        gs, ctx, cmds = make_in_memory_ctx()
+        labels = ["5", "3", "1"]
+        gs.set_pending_request({"type": "choice_request", "id": "m", "choices": labels, "timeline_serial": 1})
+        gs.push_event({
+            "type": "game_state",
+            "choices": labels,
+            "screen_buttons": [],
+            "interactions": [
+                {"id": str(i), "index": i, "choice_index": i, "source": "choice", "type": "choice", "screen": "", "display_label": lbl}
+                for i, lbl in enumerate(labels, 1)
+            ],
+        })
+        handlers.handle_tool(ctx, "state", {})
+        params = {"target": target, "wait": False}
+        if by is not None:
+            params["by"] = by
+        return handlers.handle_tool(ctx, "act", params), (cmds[-1]["args"]["id"] if cmds else None)
     res_lbl, sent_lbl = act_on_numeric_menu("5", by="label")
     assert res_lbl.get("ok") and sent_lbl == "1"
+
+
+def test_t4_in_act_numeric_menu_d():
+    from vnflight.bridge import GameState
+    def make_in_memory_ctx():
+        import json
+        from vnflight.client import BridgeClient
+
+        gs = GameState()
+        gs.configure_identity(1, "target-spec")
+        gs.push_event({"type": "context", "context": "in_game"})
+        commands = []
+        bc = BridgeClient("http://127.0.0.1:1")
+
+        def get(path, **kwargs):
+            params = kwargs.get("params") or {}
+            if path == "/transaction":
+                nonce = params.get("action_nonce") or params.get("nonce")
+                if "ack" in params:
+                    gs.acknowledge_action_events(nonce, int(params["ack"]))
+                tx = gs.get_action_transaction(nonce, independent="ack" not in params)
+                return (200, {"transaction": tx}) if tx else (404, {})
+            st_raw = gs.get_state(since=int(params.get("since", 0)))
+            st = json.loads(json.dumps(st_raw, default=str))
+            return 200, {
+                "/state": st,
+                "/status": {"status": st["status"], "event_counter": st["event_counter"]},
+                "/screen": {"screen": st["screen"]},
+                "/pending": {"pending": st["pending_request"]},
+                "/game-state": {"game_state": st["game_state"]},
+            }[path]
+
+        def post(path, body, **kw):
+            if path != "/command":
+                return 200, {"ok": True}
+            accepted, message, receipt = gs.submit_command_with_ack(body)
+            if accepted:
+                commands.append(body)
+            return (200 if accepted else 409), dict(receipt or {}, ok=accepted, success=accepted, message=message)
+
+        bc._get = get
+        bc._post = post
+        return gs, handlers.HandlerContext(bc), commands
+    def act_on_numeric_menu(target, by=None):
+        gs, ctx, cmds = make_in_memory_ctx()
+        labels = ["5", "3", "1"]
+        gs.set_pending_request({"type": "choice_request", "id": "m", "choices": labels, "timeline_serial": 1})
+        gs.push_event({
+            "type": "game_state",
+            "choices": labels,
+            "screen_buttons": [],
+            "interactions": [
+                {"id": str(i), "index": i, "choice_index": i, "source": "choice", "type": "choice", "screen": "", "display_label": lbl}
+                for i, lbl in enumerate(labels, 1)
+            ],
+        })
+        handlers.handle_tool(ctx, "state", {})
+        params = {"target": target, "wait": False}
+        if by is not None:
+            params["by"] = by
+        return handlers.handle_tool(ctx, "act", params), (cmds[-1]["args"]["id"] if cmds else None)
     res_num, sent_num = act_on_numeric_menu("1", by="number")
     assert res_num.get("ok") and sent_num == "1"
+
+
+def test_t4_in_act_numeric_menu_e():
+    from vnflight.bridge import GameState
+    def make_in_memory_ctx():
+        import json
+        from vnflight.client import BridgeClient
+
+        gs = GameState()
+        gs.configure_identity(1, "target-spec")
+        gs.push_event({"type": "context", "context": "in_game"})
+        commands = []
+        bc = BridgeClient("http://127.0.0.1:1")
+
+        def get(path, **kwargs):
+            params = kwargs.get("params") or {}
+            if path == "/transaction":
+                nonce = params.get("action_nonce") or params.get("nonce")
+                if "ack" in params:
+                    gs.acknowledge_action_events(nonce, int(params["ack"]))
+                tx = gs.get_action_transaction(nonce, independent="ack" not in params)
+                return (200, {"transaction": tx}) if tx else (404, {})
+            st_raw = gs.get_state(since=int(params.get("since", 0)))
+            st = json.loads(json.dumps(st_raw, default=str))
+            return 200, {
+                "/state": st,
+                "/status": {"status": st["status"], "event_counter": st["event_counter"]},
+                "/screen": {"screen": st["screen"]},
+                "/pending": {"pending": st["pending_request"]},
+                "/game-state": {"game_state": st["game_state"]},
+            }[path]
+
+        def post(path, body, **kw):
+            if path != "/command":
+                return 200, {"ok": True}
+            accepted, message, receipt = gs.submit_command_with_ack(body)
+            if accepted:
+                commands.append(body)
+            return (200 if accepted else 409), dict(receipt or {}, ok=accepted, success=accepted, message=message)
+
+        bc._get = get
+        bc._post = post
+        return gs, handlers.HandlerContext(bc), commands
+    def act_on_numeric_menu(target, by=None):
+        gs, ctx, cmds = make_in_memory_ctx()
+        labels = ["5", "3", "1"]
+        gs.set_pending_request({"type": "choice_request", "id": "m", "choices": labels, "timeline_serial": 1})
+        gs.push_event({
+            "type": "game_state",
+            "choices": labels,
+            "screen_buttons": [],
+            "interactions": [
+                {"id": str(i), "index": i, "choice_index": i, "source": "choice", "type": "choice", "screen": "", "display_label": lbl}
+                for i, lbl in enumerate(labels, 1)
+            ],
+        })
+        handlers.handle_tool(ctx, "state", {})
+        params = {"target": target, "wait": False}
+        if by is not None:
+            params["by"] = by
+        return handlers.handle_tool(ctx, "act", params), (cmds[-1]["args"]["id"] if cmds else None)
     res_bad_lbl, sent_bad = act_on_numeric_menu("2", by="label")
     assert not res_bad_lbl.get("ok") and sent_bad is None
+
+
+def test_t4_in_act_numeric_menu_reason_f():
+    from vnflight.bridge import GameState
+    def make_in_memory_ctx():
+        import json
+        from vnflight.client import BridgeClient
+
+        gs = GameState()
+        gs.configure_identity(1, "target-spec")
+        gs.push_event({"type": "context", "context": "in_game"})
+        commands = []
+        bc = BridgeClient("http://127.0.0.1:1")
+
+        def get(path, **kwargs):
+            params = kwargs.get("params") or {}
+            if path == "/transaction":
+                nonce = params.get("action_nonce") or params.get("nonce")
+                if "ack" in params:
+                    gs.acknowledge_action_events(nonce, int(params["ack"]))
+                tx = gs.get_action_transaction(nonce, independent="ack" not in params)
+                return (200, {"transaction": tx}) if tx else (404, {})
+            st_raw = gs.get_state(since=int(params.get("since", 0)))
+            st = json.loads(json.dumps(st_raw, default=str))
+            return 200, {
+                "/state": st,
+                "/status": {"status": st["status"], "event_counter": st["event_counter"]},
+                "/screen": {"screen": st["screen"]},
+                "/pending": {"pending": st["pending_request"]},
+                "/game-state": {"game_state": st["game_state"]},
+            }[path]
+
+        def post(path, body, **kw):
+            if path != "/command":
+                return 200, {"ok": True}
+            accepted, message, receipt = gs.submit_command_with_ack(body)
+            if accepted:
+                commands.append(body)
+            return (200 if accepted else 409), dict(receipt or {}, ok=accepted, success=accepted, message=message)
+
+        bc._get = get
+        bc._post = post
+        return gs, handlers.HandlerContext(bc), commands
+    def act_on_numeric_menu(target, by=None):
+        gs, ctx, cmds = make_in_memory_ctx()
+        labels = ["5", "3", "1"]
+        gs.set_pending_request({"type": "choice_request", "id": "m", "choices": labels, "timeline_serial": 1})
+        gs.push_event({
+            "type": "game_state",
+            "choices": labels,
+            "screen_buttons": [],
+            "interactions": [
+                {"id": str(i), "index": i, "choice_index": i, "source": "choice", "type": "choice", "screen": "", "display_label": lbl}
+                for i, lbl in enumerate(labels, 1)
+            ],
+        })
+        handlers.handle_tool(ctx, "state", {})
+        params = {"target": target, "wait": False}
+        if by is not None:
+            params["by"] = by
+        return handlers.handle_tool(ctx, "act", params), (cmds[-1]["args"]["id"] if cmds else None)
     res_bad_by, _ = act_on_numeric_menu("5", by="index")
     assert res_bad_by["reason"] == "invalid_argument"
 
 
-def test_t4_in_copied_numbered_lines_walk_right(monkeypatch):
+def test_t4_in_copied_numbered_lines_walk_right_a():
     from vnflight.bridge import GameState
     def make_in_memory_ctx():
         import json
@@ -478,6 +763,8 @@ def test_t4_in_copied_numbered_lines_walk_right(monkeypatch):
     assert handlers.handle_tool(ctx2, "act", {"target": "2: Walk right  (ask)", "wait": False}).get("ok")
     assert cmds2[-1]["args"]["id"] == "c2"
 
+
+def test_t4_in_cli_passes_through_act_drag(monkeypatch):
     # 4. CLI passes --by through for act and drag.
     seen_cli = []
     monkeypatch.setattr(cli, "_make_session", lambda *a: object())
@@ -565,7 +852,7 @@ def test_t5_partial_digit_label_row_numbered_digit(monkeypatch):
         assert len(dc.args) == 3 or any(kw.arg == "tool" for kw in dc.keywords)
 
 
-def test_t5_partial_part_2():
+def test_t5_auto_retry_preserves_original_request_fingerprint_for_dedup():
     from unittest.mock import patch
     from vnflight import format as vnflight_format, presented_table
     from vnflight.action_outcome import ACTION_SUBMISSION, ActionSubmission, action_request_fingerprint
@@ -682,7 +969,7 @@ from vnflight.shim_schema import shim_payload_error
 from inmem_bridge_helpers import _inmem_bridge_client
 
 
-def test_t6_action_request_fingerprint_separation_across_ope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_t6_action_request_fingerprint_separates_operations_and_values() -> None:
     # 1a. action_request_fingerprint separation across operation, adjustment float/int/53-bit, and drag drop_target
     fp_adj = action_request_fingerprint("Power", "adjust", value=1)
     assert fp_adj == action_request_fingerprint("Power", "adjust", value=1.0)
@@ -691,7 +978,8 @@ def test_t6_action_request_fingerprint_separation_across_ope(tmp_path: Path, mon
     assert fp_adj != action_request_fingerprint("Power")
     assert action_request_fingerprint("Gem", "drag", drop_target="Box") != action_request_fingerprint("Gem", "drag", drop_target="Hole")
 
-    # 1b. Retained act recovery before current target resolution + tombstone & journal survival + payload mismatch
+
+def test_t6_action_inmem_bridge_push_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def _push_menu(gs: GameState, rid: str, labels: list[str]) -> None:
         rows = [{"id": f"choice:{i}", "source": "choice", "type": "choice", "index": i, "choice_index": i, "display_label": lbl, "screen": "choice"} for i, lbl in enumerate(labels, 1)]
         gs.set_pending_request({"type": "choice_request", "id": rid, "choices": list(labels), "interactions": rows, "timeline_serial": 1})
@@ -777,7 +1065,7 @@ def test_t6_action_request_fingerprint_separation_across_ope(tmp_path: Path, mon
     assert not submitted
 
 
-def test_t6_part_2() -> None:
+def test_t6_format_inspect_handle_observer() -> None:
     insp_txt = _format_inspect_result(
         {
             "success": True,
@@ -806,8 +1094,8 @@ def test_t6_part_2() -> None:
     assert 'adapter_hook_failures' not in out_i
 
 
-def test_t7_displayed_row_text_exact_target_and_open_panel_refusal_attribution() -> None:
-    from test_handlers import MockClient, ScriptedBridgeClient
+def test_t7_displayed_resolve_label_interaction_mockclient() -> None:
+    from host_spec_helpers import MockClient, ScriptedBridgeClient
     from vnflight.format import _resolve_label_interaction
 
     rows = [
@@ -856,6 +1144,9 @@ def test_t7_displayed_row_text_exact_target_and_open_panel_refusal_attribution()
     res_map = handlers.handle_tool(handlers.HandlerContext(client=mc_map), "act", {"target": "STORAGE — Requisitions", "wait": False})
     assert res_map.get("action_outcome") != "refused" and ("act", "map:STORAGE") in mc_map.action_calls
 
+
+def test_t7_displayed_wait_panel_handle_act() -> None:
+    from host_spec_helpers import MockClient, ScriptedBridgeClient
     def _wait_panel_client(extra=None):
         tag = "waitscreen"
         inter = [
@@ -899,3 +1190,20 @@ def test_t7_displayed_row_text_exact_target_and_open_panel_refusal_attribution()
     assert action_request_fingerprint("café") == hashlib.sha256(b'{"operation":"act","target":"caf\\u00e9"}').hexdigest()
     assert handlers._target_was_visible_in_snapshot("", {"screen": {"buttons": [{"label": "Evening"}]}}) is False
     assert handlers._target_was_visible_in_snapshot("Evening", {"screen": {"buttons": [{"label": "Evening"}]}}) is True
+
+
+def test_tm_choice_on_looser_pass_outranks_caption_prompt_while_unmatched_prompt_survives() -> None:
+    from shim_loader import load_shim_functions
+
+    prompt = dict(id="p", display_label="Go north", label="Go north", caption=True)
+    shim_match = load_shim_functions("_vnf_match_control_label")["_vnf_match_control_label"]
+    for choice_label in ("Go north!", "Go north to the hills"):
+        choice = dict(id="2", display_label=choice_label, label=choice_label)
+        for matcher in (match_control_label, shim_match):
+            matched, tied, _ = matcher("Go north", [prompt, choice])
+            assert matched is choice and tied is None
+
+    other = dict(id="2", display_label="Stay", label="Stay")
+    for matcher in (match_control_label, shim_match):
+        assert matcher("Go north", [prompt, other])[0] is prompt
+        assert matcher("Go no", [prompt, other])[0] is None

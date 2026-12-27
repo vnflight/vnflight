@@ -48,7 +48,7 @@ pytestmark = pytest.mark.usefixtures("simulated_host_time")
 from hypothesis import example, given, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-from test_handlers import MockClient, MockWaitResult
+from host_spec_helpers import MockClient, MockWaitResult
 from vnflight import act_settle, format as vnflight_format, handlers
 from vnflight.act_settle import (
     CALL_BUDGET_SECONDS,
@@ -167,7 +167,7 @@ def test_s1_story_window_config_precedence_and_validation(monkeypatch, tmp_path)
     from vnflight.cli import _cli_context
     from vnflight.lib import _config_validation_error, _load_config
     from vnflight.tool_text import render_tool_text
-    from test_handlers import _choice_handoff_act_params, _choice_handoff_settle
+    from host_spec_helpers import _choice_handoff_act_params, _choice_handoff_settle
 
     monkeypatch.delenv("VNFLIGHT_STORY_WINDOW_SECONDS", raising=False)
     (tmp_path / "vnflight.json").write_text(
@@ -1006,7 +1006,7 @@ def test_s9_plain_settling_continuation_and_handback_note_ordering(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_s10_text_part_1():
+def test_s10_text_follows_hold_approx():
     from vnflight.act_settle import (
         TEXT_FOLLOWS_STORY_TYPES,
         _TEXT_FOLLOWS_REMEMBERED,
@@ -1045,6 +1045,16 @@ def test_s10_text_part_1():
         state = {"_shim_instance": "s", "interaction_serial": idx, "_text_follows": 3.0, "_seq": 5}
         assert text_follows_hold_for_state(local_seen, state, [{"type": kind, "_seq": 6}], now=1.0) == 0.0
         assert local_seen[("s", idx)] == float("-inf")
+
+
+def test_s10_text_checkpoint_serialization_restoration_across_wall():
+    from vnflight.act_settle import (
+        TEXT_FOLLOWS_STORY_TYPES,
+        _TEXT_FOLLOWS_REMEMBERED,
+        restore_text_follows_rows,
+        text_follows_checkpoint_rows,
+        text_follows_hold_for_state,
+    )
 
     # Checkpoint serialization & restoration across wall/monotonic clock shifts.
     src_seen = {
@@ -1089,7 +1099,7 @@ def test_s10_text_part_1():
     assert ("s", 4) not in bounded and ("s", 5) in bounded
 
 
-def test_s10_text_part_2(tmp_path):
+def test_s10_released_text_follows_hold_stays_released_on_reattach(tmp_path):
     from vnflight.client import BridgeClient
     from vnflight.credentials import Credential, CredentialBinding
     from vnflight.reader_continuation import ReaderContinuation
@@ -1119,7 +1129,7 @@ def test_s10_text_part_2(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_s11_game_part_1(monkeypatch):
+def test_s11_game_gamestate_simplenamespace_push_close(monkeypatch):
     from vnflight import bridge as bridge_mod
     from vnflight.bridge import GameState
     from vnflight.format import build_wait_data, format_wait_text
@@ -1206,7 +1216,7 @@ def test_s11_game_part_1(monkeypatch):
     assert rep_only["text"] == "B."
 
 
-def test_s11_game_part_2():
+def test_s11_game_build_wait_data_format():
     from vnflight.format import build_wait_data, format_wait_text
     def _mk_rendered(*evs):
         d = build_wait_data(list(evs))
@@ -1384,7 +1394,7 @@ def test_s12_masked_input_continuation_observation_unsent(tmp_path: Path) -> Non
         gs_f._durability.close()
 
 
-def test_s12_part_2(tmp_path: Path) -> None:
+def test_s12_inmem_bridge_handlercontext_pending(tmp_path: Path) -> None:
     mgr_t, client_t, _, _, _, _ = _inmem_bridge_client(tmp_path, "input-turnover")
     gs_t = mgr_t.get(client_t.credential.binding.slot_id)
     assert gs_t is not None
@@ -1443,6 +1453,8 @@ def test_s12_part_2(tmp_path: Path) -> None:
         finally:
             gs_i._durability.close()
 
+
+def test_s12_input_guidance_warnings_and_silent_lifecycle_delivery_filter() -> None:
     # 3c. _with_input_guidance & silent lifecycle _consumed_delivery
     for reason in ("input_outcome_unknown", "input_outcome_unverified", "input_outcome_mismatch"):
         g_res = _with_input_guidance({"ok": False, "success": False, "confirmed": False, "request_id": "req-7", "reason": reason})
@@ -1469,7 +1481,7 @@ def test_s12_part_2(tmp_path: Path) -> None:
         assert handlers._consumed_delivery({"lifecycle": [{"type": "gameplay_confirmed"}, row]}, snapshots=False) is True
 
 
-def test_s12_part_3(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_s12_base_act_wait_status(monkeypatch: pytest.MonkeyPatch) -> None:
     def _base_act():
         return {
             "ok": True,
@@ -1508,6 +1520,8 @@ def test_s12_part_3(monkeypatch: pytest.MonkeyPatch) -> None:
         handlers._drain_trailing_story_before_decision(NS(output_format="text"), r_hb, {"_result_deadline": handlers.time.monotonic() + 10})
         assert no_calls == [] and r_hb["story_continues"] is True
 
+
+def test_s12_text_interface_note_story() -> None:
     prev_iface = fmt_mod._TEXT_INTERFACE[0]
     set_text_interface("mcp")
     try:
@@ -1691,8 +1705,8 @@ def test_s13_act_json_cannot_restore_unavailable(monkeypatch: pytest.MonkeyPatch
     assert "courage" in out_w.lower() and out_w.count("bridge did not answer") == 1 and saved_c == [2]
 
 
-def test_s13_part_2(monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_input_delivery_client import resolve as resolve_in_wire
+def test_s13_make_wire_pending_request() -> None:
+    from host_spec_helpers import resolve_input_wire as resolve_in_wire
     def _make_in_wire():
         cl_w = BridgeClient("http://127.0.0.1:1")
         st_w: dict[str, Any] = {
@@ -1749,6 +1763,42 @@ def test_s13_part_2(monkeypatch: pytest.MonkeyPatch) -> None:
     r_pin = cl_w3.input_text("Alex")
     assert r_pin["confirmed"] and r_pin["request_id"] == "name" and len(posts_w3) == 1
 
+
+def test_s13_make_wire_input_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from host_spec_helpers import resolve_input_wire as resolve_in_wire
+    def _make_in_wire():
+        cl_w = BridgeClient("http://127.0.0.1:1")
+        st_w: dict[str, Any] = {
+            "instance_id": "game",
+            "reset_generation": 1,
+            "pending_request": {"type": "input_request", "id": "name", "prompt": "Name?"},
+        }
+        rec_w: dict[str, Any] = {
+            "instance_id": "game",
+            "reset_generation": 1,
+            "current_instance_id": "game",
+            "current_reset_generation": 1,
+            "request_id": "name",
+            "status": "available",
+        }
+        posts_w: list[dict[str, Any]] = []
+
+        def _get_w(path, params=None, **_kw):
+            if path == "/state":
+                return 200, copy.deepcopy(st_w)
+            if path == "/input-result":
+                return 200, copy.deepcopy(rec_w)
+            return 404, {}
+
+        def _post_w(path, body, **_kw):
+            assert path == "/act"
+            posts_w.append(copy.deepcopy(body))
+            rec_w.update(status="pending", input_nonce="native-1", submitted_text=body["text"])
+            return 200, {"ok": True, "accepted": True, "confirmed": False, "success": False}
+
+        cl_w._get, cl_w._post = _get_w, _post_w
+        return cl_w, st_w, rec_w, posts_w
+
     cl_w4, st_w4, rec_w4, posts_w4 = _make_in_wire()
     cl_w4.input_text("Alex", wait=False)
     resolve_in_wire(rec_w4)
@@ -1768,12 +1818,9 @@ def test_s13_part_2(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mcp_tool_failed("input_text", r_fup) is False and mcp_tool_failed("state", r_fup["wait"]) is True
 
 
-def test_s14_deferred_stale_surface_refusal_rebinds_menu_and_pending_predecessor_refusals() -> None:
-    from test_handlers import MockClient, ScriptedBridgeClient, _menu_state
-    from vnflight.action_outcome import action_outcome
-    from vnflight.client import BridgeClient
+def test_s14_deferred_menu_screen_buttons_interactions() -> None:
+    from host_spec_helpers import MockClient, ScriptedBridgeClient, _menu_state
     from vnflight.mcp import _mcp_result_text
-
     focus_refusal = "Did not act: the current screen could not be confirmed in time (waited on: focus), so this action did not run. Read state and choose again."
     info_row = {"id": "info:caption", "source": "button", "type": "info", "category": "info", "index": 3, "display_label": "An earlier answer.", "screen": "notifyimage", "disabled": False}
 
@@ -1837,6 +1884,13 @@ def test_s14_deferred_stale_surface_refusal_rebinds_menu_and_pending_predecessor
         after = handlers.handle_tool(ctx, "act", {"target": "1", "format": "text", "result_timeout": 10})
         assert len(acts) == 3 and after.get("resolved_as") == "choice"
 
+
+def test_s14_deferred_scriptedbridgeclient_track_action_nonce() -> None:
+    from host_spec_helpers import MockClient, ScriptedBridgeClient, _menu_state
+    from vnflight.action_outcome import action_outcome
+    from vnflight.client import BridgeClient
+    from vnflight.mcp import _mcp_result_text
+
     rows_b = [{"id": "bell", "index": 1, "source": "button", "type": "button", "display_label": "Ring bell", "screen": "shop"}]
     for prev_tx in (
         {"transaction_state": "accepted", "pending": True, "dispatched": True, "delivery": "unknown"},
@@ -1862,7 +1916,7 @@ def test_s14_deferred_stale_surface_refusal_rebinds_menu_and_pending_predecessor
 def test_s14_release_unrun_act_mark_and_consumed_input_idle_timer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test_handlers import MockClient
+    from host_spec_helpers import MockClient
     from vnflight import cli
     from vnflight.bridge import GameState
     from vnflight.client import BridgeClient
@@ -1910,7 +1964,7 @@ def test_s14_release_unrun_act_mark_and_consumed_input_idle_timer(
 def test_s14_input_recovery_prompt_successors_and_lookup_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test_handlers import MockClient, MockWaitResult
+    from host_spec_helpers import MockClient, MockWaitResult
     from vnflight import cli, client as client_mod, mcp
     from vnflight.action_outcome import action_outcome
     from vnflight.bridge import GameState
@@ -1995,7 +2049,7 @@ def test_s14_input_recovery_prompt_successors_and_lookup_timeouts(
 
 def test_s14_button_drawn_act_successors() -> None:
     from dataclasses import replace
-    from test_handlers import MockClient, MockWaitResult, _scraped_button_state
+    from host_spec_helpers import MockClient, MockWaitResult, _scraped_button_state
 
     def _btn(lbl: str, scr: str, cat: str) -> dict[str, Any]:
         return {"label": lbl, "screen": scr, "actions": ["Function"], "_category": cat}
@@ -2068,8 +2122,8 @@ def test_s14_button_drawn_act_successors() -> None:
 def test_s14_auto_retry_request_pinning_and_rescue_bounds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from test_act_auto_retry import _menu_state as _retry_menu_state
-    from test_handlers import MockClient, MockWaitResult
+    from host_spec_helpers import surface_menu_state as _retry_menu_state
+    from host_spec_helpers import MockClient, MockWaitResult
 
     with monkeypatch.context() as mp:
         mp.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
@@ -2112,7 +2166,7 @@ def test_s14_auto_retry_request_pinning_and_rescue_bounds(
 def test_s14_lost_cleanup_receipt_failed_shim_outcome_and_guidance_boundaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from test_handlers import MockClient, MockWaitResult, _script_button_states
+    from host_spec_helpers import MockClient, MockWaitResult, _script_button_states
     from vnflight import format as fmt_mod
     from vnflight.action_outcome import action_verdict
 
@@ -2185,16 +2239,9 @@ def test_s14_lost_cleanup_receipt_failed_shim_outcome_and_guidance_boundaries(
         fmt_mod.set_text_interface(prev_if)
 
 
-def test_s14_shared_action_surface_rule_lost_cleanup_evidence_and_ended_parity(
-    monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
-) -> None:
+def test_s14_shared_rendered_action_surface_signature() -> None:
     import inspect
-    import types
-    from test_ending_events import _scripted_client
-    from vnflight.action_outcome import action_verdict
-    from vnflight.bridge import GameState
     from vnflight.settle import rendered_action_surface_signature
-
     def _hub(text: str = "Menu", buttons: tuple[str, ...] = ("Map", "Inn"), footer: str = "", **data: Any) -> dict[str, Any]:
         return {"text": text, "_footer": footer, "buttons": "  ".join(buttons), "_data": dict({"buttons": [{"label": lbl, "screen": "hub"} for lbl in buttons]}, **data)}
 
@@ -2213,6 +2260,16 @@ def test_s14_shared_action_surface_rule_lost_cleanup_evidence_and_ended_parity(
         src_s = inspect.getsource(fn_s)
         assert "_action_surface_changed(" in src_s and "_state_signature(" not in src_s and "_visible_output_signature(" not in src_s
     assert "_screen_action_locally_retired" not in inspect.getsource(handlers)
+
+
+def test_s14_shared_hub_simplenamespace_settle_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    from host_spec_helpers import _scripted_client
+    from vnflight.action_outcome import action_verdict
+    from vnflight.bridge import GameState
+    from vnflight.settle import rendered_action_surface_signature
+    def _hub(text: str = "Menu", buttons: tuple[str, ...] = ("Map", "Inn"), footer: str = "", **data: Any) -> dict[str, Any]:
+        return {"text": text, "_footer": footer, "buttons": "  ".join(buttons), "_data": dict({"buttons": [{"label": lbl, "screen": "hub"} for lbl in buttons]}, **data)}
 
     bef_lc = _hub(buttons=("Map",))
     for st_lc, aft_lc, exp_k in (
@@ -2309,7 +2366,9 @@ def test_s14_held_line_wait_advance_and_idle_note(
     assert not line_held_for_click(dict(frm_h, pending_request={"id": "m"})) and not line_held_for_click(dict(frm_h, game_state={"playback_status": FLOWING_OFF})) and not line_held_for_click(dict(frm_h, game_state={"playback_status": AUTO}))
 
     with monkeypatch.context() as mp:
+        from vnflight import settle as settle_mod
         mp.setattr(handlers, "WAIT_IDLE_SECONDS", 2.0)
+        mp.setattr(settle_mod, "WAIT_IDLE_SECONDS", 2.0)
         gi = _InMemScriptedGame(tmp_path, "idle", monkeypatch, simulated_host_time)
         try:
             gi.ev("narration", text="A line that plays on.")
@@ -2573,3 +2632,367 @@ def test_as_resync_retries_within_same_clock_tick_mint_distinct_uuid4_nonces(
     assert len(set(sent)) == 2
     assert all(uuid.UUID(n.removeprefix("act-resync-")).version == 4 for n in sent)
 
+
+def test_as_external_link_act_settles_promptly_and_replays_without_resending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from in_memory_bridge_transport import InMemoryBridgeTransport
+    from vnflight.action_outcome import action_verdict
+
+    url = "https://example.invalid/returned"
+    transport = InMemoryBridgeTransport(tmp_path / "bridge_extlink").install(monkeypatch)
+    try:
+        for uncertain in (False, True):
+            for fmt in ("text", "json"):
+                cl, shim, _ = transport.provision_slot(f"owned-extlink-{uncertain}-{fmt}")
+                row = {"id": "sword", "index": 1, "source": "button", "type": "nav", "display_label": "Sword", "label": "Sword", "screen": "shop", "enabled": True}
+                assert shim.push_event({"type": "context", "context": "in_game"})[0] == 200
+                assert shim.push_event({"type": "game_state", "interactions": [row], "screen_buttons": [row]})[0] == 200
+                sent: list[dict[str, Any]] = []
+                fields: dict[str, Any] = {
+                    "external_link_returned": True, "urls": [url], "opened": False, "wait_after_action": False,
+                    "story_entry": False, "interaction_type": "nav", "execution_applied": False, "click_executed": False,
+                }
+                if uncertain:
+                    fields.pop("execution_applied")
+                    fields.update(click_executed=True, outcome_unconfirmed=True, error="Earlier action effects may have run.")
+
+                def _hook(m: str, p: str, s: int, _b: bytes, _sh: Any = shim, _sent: list[dict[str, Any]] = sent, _f: dict[str, Any] = fields) -> None:
+                    if m == "POST" and p.endswith("/command") and s == 200:
+                        cmd = _sh.poll_command()
+                        if cmd and cmd.get("name") == "act":
+                            _sent.append(cmd)
+                            _sh.push_event({"type": "command_result", "command": "act", "nonce": cmd["nonce"], "success": True, "execution_pending": True, "resolved_as": "button", "interaction_type": "nav"})
+                            _sh.push_event(dict({"type": "command_result", "command": "act", "nonce": cmd["nonce"], "success": True, "execution_pending": False, "target_hovered": True, "resolved_as": "button"}, **_f))
+
+                transport.after_dispatch_hooks.append(_hook)
+                t0 = transport.clock.monotonic()
+                ctx = handlers.HandlerContext(cl)
+                handlers.handle_state(ctx, {"brief": False, "format": fmt})
+                res = handlers.handle_act(ctx, {"target": "Sword", "timeout": 10, "format": fmt})
+                assert res["transaction_state"] == "settled" and res["urls"] == [url] and res["opened"] is False
+                assert transport.clock.monotonic() - t0 < 2.0
+                assert action_verdict(res).kind == ("unconfirmed" if uncertain else "applied")
+                rendered_res = handlers.render_tool_result_text(res)
+                assert url in rendered_res and "accepted" not in rendered_res.splitlines()
+                assert ("Earlier action effects may have run" in rendered_res) is uncertain
+                if uncertain:
+                    assert "Earlier action effects may have run" in res.get("warning", "")
+                replay = handlers.handle_act(ctx, {"target": "Sword", "action_nonce": sent[0]["nonce"], "format": fmt})
+                transport.after_dispatch_hooks.pop()
+                assert replay["urls"] == [url] and replay["opened"] is False and len(sent) == 1
+                assert action_verdict(replay).kind == ("unconfirmed" if uncertain else "applied")
+                rendered_rep = handlers.render_tool_result_text(replay)
+                assert "accepted" not in rendered_rep.splitlines()
+                if uncertain:
+                    assert rendered_rep.count("Earlier action effects may have run") == 1
+    finally:
+        transport.close()
+
+
+def test_as_pending_receipt_blocks_duplicate_click_and_drains_silent_predecessor(
+    monkeypatch: pytest.MonkeyPatch,
+    simulated_host_time: Any,
+) -> None:
+    import copy
+    import hashlib
+    from vnflight import format as vf
+    from vnflight.action_surface import request_decision_id
+    from vnflight.bridge import GameState
+    from vnflight.client import BridgeClient
+    from vnflight.decision import decision_interactions, decision_target_key
+
+    def _button_client(tx_extra: dict[str, Any]) -> tuple[BridgeClient, list[tuple[str, Any]]]:
+        rows = [{"id": "bell", "index": 1, "source": "button", "type": "button", "display_label": "Ring bell", "label": "Ring bell", "screen": "shop"}]
+        raw: dict[str, Any] = {"instance_id": "g1", "reset_generation": 0, "status": "running", "transcript": [], "pending_request": None, "game_state": {"interactions": rows, "screen_buttons": rows, "choices": []}}
+        sig = f"{GameState._actionable_screen_signature(raw['game_state'])}\x1f{GameState._actionable_request_signature(None)}"
+        raw["decision"] = {"instance_id": "g1", "reset_generation": 0, "epoch": 0, "timeline_serial": 1, "request_id": request_decision_id(None), "target_occurrences": {decision_target_key(r): 1 for r in decision_interactions(raw)}, "surface": hashlib.sha256(sig.encode()).hexdigest()}
+        tx_rec = dict({"action_nonce": "first", "action_id": 1, "events": []}, **tx_extra)
+        cl = BridgeClient("http://127.0.0.1:1")
+        cl._track_action_nonce("first", 1)
+        posts: list[tuple[str, Any]] = []
+        cl._get = lambda p, params=None, **_kw: (
+            (simulated_host_time.sleep(0.1) if p == "/transaction" else None),
+            (200, {"transaction": copy.deepcopy(tx_rec)} if p == "/transaction" else copy.deepcopy({"screen": {}} if p == "/screen" else ({"pending": None} if p == "/pending" else raw))),
+        )[1]
+        cl._post = lambda p, body, **_kw: (posts.append((p, body)), (200, {"ok": True, "success": True, "action_nonce": body.get("nonce"), "action_id": 2, "transaction_state": "accepted", "pending": True}))[1]
+        return cl, posts
+
+    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    for tx_state in ("accepted", "applied", "acceptance_unknown"):
+        for fmt in ("text", "json"):
+            cl_p, posts_p = _button_client({"transaction_state": tx_state, "pending": True})
+            ctx_p = handlers.HandlerContext(client=cl_p)
+            handlers.handle_tool(ctx_p, "state", {"format": fmt})
+            res_p = handlers.handle_tool(ctx_p, "act", {"target": "Ring bell", "wait": False, "result_timeout": 5, "format": fmt})
+            assert res_p["_act_not_submitted"] is True and not posts_p and "first" in cl_p._active_action_nonces
+            if tx_state != "acceptance_unknown":
+                assert res_p["reason"] == "previous_action_pending"
+            else:
+                assert "unconfirmed" in res_p["error"]
+            guidance = res_p.get("error", "") + res_p.get("warning", "")
+            assert "first" in guidance and "wait(" in guidance
+
+    for released in ({"transaction_state": "settled", "pending": False}, {"transaction_state": "applied", "pending": True, "admission_open": True}):
+        cl_r, posts_r = _button_client(released)
+        ctx_r = handlers.HandlerContext(client=cl_r)
+        handlers.handle_tool(ctx_r, "state", {})
+        res_r = handlers.handle_tool(ctx_r, "act", {"target": "Ring bell", "wait": False, "result_timeout": 2})
+        assert not res_r.get("_act_not_submitted")
+        cmds_r = [b for p, b in posts_r if p == "/command"]
+        assert len(cmds_r) == 1 and cmds_r[0]["nonce"] != "first"
+
+    def _run_drain(budget: float, settle_after: int) -> tuple[Any, list[float], float]:
+        reads: list[float] = []
+        def _fake_wait(_ctx: Any, prm: dict[str, Any]) -> dict[str, Any]:
+            reads.append(prm["_result_deadline"] - simulated_host_time.monotonic())
+            if len(reads) >= settle_after:
+                return {"transaction": {"transaction_state": "settled"}}
+            simulated_host_time.sleep(0.05)
+            return {"transaction": {"transaction_state": "applied"}}
+        with monkeypatch.context() as mp:
+            mp.setattr(handlers, "handle_wait", _fake_wait)
+            cl_d = NS(_next_auto_action_nonce=lambda: "first", _active_action_nonces=())
+            call_d = NS(params={}, act_deadline=simulated_host_time.monotonic() + budget)
+            t_s = simulated_host_time.monotonic()
+            out_d = handlers._drain_previous_action_before_act(NS(client=cl_d, output_format="text"), call_d)
+            return out_d, reads, simulated_host_time.monotonic() - t_s
+
+    res_ok, rds_ok, _ = _run_drain(60.0, settle_after=3)
+    assert res_ok is None and len(rds_ok) == 3 and all(r <= 3.05 for r in rds_ok)
+    res_sh, _, dt_sh = _run_drain(5.0, settle_after=10**6)
+    assert res_sh["reason"] == "previous_action_pending" and "wait(action_nonce=" in res_sh["error"] and 2.5 < dt_sh < 3.6
+
+
+
+# ---- Plain ui.interact loop settlement, unusable row exclusions, and game-menu Confirm No return ----
+
+def _as_act_loop(monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any, with_text: bool, modal: bool):
+    from vnflight import bridge as bridge_mod, handlers, slot_transactions
+    from vnflight.bridge import GameState
+    from vnflight.client import BridgeClient
+    from vnflight.shim_schema import shim_payload_error
+
+    monkeypatch.setattr(bridge_mod, "time", simulated_host_time)
+    monkeypatch.setattr(slot_transactions, "time", simulated_host_time)
+    game = GameState()
+    try:
+        game._shim_transport.claim("owned-shim")
+        seq, serial, nonce = [0], [1], []
+
+        def event(kind: str, **fields: Any) -> None:
+            seq[0] += 1
+            row = dict(
+                type=kind,
+                _source_id="owned-shim",
+                _shim_instance="owned-shim",
+                _source_lane="story",
+                _source_seq=seq[0],
+                timeline_serial=0,
+            )
+            row.update(fields)
+            assert shim_payload_error(row) is None, shim_payload_error(row)
+            game.push_event(row)
+
+        rows = [
+            dict(id="dial:" + label, display_label=label, screen="dial", source="button", type="choice", index=i + 1)
+            for i, label in enumerate(("Turn left", "Turn right"))
+        ]
+
+        def frame(**fields: Any) -> None:
+            event(
+                "game_state",
+                interactions=rows,
+                modal_screens=["dial"] if modal else [],
+                awaited_screens=["dial"],
+                interaction_serial=serial[0],
+                **fields,
+            )
+
+        frame()
+        client = BridgeClient("http://127.0.0.1:1")
+        client._refresh_dynamic_slot = lambda: None
+
+        def get(path: str, params: dict[str, Any] | None = None, **_kw: Any):
+            state = game.get_state(int((params or {}).get("since", 0)))
+            if path == "/transaction":
+                if "ack" in (params or {}):
+                    game.acknowledge_action_events(nonce[-1], params["ack"])
+                return 200, {"transaction": game.get_action_transaction(nonce[-1])}
+            return 200, {
+                "/state": state,
+                "/screen": {"screen": state["screen"]},
+                "/pending": {"pending": state["pending_request"]},
+                "/game-state": {"game_state": state["game_state"]},
+            }[path]
+
+        def post(_path: str, command: dict[str, Any], **_kw: Any):
+            nonce.append(command["nonce"])
+            ok, error, receipt = game.submit_command_with_ack(command)
+            assert ok, error
+            assert game.consume_command()["nonce"] == nonce[-1]
+            event(
+                "command_result",
+                command="act",
+                nonce=nonce[-1],
+                success=True,
+                execution_pending=True,
+                resolved_as="button",
+                interaction_type="choice",
+            )
+            event(
+                "command_result",
+                command="act",
+                nonce=nonce[-1],
+                success=True,
+                execution_pending=False,
+                target_hovered=True,
+                click_executed=True,
+                resolved_as="button",
+                interaction_type="choice",
+                click_render_pending=True,
+            )
+            serial[0] += 1
+            if with_text:
+                event("screen_text", texts=["The dial clicks to %d." % serial[0]], screens=["dial"])
+            frame(click_completed_nonce=nonce[-1])
+            return 200, dict(receipt, ok=True, success=True)
+
+        client._get, client._post = get, post
+        ctx = handlers.HandlerContext(client)
+        handlers.handle_state(ctx, {"brief": False})
+        results = []
+        for target in ("Turn left", "Turn right"):
+            start = simulated_host_time.monotonic()
+            result = handlers.handle_act(ctx, dict(target=target))
+            record = game.get_action_transaction(nonce[-1])
+            results.append((simulated_host_time.monotonic() - start, result, record))
+        return results
+    finally:
+        game._durability.close()
+        game._close_log()
+
+
+@pytest.mark.parametrize("modal", [False, True])
+@pytest.mark.parametrize("with_text", [False, True])
+def test_as_answer_in_ui_interact_loop_settles_inside_act(
+    monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any, with_text: bool, modal: bool
+) -> None:
+    results = _as_act_loop(monkeypatch, simulated_host_time, with_text, modal)
+    for elapsed, result, record in results:
+        assert result.get("ok") is not False and result.get("reason") != "previous_action_pending", result
+        assert record["transaction_state"] == "settled", record
+        assert record["settled_by"] == "interaction_successor"
+        assert not result.get("transaction_pending")
+        assert elapsed < 10, elapsed
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"screen": "card", "type": "info", "label": "Chapter two"},
+        {"screen": "card", "type": "other", "label": "Owned", "hidden": True},
+        {"screen": "card", "type": "other", "label": "Owned", "promoted": True},
+        {"screen": "_focus_list", "type": "choice", "label": "Back", "action_names": ["Rollback"]},
+    ],
+)
+def test_as_unusable_rows_do_not_settle_interaction_successor(row: dict[str, Any]) -> None:
+    from vnflight.action_surface import is_interaction_successor
+
+    state = {"interaction_serial": 2, "awaited_screens": ["card"], "interactions": [row]}
+    assert not is_interaction_successor(1, state)
+
+
+def test_as_usable_rows_settle_interaction_successor_and_advance_excludes_unusable() -> None:
+    from shim_spec_helpers import advance_called_screen_refusal
+    from vnflight.action_surface import is_interaction_successor
+
+    assert is_interaction_successor(
+        1, {"interaction_serial": 2, "awaited_screens": ["card"], "interactions": [{"screen": "card", "type": "other", "label": "Next"}]}
+    )
+    assert is_interaction_successor(
+        1, {"interaction_serial": 2, "awaited_screens": ["card"], "interactions": [{"screen": "hud", "type": "choice", "label": "Map"}]}
+    )
+    wait_msg = "A called screen is waiting with no control to use yet; <wait()> if it may go on by itself, or <use rewind()>."
+    for row in (
+        dict(screen="door", type="info", disabled=False, label="Chapter two"),
+        dict(screen="door", type="other", disabled=False, hidden=True),
+        dict(screen="door", type="other", disabled=False, promoted=True),
+    ):
+        assert advance_called_screen_refusal([row])["error"] == wait_msg
+
+
+def test_as_confirm_no_in_game_menu_settles_on_returned_page() -> None:
+    from vnflight import handlers
+    from vnflight.handlers import HandlerContext
+
+    def _confirm_no(context: str) -> Any:
+        page = [dict(label=label, screen="menu") for label in ("History", "Save", "Main Menu", "Return")]
+        pre = {
+            "buttons": "Yes | No",
+            "_data": {
+                "_lifecycle": {"context": context},
+                "buttons": [dict(label="Yes", screen="confirm"), dict(label="No", screen="confirm")] + page,
+            },
+        }
+        after = {"buttons": "History | Save | Main Menu | Return", "_data": {"buttons": page}}
+        settle = handlers._ActSettleObserver(
+            HandlerContext(client=NS(_last_gameplay_seen=True)),
+            pre_surface_sig=handlers.rendered_action_surface_signature(pre),
+            story_entry=False,
+            rescrape_expected=False,
+            allow_empty_probe=True,
+            pre_rendered=pre,
+        )
+        settle.note_transaction({"transaction_state": "settled"})
+        settle.judge(after)
+        return settle.preempts
+
+    assert _confirm_no("game_menu")
+    assert not _confirm_no("in_game")
+# ---------------------------------------------------------------------------
+# Auto-taken record deduplication on live button-act result shape
+# ---------------------------------------------------------------------------
+
+
+def _as_auto_taken_live_capture(case: str, *, stamp_label: bool = False) -> dict:
+    import copy
+    from pathlib import Path
+    import re
+
+    fixture_path = Path(__file__).parent / "fixtures" / "auto_taken_button_act.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert "story" not in fixture["taken_row"] and "_story_rows" not in fixture["taken_row"]
+    result = copy.deepcopy(fixture[case])
+    if stamp_label:
+        taken_re = re.compile(r"\(only option, taken automatically: (.*)\)$", re.S)
+        for section in result["_story_render_sections"]:
+            match = taken_re.match(section["text"])
+            if match and any(
+                i.endswith(":auto_skipped") for i in section.get("occurrence_ids") or ()
+            ):
+                section["auto_taken_label"] = match.group(1)
+    return result
+
+
+def test_as_auto_taken_live_act_capture_drops_already_taken_pending_row_and_keeps_upcoming() -> None:
+    raw_text = handlers.render_tool_result_text(_as_auto_taken_live_capture("taken_row"))
+    assert "only option, taken automatically: Reply 1." in raw_text
+    assert "will be taken automatically: Reply 1." in raw_text
+
+    taken_result = _as_auto_taken_live_capture("taken_row", stamp_label=True)
+    handlers._drop_auto_taken_from_act_result(handlers.HandlerContext(MockClient()), taken_result)
+    settled_taken = handlers.render_tool_result_text(taken_result)
+    assert "will be taken automatically" not in settled_taken
+    assert "SCENE CONTINUES" not in settled_taken
+    assert settled_taken.count("Reply 1.") == 1
+    assert "No choice yet" in settled_taken
+
+    upcoming_result = _as_auto_taken_live_capture("upcoming_row", stamp_label=True)
+    handlers._drop_auto_taken_from_act_result(
+        handlers.HandlerContext(MockClient()), upcoming_result
+    )
+    settled_upcoming = handlers.render_tool_result_text(upcoming_result)
+    assert "(only option, will be taken automatically: Reply 3.)" in settled_upcoming
+    assert "This moves on by itself" in settled_upcoming

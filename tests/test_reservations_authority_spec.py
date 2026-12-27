@@ -93,7 +93,7 @@ def _expect_err(status: int, fn: Any, *args: Any, **kwargs: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_ra1_effects_bounded_lock_and_operation_gate():
+def test_ra1_effects_reservation_effect_maps_permanent_generationtran():
     # 1. _reservation_effect maps permanent GenerationTransitionError vs retryable OSError/TransactionJournalError
     with pytest.raises(ReservationError) as perm_err:
         _reservation_effect(lambda _sid: (_ for _ in ()).throw(GenerationTransitionError("perm")), 1, "claim_effect_unavailable")
@@ -132,6 +132,8 @@ def test_ra1_effects_bounded_lock_and_operation_gate():
         rel_ev.set()
         t_hold.join(3)
 
+
+def test_ra1_effects_operationgate_shared_overlap_writer_entrancy():
     # 3. _OperationGate: shared overlap, writer re-entrancy, reader->writer upgrade refusal, unowned release refusal, contention
     gate = _OperationGate()
     for bad_t in (None, float("nan"), float("inf"), -0.1):
@@ -614,7 +616,7 @@ TestReservationAuthorityStateful = ReservationAuthorityStateMachine.TestCase
 TestReservationAuthorityStateful.settings = settings(max_examples=35, stateful_step_count=25, deadline=None)
 
 
-def test_ra_reservations_boundedlock_timeout_non_blocking_contended():
+def test_ra_bounded_lock_nonblocking_contention_and_operation_gate_fairness():
     from vnflight.reservations import (
         BoundedLock,
         Busy,
@@ -662,6 +664,17 @@ def test_ra_reservations_boundedlock_timeout_non_blocking_contended():
     gate._condition.wait = orig_wait  # type: ignore[method-assign]
     assert contended_checks == [False, False, True]
     gate.release()  # depth == 0 -> unlocked!
+
+
+def test_ra_reservations_writer_preference_main_thread_holds():
+    from vnflight.reservations import (
+        BoundedLock,
+        Busy,
+        PENDING_RESERVATION_SECONDS,
+        _OperationGate,
+        _reservation_slot_id,
+        _reservation_string,
+    )
 
     # Writer-preference: main thread holds shared=True; writer thread waits (timeout=0.05) -> new reader thread refused, re-entrant main thread allowed; after writer times out, _waiting returns to 0 so new reader succeeds!
     fair_gate = _OperationGate()
@@ -940,3 +953,106 @@ def test_ra8_diagnostic_admission_and_rejection_capacity(tmp_path: Path) -> None
         mgr2.record_registration_rejection(f"FAKE-{i}", reason="reservation_credential_required", message="Unknown", authorized=False)
     assert len(mgr2._registration_rejections) == 3
     assert all(mgr2.registration_rejection(f"owned-{i}")["message"] == "Owned mismatch" for i in range(3))
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["reservation_busy", "claim_effect_unavailable", "slot_capacity_exhausted"],
+)
+def test_ra_transient_registration_retry_diagnostics_clear_on_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    from vnflight.shim_schema import BRIDGE_ERROR_CLASSES, SHIM_PROTOCOL_VERSION
+
+    mgr, client, shim_call, launch_id, _, _ = _inmem_bridge_client(
+        tmp_path / reason, "owned-retry-diag", claim=False
+    )
+    original_claim = mgr.claim_registration
+    monkeypatch.setattr(
+        mgr,
+        "claim_registration",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ReservationError(503, reason)),
+    )
+    deadline = time.time() + 20.0
+    claim_body = {
+        "game_id": "owned-retry-diag",
+        "launch_id": launch_id,
+        "shim_instance": "fixture-shim",
+        "shim_protocol_version": SHIM_PROTOCOL_VERSION,
+        "game_pid": 4242,
+    }
+    code_503, body_503 = shim_call(
+        "POST",
+        "/slots/assign",
+        dict(claim_body, registration_retry_mode="finite", registration_retry_until=deadline),
+    )
+    assert code_503 == 503 and body_503["error_class"] == BRIDGE_ERROR_CLASSES[reason] == "retry"
+    query = f"/registration-rejection?game_launch_id={launch_id}"
+    code_rej, body_rej = client._request("GET", client.bridge_url + query)
+    rec = body_rej["registration_rejection"]
+    assert code_rej == 200 and rec["transient"] is True
+    assert rec["retry_mode"] == "finite" and rec["retry_until"] == deadline
+
+    monkeypatch.setattr(mgr, "claim_registration", original_claim)
+    assert shim_call("POST", "/slots/assign", claim_body)[0] == 200
+    assert client._request("GET", client.bridge_url + query)[0] == 404
+
+
+def test_ra_retention_reclaims_capacity_without_rebinding_old_credentials() -> None:
+    import hashlib
+    from vnflight.reservations import ReservationAuthority, ReservationError
+
+    now = [0.0]
+    core = ReservationAuthority("bridge", "admin", clock=lambda: now[0], capacity=2, terminal_retention=10)
+    minted = core.mint_launcher([("X-VNFLIGHT-Admin-Token", "admin")])
+    launcher = [("X-VNFLIGHT-Launcher-Token", minted["launcher_token"])]
+    for i in range(30):
+        tok = "token" + str(i)
+        code, record = core.create(
+            launcher,
+            game_id="game",
+            game_launch_id=str(i),
+            slot_token=tok,
+            shim_token_hash=hashlib.sha256(("shim-" + tok).encode()).hexdigest(),
+        )
+        assert code == 201 and record["slot_id"] == i + 1
+        core.cancel(launcher, str(i))
+        now[0] += 11
+    core.create(
+        launcher,
+        game_id="game",
+        game_launch_id="live",
+        slot_token="fresh",
+        shim_token_hash=hashlib.sha256(b"shim-fresh").hexdigest(),
+    )
+    assert len(core._records) == 1 and len(core._retired) == 1024 * 1024
+    for i in range(30):
+        tok = "token" + str(i)
+        diff = "different" + str(i)
+        with pytest.raises(ReservationError) as old_err:
+            core.create(
+                launcher,
+                game_id="game",
+                game_launch_id="retry" + str(i),
+                slot_token=tok,
+                shim_token_hash=hashlib.sha256(("shim-" + tok).encode()).hexdigest(),
+            )
+        assert old_err.value.code == "reservation_identity_retired"
+        with pytest.raises(ReservationError):
+            core.create(
+                launcher,
+                game_id="game",
+                game_launch_id=str(i),
+                slot_token=diff,
+                shim_token_hash=hashlib.sha256(("shim-" + diff).encode()).hexdigest(),
+            )
+        with pytest.raises(ReservationError):
+            core.authorize("POST", "/31/command", [("X-Slot-Token", tok)])
+        with pytest.raises(ReservationError) as retired:
+            core.status([("X-Slot-Token", tok)], str(i))
+        assert retired.value.status == 410 and retired.value.code == "reservation_retired"
+        with pytest.raises(ReservationError) as foreign:
+            core.status([("X-Slot-Token", tok)], "unrelated")
+        assert foreign.value.status == 403

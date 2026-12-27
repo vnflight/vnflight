@@ -6,8 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from scripted_game import install_virtual_host_clock
 from test_command_eviction_http import CounterPeer
-from test_input_retirement_http import bridge
+from test_input_retirement_http import bridge, shim
 from vnflight.client import BridgeClient
 
 
@@ -38,37 +39,37 @@ def test_nonce_confirmation_uses_the_remaining_caller_budget(bridge, monkeypatch
         assert budget - 1 < observed[0]["caller_timeout"] <= timeout
 
 
-def test_a_save_receipt_after_six_seconds_is_confirmed_without_repeating(bridge):
+def test_a_save_receipt_after_six_seconds_is_confirmed_without_repeating(bridge, monkeypatch):
+    clock = install_virtual_host_clock(monkeypatch, server=bridge)
     peer = CounterPeer(bridge)
-    calls, failures = [], []
-    stop = threading.Event()
+    calls = []
+
     def save(name, args):
         calls.append(args["slot"])
-        stop.wait(6)
         return dict(success=True, slot=args["slot"])
+
     peer.namespace["_vnf_add_command_handler"]("save", save)
-    def worker():
-        try:
-            while not stop.is_set():
-                if peer.dispatch():
-                    return
-                stop.wait(.01)
-        except Exception as exc:
-            failures.append(exc)
-    thread = threading.Thread(target=worker)
-    thread.start()
-    started = time.monotonic()
-    try:
-        result = peer.client.command("save", slot="owned-slow-save", _deadline=time.monotonic() + 12)
-    finally:
-        # Do not wake the simulated native save early when the old client
-        # incorrectly returns after five seconds.
-        thread.join(8)
-        stop.set()
-        thread.join(2)
-    assert not failures and not thread.is_alive()
+    orig_post = peer.client._post
+
+    def post_and_schedule_slow_save(path, body, **kwargs):
+        answer = orig_post(path, body, **kwargs)
+        if path == "/command" and answer[0] == 200:
+            def consume_now():
+                code, polled = shim(peer.client, "GET", "command")
+                assert code == 200 and polled["command"] is not None
+                cmd = polled["command"]
+                peer.dispatches.append(cmd["nonce"])
+                ns = peer.namespace
+                assert ns["_vnf_buffer_polled_command"](cmd, ns["_vnf_runtime"].command_poll_epoch)
+                clock.after(6.0, ns["_vnf_execute_pending_command"])
+            clock.after(0.02, consume_now)
+        return answer
+
+    peer.client._post = post_and_schedule_slow_save
+    started = clock.monotonic()
+    result = peer.client.command("save", slot="owned-slow-save", _deadline=started + 12)
     assert result["success"] and result["slot"] == "owned-slow-save", result
-    assert calls == ["owned-slow-save"] and time.monotonic() - started < 10
+    assert calls == ["owned-slow-save"] and 6.0 <= clock.monotonic() - started < 10
 
 
 @pytest.mark.parametrize("initially_down", [False, True])

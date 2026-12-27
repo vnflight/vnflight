@@ -147,45 +147,79 @@ def runtime_process_state(roots, project=None, *, creator=None):
     return 'unknown'
 
 
-def _windows_process_rows():
-    """Unicode Toolhelp census; inaccessible identities remain unknown.
+_WIN32_OWNERSHIP_KERNEL = None
 
-    https://learn.microsoft.com/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w
-    """
+
+def _windows_ownership_kernel():
+    """Return a cached kernel32 binding and Toolhelp entry structure on Windows."""
+    global _WIN32_OWNERSHIP_KERNEL
+    if _WIN32_OWNERSHIP_KERNEL is not None:
+        return _WIN32_OWNERSHIP_KERNEL
     from ctypes import wintypes as w
+
     class Entry(ctypes.Structure):
-        _fields_ = [('dwSize', w.DWORD), ('cntUsage', w.DWORD), ('pid', w.DWORD),
-                    ('heap', ctypes.c_size_t), ('module', w.DWORD), ('threads', w.DWORD),
-                    ('parent', w.DWORD), ('priority', w.LONG), ('flags', w.DWORD),
-                    ('name', w.WCHAR * 260)]
+        _fields_ = [
+            ('dwSize', w.DWORD), ('cntUsage', w.DWORD), ('pid', w.DWORD),
+            ('heap', ctypes.c_size_t), ('module', w.DWORD), ('threads', w.DWORD),
+            ('parent', w.DWORD), ('priority', w.LONG), ('flags', w.DWORD),
+            ('name', w.WCHAR * 260),
+        ]
+
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateToolhelp32Snapshot.argtypes = (w.DWORD, w.DWORD)
     kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
-    kernel.CloseHandle.argtypes = (w.HANDLE,)
     for name in ('Process32FirstW', 'Process32NextW'):
         fn = getattr(kernel, name)
         fn.argtypes, fn.restype = (w.HANDLE, ctypes.POINTER(Entry)), w.BOOL
+    kernel.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    kernel.WaitForSingleObject.argtypes = (w.HANDLE, w.DWORD)
+    kernel.WaitForSingleObject.restype = w.DWORD
+    kernel.GetProcessTimes.argtypes = (w.HANDLE,) + (ctypes.POINTER(w.FILETIME),) * 4
+    kernel.QueryFullProcessImageNameW.argtypes = (
+        w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)
+    )
+    _WIN32_OWNERSHIP_KERNEL = (kernel, Entry)
+    return _WIN32_OWNERSHIP_KERNEL
+
+
+def _windows_toolhelp_entries():
+    """Fast Unicode Toolhelp snapshot of (pid, parent_pid, name) without per-PID opens."""
+    kernel, entry_cls = _windows_ownership_kernel()
     snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
     if snapshot == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
+    rows = []
     try:
-        entry = Entry()
+        entry = entry_cls()
         entry.dwSize = ctypes.sizeof(entry)
         more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            try:
-                row = read_owned_process(entry.pid)
-            except ProcessLookupError:
-                row = None
-            except (OSError, ValueError):
-                row = {'pid': entry.pid}
-            if row is not None:
-                yield dict(row, name=entry.name, parent_pid=entry.parent)
+            rows.append({'pid': int(entry.pid), 'parent_pid': int(entry.parent), 'name': entry.name})
             more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
         if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel.CloseHandle(snapshot)
+    return rows
+
+
+def _windows_process_rows():
+    """Unicode Toolhelp census; inaccessible identities remain unknown.
+
+    https://learn.microsoft.com/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w
+    """
+    for item in _windows_toolhelp_entries():
+        pid = item['pid']
+        try:
+            row = read_owned_process(pid)
+        except ProcessLookupError:
+            row = None
+        except (OSError, ValueError):
+            row = {'pid': pid}
+        if row is not None:
+            yield dict(row, name=item['name'], parent_pid=item['parent_pid'])
 
 
 def _windows_command_lines(pids):
@@ -358,11 +392,7 @@ def process_started_at(record):
 
 @contextmanager
 def _owned_windows_handle(pid, terminate=False):
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel, _ = _windows_ownership_kernel()
     handle = kernel.OpenProcess(0x1000 | 0x100000 | (1 if terminate else 0), False, pid)
     if not handle:
         error = ctypes.get_last_error()
@@ -377,9 +407,6 @@ def _owned_windows_handle(pid, terminate=False):
 
 def _windows_handle_exited(kernel, handle, timeout_ms=0):
     """Confirm exit from the retained handle, with a bounded optional wait."""
-    from ctypes import wintypes
-    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    kernel.WaitForSingleObject.restype = wintypes.DWORD
     result = kernel.WaitForSingleObject(handle, timeout_ms)
     if result not in (0, 258):
         raise OSError('Process signal state unavailable')
@@ -393,7 +420,6 @@ def _windows_handle_alive(kernel, handle):
 
 def _windows_creation_ticks(kernel, handle):
     from ctypes import wintypes
-    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
     creation, exit_time, system, user = [wintypes.FILETIME() for _ in range(4)]
     if not kernel.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_time),
                                   ctypes.byref(system), ctypes.byref(user)):
@@ -407,7 +433,6 @@ def _owned_windows_identity(kernel, handle, pid):
         raise ProcessLookupError(pid)
     try:
         ticks = _windows_creation_ticks(kernel, handle)
-        kernel.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
         buffer = ctypes.create_unicode_buffer(32768)
         size = wintypes.DWORD(len(buffer))
         if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
@@ -654,7 +679,7 @@ def read_owned_process(pid):
 def capture_spawned_process(process):
     """Capture authority while Popen still owns the child handle/unreaped PID."""
     if os.name == 'nt':
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel, _ = _windows_ownership_kernel()
         return _owned_windows_identity(kernel, process._handle, process.pid)
     # Do not poll/wait first: a POSIX child cannot reuse its PID before reap.
     return read_owned_process(process.pid)
@@ -675,7 +700,7 @@ def adopt_spawned_process(spawned, reported_pid):
     try:
         child = read_owned_process(reported_pid)
         if os.name == 'nt':
-            parent = next((row.get('parent_pid') for row in _windows_process_rows()
+            parent = next((row.get('parent_pid') for row in _windows_toolhelp_entries()
                            if row['pid'] == reported_pid), None)
         elif Path('/proc').is_dir():
             fields = Path('/proc/{}/stat'.format(reported_pid)).read_text().rsplit(')', 1)[1].split()
@@ -711,15 +736,16 @@ def _linux_parent_rows():
 def _launch_census_rows():
     """(taken, rows) for capture_launched_children, or None on another platform.
 
-    Windows rows carry their identity, read after the snapshot: ``taken`` is
-    the snapshot moment, and a process created after it may have taken a
-    listed child's PID. Linux rows carry the session and the start ticks the
+    Windows rows read parent linkage from the Toolhelp snapshot first and query
+    native identity only for matching descendants: ``taken`` is recorded
+    immediately before taking the snapshot, so any process created during or
+    after snapshot enumeration that reuses a listed child's PID is rejected by
+    ``created_at > taken``. Linux rows carry the session and the start ticks the
     identity read must match.
     """
     if os.name == 'nt':
         taken = time.time() + 11644473600
-        return taken, [dict(row, identity={key: row.get(key) for key in ('pid', 'created_at', 'executable')})
-                       for row in _windows_process_rows()]
+        return taken, _windows_toolhelp_entries()
     if Path('/proc').is_dir():
         return None, list(_linux_parent_rows())
     return None
@@ -774,7 +800,7 @@ def capture_launched_children(launcher, *, handle_held=True):
                     identity = read_owned_process(row['pid'])
                 except (OSError, ValueError):
                     continue
-                if identity.get('linux_start_ticks') != row.get('ticks'):
+                if 'ticks' in row and identity.get('linux_start_ticks') != row.get('ticks'):
                     continue  # Not the process the census listed under this parent.
             if (not _valid_owned_record(identity) or identity['created_at'] < parent['created_at']
                     or (taken is not None and identity['created_at'] > taken)):

@@ -2067,17 +2067,6 @@ def _format_wait_text_core(data: dict, fmt: str = "text", surface=None) -> dict:
     return out
 
 
-def _has_actionable_wait_buttons(buttons: Any) -> bool:
-    if not isinstance(buttons, list):
-        return False
-    return any(
-        isinstance(button, dict)
-        and bool(str(button.get("label") or "").strip())
-        and not item_is_disabled(button)
-        for button in buttons
-    )
-
-
 def _has_actionable_wait_pending(pending: Any) -> bool:
     if not isinstance(pending, dict):
         return False

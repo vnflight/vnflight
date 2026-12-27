@@ -26,7 +26,7 @@ from shim_spec_helpers import (
     scrape,
     shim,
 )
-from test_shim_static import exec_shim_nodes, load_shim_functions, shim_nodes
+from shim_spec_helpers import exec_shim_nodes, load_shim_functions, shim_nodes
 
 
 class Function:
@@ -452,7 +452,7 @@ def test_sor_safe_launch_id_validation_and_direct_launch_env_precedence(
 ) -> None:
     import json
     import time
-    from test_shim_static import _launch_file_namespace, _set_launch_env, _write_launch_json
+    from shim_spec_helpers import _launch_file_namespace, _set_launch_env, _write_launch_json
     from vnflight.lib import LAUNCH_FILE_NAME
 
     for lid, is_safe in (
@@ -584,7 +584,7 @@ def test_sor_prompt_showings_bodyless_options_ticking_clocks_and_screenshot_boun
         prompt_pipeline,
         screen_text_rows,
     )
-    from test_shim_static import function_node, parse_shim_python
+    from shim_spec_helpers import function_node, parse_shim_python
 
     shown, call = [], [object()]
     row = {"_tag": "owned_q", "texts": []}
@@ -817,13 +817,11 @@ def test_sor_game_menu_prompt_exclusion_transient_ui_text_and_slider_author_alt(
             eng.p.bridge._durability.close()
 
 
-def test_sor_markup_line_breaks_inline_images_inventory_failures_and_defaults() -> None:
-    import ast as py_ast
+def test_sor_markup_load_shim_functions_vnf() -> None:
     import copy
     import traceback
     import native_text_model
     from shim_spec_helpers import plain_text_shim
-    from test_shim_static import SHIM, function_node, parse_shim_python
     from vnflight.format import _story_echo_key, build_wait_data, format_pending_text
 
     ns_pt = load_shim_functions("_vnf_plain_text", namespace={"renpy": NS(text=NS(extras=native_text_model))})
@@ -878,6 +876,11 @@ def test_sor_markup_line_breaks_inline_images_inventory_failures_and_defaults() 
     sts_m["skills"]["sword"] = 99
     assert cap_res == ([{"name": "Sword", "stats": {"damage": 4}}], {"health": 12, "skills": {"sword": 2}})
 
+
+def test_sor_markup_snapshot_pipeline_vnf_capture() -> None:
+    import ast as py_ast
+    from shim_spec_helpers import SHIM, function_node, parse_shim_python
+
     pipe_un = snapshot_pipeline()
     try:
         pipe_un.ns["_vnf_capture_inventory_stats"] = lambda: (None, None)
@@ -913,24 +916,8 @@ def test_sor_markup_line_breaks_inline_images_inventory_failures_and_defaults() 
         assert ns_dc["_vnf_detect_context"](snapshot_only=True)["available_commands"] == ["return", "save", "load", "quit"]
 
 
-def test_sor_multiline_input_reload_saves_callbacks_observer_isolation_and_detached_inputs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import ast as py_ast
-    import builtins
-    import itertools
-    import re
-    from shim_spec_helpers import (
-        Button,
-        Return,
-        arm_nvl_choice,
-        binding_revision_surface,
-        legacy_input_fixture,
-        nvl_choice_scroll_pipeline,
-        scroll_nvl_choice,
-    )
-    from test_shim_static import SHIM, parse_shim_python
-
+def test_sor_multiline_join_mlin_load_shim() -> None:
+    from shim_spec_helpers import SHIM, parse_shim_python
     class _MlIn:
         def __init__(self, ln: int) -> None:
             self.content, self.caret_pos, self.old_caret_pos, self.editable, self.multiline, self.length = "", 0, 0, True, True, ln
@@ -989,6 +976,8 @@ def test_sor_multiline_input_reload_saves_callbacks_observer_isolation_and_detac
         ns_sb["_vnf_apply_initial_save_slot"]()
     assert cls_sb[0][0] == "receipt" and cls_sb[0][1][1] == "failed" and "Run1" in cls_sb[0][2]["reason"] and cls_sb[-1] == "quit"
 
+
+def test_sor_multiline_load_shim_functions_throw() -> None:
     lgs_ee: list[Any] = []
     ns_ee = load_shim_functions("_vnf_engine_entry", namespace={"_vnf_time_module": NS(time=lambda: 1), "_vnf_log": lgs_ee.append, "_VNF_CONTROL_EXCEPTIONS": ()})
     fn1, fn2 = (lambda: (_ for _ in ()).throw(ValueError("obs"))), (lambda: (_ for _ in ()).throw(ValueError("obs")))
@@ -1003,10 +992,7 @@ def test_sor_multiline_input_reload_saves_callbacks_observer_isolation_and_detac
         assert evs_pr[0]["reason"] == ("setup_applied_choice_unreachable" if app_f else "control_unavailable")
 
 
-def test_sor_scroll_observation_deadlines_masked_logs_detached_inputs_and_reserved_builtins(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import ast as py_ast
+def test_sor_scroll_nvl_choice_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
     import builtins
     import itertools
     from shim_spec_helpers import (
@@ -1019,7 +1005,6 @@ def test_sor_scroll_observation_deadlines_masked_logs_detached_inputs_and_reserv
         request_mode_fixture,
         scroll_nvl_choice,
     )
-    from test_shim_static import parse_shim_python
 
     for fail_m in ("no_draw", "crop", "exception"):
         p_sc = nvl_choice_scroll_pipeline()
@@ -1063,6 +1048,21 @@ def test_sor_scroll_observation_deadlines_masked_logs_detached_inputs_and_reserv
     finally:
         e_br.p.bridge._durability.close()
 
+
+def test_sor_scroll_legacy_input_fixture_vnf(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ast as py_ast
+    from shim_spec_helpers import (
+        Button,
+        Return,
+        arm_nvl_choice,
+        binding_revision_surface,
+        legacy_input_fixture,
+        nvl_choice_scroll_pipeline,
+        request_mode_fixture,
+        scroll_nvl_choice,
+    )
+    from shim_spec_helpers import parse_shim_python
+
     for pres in (False, True):
         ns_li, req_li, old_w, evs_li, cls_li, st_li, _ = legacy_input_fixture(changed=True)
         ow_li = ns_li["_vnf_screen_input_owner"][0]
@@ -1098,7 +1098,7 @@ def test_sor_scroll_observation_deadlines_masked_logs_detached_inputs_and_reserv
 
 def test_sor_python_display_say_nesting_interpolation_and_empty_window_dedup() -> None:
     import re
-    from test_shim_static import _FakeMenuNode, _FakeSayNode, _character_callback_env
+    from shim_spec_helpers import _FakeMenuNode, _FakeSayNode, _character_callback_env
 
     for eng_v in ((6, 99, 12), (7, 5, 2), (8, 5, 2)):
         cb, pushed = _character_callback_env(node=_FakeSayNode(), last_say_who="stale", last_say_what="Previous line", engine_version=eng_v)
@@ -1168,7 +1168,7 @@ def test_sor_python_display_say_nesting_interpolation_and_empty_window_dedup() -
 
 
 def test_sor_public_state_progress_retention_and_empty_window_say_dedup() -> None:
-    from test_shim_static import _FakeMenuNode, _FakeSayNode, _character_callback_env
+    from shim_spec_helpers import _FakeMenuNode, _FakeSayNode, _character_callback_env
     from vnflight.format import build_state_data
 
     pipe_pr = snapshot_pipeline()
@@ -1204,7 +1204,7 @@ def test_sor_public_state_progress_retention_and_empty_window_say_dedup() -> Non
 
 
 def test_sor_character_callback_raw_fallback_nvl_and_user_initiated_branches() -> None:
-    from test_shim_static import _FakeCharacter, _FakeMenuNode, _FakeSayNode, _character_callback_env
+    from shim_spec_helpers import _FakeCharacter, _FakeMenuNode, _FakeSayNode, _character_callback_env
 
     logs_cb: list[str] = []
     nvl_kind_char = NS(mode="adv", display_args=None, kind=NS(name="nvl_narrator"))
@@ -1293,3 +1293,2493 @@ def test_sor_names_setting_none_and_empty_transient_layer_return_none() -> None:
     assert ns_tr["_vnf_transient_text"]() is None
     layers["transient"] = []
     assert ns_tr["_vnf_transient_text"]() is None
+
+
+def _prompt_pipeline(awaited: Any) -> Any:
+    from screen_snapshot_helpers import snapshot_pipeline
+
+    s = snapshot_pipeline()
+    s.ns["_vnf_called_screen_owner"] = lambda **_kw: awaited
+    return s
+
+
+def _screen_text_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return [e for e in result["wire"] if e["type"] == "screen_text"]
+
+
+def test_sor_prompt_body_due_tags_called_screen_transcript_and_frame_dims() -> None:
+    import ast
+    from shim_spec_helpers import function_node, parse_shim_python
+    prompt_pipeline, screen_text_rows = _prompt_pipeline, _screen_text_rows
+
+    due_fn = load_shim_functions("_vnf_prompt_body_due_tags")["_vnf_prompt_body_due_tags"]
+
+    def _due(tags: list[str], rows: list[dict[str, Any]], shown: list[Any], showing: list[Any], action: tuple[int, bool] = (0, True)) -> set[str]:
+        serial, drawn = action
+        return due_fn(tags, rows, shown, showing=lambda _t: showing[0], drawn=serial if drawn else serial - 1, context=(None, None))
+
+    shown_q, call_q = [], [object()]
+    row_q = {"_tag": "owned_q", "texts": ["Alpha?"]}
+    assert _due(["owned_q"], [row_q], shown_q, call_q) == {"owned_q"}
+    call_q[0], row_q["texts"] = object(), ["Beta?"]
+    assert _due(["owned_q"], [row_q], shown_q, call_q) == {"owned_q"} and _due(["owned_q"], [row_q], shown_q, call_q) == set()
+
+    shown_l, call_l = [], [object()]
+    row_l = {"_tag": "owned_letter", "texts": ["Page one. 10:00"]}
+    assert _due(["owned_letter"], [row_l], shown_l, call_l) == {"owned_letter"}
+    row_l["texts"] = ["Page one. 10:01"]
+    assert _due(["owned_letter"], [row_l], shown_l, call_l) == set()
+    assert _due(["owned_letter"], [row_l], shown_l, call_l, action=(1, False)) == set()
+    row_l["texts"] = ["Page two. 10:01"]
+    assert _due(["owned_letter"], [row_l], shown_l, call_l, action=(1, True)) == {"owned_letter"}
+    row_l["texts"] = ["Page two. 10:02"]
+    assert _due(["owned_letter"], [row_l], shown_l, call_l, action=(1, True)) == set()
+    assert _due(["owned_letter"], [row_l], shown_l, call_l, action=(2, True)) == set()
+    row_l["texts"] = ["Page two. 10:04"]
+    assert _due(["owned_letter"], [row_l], shown_l, call_l, action=(3, False)) == set()
+    row_l["texts"] = ["Page three. 10:04"]
+    assert _due(["owned_letter"], [row_l], shown_l, call_l, action=(3, True)) == {"owned_letter"}
+
+    for modal in (False, True):
+        sp = prompt_pipeline("owned_q")
+        try:
+            b_box = [object()]
+            sp.ns["_vnf_called_screen_owner"] = lambda binding_=False, _b=b_box, **kw: _b[0] if (binding_ or kw.get("binding")) else "owned_q"
+            r1 = sp.scrape("owned_q", text="Owned alpha?", modal=modal, button=True)
+            assert [r["texts"] for r in screen_text_rows(r1)] == [["Owned alpha?"]]
+            b_box[0] = object()
+            r2 = sp.scrape("owned_q", text="Owned beta?", modal=modal, button=True)
+            assert [r["texts"] for r in screen_text_rows(r2)] == [["Owned beta?"]] and r2["wait"]["story"][-1]["text"] == "Owned beta?"
+            b_box[0] = object()
+            assert not screen_text_rows(sp.scrape("owned_q", text="Owned beta?", modal=modal, button=True))
+        finally:
+            sp.p.bridge._durability.close()
+
+    sp_pg = prompt_pipeline("owned_letter")
+    try:
+        b_pg = [object()]
+        sp_pg.ns["_vnf_called_screen_owner"] = lambda binding_=False, **kw: b_pg[0] if (binding_ or kw.get("binding")) else "owned_letter"
+        rt_pg = sp_pg.ns["_vnf_runtime"]
+        rt_pg.drag_frame_serial, rt_pg.click_render_pending = 5, None
+        sp_pg.ns["_vnf_native_pending"] = lambda *_k: False
+        assert [r["texts"] for r in screen_text_rows(sp_pg.scrape("owned_letter", text="Owned page one.", modal=True, button=True))] == [["Owned page one."]]
+        load_shim_functions("_vnf_note_prompt_action", namespace=sp_pg.ns)["_vnf_note_prompt_action"]()
+        load_shim_functions("_vnf_note_interact_core", namespace=sp_pg.ns)["_vnf_note_interact_core"]()
+        rt_pg.drag_frame_serial = 6
+        assert [r["texts"] for r in screen_text_rows(sp_pg.scrape("owned_letter", text="Owned page two.", modal=True, button=True))] == [["Owned page two."]]
+        assert not screen_text_rows(sp_pg.scrape("owned_letter", text="Owned page two!", modal=True, button=True))
+    finally:
+        sp_pg.p.bridge._durability.close()
+
+    mod_tree = parse_shim_python()
+    for fn_name in ("_vnf_run_agent_action", "_vnf_cmd_drag"):
+        assert any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_vnf_note_prompt_action" for n in ast.walk(function_node(mod_tree, fn_name)))
+    assert load_shim_functions("_vnf_state_lifetimes")["_vnf_state_lifetimes"]()["runtime"]["prompt_action"] == ("process", None)
+    dims = load_shim_functions("_vnf_frame_dims")["_vnf_frame_dims"]
+    assert dims((1280, 720), (1920, 1080)) == (1280, 720) and dims((1280, 720), (1920, 360)) == (640, 360)
+    for py2_fn in ("_vnf_prompt_showing", "_vnf_note_prompt_action", "_vnf_prompt_drawn_action", "_vnf_prompt_body_due_tags", "_vnf_legacy_screenshot_bytes"):
+        assert not [n for n in ast.walk(function_node(mod_tree, py2_fn)) if isinstance(n, ast.JoinedStr)]
+
+
+def _build_direct_pause_harness() -> tuple[Any, ...]:
+    from shim_spec_helpers import Button, Container, Return, Text
+
+    class _Jump:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __call__(self) -> None:
+            raise RuntimeError("owned jump")
+
+    class _Call(_Jump):
+        pass
+
+    class _Curry:
+        def __init__(self, callable_: Any, *args: Any) -> None:
+            self.callable, self.args, self.kwargs = callable_, args, {}
+
+    class _Fn(_Curry):
+        pass
+
+    def _owned_jumps(_label: str) -> None:
+        raise RuntimeError("owned ui.jumps")
+
+    def _owned_call(_label: str, *_args: Any) -> None:
+        raise RuntimeError("owned renpy.call")
+
+    def _start(s: Any, kind: str, called: str | None = None, with_transition: bool = False) -> None:
+        s.called[0] = called
+        s.ns["renpy"].exports.current_interact_type = lambda: kind
+        s.ns["renpy"].game.interface.trans_pause = with_transition
+        s.p.contexts[-1].interacting = True
+        load_shim_functions("_vnf_note_interaction_start", namespace=s.ns)["_vnf_note_interaction_start"]()
+
+    def _scrape(s: Any) -> tuple[list[Any], dict[str, Any]]:
+        post = len(s.wire)
+        s.ns["_vnf_scrape_visible_screens"](force=True)
+        rows = [r["texts"] for r in _screen_text_rows({"wire": s.wire[post:]})]
+        return rows, s.p.bridge.get_state()["game_state"]
+
+    def _pause(s: Any, timed: bool = False, hard: bool = False) -> None:
+        s.ns["_vnf_runtime"].pause_scopes[:] = [{
+            "context": s.p.contexts[-1],
+            "source": "script" if timed else "bare",
+            "hard": hard,
+            "dismiss_pause": True,
+            "resolved_delay": 2.0 if timed else None,
+        }]
+        _start(s, "pause")
+
+    class _SayBehavior:
+        def __init__(self, dismiss: tuple[str, ...] = ("dismiss",), allow_dismiss: Any = None) -> None:
+            self.dismiss, self.allow_dismiss = list(dismiss), allow_dismiss
+
+    class _GameSayBehavior(_SayBehavior):
+        pass
+
+    class _DismissBehavior:
+        def __init__(self, keysym: str = "dismiss", action: Any = None, modal: bool = True) -> None:
+            self.keysym, self.modal = keysym, modal
+            self.action = Return(True) if action is None else action
+
+    class _GameKeymap(dict):  # type: ignore[type-arg]
+        lookups: list[Any] = []
+        def __getitem__(self, name: Any) -> Any:
+            self.lookups.append(name)
+            return super().__getitem__(name)
+        def __contains__(self, name: Any) -> bool:
+            self.lookups.append(name)
+            return super().__contains__(name)
+
+    def _pipe() -> Any:
+        s = _prompt_pipeline(None)
+        s.called = [None]
+        s.ns["_vnf_called_screen_owner"] = lambda **_kw: s.called[0]
+        s.ns["renpy"].game.interface = type("Interface", (), {"trans_pause": False})()
+        s.p.contexts[-1].info = NS()
+        reg = s.ns["_vnf_runtime"].action_binding_types
+        for cls, nm in ((_Jump, "Jump"), (_Call, "Call"), (_Curry, "Curry"), (_Fn, "Function")):
+            reg[(False, id(cls))] = (cls, nm)
+        reg[("control_flow",)] = [(_owned_jumps, "jump"), (_owned_call, "call")]
+        s.ns["_vnf_runtime"].pause_scopes = []
+        cfg = s.ns["renpy"].config
+        cfg.keymap = {"dismiss": ["mouseup_1", "K_RETURN"], "dismiss_hard_pause": []}
+        cfg.default_keymap, cfg.pad_bindings, cfg.map_pad_event = {}, {"pad_a_press": ["dismiss", "button_select"]}, None
+        return s
+
+    def _drawn(s: Any, *widgets: Any) -> None:
+        beh, cfg = s.ns["renpy"].display.behavior, s.ns["renpy"].config
+        beh.SayBehavior, beh.DismissBehavior, beh.event_cache = _SayBehavior, _DismissBehavior, {}
+        def _comp(key: Any, kd: Any) -> str:
+            if isinstance(key, (list, tuple)):
+                return "(False)" if not key else "(" + " or ".join(_comp(k, kd) for k in key) + ")"
+            for attr in ("keymap", "default_keymap"):
+                mp = getattr(cfg, attr, None) or {}
+                if key in mp:
+                    return _comp(mp[key], kd)
+            return "(False)" if (key is None or key.split("_")[0] in ("pad", "joy")) else "(ev.type == 1025)"
+        beh.compile_event = _comp
+        s.ns["renpy"].display.focus.focus_list[:] = [NS(widget=w, arg=None, x=0, y=0, w=0, h=0, screen=None) for w in widgets]
+
+    def _direct(s: Any, act: Any, *widgets: Any) -> tuple[Any, Any]:
+        _start(s, "say"); _scrape(s)
+        s.p.screens["door"] = Container(Text("Owned which door?"), Button("Owned open", act))
+        _drawn(s, *widgets); _start(s, "pause")
+        return _scrape(s)
+
+    return (_SayBehavior, _GameSayBehavior, _DismissBehavior, _GameKeymap, _pipe, _drawn, _direct, _start, _scrape, _pause, _Call, _Jump, Return, Container, Text, Button)
+
+
+def test_sor_direct_pause_click_dismissal_and_unproven_consumer_guards() -> None:
+    (_SayBehavior, _GameSayBehavior, _DismissBehavior, _GameKeymap, _pipe, _drawn, _direct, r17_start, r17_scrape, r19_pause, Call, Jump, Return, Container, Text, Button) = _build_direct_pause_harness()
+
+    for act in (Jump("next"), Call("next"), Return("x")):
+        rows, gs = _direct(_pipe(), act)
+        assert rows == [["Owned which door?"]] and gs["awaited_screens"] == ["door"]
+
+    for w in (_SayBehavior(), _DismissBehavior(), _DismissBehavior("K_ESCAPE")):
+        for act, exp_aw in ((Jump("next"), False), (Call("next"), False), (Return("x"), True)):
+            rows, gs = _direct(_pipe(), act, w)
+            assert (gs.get("awaited_screens") == ["door"]) is exp_aw and rows == ([["Owned which door?"]] if exp_aw else [])
+
+    veto_fn = lambda: (_ for _ in ()).throw(AssertionError("never run"))
+    for uw in (
+        _SayBehavior(dismiss=("dismiss_hard_pause",)), _DismissBehavior("dismiss_hard_pause"),
+        _SayBehavior(allow_dismiss=veto_fn), _GameSayBehavior(),
+        _DismissBehavior(action=veto_fn, modal=False), _DismissBehavior(action=veto_fn),
+        _DismissBehavior(action=Jump("elsewhere")), _SayBehavior(allow_dismiss=lambda: False),
+        _DismissBehavior(action=lambda: None, modal=False),
+    ):
+        rows, gs = _direct(_pipe(), Jump("next"), uw)
+        assert rows == [["Owned which door?"]] and gs["awaited_screens"] == ["door"]
+
+    s_hud = _pipe()
+    s_hud.p.screens["hud"] = Container(Text("Owned gold 3"), Button("Owned map", Jump("map")))
+    r17_start(s_hud, "say"); r17_scrape(s_hud); _drawn(s_hud); r17_start(s_hud, "pause")
+    assert r17_scrape(s_hud)[0] == [] and "awaited_screens" not in r17_scrape(s_hud)[1]
+
+    for timed in (False, True):
+        sp = _pipe(); r17_start(sp, "say"); r17_scrape(sp)
+        sp.p.screens["door"] = Container(Text("Owned which door?"), Button("Owned open", Jump("map")))
+        _drawn(sp); r19_pause(sp, timed=timed)
+        assert "awaited_screens" not in r17_scrape(sp)[1]
+
+
+def test_sor_direct_pause_keymap_pad_bindings_and_untrusted_mapping_storage() -> None:
+    (_SayBehavior, _GameSayBehavior, _DismissBehavior, _GameKeymap, _pipe, _drawn, _direct, _st, _sc, _pa, _Call, Jump, Return, _Co, _Te, _Bu) = _build_direct_pause_harness()
+
+    for dis, exp_aw in (([], True), (["mouseup_1"], False), (["K_RETURN"], False)):
+        for kind in ("say", "dismiss"):
+            sk = _pipe()
+            sk.ns["renpy"].config.keymap, sk.ns["renpy"].config.pad_bindings = {"dismiss": dis}, {}
+            wk = _SayBehavior() if kind == "say" else _DismissBehavior(action=Return(True), modal=False)
+            assert (_direct(sk, Jump("next"), wk)[1].get("awaited_screens") == ["door"]) is exp_aw
+
+    for pb, mp_ev, exp_aw in (({"pad_a_press": ["dismiss"]}, None, False), ({"pad_a_press": ["button_select"]}, None, True), ({"pad_a_press": ["dismiss"]}, lambda _n: [], True)):
+        spad = _pipe()
+        spad.ns["renpy"].config.keymap, spad.ns["renpy"].config.pad_bindings, spad.ns["renpy"].config.map_pad_event = {"dismiss": ["pad_a_press"]}, pb, mp_ev
+        assert (_direct(spad, Jump("next"), _SayBehavior())[1].get("awaited_screens") == ["door"]) is exp_aw
+
+    sh1, sh2 = _pipe(), _pipe()
+    sh2.ns["renpy"].config.keymap["dismiss_hard_pause"] = ["mouseup_1"]
+    assert _direct(sh1, Jump("next"), _SayBehavior(dismiss=("dismiss_hard_pause",)))[1]["awaited_screens"] == ["door"]
+    assert "awaited_screens" not in _direct(sh2, Jump("next"), _SayBehavior(dismiss=("dismiss_hard_pause",)))[1]
+
+    for storage in ("keymap", "pad_bindings"):
+        sg = _pipe()
+        if storage == "keymap":
+            sg.ns["renpy"].config.keymap = _GameKeymap(dismiss=["mouseup_1"])
+        else:
+            sg.ns["renpy"].config.keymap, sg.ns["renpy"].config.pad_bindings = {"dismiss": ["pad_a_press"]}, _GameKeymap(pad_a_press=["dismiss"])
+        _GameKeymap.lookups[:] = []
+        _, st_g = _direct(sg, Jump("next"), _DismissBehavior(action=Return(True), modal=False))
+        assert _GameKeymap.lookups == [] and st_g.get("awaited_screens") == ["door"]
+
+
+def test_sor_curried_render_tick_vnf() -> None:
+    from sdk_action_bindings import install
+    from shim_spec_helpers import TIMED_ENGINES as ENGINES, decision_timer, sdk_fixture
+    def _curried(engine: str, kind: str) -> tuple[Any, Any]:
+        def _jump(_label: Any) -> None:
+            raise AssertionError("never called")
+
+        def _call(_label: Any, *_a: Any, **_k: Any) -> None:
+            raise AssertionError("never called")
+
+        def _jumps(_label: Any, _tr: Any = None) -> None:
+            raise AssertionError("never called")
+
+        q = decision_timer(engine, mode="auto")
+        q.ns["renpy"].exports = NS(jump=_jump, call=_call)
+        q.ns["renpy"].ui = NS(_jumps=_jumps, _returns=lambda v: v)
+        sdk = install(q.ns, sdk_fixture(engine))
+        curry = sdk.Partial if hasattr(sdk, "Partial") else sdk.Curry
+        q.ns["_vnf_timer_descriptions"]["owned_timeout"] = "You hesitate too long"
+        act = {
+            "ui.jumps": lambda: curry(_jumps, "owned_timeout"),
+            "renpy.partial(renpy.jump)": lambda: curry(_jump, "owned_timeout"),
+            "Function(renpy.jump)": lambda: sdk.Function(_jump, "owned_timeout"),
+            "Function(renpy.call)": lambda: sdk.Function(_call, "owned_timeout", 1),
+        }[kind]()
+        return q, act
+
+    for eng in ("6.99.4", "7.4.11", "7.5.2", "8.5.2"):
+        for kind in ("ui.jumps", "renpy.partial(renpy.jump)", "Function(renpy.jump)", "Function(renpy.call)"):
+            q, act = _curried(eng, kind)
+            q.p.timer.function = act
+            q.render(0); q.tick(0); q.tick(10)
+            tm = q.ns["_vnf_timed_metadata"]()
+            assert not q.p.fired and not q.faults and tm["held"] and tm["mode"] == "auto"
+            assert tm["outcomes"] == [{"kind": "call" if kind.endswith("call)") else "jump", "target": "owned_timeout", "description": "You hesitate too long"}]
+
+    qc, _ = _curried("8.5.2", "ui.jumps")
+    sdk_c = install(qc.ns, "8.5.2")
+    for act_c in (
+        sdk_c.Jump("t"), sdk_c.Return(1), sdk_c.Partial(qc.ns["renpy"].ui._jumps, "t"),
+        sdk_c.Partial(qc.ns["renpy"].ui._returns, 1), sdk_c.Function(qc.ns["renpy"].exports.call, "t"),
+        sdk_c.Function(lambda: None), sdk_c.SetVariable("owned", 1), sdk_c.Hide("x"), type("Jump", (), {"label": "t"})(),
+    ):
+        assert qc.ns["_vnf_timer_can_end_decision"](act_c) == (qc.ns["_vnf_timer_outcome"](act_c)["kind"] in ("jump", "call", "return"))
+
+
+def test_sor_curried_decision_timer_type_exec() -> None:
+    import ast
+    from engine_inventory import sdk_fact
+    from shim_spec_helpers import TIMED_ENGINES as ENGINES, decision_timer, sdk_fixture
+    from vnflight.format import build_wait_data, format_wait_text
+
+    for eng in ENGINES:
+        for hidden in (False, True):
+            qt = decision_timer(eng, kind="screen")
+            cls_nodes = ast.parse(sdk_fact(eng, "display/transition.py:Transition,Dissolve")).body
+            disp_cls = type("Displayable", (), {"__init__": lambda self, **_k: None})
+            qt.p.renpy.display.core.Displayable = disp_cls
+            qt.p.renpy.display.displayable = NS(Displayable=disp_cls)
+            t_ns: dict[str, Any] = {"renpy": qt.p.renpy}
+            exec(compile(ast.Module(body=cls_nodes, type_ignores=[]), eng, "exec"), t_ns)
+            qt.p.renpy.display.transition = NS(Transition=t_ns["Transition"])
+            qt.render(0); qt.tick(0); qt.tick(20)
+            old_w, new_w = (NS(child=qt.p.timer), NS(children=[])) if hidden else (NS(children=[]), NS(child=qt.p.timer))
+            tr = t_ns["Dissolve"](0.5, old_widget=old_w, new_widget=new_w)
+            qt.runtime.key_event_frame = (NS(children=[tr]), qt.context, qt.runtime.timeline_serial)
+            rows_t = qt.ns["_vnf_timed_rows"]()
+            assert not qt.p.fired
+            if hidden:
+                assert rows_t == []
+            else:
+                assert rows_t[0]["label"] == "Let the time run out"
+                rows_t[0]["_action_obj"](); qt.tick(21); qt.tick(24)
+                assert qt.p.fired == ["native action"]
+
+    for obs_start, needle in ((10.0, "after your answer arrived"), (None, "before an answer arrived")):
+        qr = decision_timer("8.5.2", mode="real_time")
+        qr.ns["_vnf_request"] = NS(obs_start=obs_start, received_action=None)
+        qr.p.timer.function = lambda: "native timeout value"
+        qr.render(0)
+        assert qr.tick(3) == "native timeout value"
+        assert qr.events[0]["type"] == "timed_choice_elapsed" and qr.events[0]["answer_pending"] is (obs_start is not None)
+        notice_r = format_wait_text(build_wait_data(qr.events))["control_notice"]
+        assert needle in notice_r and ("before an answer arrived" in notice_r) is (obs_start is None)
+
+
+def test_sor_alternate_categories_open_url_aliases_countdown_dedup_and_walker_classifiers() -> None:
+    import functools
+    from shim_spec_helpers import alternate_scenario as alt_scenario
+    from shim_spec_helpers import focus_setup
+    from shim_spec_helpers import Button, Container, Return, scrape as vis_scrape, shim as vis_shim
+
+    e_alt, root_alt, _, pub_alt = alt_scenario()
+    try:
+        pub_alt()
+        seen_alt: list[Any] = []
+        orig_alt = e_alt.ns["_vnf_alternate_rows"]
+        e_alt.ns["_vnf_alternate_rows"] = lambda btns: ([b.update(category="navigation", _category="navigation") for b in btns], seen_alt.extend(orig_alt(btns)), seen_alt)[2]
+        pub_alt()
+        assert seen_alt and all(r["category"] == r["_category"] == "navigation" and r["_action_obj"] is root_alt.child.alternate for r in seen_alt)
+    finally:
+        e_alt.p.bridge._durability.close()
+
+    for alias in ("renpy", "exports", "original"):
+        def _opener(_u: Any) -> None:
+            raise AssertionError("must not call")
+        rp_u, saved_u = NS(exports=NS()), {}
+        if alias == "original":
+            saved_u["open_url"] = _opener
+        else:
+            setattr(rp_u if alias == "renpy" else rp_u.exports, "open_url", _opener)
+        class Function:
+            def __init__(self, cb: Any) -> None:
+                self.callable, self.args, self.kwargs = cb, ("https://example.invalid",), {}
+        fn_obj = Function(_opener)
+        ns_u = load_shim_functions("_vnf_external_action_urls", namespace={"renpy": rp_u, "_vnf_sys_mod": NS(_vnf_patch_originals=saved_u), "basestring": str, "_vnf_text": str, "_vnf_is_sequence": lambda o: isinstance(o, (list, tuple))})
+        ns_u["_vnf_binding_type_name"] = lambda cls: cls.__name__
+        assert ns_u["_vnf_external_action_urls"](fn_obj) == ["https://example.invalid"]
+
+    pf = focus_setup()
+    try:
+        rem, hld = [10.0], [False]
+        pf.ns["_vnf_timed_metadata"] = lambda: {"id": "same", "held": hld[0], "remaining": rem[0]}
+        d_cd = {"texts": ["Same screen"], "choices": [], "value_map": {}, "buttons": []}
+        pf.ns["_vnf_push_game_state"](d_cd, [], [], inventory_stats=([], {}, 10.0), refinement=True)
+        c0 = sum(e.get("type") == "game_state" for e in pf.e.p.events)
+        rem[0] = 9.5; pf.ns["_vnf_push_game_state"](d_cd, [], [], inventory_stats=([], {}, 10.0), refinement=True)
+        assert sum(e.get("type") == "game_state" for e in pf.e.p.events) == c0
+        hld[0] = True; pf.ns["_vnf_push_game_state"](d_cd, [], [], inventory_stats=([], {}, 10.0), refinement=True)
+        assert sum(e.get("type") == "game_state" for e in pf.e.p.events) == c0 + 1
+    finally:
+        pf.e.p.bridge._durability.close()
+
+    ns_sens = load_shim_functions("_vnf_button_is_sensitive", "_vnf_engine_role_state")
+    ns_sens["renpy"].display = NS(behavior=NS(is_sensitive=lambda _a: True, is_selected=lambda _a: False))
+    for clk, exp_s in ((None, False), (lambda: None, True)):
+        wb = NS(action=None, clicked=clk, sensitive=None, is_sensitive=lambda: True)
+        assert ns_sens["_vnf_button_is_sensitive"](wb, clk) is exp_s and ns_sens["_vnf_engine_role_state"](wb)[1] is exp_s
+
+    ns_w = vis_shim()
+    assert [r for r in vis_scrape(ns_w, Container(Button("Plain label")))["buttons"] if r["label"] == "Plain label"][0]["is_disabled"] is True
+    ret_fn = lambda v: v
+    ns_w["_vnf_runtime"].action_binding_types[("ui_returns",)] = ret_fn
+    ns_w["_vnf_runtime"].action_binding_types[(False, id(functools.partial))] = (functools.partial, "Partial")
+    lookalike = type("ReturnsLookalike", (), {"value": "lookalike", "__call__": lambda self: None, "__str__": lambda self: "returns(lookalike)"})()
+    scraped_r = vis_scrape(ns_w, Container(Button("Native", Return("native")), Button("Curried", functools.partial(ret_fn, "curried")), Button("Lookalike", lookalike)))
+    assert scraped_r["choices"] == ["Native", "Curried"] and scraped_r["value_map"] == {1: "native", 2: "curried"}
+
+
+# ---- Visual view anchors, screenshot outbox priority, and post-draw scene follow-ups ----
+
+def _sor_open_and_capture_visual(ns, now, kind="panel", text="Owned gold: 10", **register):
+    from shim_spec_helpers import visual_capture_draw, visual_capture_observe
+
+    ns["_vnf_register_visual_screen"]("owned", kind=kind, **register)
+    visual_capture_observe(ns, text)
+    for i in range(1, 30):
+        now[0] = i * 0.15
+        visual_capture_draw(ns)
+
+
+@pytest.mark.parametrize("kind", ["panel", "map"])
+def test_sor_text_change_after_view_picture_keeps_waitable_anchor(kind: str) -> None:
+    from shim_spec_helpers import visual_capture_draw, visual_capture_model, visual_capture_observe
+
+    ns, rt, now, captures, _visible, _redraws = visual_capture_model()
+    _sor_open_and_capture_visual(ns, now, kind=kind)
+    assert len(captures) == 1
+    anchor = rt.visual_view["anchor"]
+    assert captures[0]["view"]["anchor"] == anchor
+    visual_capture_observe(ns, "Owned gold: 9")
+    ns["_vnf_visual_observe_screens"]([
+        dict(_tag="owned", texts=["Owned gold: 9"], buttons=[]),
+        dict(_tag="say", texts=["Owned later line"], buttons=[]),
+    ])
+    for i in range(30, 60):
+        now[0] = i * 0.15
+        visual_capture_draw(ns)
+    assert len(captures) == 1
+    assert rt.visual_view["anchor"] == anchor
+
+
+def test_sor_text_change_before_last_stage_refines_captured_anchor() -> None:
+    from shim_spec_helpers import visual_capture_draw, visual_capture_model, visual_capture_observe
+
+    ns, rt, now, captures, visible, _redraws = visual_capture_model()
+    ns["_vnf_register_visual_screen"]("owned", kind="terminal", stages=2)
+    visible["owned"].slow = True
+    visual_capture_observe(ns, "Owned opening")
+    now[0] = 2.1
+    assert visual_capture_draw(ns)
+    first = rt.visual_view["anchor"]
+    visible["owned"].slow = False
+    visual_capture_observe(ns, "Owned completed transmission")
+    assert rt.visual_view["anchor"] != first
+    now[0] = 4
+    visual_capture_observe(ns, "Owned completed transmission")
+    assert visual_capture_draw(ns)
+    assert captures[-1]["view"]["anchor"] == rt.visual_view["anchor"]
+
+
+def _sor_selected_view_environment(sent: int, stages: int = 1, withdrawn: bool = False):
+    from shim_spec_helpers import visual_settling_scene
+
+    ns, iface, _now, captures, screens = visual_settling_scene()
+    rt = ns["_vnf_runtime"]
+    rt.visual_scene_followup = None
+    rt.visual_candidate = dict(
+        key=(1, "owned", None),
+        sent=sent,
+        stages=stages,
+        eligible_started=None,
+        anchor="a" * 32,
+        kind="map",
+        occurrence="b" * 32,
+        signature=None,
+    )
+    if withdrawn:
+        rt.visual_candidate["withdrawn"] = True
+    rt.visual_view = None if withdrawn else dict(anchor="a" * 32, occurrence="b" * 32, kind="map")
+    screens["owned"] = NS(slow=False)
+    del captures[:]
+    return ns, iface, captures
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_sor_ordinary_refreshes_continue_after_selected_view_picture(withdrawn: bool) -> None:
+    ns, iface, captures = _sor_selected_view_environment(sent=1, withdrawn=withdrawn)
+    for _ in range(20):
+        ns["_vnf_request_screenshot"]("interaction")
+        ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [{}] * 20
+    ns["_vnf_request_screenshot"]("scene_change")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures[-1] == {} and ns["_vnf_runtime"]._vnf_screenshot_pending is None
+
+
+def test_sor_selected_view_owns_frames_until_its_picture() -> None:
+    ns, iface, captures = _sor_selected_view_environment(sent=0)
+    ns["_vnf_request_screenshot"]("interaction")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == []
+
+
+def _sor_outbox_kinds(client) -> list[str]:
+    return ["visual" if "visual" in item["data"] else "stream" for item in client._screenshot_outbox]
+
+
+def test_sor_full_outbox_drops_new_stream_frame_not_visual_one() -> None:
+    from shim_spec_helpers import visual_screenshot_outbox
+
+    client, queue = visual_screenshot_outbox()
+    image = "v" * (300 * 1024)
+    for _ in range(3):
+        queue(dict(type="screenshot", image=image, visual={}))
+    queue(dict(type="screenshot", image="s" * (300 * 1024)))
+    assert _sor_outbox_kinds(client) == ["visual"] * 3
+    assert [i["data"]["visual"]["sequence"] for i in client._screenshot_outbox] == [1, 2, 3]
+    queue(dict(type="screenshot", image=image, visual={}))
+    assert [i["data"]["visual"]["sequence"] for i in client._screenshot_outbox] == [2, 3, 4]
+
+
+def test_sor_new_visual_frame_evicts_older_stream_frame_first() -> None:
+    from shim_spec_helpers import visual_screenshot_outbox
+
+    client, queue = visual_screenshot_outbox()
+    image = "v" * (300 * 1024)
+    queue(dict(type="screenshot", image=image, visual={}))
+    queue(dict(type="screenshot", image="s" * (300 * 1024)))
+    queue(dict(type="screenshot", image=image, visual={}))
+    queue(dict(type="screenshot", image=image, visual={}))
+    assert _sor_outbox_kinds(client) == ["visual"] * 3
+
+
+def test_sor_stream_frame_that_fits_is_still_queued() -> None:
+    from shim_spec_helpers import visual_outbox_images, visual_screenshot_outbox
+
+    client, queue = visual_screenshot_outbox()
+    queue(dict(type="screenshot", image="v" * 1024, visual={}))
+    queue(dict(type="screenshot", image="stream"))
+    assert visual_outbox_images(client)[-1] == "stream"
+
+
+def _sor_followup_environment():
+    from shim_spec_helpers import visual_settling_scene
+
+    ns, iface, now, captures, screens = visual_settling_scene()
+    redraws = []
+    ns["renpy"].redraw = lambda root, delay: redraws.append(delay)
+    ns["_vnf_runtime"].key_event_frame = (object(), None, 1)
+    ns["_vnf_slow_text_ids"] = lambda node: []
+    return ns, iface, now, captures, screens, redraws
+
+
+def test_sor_still_screen_after_scene_capture_schedules_no_redraws() -> None:
+    ns, iface, now, captures, _screens, redraws = _sor_followup_environment()
+    for i in range(1, 90):
+        now[0] = i / 10
+        ns["_vnf_screenshot_after_draw"](iface)
+    assert redraws == []
+    assert captures == [dict(triggers=["scene_change"])]
+
+
+def test_sor_moved_overlay_gets_its_settled_followup_frame() -> None:
+    from shim_spec_helpers import visual_settling_transform
+
+    ns, iface, now, captures, screens, redraws = _sor_followup_environment()
+    node = screens["owned_room"] = visual_settling_transform(ns)
+    now[0] = 0.3
+    node.state.alpha = 1
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert redraws
+    for i in range(4, 12):
+        now[0] = i / 10
+        ns["_vnf_screenshot_after_draw"](iface)
+    assert captures[-1] == dict(triggers=["presentation_change"])
+
+
+def test_sor_scene_drawn_under_masked_input_is_captured_after_prompt() -> None:
+    from shim_spec_helpers import visual_settling_scene
+
+    ns, iface, now, captures, _screens = visual_settling_scene()
+    del captures[:]
+    masked = [True]
+    ns["_vnf_visual_input_masked"] = lambda: masked[0]
+    now[0] = 1
+    ns["_vnf_request_screenshot"]("scene_change")
+    ns["_vnf_request_screenshot"]("interaction")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [{}]
+    assert ns["_vnf_runtime"]._vnf_screenshot_pending == {"scene_change": True}
+    for _ in range(5):
+        now[0] += 0.1
+        ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [{}]
+    masked[0] = False
+    now[0] = 2
+    ns["_vnf_request_screenshot"]("interaction")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures[-1] == dict(triggers=["scene_change"])
+
+
+def test_sor_live_screens_are_drawn_presentation_screens() -> None:
+    from shim_spec_helpers import OwnedLiveScreen, visual_live_scene
+
+    ns, _iface, _now, _captures, shown = visual_live_scene()
+    ns["_vnf_visual_screens"]["owned_quiet"] = ("none", 1, None, None, None)
+    wrapped = NS(child=OwnedLiveScreen())
+    shown[:] = [
+        ("say", OwnedLiveScreen()),
+        ("quick_menu", OwnedLiveScreen()),
+        ("_vnf_owned", OwnedLiveScreen()),
+        ("owned_quiet", OwnedLiveScreen()),
+        ("owned_hiding", OwnedLiveScreen(phase=0)),
+        ("nvl", OwnedLiveScreen()),
+        ("owned_room", wrapped),
+    ]
+    assert ns["_vnf_visual_live_screens"]() == [("nvl", shown[5][1]), ("owned_room", wrapped)]
+
+
+def test_sor_overlay_shown_between_scrapes_is_captured_after_fade() -> None:
+    from shim_spec_helpers import OwnedLiveScreen, visual_live_scene, visual_settling_transform
+
+    ns, iface, now, captures, shown = visual_live_scene()
+    shown.append(("owned_launcher", OwnedLiveScreen()))
+    overlay = visual_settling_transform(ns)
+    t = 0.0
+    while t < 8.5:
+        now[0] = t
+        if t >= 0.5 and len(shown) == 1:
+            shown.append(("owned_room", OwnedLiveScreen(overlay)))
+        overlay.state.alpha = max(0.0, min(1.0, (t - 0.5) / 1.5))
+        ns["_vnf_screenshot_after_draw"](iface)
+        t = round(t + 1 / 60.0, 6)
+    follow = [(at, kw) for at, kw in captures if kw.get("triggers") == ["presentation_change"]]
+    assert len(follow) == 1 and follow[0][0] >= 2.5
+
+
+def test_sor_change_first_seen_after_followup_window_is_not_followup() -> None:
+    from shim_spec_helpers import visual_settling_scene, visual_settling_transform
+
+    ns, iface, now, captures, screens = visual_settling_scene()
+    redraws = []
+    ns["renpy"].redraw = lambda root, delay: redraws.append(delay)
+    ns["_vnf_runtime"].key_event_frame = (object(), None, 1)
+    ns["_vnf_slow_text_ids"] = lambda node: ["typing"]
+    now[0] = 0.2
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert redraws == [] and ns["_vnf_runtime"].visual_scene_followup is not None
+    now[0] = 60.0
+    screens["owned_hud"] = visual_settling_transform(ns, alpha=1)
+    ns["_vnf_request_screenshot"]("interaction")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert [c for c in captures if c.get("triggers")] == [dict(triggers=["scene_change"])]
+    assert ns["_vnf_runtime"].visual_scene_followup is None
+
+
+def test_sor_change_moving_at_window_end_still_gets_its_frame() -> None:
+    from shim_spec_helpers import visual_settling_scene, visual_settling_transform
+
+    ns, iface, now, captures, screens = visual_settling_scene()
+    screens["owned_room"] = visual_settling_transform(ns)
+    for i in range(1, 82):
+        now[0] = i / 10
+        screens["owned_room"].state.alpha = i % 2
+        ns["_vnf_screenshot_after_draw"](iface)
+    assert captures[-1] == dict(triggers=["presentation_change"])
+    assert ns["_vnf_runtime"].visual_scene_followup is None
+
+
+@pytest.mark.parametrize("size", [(640, 360), None])
+def test_sor_frame_readback_leaves_current_screenshot_and_clear_flag(size) -> None:
+    from frame_helpers import frame_namespace
+
+    ns, iface, calls = frame_namespace(size)
+    before = iface.screenshot, iface.screenshot_surface, iface.clear_screenshot
+    data = ns["_vnf_frame_png"](size)
+    assert data == (b"png:scaled" if size else b"png:frame")
+    assert calls[0] == ("read", iface.surftree)
+    assert calls[1:] == ([("scale", size)] if size else [])
+    assert (iface.screenshot, iface.screenshot_surface, iface.clear_screenshot) == before
+
+
+@pytest.mark.parametrize("started,tree", [(False, object()), (True, None)])
+def test_sor_frame_readback_before_first_frame_is_quiet(started: bool, tree: Any) -> None:
+    from frame_helpers import frame_namespace
+
+    ns, iface, calls = frame_namespace((640, 360))
+    iface.started, iface.surftree = started, tree
+    assert ns["_vnf_frame_png"]((640, 360)) is None and not calls
+
+
+def test_sor_non_modal_called_screen_text_is_story_and_state() -> None:
+    from shim_spec_helpers import prompt_pipeline, screen_text_rows
+
+    s = prompt_pipeline("owned_prompt")
+    try:
+        result = s.scrape("owned_prompt", text="Owned prompt question.", button=True)
+        rows = screen_text_rows(result)
+        assert [r["texts"] for r in rows] == [["Owned prompt question."]]
+        assert rows[0]["screens"] == ["owned_prompt"]
+        gs = s.p.bridge.get_state()["game_state"]
+        assert gs["awaited_screens"] == ["owned_prompt"]
+        assert gs["modal_texts_by_screen"] == {"owned_prompt": ["Owned prompt question."]}
+        assert "Owned prompt question." in result["state"]["screen_text"]
+        story = [item.get("text") for item in result["wait"].get("story", [])]
+        assert story.count("Owned prompt question.") == 1
+        again = s.scrape("owned_prompt", text="Owned prompt question.", button=True)
+        assert not screen_text_rows(again)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_passive_shown_screen_text_stays_out_of_story_and_state() -> None:
+    from shim_spec_helpers import prompt_pipeline, screen_text_rows
+
+    s = prompt_pipeline(None)
+    try:
+        result = s.scrape("owned_hud", text="Owned HUD text.", button=True)
+        assert not screen_text_rows(result)
+        gs = s.p.bridge.get_state()["game_state"]
+        assert "awaited_screens" not in gs and gs["modal_texts_by_screen"] == {}
+        assert "screen_text" not in result["state"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_modal_called_screen_is_reported_once() -> None:
+    from shim_spec_helpers import prompt_pipeline, screen_text_rows
+
+    s = prompt_pipeline("owned_popup")
+    try:
+        result = s.scrape("owned_popup", text="Owned popup body.", modal=True, button=True)
+        assert [r["texts"] for r in screen_text_rows(result)] == [["Owned popup body."]]
+        gs = s.p.bridge.get_state()["game_state"]
+        assert gs["awaited_screens"] == ["owned_popup"] and gs["modal_screens"] == ["owned_popup"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_live_screens_keep_hiding_screen_and_skip_replaced_and_old() -> None:
+    from shim_spec_helpers import OwnedLiveScreen, visual_live_scene
+
+    ns, _iface, _now, _captures, shown = visual_live_scene()
+    fading, replaced, old = OwnedLiveScreen(phase=2), OwnedLiveScreen(phase=2), OwnedLiveScreen(phase=0)
+    still_hidden = OwnedLiveScreen(phase=2)
+    shown[:] = [
+        ("hide$owned_banner", fading),
+        ("replaced$owned_room", replaced),
+        ("hide$say", OwnedLiveScreen(phase=2)),
+        ("hide$owned_gone", old),
+        ("owned_unprefixed", still_hidden),
+    ]
+    assert ns["_vnf_visual_live_screens"]() == [("hide$owned_banner", fading)]
+
+
+def test_sor_followup_waits_for_on_hide_fade_out() -> None:
+    from shim_spec_helpers import OwnedLiveScreen, visual_live_scene, visual_settling_transform
+
+    ns, iface, now, captures, shown = visual_live_scene()
+    banner = visual_settling_transform(ns)
+    banner.state.alpha = 1.0
+    shown.append(("owned_banner", OwnedLiveScreen(banner)))
+    t = 0.0
+    while t < 8.5:
+        now[0] = t
+        if 0.5 <= t < 2.0:
+            shown[:] = [("hide$owned_banner", OwnedLiveScreen(banner, phase=2))]
+            banner.state.alpha = max(0.0, 1.0 - (t - 0.5) / 1.5)
+        elif t >= 2.0:
+            shown[:] = []
+        ns["_vnf_screenshot_after_draw"](iface)
+        t = round(t + 1 / 60.0, 6)
+    follow = [(at, kw) for at, kw in captures if kw.get("triggers") == ["presentation_change"]]
+    assert len(follow) == 1 and follow[0][0] >= 2.5
+
+
+# ---- Awaited screens, interaction serials, and pause control-flow rules ----
+
+def _sor_pf(serial: int, texts: dict[str, list[str]], rows=(), settles=None, **kw):
+    from shim_spec_helpers import prompt_frame
+
+    return prompt_frame(serial, texts, rows=rows, settles=settles, **kw)
+
+
+_SOR_PROMPT_SHAPES = {
+    "ticking text (called prompt with a clock)": [
+        _sor_pf(1, {"q": ["Which road?", "clock 1"]}, ["Which road?", "clock 1"]),
+        _sor_pf(1, {"q": ["Which road?", "clock 2"]}),
+        _sor_pf(1, {"q": ["Which road?", "clock 3"]}, act=True),
+        _sor_pf(2, {}, awaited=[], settles=False),
+    ],
+    "back-to-back calls of one screen": [
+        _sor_pf(1, {"q": ["Alpha?"]}, ["Alpha?"], showing={"q": "call1"}, act=True),
+        _sor_pf(2, {"q": ["Beta?"]}, ["Beta?"], showing={"q": "call2"}, drawn=1, settles=True),
+    ],
+    "call loop with the same words": [
+        _sor_pf(1, {"shop": ["Buy bread?"]}, ["Buy bread?"], showing={"shop": "call1"}, act=True),
+        _sor_pf(2, {"shop": ["Buy bread?"]}, showing={"shop": "call2"}, drawn=1, settles=True),
+    ],
+    "options only, called twice": [
+        _sor_pf(1, {"pick": []}, showing={"pick": "call1"}, act=True),
+        _sor_pf(2, {"pick": []}, showing={"pick": "call2"}, drawn=1, settles=True),
+    ],
+    "page turn": [
+        _sor_pf(1, {"letter": ["Page one."]}, ["Page one."], act=True),
+        _sor_pf(1, {"letter": ["Page one."]}),
+        _sor_pf(1, {"letter": ["Page two."]}, ["Page two."], drawn=1, settles=False),
+    ],
+    "page turn with a ticking clock": [
+        _sor_pf(1, {"letter": ["Page one.", "clock 1"]}, ["Page one.", "clock 1"]),
+        _sor_pf(1, {"letter": ["Page one.", "clock 2"]}, act=True),
+        _sor_pf(1, {"letter": ["Page one.", "clock 3"]}, settles=False),
+        _sor_pf(1, {"letter": ["Page two.", "clock 3"]}, ["Page two."], drawn=1, settles=False),
+        _sor_pf(1, {"letter": ["Page two.", "clock 4"]}, drawn=1, settles=False),
+    ],
+    "show + ui.interact loop, modal, with text": [
+        _sor_pf(1, {"dial": ["Dial reads 0."]}, ["Dial reads 0."], act=True),
+        _sor_pf(2, {"dial": ["Dial reads 1."]}, ["Dial reads 1."], drawn=1, settles=True),
+    ],
+    "show + ui.interact loop, modal, no text": [
+        _sor_pf(1, {"dial": []}, act=True),
+        _sor_pf(2, {"dial": []}, drawn=1, settles=True),
+    ],
+    "show + ui.interact loop, non-modal, with text": [
+        _sor_pf(1, {"board": ["Press the plate."]}, ["Press the plate."], act=True),
+        _sor_pf(2, {"board": ["Press the plate."]}, drawn=1, settles=True),
+    ],
+    "show + ui.interact loop, non-modal, no text": [
+        _sor_pf(1, {"board": []}, act=True),
+        _sor_pf(2, {"board": []}, drawn=1, settles=True),
+    ],
+    "game-menu round trip": [
+        _sor_pf(1, {"q": ["East or west?"]}, ["East or west?"], act=True),
+        _sor_pf(2, {"prefs": ["Preferences"]}, ctx="menu", stack=["main", "menu"], menu=True, drawn=1, settles=True),
+        _sor_pf(1, {"q": ["East or west?"]}, drawn=1, act=True),
+        _sor_pf(3, {}, awaited=[], drawn=2, settles=False),
+    ],
+    "rollback or load into a prompt": [
+        _sor_pf(1, {"q": ["East or west?"]}, ["East or west?"]),
+        _sor_pf(5, {"q": ["East or west?"]}, ["East or west?"], reset=True, showing={"q": "call2"}),
+    ],
+    "timers: a held timer and the next call": [
+        _sor_pf(1, {"q": ["Jump now!"]}, ["Jump now!"], showing={"q": "call1"}),
+        _sor_pf(2, {"q": ["Too late. Again?"]}, ["Too late. Again?"], showing={"q": "call2"}),
+        _sor_pf(2, {"q": ["Too late. Again? 3"]}, showing={"q": "call2"}),
+    ],
+    "Confirm over a called shop": [
+        _sor_pf(1, {"shop": ["Buy the sword?"]}, ["Buy the sword?"], act=True),
+        _sor_pf(1, {"confirm": ["Are you sure?"], "shop": ["Buy the sword?"]}, ["Are you sure?"], showing={"confirm": "confirm1"}, drawn=1, settles=False),
+        _sor_pf(1, {"shop": ["Buy the sword?"]}, drawn=2),
+        _sor_pf(1, {"confirm": ["Are you sure?"], "shop": ["Buy the sword?"]}, ["Are you sure?"], showing={"confirm": "confirm2"}, drawn=3, act=True),
+        _sor_pf(2, {}, awaited=[], drawn=4, settles=False),
+    ],
+    "renpy.call_screen from Python twice, same question": [
+        _sor_pf(1, {"ask": ["Owned question?"]}, ["Owned question?"], showing={"ask": "call1"}, act=True),
+        _sor_pf(2, {"ask": ["Owned question?"]}, showing={"ask": "call2"}, drawn=1, settles=True),
+    ],
+    "nested call (invoke_in_new_context)": [
+        _sor_pf(1, {"outer": ["Outer?"]}, ["Outer?"], act=True),
+        _sor_pf(2, {"inner": ["Inner?"]}, ["Inner?"], ctx="nested", stack=["main", "nested"], drawn=1, settles=True),
+        _sor_pf(2, {"inner": ["Inner?"]}, ctx="nested", stack=["main", "nested"], drawn=1, act=True),
+        _sor_pf(3, {"outer": ["Outer?"]}, ["Outer?"], showing={"outer": "call2"}, drawn=2, settles=True),
+    ],
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SOR_PROMPT_SHAPES))
+def test_sor_prompt_story_rows_and_settle_follow_table_rule(shape: str) -> None:
+    from shim_spec_helpers import run_prompt_shape
+
+    frames = _SOR_PROMPT_SHAPES[shape]
+    got = run_prompt_shape(frames)
+    want = [(frame["rows"], frame["settles"] if frame["settles"] is not None else got[i][1]) for i, frame in enumerate(frames)]
+    assert got == want
+
+
+def test_sor_settle_rule_needs_new_serial_that_awaits_screens() -> None:
+    from vnflight.action_surface import is_interaction_successor
+
+    rows = [{"screen": "q", "source": "button"}]
+    assert is_interaction_successor(1, {"interaction_serial": 2, "awaited_screens": ["q"], "interactions": rows})
+    assert not is_interaction_successor(1, {"interaction_serial": 1, "awaited_screens": ["q"], "interactions": rows})
+    assert not is_interaction_successor(1, {"interaction_serial": 2, "interactions": rows})
+    assert not is_interaction_successor(None, {"interaction_serial": 2, "awaited_screens": ["q"], "interactions": rows})
+    assert not is_interaction_successor(1, {"awaited_screens": ["q"], "interactions": rows})
+    assert not is_interaction_successor(1, None)
+
+
+@pytest.mark.parametrize("modal", [False, True])
+def test_sor_shown_screen_awaited_by_plain_interaction_shows_question(modal: bool) -> None:
+    from shim_spec_helpers import prompt_interact, prompt_pipeline, prompt_published, screen_text_rows
+
+    s = prompt_pipeline(None)
+    try:
+        s.ns["renpy"].exports.current_interact_type = lambda: "misc"
+        prompt_interact(s)
+        first = s.scrape("owned_board", text="Owned board: press the plate.", modal=modal, button=True)
+        assert [r["texts"] for r in screen_text_rows(first)] == [["Owned board: press the plate."]]
+        gs = prompt_published(s)
+        assert gs["awaited_screens"] == ["owned_board"] and type(gs["interaction_serial"]) is int
+        assert "Owned board: press the plate." in first["state"]["screen_text"]
+        prompt_interact(s)
+        again = s.scrape("owned_board", text="Owned board: press the plate.", modal=modal, button=True)
+        assert not screen_text_rows(again)
+        assert prompt_published(s)["interaction_serial"] == gs["interaction_serial"] + 1
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("kind", ["say", "with"])
+def test_sor_shown_screen_during_line_or_transition_stays_passive(kind: str) -> None:
+    from shim_spec_helpers import prompt_interact, prompt_pipeline, prompt_published, screen_text_rows
+
+    s = prompt_pipeline(None)
+    try:
+        s.ns["renpy"].exports.current_interact_type = lambda: "misc" if kind == "with" else "say"
+        s.ns["renpy"].game.interface = type("Interface", (), {"trans_pause": kind == "with"})()
+        prompt_interact(s)
+        result = s.scrape("owned_hud", text="Owned HUD text.", button=True)
+        assert not screen_text_rows(result)
+        assert "awaited_screens" not in prompt_published(s)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_new_interaction_on_unchanged_content_is_published() -> None:
+    from shim_spec_helpers import prompt_interact, prompt_pipeline
+
+    s = prompt_pipeline(None)
+    try:
+        s.ns["renpy"].exports.current_interact_type = lambda: "misc"
+        prompt_interact(s)
+        s.scrape("owned_dial", text="", modal=True, button=True)
+        scrape_fn = s.ns["_vnf_scrape_visible_screens"]
+        scrape_fn(force=False)
+        scrape_fn(force=False)
+        states = [e for e in s.wire if e["type"] == "game_state"]
+        before = states[-1]["interaction_serial"]
+        scrape_fn(force=False)
+        assert len([e for e in s.wire if e["type"] == "game_state"]) == len(states)
+        prompt_interact(s)
+        scrape_fn(force=False)
+        after = [e for e in s.wire if e["type"] == "game_state"]
+        assert len(after) == len(states) + 1 and after[-1]["interaction_serial"] == before + 1
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_page_turn_scraped_after_tick_is_story() -> None:
+    from shim_spec_helpers import prompt_pipeline, screen_text_rows
+
+    s = prompt_pipeline("owned_letter")
+    try:
+        runtime = s.ns["_vnf_runtime"]
+        restart = load_shim_functions("_vnf_note_interact_core", namespace=s.ns)["_vnf_note_interact_core"]
+        runtime.drag_frame_serial, runtime.click_render_pending = 5, None
+        s.ns["_vnf_native_pending"] = lambda *kinds: False
+        restart()
+        first = s.scrape("owned_letter", text="Owned page one. Clock 1", modal=True, button=True)
+        assert [r["texts"] for r in screen_text_rows(first)] == [["Owned page one. Clock 1"]]
+        load_shim_functions("_vnf_note_prompt_action", namespace=s.ns)["_vnf_note_prompt_action"]()
+        tick = s.scrape("owned_letter", text="Owned page one. Clock 2", modal=True, button=True)
+        assert not screen_text_rows(tick)
+        runtime.drag_frame_serial = 6
+        tick = s.scrape("owned_letter", text="Owned page one. Clock 3", modal=True, button=True)
+        assert not screen_text_rows(tick)
+        restart()
+        runtime.drag_frame_serial = 7
+        page = s.scrape("owned_letter", text="Owned page two. Clock 3", modal=True, button=True)
+        assert [r["texts"] for r in screen_text_rows(page)] == [["Owned page two. Clock 3"]]
+        later = s.scrape("owned_letter", text="Owned page two. Clock 4", modal=True, button=True)
+        assert not screen_text_rows(later)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_game_menu_round_trip_keeps_question_without_republication() -> None:
+    from shim_spec_helpers import prompt_pipeline, screen_text_rows
+
+    s = prompt_pipeline(None)
+    try:
+        main = s.p.contexts[-1]
+        s.ns["_vnf_called_screen_owner"] = lambda **kw: "owned_q" if s.p.contexts[-1] is main else "owned_prefs"
+        first = s.scrape("owned_q", text="Owned q one: east or west?", button=True)
+        assert [r["texts"] for r in screen_text_rows(first)] == [["Owned q one: east or west?"]]
+        s.p.contexts.append(type(main)(current=("owned.rpy", 99)))
+        s.scrape("owned_prefs", text="Owned preferences.", button=True)
+        s.p.contexts.pop()
+        back = s.scrape("owned_q", text="Owned q one: east or west?", button=True)
+        assert not screen_text_rows(back)
+        story = [r.get("text") for r in back["wait"].get("story") or ()]
+        assert "Owned q one: east or west?" not in story
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_interaction_serial_belongs_to_its_context() -> None:
+    ns = load_shim_functions("_vnf_note_interaction_start", "_vnf_current_interaction")
+    contexts = [object()]
+    ns["renpy"].game.context = lambda: contexts[-1]
+    ns["renpy"].game.contexts = contexts
+    ns["_vnf_note_interaction_start"]()
+    outer = ns["_vnf_current_interaction"]()
+    contexts.append(object())
+    ns["_vnf_note_interaction_start"]()
+    ns["_vnf_note_interaction_start"]()
+    assert ns["_vnf_current_interaction"]() == outer + 2
+    contexts.pop()
+    assert ns["_vnf_current_interaction"]() == outer
+    ns["_vnf_note_interaction_start"]()
+    assert len(ns["_vnf_runtime"].context_interactions) == 1
+
+
+def test_sor_start_interact_hook_is_registered_retired_and_owned() -> None:
+    import ast as py_ast
+    from shim_loader import SHIM, function_node, parse_shim_python
+
+    source = SHIM.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert '_vnf_register_engine_callback("start_interact_callbacks",\n                                  _vnf_observer_hook(_vnf_note_interaction_start))' in source
+    assert '_vnf_register_engine_callback("interact_callbacks",\n                                  _vnf_observer_hook(_vnf_note_interact_core), first=True)' in source
+    retire = function_node(parse_shim_python(), "_vnf_retire_previous_runtime")
+    assert "start_interact_callbacks" in [n.value for n in py_ast.walk(retire) if isinstance(n, py_ast.Constant)]
+    rows = load_shim_functions("_vnf_state_lifetimes")["_vnf_state_lifetimes"]()["runtime"]
+    for name in ("interaction_serial", "context_interactions", "published_interaction", "interact_core"):
+        assert name in rows
+    module = parse_shim_python()
+    for name in (
+        "_vnf_note_interaction_start",
+        "_vnf_current_interaction",
+        "_vnf_prompt_context",
+        "_vnf_prompt_drawn_action",
+        "_vnf_prompt_body_due_tags",
+        "_vnf_forget_prompt_showings",
+        "_vnf_note_interact_core",
+        "_vnf_screen_awaits_return",
+        "_vnf_prompt_screen_tags",
+    ):
+        assert not [n for n in py_ast.walk(function_node(module, name)) if isinstance(n, py_ast.JoinedStr)]
+
+
+def test_sor_interaction_serial_and_awaited_screens_game_state_fields_validated() -> None:
+    from vnflight.shim_schema import shim_payload_error
+
+    base = dict(type="game_state", interactions=[])
+    assert shim_payload_error(dict(base, interaction_serial=3, awaited_screens=["q"])) is None
+    assert shim_payload_error(dict(base, interaction_serial="3"))
+    assert shim_payload_error(dict(base, awaited_screens="q"))
+
+
+@pytest.mark.parametrize("before", ["say", "choice"])
+def test_sor_hud_sitting_through_story_is_not_awaited_by_pause(before: str) -> None:
+    from shim_spec_helpers import PAUSE_HUD, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+    from vnflight.action_surface import is_interaction_successor
+
+    s = pause_prompt_pipeline()
+    try:
+        pause_prompt_show(s, hud=PAUSE_HUD)
+        initial = None
+        if before == "say":
+            pause_prompt_start(s, "say")
+            pause_prompt_scrape(s)
+        else:
+            pause_prompt_show(s, hud=PAUSE_HUD, q=("Owned which way?", True))
+            pause_prompt_start(s, "screen", called="q")
+            rows, gs = pause_prompt_scrape(s)
+            assert rows == [["Owned which way?"]] and gs["awaited_screens"] == ["q"]
+            initial = gs["interaction_serial"]
+            pause_prompt_show(s, hud=PAUSE_HUD)
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+        if before == "choice":
+            assert not is_interaction_successor(initial, gs)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_shown_screen_answered_in_pause_loop_stays_awaited() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+    from vnflight.action_surface import is_interaction_successor
+
+    s = pause_prompt_pipeline()
+    try:
+        pause_prompt_show(s, note=("Owned a note.", True))
+        pause_prompt_start(s, "screen", called="note")
+        pause_prompt_scrape(s)
+        pause_prompt_show(s, door=("Owned knock on the door?", True))
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned knock on the door?"]] and gs["awaited_screens"] == ["door"]
+        serial = gs["interaction_serial"]
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and gs["awaited_screens"] == ["door"]
+        assert is_interaction_successor(serial, gs)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_show_with_dissolve_then_pause_loop_emits_question_once() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline()
+    try:
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        pause_prompt_show(s, door=("Owned knock on the door?", True))
+        pause_prompt_start(s, "pause", with_transition=True)
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned knock on the door?"]] and gs["awaited_screens"] == ["door"]
+        pause_prompt_start(s, "pause")
+        assert pause_prompt_scrape(s)[0] == []
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_show_then_say_then_ui_interact_emits_question_once() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline()
+    try:
+        pause_prompt_show(s, gate=("Owned open the gate?", True))
+        pause_prompt_start(s, "say")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+        pause_prompt_start(s, "misc")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned open the gate?"]] and gs["awaited_screens"] == ["gate"]
+        pause_prompt_start(s, "misc")
+        assert pause_prompt_scrape(s)[0] == []
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_call_loop_with_same_words_adds_no_second_row() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline()
+    try:
+        binding = [object()]
+        s.ns["_vnf_called_screen_owner"] = lambda binding_=False, **kw: binding[0] if kw.get("binding") else s.called[0]
+        pause_prompt_show(s, shop=("Owned buy bread?", True))
+        pause_prompt_start(s, "screen", called="shop")
+        assert pause_prompt_scrape(s)[0] == [["Owned buy bread?"]]
+        binding[0] = object()
+        pause_prompt_start(s, "screen", called="shop")
+        assert pause_prompt_scrape(s)[0] == []
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_scrape_between_interactions_awaits_no_shown_screen() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline()
+    try:
+        pause_prompt_show(s, door=("Owned knock on the door?", True))
+        pause_prompt_start(s, "pause")
+        s.p.contexts[-1].interacting = False
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+        s.p.contexts[-1].interacting = True
+        _rows2, gs2 = pause_prompt_scrape(s)
+        assert gs2["awaited_screens"] == ["door"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_same_showing_awaited_again_adds_no_second_row() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline()
+    try:
+        pause_prompt_show(s, map=("Owned press escape to leave.", True))
+        pause_prompt_start(s, "misc")
+        assert pause_prompt_scrape(s)[0] == [["Owned press escape to leave."]]
+        s.p.contexts[-1].interacting = False
+        assert pause_prompt_scrape(s)[0] == []
+        pause_prompt_start(s, "misc")
+        assert pause_prompt_scrape(s)[0] == []
+    finally:
+        s.p.bridge._durability.close()
+
+
+def _sor_pause_restore(s, load: bool) -> None:
+    import copy
+
+    old = s.p.contexts[-1]
+    info = copy.deepcopy(old.info) if load else old.info
+    s.p.contexts[:] = [NS(current=old.current, interacting=False, info=info)]
+    s.ns["_vnf_runtime"].prompt_told = None
+    s.ns["_vnf_prompt_bodies_shown"][:] = []
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_sor_hud_stays_unawaited_after_rollback_or_load_onto_pause(load: bool) -> None:
+    from shim_spec_helpers import PAUSE_HUD, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        pause_prompt_show(s, hud=PAUSE_HUD)
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        _sor_pause_restore(s, load)
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_sor_screen_shown_for_pause_stays_awaited_after_rollback_or_load(load: bool) -> None:
+    from shim_spec_helpers import PAUSE_HUD, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        pause_prompt_show(s, hud=PAUSE_HUD)
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        pause_prompt_show(s, hud=PAUSE_HUD, door=("Owned knock on the door?", True))
+        pause_prompt_start(s, "pause")
+        assert pause_prompt_scrape(s)[1]["awaited_screens"] == ["door"]
+        _sor_pause_restore(s, load)
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned knock on the door?"]] and gs["awaited_screens"] == ["door"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_hud_reshown_before_pause_is_not_awaited() -> None:
+    from shim_spec_helpers import PAUSE_HUD, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+    from vnflight.action_surface import is_interaction_successor
+
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        pause_prompt_show(s, hud=PAUSE_HUD, q=("Owned which way?", True))
+        pause_prompt_start(s, "screen", called="q")
+        initial = pause_prompt_scrape(s)[1]["interaction_serial"]
+        pause_prompt_show(s, hud=PAUSE_HUD)
+        del s.p.screens["hud"]
+        pause_prompt_show(s, hud=PAUSE_HUD)
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+        assert not is_interaction_successor(initial, gs)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_another_screen_under_same_tag_before_pause_is_awaited() -> None:
+    from shim_spec_helpers import PAUSE_HUD, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        pause_prompt_show(s, hud=PAUSE_HUD)
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        del s.p.screens["hud"]
+        pause_prompt_show(s, hud=("Owned map: where to?", True))
+        s.p.screens["hud"].screen_name = ("owned_map",)
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned map: where to?"]] and gs["awaited_screens"] == ["hud"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("action_kind", ["jump", "call", "curry_jumps", "list_jump"])
+@pytest.mark.parametrize("kind", ["pause", "misc"])
+def test_sor_navigation_screen_whose_buttons_jump_is_awaited(kind: str, action_kind: str) -> None:
+    from shim_spec_helpers import (
+        Button,
+        Container,
+        PauseCall,
+        PauseCurry,
+        PauseJump,
+        Text,
+        pause_owned_jumps,
+        pause_prompt_pipeline,
+        pause_prompt_scrape,
+        pause_prompt_start,
+    )
+    from vnflight.action_surface import is_interaction_successor
+
+    action = {
+        "jump": PauseJump("north"),
+        "call": PauseCall("north"),
+        "curry_jumps": PauseCurry(pause_owned_jumps, "north"),
+        "list_jump": [PauseJump("north")],
+    }[action_kind]
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        s.ns["_vnf_runtime"].pause_scopes = [
+            dict(context=s.p.contexts[-1], source="bare", hard=True, dismiss_pause=True, resolved_delay=None)
+        ]
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        s.p.screens["rooms"] = Container(Text("Owned you are in the yard. Where next?"), Button("Owned go north", action))
+        pause_prompt_start(s, kind)
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned you are in the yard. Where next?"]] and gs["awaited_screens"] == ["rooms"]
+        serial = gs["interaction_serial"]
+        assert not any(r.get("type") == "choice" for r in gs["interactions"])
+        s.p.screens["rooms"] = Container(Text("Owned you are in the north hall. Where next?"), Button("Owned go north", action))
+        pause_prompt_start(s, kind)
+        rows2, gs2 = pause_prompt_scrape(s)
+        assert rows2 == [["Owned you are in the north hall. Where next?"]] and gs2["awaited_screens"] == ["rooms"]
+        assert is_interaction_successor(serial, gs2)
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_hud_whose_button_jumps_is_not_awaited_by_pause_after_line() -> None:
+    from shim_spec_helpers import Button, Container, PauseJump, Text, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        s.p.screens["hud"] = Container(Text("Owned gold 3"), Button("Owned map", PauseJump("map")))
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        pause_prompt_start(s, "pause")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_jump_is_transferring_not_return_value() -> None:
+    from shim_spec_helpers import PauseCall, PauseCurry, PauseJump, pause_owned_jumps, pause_prompt_pipeline
+
+    s = pause_prompt_pipeline(with_jumps=True)
+    try:
+        facts = s.ns["_vnf_choice_action_facts"]
+        assert [f["kind"] for f in facts([PauseJump("a"), PauseCall("b"), PauseCurry(pause_owned_jumps, "c")])] == ["transferring"] * 3
+        assert all(f["value"] is None for f in facts([PauseJump("a"), PauseCurry(pause_owned_jumps, "c")]))
+    finally:
+        s.p.bridge._durability.close()
+
+
+def _sor_enter_pause(s, *, timed: bool = False, hard: bool = False) -> None:
+    from shim_spec_helpers import pause_prompt_start
+
+    s.ns["_vnf_runtime"].pause_scopes[:] = [
+        dict(
+            context=s.p.contexts[-1],
+            source="script" if timed else "bare",
+            hard=hard,
+            dismiss_pause=True,
+            resolved_delay=2.0 if timed else None,
+        )
+    ]
+    pause_prompt_start(s, "pause")
+
+
+def _sor_other_callback(*_args) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    "action_spec,kind,timer",
+    [
+        ("jump", "transferring", "jump"),
+        ("call", "transferring", "call"),
+        ("curry_jumps", "transferring", "jump"),
+        ("fn_jumps", "transferring", "jump"),
+        ("fn_call", "transferring", "call"),
+        ("fn_other", "callback", "game_defined"),
+        ("curry_other", "callback", "game_defined"),
+    ],
+)
+def test_sor_control_flow_is_unified_for_choice_facts_and_timers(action_spec: str, kind: str, timer: str) -> None:
+    from shim_spec_helpers import (
+        PauseCall,
+        PauseCurry,
+        PauseFunction,
+        PauseJump,
+        pause_owned_call,
+        pause_owned_jumps,
+        pause_prompt_pipeline,
+    )
+
+    action = {
+        "jump": PauseJump("a"),
+        "call": PauseCall("a"),
+        "curry_jumps": PauseCurry(pause_owned_jumps, "a"),
+        "fn_jumps": PauseFunction(pause_owned_jumps, "a"),
+        "fn_call": PauseFunction(pause_owned_call, "a"),
+        "fn_other": PauseFunction(_sor_other_callback, "a"),
+        "curry_other": PauseCurry(_sor_other_callback, "a"),
+    }[action_spec]
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        s.ns["_vnf_timer_descriptions"] = {}
+        facts = s.ns["_vnf_choice_action_facts"](action)
+        assert [f["kind"] for f in facts] == [kind] and facts[0]["value"] is None
+        assert s.ns["_vnf_timer_part_outcome"](action)["kind"] == timer
+        assert s.ns["_vnf_action_ends_interaction"](action) is (kind == "transferring")
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("target_kind", ["jumps", "call"])
+def test_sor_function_jump_room_screen_is_awaited_by_hard_pause_loop(target_kind: str) -> None:
+    from shim_spec_helpers import (
+        Button,
+        Container,
+        PauseFunction,
+        Text,
+        pause_owned_call,
+        pause_owned_jumps,
+        pause_prompt_pipeline,
+        pause_prompt_scrape,
+        pause_prompt_start,
+    )
+
+    action = PauseFunction(pause_owned_jumps if target_kind == "jumps" else pause_owned_call, "north")
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        s.p.screens["rooms"] = Container(Text("Owned you are in the yard. Where next?"), Button("Owned go north", action))
+        _sor_enter_pause(s, hard=True)
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned you are in the yard. Where next?"]] and gs["awaited_screens"] == ["rooms"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize(
+    "pause_kind,action_key,awaited",
+    [
+        ("timed", "return", False),
+        ("timed", "jump", False),
+        ("timed", "call", False),
+        ("timed_hard", "return", False),
+        ("timed_hard", "jump", False),
+        ("click", "return", True),
+        ("click", "jump", False),
+        ("click", "call", False),
+        ("click", "fn_jumps", False),
+        ("hard", "return", True),
+        ("hard", "jump", True),
+        ("hard", "call", True),
+        ("hard", "curry_jumps", True),
+        ("hard", "fn_jumps", True),
+    ],
+)
+def test_sor_pause_awaited_kinds_by_pause_termination_mode(pause_kind: str, action_key: str, awaited: bool) -> None:
+    from shim_spec_helpers import (
+        Button,
+        Container,
+        PauseCall,
+        PauseCurry,
+        PauseFunction,
+        PauseJump,
+        Return,
+        Text,
+        pause_owned_jumps,
+        pause_prompt_pipeline,
+        pause_prompt_scrape,
+        pause_prompt_start,
+    )
+
+    action = {
+        "return": Return("x"),
+        "jump": PauseJump("map"),
+        "call": PauseCall("bag"),
+        "curry_jumps": PauseCurry(pause_owned_jumps, "map"),
+        "fn_jumps": PauseFunction(pause_owned_jumps, "map"),
+    }[action_key]
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        s.p.screens["shown"] = Container(Text("Owned shown text"), Button("Owned control", action))
+        _sor_enter_pause(s, timed=pause_kind.startswith("timed"), hard=pause_kind.endswith("hard"))
+        rows, gs = pause_prompt_scrape(s)
+        assert (gs.get("awaited_screens") == ["shown"]) is awaited, gs.get("awaited_screens")
+        assert rows == ([["Owned shown text"]] if awaited else [])
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("action_key", ["jump", "call", "return"])
+def test_sor_ui_interact_awaits_any_ending_control(action_key: str) -> None:
+    from shim_spec_helpers import Button, Container, PauseCall, PauseJump, Return, Text, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_start
+
+    action = {"jump": PauseJump("map"), "call": PauseCall("bag"), "return": Return("x")}[action_key]
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        s.p.screens["shown"] = Container(Text("Owned shown text"), Button("Owned control", action))
+        pause_prompt_start(s, "misc")
+        assert pause_prompt_scrape(s)[1]["awaited_screens"] == ["shown"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("pause_kind", ["timed", "click"])
+def test_sor_choice_never_settles_on_call_hud_shown_before_pause(pause_kind: str) -> None:
+    from shim_spec_helpers import Button, Container, PauseCall, Text, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        pause_prompt_show(s, q=("Owned which way?", True))
+        pause_prompt_start(s, "screen", called="q")
+        pause_prompt_scrape(s)
+        del s.p.screens["q"]
+        s.p.screens["hud"] = Container(Text("Owned hud gold 3"), Button("Owned hud bag", PauseCall("bag")))
+        _sor_enter_pause(s, timed=pause_kind == "timed")
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+        del s.p.screens["hud"]
+        s.p.screens["hud"] = Container(Text("Owned hud gold 3"), Button("Owned hud bag", PauseCall("bag")))
+        _sor_enter_pause(s)
+        rows2, gs2 = pause_prompt_scrape(s)
+        assert rows2 == [] and "awaited_screens" not in gs2
+    finally:
+        s.p.bridge._durability.close()
+
+
+def _sor_enter_new_context(s) -> None:
+    parent = s.p.contexts[-1]
+    info = NS(**vars(parent.info))
+    s.p.contexts.append(NS(current=parent.current, interacting=False, info=info))
+
+
+def test_sor_new_context_does_not_read_parents_screen_record() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        pause_prompt_show(s, cmap=("Owned ctx map: leave?", True))
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        del s.p.screens["cmap"]
+        _sor_enter_new_context(s)
+        pause_prompt_show(s, cmap=("Owned ctx map: leave?", True))
+        _sor_enter_pause(s, hard=True)
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned ctx map: leave?"]] and gs["awaited_screens"] == ["cmap"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+def test_sor_new_context_keeps_its_own_screen_record() -> None:
+    from shim_spec_helpers import pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_show, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        _sor_enter_new_context(s)
+        pause_prompt_show(s, hud=("Owned child hud", True))
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        _sor_enter_pause(s)
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [] and "awaited_screens" not in gs
+    finally:
+        s.p.bridge._durability.close()
+
+
+@pytest.mark.parametrize("timed,words", [(True, "wait for it to finish"), (False, "screen controls")])
+def test_sor_hard_pause_refusal_names_what_ends_it(timed: bool, words: str) -> None:
+    ns = load_shim_functions(
+        "_vnf_flow_command_refusal",
+        namespace={"renpy": NS(store=NS(_dismiss_pause=True)), "_vnf_runtime": NS()},
+    )
+    ns["_vnf_runtime"].pause_scopes = [
+        dict(
+            context=ns["renpy"].game.context(),
+            source="script" if timed else "bare",
+            hard=True,
+            dismiss_pause=True,
+            resolved_delay=2.0 if timed else None,
+        )
+    ]
+    result = ns["_vnf_flow_command_refusal"]("advance", {})
+    assert result["reason"] == "hard_pause" and words in result["error"]
+
+
+def test_sor_sdk_choice_jump_room_is_awaited_by_hard_pause() -> None:
+    from sdk_action_bindings import install
+    from shim_spec_helpers import Button, Container, Text, pause_prompt_pipeline, pause_prompt_scrape, pause_prompt_start
+
+    s = pause_prompt_pipeline(with_functions=True)
+    try:
+        sdk = install(s.ns, "8.5.2")
+        action = sdk.ChoiceJump("Go north", "north", "owned")
+        sdk.renpy.exports = NS(in_fixed_rollback=lambda: False, roll_forward_info=lambda: None)
+        pause_prompt_start(s, "say")
+        pause_prompt_scrape(s)
+        s.p.screens["rooms"] = Container(Text("Owned you are in the yard. Where next?"), Button("Owned go north", action))
+        _sor_enter_pause(s, hard=True)
+        rows, gs = pause_prompt_scrape(s)
+        assert rows == [["Owned you are in the yard. Where next?"]]
+        assert gs["awaited_screens"] == ["rooms"]
+    finally:
+        s.p.bridge._durability.close()
+
+
+# ---- Text markup, manual fast continuation, game-menu counters, and utter_restart ----
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        ("I {s}love{/s} like you.", "I ~~love~~ like you."),
+        ("Shown{alpha=0} hidden{/alpha} tail", "Shown tail"),
+        ("A{alpha=0.5}half{alpha=*0}gone{/alpha}{/alpha}B", "AhalfB"),
+        ("A{alpha=-1.0}gone{s}x{/s}{/alpha}{alpha=+0}kept{/alpha}", "Akept"),
+        ("Literal {{s} and {{alpha=0} stay", "Literal {s} and {alpha=0} stay"),
+    ],
+)
+def test_sor_strike_and_zero_alpha_render_as_drawn(version: str, source: str, expected: str) -> None:
+    from shim_spec_helpers import plain_text_shim
+
+    assert plain_text_shim(version)["_vnf_plain_text"](source, allow=set()) == expected
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+def test_sor_inline_dialogue_image_is_named_not_a_gap(version: str) -> None:
+    from shim_spec_helpers import plain_text_shim
+
+    plain = plain_text_shim(version)["_vnf_plain_text"]
+    assert plain("Got {image=gui/coin.png} 5 coins.", allow=set(), dialogue=True) == "Got <coin> 5 coins."
+    assert plain("Got {{image=coin} 5", allow=set(), dialogue=True) == "Got {image=coin} 5"
+    assert plain("{image=coin} Pay", allow=set()) == "<coin> Pay"
+
+
+def _sor_say_sequence(lines, version: str = "8.5.2", kind: str = "adv"):
+    from engine_visible_text import engine
+    from shim_spec_helpers import _FakeCharacter, _FakeSayNode, _character_callback_env
+
+    mode = "nvl" if kind == "nvl" else None
+    characters = {"e": _FakeCharacter("Eileen", mode), "l": _FakeCharacter("Lucy", mode)}
+    callback, pushed, state = _character_callback_env(
+        _FakeSayNode(), None, None, characters=characters, return_state=True
+    )
+    ns = callback.__globals__
+    native = engine(version)
+    ns["renpy"].text, ns["renpy"].character = native.text, native.character
+    ns["_vnf_runtime"].timeline_serial = 1
+    ns["_vnf_runtime"].last_story = None
+    for who, what in lines:
+        state.last_say_who, state.last_say_what = who, what
+        ns["renpy"].store._last_say_who, ns["renpy"].store._last_say_what = who, what
+        if what == "nvl clear":
+            continue
+        callback("begin", True, what=what, type="nvl" if kind == "nvl" else "say")
+    return pushed
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+def test_sor_manual_fast_continuation_publishes_only_appended_text(version: str) -> None:
+    pushed = _sor_say_sequence([("e", "Hello.{nw}"), ("e", "Hello.{fast} And goodbye.")], version)
+    assert [row["text"] for row in pushed] == ["Hello.", "Hello. And goodbye."]
+    assert pushed[1]["extends"] == pushed[0]["story_id"]
+    assert pushed[1]["append_text"] == " And goodbye."
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [("e", "Hello."), ("e", "Hello. And goodbye.")],
+        [("e", "Hello.{nw}"), ("l", "Hello.{fast} And goodbye.")],
+        [("e", "Hello.{nw}"), ("e", "Bye.{fast} And goodbye.")],
+        [("e", "Hello.{nw}"), ("e", "Hello.{{fast} literal")],
+    ],
+)
+def test_sor_fast_without_proof_stays_separate_line(lines) -> None:
+    pushed = _sor_say_sequence(lines)
+    assert len(pushed) == 2 and "extends" not in pushed[1] and "append_text" not in pushed[1]
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+@pytest.mark.parametrize("page_break", [False, True])
+def test_sor_nvl_fast_continuation_keeps_both_page_entries(version: str, page_break: bool) -> None:
+    lines = [("e", "Hello.{nw}")] + [(None, "nvl clear")] * page_break + [("e", "Hello.{fast} And goodbye.")]
+    pushed = _sor_say_sequence(lines, version, kind="nvl")
+    assert [row["text"] for row in pushed] == ["Hello.", "Hello. And goodbye."]
+    assert "extends" not in pushed[1] and "append_text" not in pushed[1]
+
+
+def test_sor_manual_fast_continuation_renders_once() -> None:
+    from vnflight.format import build_wait_data
+
+    pushed = _sor_say_sequence([("e", "Hello.{nw}"), ("e", "Hello.{fast} And goodbye.")])
+    rows = [dict(row, _seq=seq) for seq, row in enumerate(pushed, 1)]
+    assert [row["text"] for row in build_wait_data(rows)["story"]] == ["Hello. And goodbye."]
+
+
+@pytest.mark.parametrize("menu_context", [False, True])
+def test_sor_game_menu_prompts_and_lines_are_not_ending_evidence(menu_context: bool) -> None:
+    runtime = NS(_vnf_gameplay_seen=False, _vnf_story_observed=0, _vnf_last_context="in_game")
+    ns = load_shim_functions(
+        "_vnf_note_gameplay_event",
+        "_vnf_note_story_choice",
+        "_vnf_in_game_menu_context",
+        "_vnf_in_replay",
+        namespace={
+            "_vnf_runtime": runtime,
+            "renpy": NS(store=NS(main_menu=False, _in_replay=None), context=lambda: NS(_menu=menu_context)),
+        },
+    )
+    ns["_vnf_in_engine_startup"] = lambda: False
+    ns["_vnf_note_gameplay_event"](dict(type="choice_request", id="r"))
+    ns["_vnf_note_gameplay_event"](dict(type="narration", text="Return to the title?"))
+    ns["_vnf_note_story_choice"]()
+    assert (runtime._vnf_gameplay_seen, runtime._vnf_story_observed) == ((False, 0) if menu_context else (True, 2))
+
+
+def _sor_utter_restart(session: dict[str, Any], seen: bool = True, story: int = 2, agent: bool = False):
+    pushed = []
+    runtime = NS(
+        _vnf_gameplay_seen=seen,
+        _vnf_story_observed=story,
+        _vnf_agent_title_return=agent,
+        adapter_ending_events=False,
+    )
+    ns = load_shim_functions(
+        "_vnf_note_utter_restart_return",
+        "_vnf_publish_utter_restart_return",
+        "_vnf_classify_title_return",
+        namespace={
+            "_vnf_runtime": runtime,
+            "renpy": NS(session=session),
+            "_vnf_client": NS(push_event=pushed.append),
+            "_vnf_log": lambda *_a: None,
+        },
+    )
+    ns["_vnf_note_utter_restart_return"]()
+    runtime._vnf_gameplay_seen, runtime._vnf_story_observed = False, 0
+    runtime._vnf_agent_title_return = False
+    ns["_vnf_publish_utter_restart_return"]()
+    return [row["type"] for row in pushed], pushed, runtime
+
+
+def test_sor_utter_restart_after_story_is_inferred_ending_after_reset() -> None:
+    types_out, pushed, runtime = _sor_utter_restart({})
+    assert types_out == ["ending", "left_to_title"] and pushed[0]["basis"] == "inferred"
+    assert runtime._vnf_gameplay_seen is False and runtime._vnf_story_observed == 0
+    assert runtime.utter_restart_return is None
+
+
+def test_sor_utter_restart_without_story_or_by_agent_only_leaves_to_title() -> None:
+    assert _sor_utter_restart({}, story=0)[0] == ["left_to_title"]
+    types_out, pushed, _ = _sor_utter_restart({}, agent=True)
+    assert types_out == ["left_to_title"] and pushed[0]["caused_by"] == "agent"
+
+
+@pytest.mark.parametrize(
+    "session",
+    [{"_reload": True}, {"_reload_slot": "_reload-1"}, {"_reload_screen": "preferences"}, {"_main_menu_screen": "load"}],
+)
+def test_sor_development_reload_is_not_return_to_title(session: dict[str, Any]) -> None:
+    assert _sor_utter_restart(session)[0] == []
+
+
+def test_sor_first_init_or_title_restart_publishes_nothing() -> None:
+    assert _sor_utter_restart({}, seen=False)[0] == []
+
+# ---- Title context nested dialogue, title-showing predicate, and main-menu context stamps ----
+
+def _sor_make_title_context_shim(screens: dict[str, Any], main_menu: bool, menu_ctx: bool, events: list[Any]):
+    import time as time_mod
+    import traceback
+
+    clock = [100.0]
+    renpy = NS(
+        store=NS(main_menu=main_menu, gui=None),
+        exports=NS(get_screen=lambda name, layer=None: screens.get(name), current_interact_type=lambda: "say"),
+        context=lambda: NS(_menu=menu_ctx),
+        loadsave=NS(list_slots=lambda: []),
+    )
+    runtime = NS(
+        _vnf_last_context="main_menu",
+        _vnf_last_context_time=0.0,
+        _vnf_last_save_permission=None,
+        _vnf_gameplay_seen=False,
+        _vnf_story_observed=0,
+        _vnf_agent_title_return=False,
+        adapter_ending_events=False,
+        _vnf_auto_advance_active=False,
+    )
+    ns = load_shim_functions(
+        "_vnf_detect_context",
+        "_vnf_is_generic_game_menu_showing",
+        namespace=dict(
+            renpy=renpy,
+            _vnf_runtime=runtime,
+            vnf_player=NS(enabled=True, debug=True, auto_advance_on_start=True),
+            _vnf_clock=lambda: clock[0],
+            _vnf_in_replay=lambda: False,
+            _vnf_in_engine_startup=lambda: False,
+            _vnf_rewind_refusal_reason=lambda: ("x", "y"),
+            _vnf_capture_inventory_stats=lambda: (None, None),
+            _vnf_save_permission_prompt=lambda: None,
+            _vnf_get_showing_screens=lambda: list(screens.items()),
+            _vnf_client=NS(push_event=events.append),
+            _VNF_NATIVE_DICT_TYPE=dict,
+            _vnf_time_module=time_mod,
+            _vnf_log=lambda *_a: None,
+            _vnf_enable_auto_advance=lambda: events.append("auto_advance_enabled"),
+            _VNF_CONTROL_EXCEPTIONS=(),
+            _vnf_tb_module=traceback,
+        ),
+    )
+    return ns, renpy, runtime, clock
+
+
+@pytest.mark.parametrize("engine", ["6.99", "7.5", "8.5"])
+def test_sor_title_context_dialogue_allows_advance_and_auto_advance(engine: str) -> None:
+    from shim_spec_helpers import GUARD_MATRIX_SAY, run_interaction_guard_scenario
+
+    cases = {
+        "plain_dialogue (control)": dict(screens=[GUARD_MATRIX_SAY], itype="say"),
+        "before_main_menu say": dict(screens=[GUARD_MATRIX_SAY], itype="say", main_menu=True, menu_ctx=True),
+        "title call_in_new_context say": dict(screens=[GUARD_MATRIX_SAY], itype="say", main_menu=True, menu_ctx=True),
+    }
+    for name, sc in cases.items():
+        result = run_interaction_guard_scenario(name, sc, engine)
+        assert result["advance"] is None and result["auto"].startswith("fired"), (name, result)
+
+
+@pytest.mark.parametrize(
+    "main_menu,screens,expected",
+    [
+        (True, {}, False),
+        (True, {"main_menu": object()}, True),
+        (True, {"menu": object()}, True),
+        (False, {"main_menu": object()}, False),
+    ],
+)
+def test_sor_title_showing_predicate_and_owner_main_menu(
+    main_menu: bool, screens: dict[str, Any], expected: bool
+) -> None:
+    renpy = NS(store=NS(main_menu=main_menu), exports=NS(get_screen=lambda name, layer=None: screens.get(name)))
+    ns = load_shim_functions("_vnf_title_showing", namespace=dict(renpy=renpy))
+    assert ns["_vnf_title_showing"]() is expected
+    renpy_empty = NS(store=NS(main_menu=True), exports=NS(get_screen=lambda _name, layer=None: None))
+    ns_owner = load_shim_functions("_vnf_interaction_owner", namespace=dict(renpy=renpy_empty))
+    ns_owner["renpy"] = renpy_empty
+    assert ns_owner["_vnf_title_showing"]() is False
+
+
+def test_sor_shim_classifies_leaving_gameplay_for_main_menu_context_once_and_clears_stale_attribution() -> None:
+    events: list[Any] = []
+    ns, _renpy, runtime, clock = _sor_make_title_context_shim({}, True, True, events)
+    runtime._vnf_last_context = "in_game"
+    runtime._vnf_gameplay_seen = True
+    runtime._vnf_story_observed = 2
+    ns["_vnf_detect_context"]()
+    assert [e.get("type") for e in events if isinstance(e, dict) and e.get("type") in ("ending", "left_to_title")] == [
+        "ending",
+        "left_to_title",
+    ]
+    del events[:]
+    ns["renpy"].exports.get_screen = lambda name, layer=None: NS(screen_name=("main_menu",)) if name == "main_menu" else None
+    clock[0] += 1
+    runtime._vnf_last_context_time = None
+    ns["_vnf_detect_context"]()
+    assert not [e for e in events if isinstance(e, dict) and e.get("type") in ("ending", "left_to_title")]
+
+    events2: list[Any] = []
+    ns2, _renpy2, rt2, _clock2 = _sor_make_title_context_shim({}, True, True, events2)
+    rt2._vnf_last_context = "in_game"
+    rt2._vnf_gameplay_seen = False
+    rt2._vnf_agent_title_return = True
+    ns2["_vnf_detect_context"]()
+    assert rt2._vnf_agent_title_return is False
+    assert not [e for e in events2 if isinstance(e, dict) and e.get("type") in ("ending", "left_to_title")]
+
+
+@pytest.mark.parametrize("menu_screen,expected", [(False, False), (True, True)])
+def test_sor_inherited_menu_flag_is_not_game_menu_without_menu_screen(menu_screen: bool, expected: bool) -> None:
+    showing = [("game_menu_page", NS(tag="menu"))] if menu_screen else []
+    renpy = NS(
+        store=NS(main_menu=True),
+        context=lambda: NS(_menu=True),
+        exports=NS(get_screen=lambda _name, layer=None: None, current_interact_type=lambda: "misc"),
+    )
+    ns = load_shim_functions(
+        "_vnf_is_generic_game_menu_showing",
+        namespace=dict(renpy=renpy, _vnf_get_showing_screens=lambda: [("menu", s) for _t, s in showing]),
+    )
+    ns["renpy"] = renpy
+    assert ns["_vnf_is_generic_game_menu_showing"](allow_main_menu=True, require_menu_tag=False) is expected
+
+
+@pytest.mark.parametrize("title_drawn,rows", [(False, ["Continue (click outside)"]), (True, [])])
+def test_sor_native_dismiss_row_follows_title_showing_and_shim_stamps_main_menu_fact(
+    title_drawn: bool, rows: list[str]
+) -> None:
+    from shim_loader import SHIM
+    from shim_spec_helpers import dismiss_environment
+
+    p = dismiss_environment()
+    p.renpy.store.main_menu = True
+    screens = {"main_menu": object()} if title_drawn else {}
+    p.renpy.exports = NS(get_screen=lambda name, layer=None: screens.get(name))
+    found = p.ns["_vnf_native_dismiss_rows"]() or []
+    assert [row.get("label") for row in found] == rows
+
+    source = " ".join(SHIM.read_text(encoding="utf-8").split())
+    assert source.count('event["main_menu_context"] = bool(getattr(renpy.store, "main_menu", False))') == 2
+    assert 'if (event.get("type") in ("dialogue", "narration", "say") and "main_menu_context" not in event):' in source
+# ---------------------------------------------------------------------------
+# Visible text tags, alt speaker plates, virtual pointer, screen categories,
+# early screen build stack restoration, and NVL head-trim delta retention
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+def test_sor_space_tag_separates_words_and_preserves_escaped_braces(version: str) -> None:
+    from shim_spec_helpers import plain_text_shim
+
+    ns = plain_text_shim(version)
+    assert ns["_vnf_plain_text"]("Word{space=20}word", allow=[]) == "Word word"
+    assert ns["_vnf_plain_text"]("Keep {{space=20} escaped", allow=[]) == "Keep {space=20} escaped"
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.2.3"])
+@pytest.mark.parametrize(
+    "who, expected",
+    [
+        ("{image=side_eileen_icon.png}{alt}Eileen{/alt}", ("dialogue", "Eileen")),
+        ("Eileen", ("dialogue", "Eileen")),
+    ],
+)
+def test_sor_icon_speaker_name_uses_alt_text_in_character_callback(
+    version: str, who: str, expected: tuple[str, str]
+) -> None:
+    from shim_spec_helpers import _FakeSayNode, _character_callback_env, plain_text_shim
+
+    plain = plain_text_shim(version)["_vnf_plain_text"]
+    callback, pushed = _character_callback_env(
+        node=_FakeSayNode(),
+        last_say_who=None,
+        last_say_what=None,
+        engine_version=tuple(int(part) for part in version.split(".")),
+    )
+    g = callback.__globals__
+    g.update(
+        _vnf_plain_text=plain,
+        _vnf_text=str,
+        _vnf_extend_delta=lambda *a, **k: None,
+        _vnf_publish_story_event=lambda event, *parent: pushed.append(event),
+        _vnf_take_shim_advance=lambda: True,
+        _vnf_clock=lambda: 0.0,
+        _vnf_engine_entry=lambda *a, **k: None,
+        _vnf_extend_scope=lambda: None,
+        _vnf_menu_redisplay_statement=lambda: False,
+    )
+    g["_vnf_runtime"] = type(
+        "R",
+        (),
+        dict(
+            drawing_empty_window=False,
+            say_owner=None,
+            _vnf_last_shim_action_time=None,
+            display_say_payload=(who, "I'm right here."),
+        ),
+    )()
+    callback("begin", True, type="say")
+    assert (pushed[0]["type"], pushed[0].get("character")) == expected
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.2.3"])
+def test_sor_nvl_entry_event_resolves_same_alt_speaker_name_as_callback(version: str) -> None:
+    from shim_spec_helpers import plain_text_shim
+
+    ns = plain_text_shim(version, "_vnf_nvl_entry_event")
+    ns["_vnf_text"] = str
+    row = ns["_vnf_nvl_entry_event"](
+        ("{image=side_eileen_icon.png}{alt}Eileen{/alt}", "Hello there.", {})
+    )
+    assert (row["type"], row.get("character"), row["text"]) == (
+        "dialogue",
+        "Eileen",
+        "Hello there.",
+    )
+
+
+def _sor_virtual_mouse_tracker(pointer: list[tuple[int, int]]):
+    import ast
+    from shim_spec_helpers import parse_shim_python
+
+    node = next(
+        n
+        for n in parse_shim_python().body
+        if isinstance(n, ast.ClassDef) and n.name == "_VNFMouseTracker"
+    )
+    ns = {
+        "_VNF_NATIVE_OBJECT_TYPE": object,
+        "vnf_player": NS(move_host_pointer=True),
+        "_vnf_exception": NS(exception_flag=False),
+        "renpy": NS(
+            game=NS(after_rollback=False),
+            display=NS(draw=NS(get_mouse_pos=lambda: pointer[0])),
+        ),
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "<tracker>", "exec"), ns)
+    return ns["_VNFMouseTracker"]()
+
+
+def test_sor_virtual_mouse_tracker_treats_parked_scaled_pointer_and_first_read_as_idle() -> None:
+    pointer = [(640, 360)]
+    mouse = _sor_virtual_mouse_tracker(pointer)
+    mouse.parked(640, 360)
+    assert mouse.is_user_active() is False
+    pointer[0] = (900, 500)
+    assert mouse.is_user_active() is True
+
+    initial_pointer = [(700, 500)]
+    fresh_mouse = _sor_virtual_mouse_tracker(initial_pointer)
+    assert fresh_mouse.is_user_active() is False
+    assert (fresh_mouse.park_x, fresh_mouse.park_y) == (700, 500)
+
+
+def _sor_real_screen_category_classifier():
+    import ast
+    from shim_spec_helpers import parse_shim_python
+
+    ns = load_shim_functions("_vnf_categorize_action")
+    constants = {
+        "_VNF_SCREEN_CATEGORIES",
+        "_VNF_NAV_ACTIONS",
+        "_VNF_QUICK_FILE_ACTIONS",
+        "_VNF_FILE_SLOT_SCREENS",
+    }
+    nodes = [
+        node
+        for node in parse_shim_python().body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id in constants for target in node.targets)
+    ]
+    assert len(nodes) == len(constants)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "<real-screen-categories>", "exec"), ns)
+    return ns["_vnf_categorize_action"]
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        "doubleimage",
+        "doubleimage2",
+        "tutorialtooltips",
+        "characterstatus",
+        "shopscreen",
+        "my_shopscreen_widget",
+        "achievements",
+        "notifyimage",
+        "mundanejob",
+    ],
+)
+def test_sor_game_specific_screen_names_do_not_reclassify_unrelated_controls(screen: str) -> None:
+    from vnflight.format import _categorize_button
+
+    categorize = _sor_real_screen_category_classifier()
+    assert categorize(dict(source="button", screen=screen, actions=["SetField"])) == "other"
+    assert categorize(dict(source="button", screen=screen, actions=["Return"])) == "choice"
+    if screen not in ("shopscreen", "my_shopscreen_widget"):
+        assert _categorize_button(
+            dict(label="Unlock gallery", screen=screen, actions=["Return"])
+        ) not in (None, "info")
+
+
+def test_sor_generic_screen_categories_and_adapter_overrides_remain_available() -> None:
+    categorize = _sor_real_screen_category_classifier()
+    assert categorize(dict(source="button", screen="hud", actions=["NullAction"])) == "info"
+    assert (
+        categorize(
+            dict(
+                source="button",
+                screen="custom",
+                actions=["SetField"],
+                _interaction_type="shop",
+            )
+        )
+        == "shop"
+    )
+
+
+def _sor_early_screen_build_fixture(failure: BaseException, control_cls: type[BaseException]):
+    ui = NS(stack=["transient"], at_stack=[], imagemap_stack=[])
+    ns = load_shim_functions(
+        "_vnf_build_screen_early",
+        namespace=dict(
+            _VNF_CONTROL_EXCEPTIONS=(control_cls,),
+            _vnf_is_sequence=lambda value: isinstance(value, list),
+        ),
+    )
+    ns["renpy"].ui = ui
+
+    class Screen:
+        child = None
+
+        def update(self) -> None:
+            ui.stack.extend(["fixed", "vbox"])
+            ui.at_stack.append("at")
+            raise failure
+
+    return ns, ui, Screen()
+
+
+def test_sor_early_screen_build_restores_ui_stacks_propagates_jumps_and_owns_root_update() -> None:
+    from shim_spec_helpers import SHIM
+
+    class ControlFlow(BaseException):
+        pass
+
+    ns, ui, screen = _sor_early_screen_build_fixture(
+        NameError("name 'missing' is not defined"), ControlFlow
+    )
+    ns["_vnf_build_screen_early"](screen)
+    assert ui.stack == ["transient"] and ui.at_stack == [] and ui.imagemap_stack == []
+
+    ns_jump, _, jump_screen = _sor_early_screen_build_fixture(ControlFlow(), ControlFlow)
+    with pytest.raises(ControlFlow):
+        ns_jump["_vnf_build_screen_early"](jump_screen)
+
+    source = SHIM.read_text(encoding="utf-8")
+    assert source.count("root.update()") == 1 and "scr.update()" not in source
+
+
+def test_sor_nvl_delta_start_retains_head_trim_suffix_and_replays_ambiguous_turnover() -> None:
+    delta = load_shim_functions("_vnf_nvl_delta_start")["_vnf_nvl_delta_start"]
+
+    previous = [("E", "line %d" % i) for i in range(1, 11)]
+    assert delta(previous, previous[1:] + [("E", "line 11")], len(previous)) == 9
+
+    turnover_prev = [("E", "a"), ("E", "b"), ("E", "Yes.")]
+    assert delta(turnover_prev, [("E", "Yes."), ("E", "new")], len(turnover_prev)) == 0
+
+    append_prev = [("E", "a"), ("E", "b")]
+    assert delta(append_prev, append_prev + [("E", "c")], 2) == 2
+
+    cap_prev = [("E", "line 1"), ("E", "line 2")]
+    assert delta(cap_prev, cap_prev[1:], 2) == 1
+
+    rep_prev = [("E", "A"), ("E", "C"), ("E", "C"), ("E", "C")]
+    assert delta(rep_prev, [("E", "C")] * 4, 4) == 0
+
+
+# ---- Visual page-sampling hints, transform fades, and room-hold screenshot settling ----
+
+
+@pytest.mark.parametrize("hint", ["readiness", "sample_ready"])
+def test_sor_visual_delayed_content_and_hint_veto_validation(hint: str) -> None:
+    from shim_spec_helpers import visual_capture_draw, visual_capture_model, visual_capture_observe
+
+    ns, rt, now, captures, visible, redraws = visual_capture_model()
+    ready = [False]
+    ns["_vnf_register_visual_screen"]("owned", kind="terminal", **{hint: lambda _row: ready[0]})
+    visual_capture_observe(ns, "Owned sparse heading")
+    for moment in (2, 10, 40):
+        now[0] = moment
+        visual_capture_observe(ns, "Owned sparse heading")
+        assert not visual_capture_draw(ns)
+    assert not redraws and not captures and rt.visual_candidate["sent"] == 0
+    ready[0] = True
+    visual_capture_observe(ns, "Owned populated content")
+    assert redraws
+    now[0] += 0.4
+    visual_capture_observe(ns, "Owned populated content")
+    visible["owned"].slow = True
+    if hint == "sample_ready":
+        assert not visual_capture_draw(ns)
+        now[0] += 10
+    assert visual_capture_draw(ns) and len(captures) == 1
+
+    ns_v, rt_v, _, cap_v, _, _ = visual_capture_model()
+    ns_v = load_shim_functions("_vnf_finish_visual_view", namespace=ns_v)
+    iface_v = NS(surftree=object(), trans_pause=False)
+    ns_v["renpy"].game = NS(interface=iface_v)
+    ns_v["_vnf_register_visual_screen"]("owned", kind="terminal", readiness=lambda _r: False, sample_ready=lambda _r: True)
+    visual_capture_observe(ns_v)
+    ns_v["_vnf_visual_selected_after_draw"](iface_v)
+    assert not ns_v["_vnf_finish_visual_view"]("owned") and not cap_v
+
+    ns_b, rt_b, _, _, _, _ = visual_capture_model()
+    ns_b["_vnf_register_visual_screen"]("owned", kind="terminal")
+    visual_capture_observe(ns_b)
+    ns_b["_vnf_register_visual_screen"]("owned", kind="terminal", sample_ready=lambda _r: "yes")
+    with pytest.raises(ValueError):
+        visual_capture_observe(ns_b)
+    assert rt_b.visual_candidate is None
+
+
+def test_sor_visual_sparse_short_page_closes_and_new_revision_gets_fresh_budget() -> None:
+    from shim_spec_helpers import visual_capture_model, visual_capture_observe
+
+    ns, rt, now, captures, _, _ = visual_capture_model()
+    ns = load_shim_functions("_vnf_finish_visual_view", namespace=ns)
+    interface = NS(surftree=object(), trans_pause=False)
+    ns["renpy"].game = NS(interface=interface)
+    ns["_vnf_capture_screenshot"] = lambda **kw: captures.append(kw) or True
+    ns["_vnf_register_visual_screen"](
+        "owned", kind="terminal", revision=lambda row: row["page"], sample_ready=lambda _row: False
+    )
+    visual_capture_observe(ns, "Owned brief page", page="one")
+    now[0] = 40
+    assert not ns["_vnf_visual_selected_after_draw"](interface)
+    first_occ = rt.visual_view["occurrence"]
+    assert ns["_vnf_finish_visual_view"]("owned") and not ns["_vnf_finish_visual_view"]("owned")
+    visual_capture_observe(ns, "Owned next page", page="two")
+    assert rt.visual_view["occurrence"] != first_occ
+    assert not ns["_vnf_finish_visual_view"]("owned")
+    interface.surftree = object()
+    ns["_vnf_visual_selected_after_draw"](interface)
+    assert ns["_vnf_finish_visual_view"]("owned") and len(captures) == 2
+    assert captures[0]["view"]["occurrence"] != captures[1]["view"]["occurrence"]
+
+
+def _sor_visual_transform(ns: dict[str, Any], alpha: float = 0.0) -> Any:
+    node = NS(state=NS(alpha=alpha), slow=False, children=[])
+    ns["_vnf_is_displayable"] = lambda n, kind: kind == "Transform" and hasattr(n, "state")
+    ns["_vnf_displayable_children"] = lambda n: getattr(n, "children", [])
+    return node
+
+
+def _sor_visual_scene():
+    from shim_spec_helpers import postrender_screenshot_environment
+
+    ns, iface, _ = postrender_screenshot_environment()
+    now, captures, screens = [0.0], [], {}
+    ns["vnf_player"].see_visuals = True
+    ns["_vnf_clock"] = lambda: now[0]
+    ns["_vnf_client"] = NS(_visual_last_context=(1, 1))
+    ns["renpy"].get_screen = screens.get
+    ns["_vnf_visual_live_screens"] = lambda: list(screens.items())
+    ns["_vnf_capture_screenshot"] = lambda **kw: captures.append(kw) or True
+    ns["_vnf_request_screenshot"]("scene_change")
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [dict(triggers=["scene_change"])]
+    return ns, iface, now, captures, screens
+
+
+def test_sor_visual_terminal_scraper_intervals_typewriter_fade_and_map_timing() -> None:
+    from shim_spec_helpers import visual_capture_draw, visual_capture_model, visual_capture_observe
+
+    ns, _, now, captures, _, _ = visual_capture_model()
+    ns["_vnf_register_visual_screen"]("owned", kind="terminal", stages=2)
+    for idx in range(9):
+        now[0] = idx * 0.5
+        visual_capture_observe(ns, "Owned growing signal " + str(idx))
+        visual_capture_draw(ns)
+        now[0] += 0.2
+        visual_capture_draw(ns)
+    assert len(captures) == 1 and captures[0]["view"]["stage"] == "sample"
+    now[0] = 4.5
+    visual_capture_observe(ns, "Owned growing signal 8")
+    assert not visual_capture_draw(ns)
+    now[0] = 5.1
+    assert visual_capture_draw(ns) and [c["view"]["stage"] for c in captures] == ["sample", "settled"]
+    for idx in range(20):
+        now[0] += 1
+        visual_capture_observe(ns, "Further text " + str(idx))
+        assert not visual_capture_draw(ns)
+
+    ns_tw, _, now_tw, cap_tw, vis_tw, _ = visual_capture_model()
+    ns_tw["_vnf_register_visual_screen"]("owned", kind="terminal", stages=2)
+    vis_tw["owned"].slow = True
+    visual_capture_observe(ns_tw)
+    now_tw[0] = 2.1
+    visual_capture_observe(ns_tw)
+    assert visual_capture_draw(ns_tw)
+    now_tw[0] = 5
+    assert not visual_capture_draw(ns_tw)
+    vis_tw["owned"].slow = False
+    assert visual_capture_draw(ns_tw) and cap_tw[-1]["view"]["stage"] == "settled"
+
+    ns_fd, _, now_fd, cap_fd, vis_fd, _ = visual_capture_model()
+    node_fd = vis_fd["owned"] = _sor_visual_transform(ns_fd)
+    ns_fd["_vnf_register_visual_screen"]("owned", readiness=lambda _r: True)
+    visual_capture_observe(ns_fd)
+    assert not visual_capture_draw(ns_fd)
+    for idx in range(1, 11):
+        now_fd[0] = idx / 10
+        node_fd.state.alpha = idx / 10
+        assert not visual_capture_draw(ns_fd)
+    now_fd[0] = 1.4
+    assert visual_capture_draw(ns_fd) and len(cap_fd) == 1
+
+    ns_mp, _, now_mp, cap_mp, _, _ = visual_capture_model()
+    ns_mp["_vnf_register_visual_screen"]("owned", kind="map")
+    visual_capture_observe(ns_mp)
+    assert not visual_capture_draw(ns_mp)
+    now_mp[0] = 0.2
+    assert visual_capture_draw(ns_mp) and len(cap_mp) == 1
+
+
+def test_sor_visual_looping_transform_bounded_samples_and_empty_shell_suppression() -> None:
+    from shim_spec_helpers import visual_capture_draw, visual_capture_model, visual_capture_observe
+
+    for kind, stages, expected in (("terminal", 2, 2), ("map", 1, 1)):
+        ns, rt, now, captures, visible, redraws = visual_capture_model()
+        node = visible["owned"] = _sor_visual_transform(ns)
+        ns["_vnf_register_visual_screen"]("owned", kind=kind, stages=stages)
+        visual_capture_observe(ns)
+        for idx in range(110):
+            now[0] = idx / 10
+            node.state.alpha = idx % 2
+            visual_capture_draw(ns)
+        count = len(redraws)
+        assert len(captures) == expected and rt.visual_candidate["sent"] == stages
+        assert all(c["view"]["stage"] == "sample" for c in captures)
+        now[0] = 12
+        visual_capture_draw(ns)
+        assert len(redraws) == count
+
+    ns_e, rt_e, now_e, cap_e, vis_e, _ = visual_capture_model()
+    node_e = vis_e["owned"] = _sor_visual_transform(ns_e)
+    ns_e["_vnf_register_visual_screen"]("owned", kind="terminal", stages=2)
+    visual_capture_observe(ns_e, text="")
+    for idx in range(110):
+        now_e[0] = idx / 10
+        node_e.state.alpha = idx % 2
+        visual_capture_draw(ns_e)
+    assert not cap_e and rt_e.visual_candidate["sent"] == 0
+
+
+@pytest.mark.parametrize("end", ["unchanged", "timeline", "disabled", "loop"])
+def test_sor_visual_scenery_faded_overlay_transparent_followup_and_timeline_bounds(end: str) -> None:
+    if end == "unchanged":
+        ns_f, iface_f, now_f, cap_f, scr_f = _sor_visual_scene()
+        node_f = scr_f["owned_room"] = _sor_visual_transform(ns_f)
+        for at, alpha in ((0.5, 0), (0.8, 0.3), (1.1, 0.6), (1.5, 1)):
+            now_f[0] = at
+            node_f.state.alpha = alpha
+            ns_f["_vnf_request_screenshot"]("interaction")
+            ns_f["_vnf_screenshot_after_draw"](iface_f)
+            assert len([c for c in cap_f if c.get("triggers")]) == 1
+        now_f[0] = 2.1
+        ns_f["_vnf_screenshot_after_draw"](iface_f)
+        assert cap_f[-1] == dict(triggers=["presentation_change"])
+        for idx in range(3):
+            now_f[0] += 1
+            node_f.text = "Owned later dialogue " + str(idx)
+            ns_f["_vnf_screenshot_after_draw"](iface_f)
+        assert len([c for c in cap_f if c.get("triggers")]) == 2
+
+        ns_t, iface_t, now_t, cap_t, scr_t = _sor_visual_scene()
+        node_t = scr_t["owned_room"] = _sor_visual_transform(ns_t)
+        ns_t["_vnf_capture_screenshot"] = lambda **_kw: None
+        for at in (0.5, 1.1):
+            now_t[0] = at
+            ns_t["_vnf_screenshot_after_draw"](iface_t)
+        assert ns_t["_vnf_runtime"].visual_scene_followup is not None
+        node_t.state.alpha = 1
+        now_t[0] = 2
+        ns_t["_vnf_screenshot_after_draw"](iface_t)
+        ns_t["_vnf_capture_screenshot"] = lambda **kw: cap_t.append(kw) or True
+        now_t[0] = 2.6
+        ns_t["_vnf_screenshot_after_draw"](iface_t)
+        assert cap_t[-1] == dict(triggers=["presentation_change"]) and ns_t["_vnf_runtime"].visual_scene_followup is None
+
+    ns, iface, now, captures, screens = _sor_visual_scene()
+    if end != "unchanged":
+        screens["owned_room"] = _sor_visual_transform(ns)
+    if end == "timeline":
+        ns["_vnf_runtime"].timeline_serial += 1
+    if end == "disabled":
+        ns["vnf_player"].screenshot_enabled = False
+    for idx in range(1, 90):
+        now[0] = idx / 10
+        if end == "loop":
+            screens["owned_room"].state.alpha = idx % 2
+        ns["_vnf_screenshot_after_draw"](iface)
+    expected = [dict(triggers=["scene_change"])] + ([dict(triggers=["presentation_change"])] if end == "loop" else [])
+    assert captures == expected and ns["_vnf_runtime"].visual_scene_followup is None
+
+
+class _SorOwnedTransition:
+    pass
+
+
+class _SorOwnedStillHold(_SorOwnedTransition):
+    def __init__(self, new_widget: Any, old_widget: Any = None):
+        self.new_widget, self.old_widget = new_widget, old_widget
+
+
+def _sor_room_hold():
+    ns, iface, now, captures, screens = _sor_visual_scene()
+    captures[:] = []
+    ns["renpy"].display.transition = NS(Transition=_SorOwnedTransition, NoTransition=_SorOwnedStillHold)
+    ns["_vnf_displayable_children"] = lambda node: getattr(node, "children", [])
+    ns["_vnf_slow_text_ids"] = lambda root: [1] if getattr(root, "slow", False) else []
+    still = _SorOwnedStillHold(NS(children=[]), _SorOwnedTransition())
+    root = NS(children=[still])
+    ns["_vnf_runtime"].key_event_frame = (root, ns["renpy"].game.context(), 1)
+    iface.trans_pause = True
+    ns["_vnf_request_screenshot"]("scene_change")
+    return ns, iface, now, captures, screens, still, root
+
+
+@pytest.mark.parametrize("kind", ["fade", "nested_fade", "custom_hold", "stale_frame", "unknown", "oversize"])
+def test_sor_visual_only_current_unblended_sdk_hold_can_capture_during_transition(kind: str) -> None:
+    ns, iface, _now, captures, _screens, hold, root = _sor_room_hold()
+    if kind == "fade":
+        root.children = [_SorOwnedTransition()]
+    elif kind == "nested_fade":
+        hold.new_widget.children = [_SorOwnedTransition()]
+    elif kind == "custom_hold":
+        class CustomHold(_SorOwnedStillHold):
+            pass
+        root.children = [CustomHold(NS(children=[]))]
+    elif kind == "stale_frame":
+        ns["_vnf_runtime"].key_event_frame = (root, object(), 1)
+    elif kind == "unknown":
+        ns["renpy"].display.transition = NS()
+    elif kind == "oversize":
+        hold.new_widget.children = [NS(children=[]) for _ in range(520)]
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert not any(c.get("triggers") for c in captures)
+    assert ns["_vnf_runtime"]._vnf_screenshot_pending.get("scene_change")
+
+
+def test_sor_visual_room_hold_nvl_terminal_readiness_and_scene_screen_modes() -> None:
+    from shim_spec_helpers import visual_capture_draw, visual_capture_model, visual_capture_observe
+
+    ns, iface, now, captures, screens, _, root = _sor_room_hold()
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [dict(triggers=["scene_change"])]
+    iface.trans_pause = False
+    now[0] = 0.4
+    screens["nvl"] = NS(children=[], slow=False)
+    ns["_vnf_screenshot_after_draw"](iface)
+    now[0] = 1.0
+    root.slow = True
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert len(captures) == 1
+    root.slow = False
+    now[0] = 1.1
+    ns["_vnf_screenshot_after_draw"](iface)
+    assert captures == [dict(triggers=["scene_change"]), dict(triggers=["presentation_change"])]
+    for idx in range(20):
+        now[0] += 0.3
+        screens["nvl"].text = "Owned changing text " + str(idx)
+        ns["_vnf_screenshot_after_draw"](iface)
+    assert len(captures) == 2
+
+    ns_dis, iface_dis, _, cap_dis, _, _, _ = _sor_room_hold()
+    ns_dis["vnf_player"].see_visuals = False
+    ns_dis["_vnf_screenshot_after_draw"](iface_dis)
+    assert not any(c.get("triggers") for c in cap_dis)
+
+    for scraped in (False, True):
+        ns_tr, iface_tr, _, cap_tr, scr_tr, _, _ = _sor_room_hold()
+        ns_tr["_vnf_visual_screens"]["owned_terminal"] = ("terminal", 2, None, None, None)
+        scr_tr["owned_terminal"] = NS(children=[])
+        if scraped:
+            ns_tr["_vnf_runtime"].visual_candidate = dict(ready=False)
+        ns_tr["_vnf_screenshot_after_draw"](iface_tr)
+        assert not any(c.get("triggers") for c in cap_tr) and ns_tr["_vnf_runtime"]._vnf_screenshot_pending.get("scene_change")
+
+    ns_so, iface_so, _, cap_so, scr_so, _, _ = _sor_room_hold()
+    ns_so["vnf_player"].visual_screens = False
+    ns_so["_vnf_visual_screens"]["owned_terminal"] = ("terminal", 2, None, None, None)
+    scr_so["owned_terminal"] = NS(children=[])
+    ns_so["_vnf_runtime"].visual_candidate = dict(ready=False)
+    ns_so["_vnf_screenshot_after_draw"](iface_so)
+    assert cap_so == [dict(triggers=["scene_change"])] and ns_so["_vnf_runtime"].visual_scene_followup is None
+
+    ns_sc, iface_sc, _, cap_sc, _ = _sor_visual_scene()
+    ns_sc["vnf_player"].visual_scenes = False
+    ns_sc["_vnf_client"]._visual_last_context = None
+    cap_sc.clear()
+    ns_sc["_vnf_request_screenshot"]("scene_change")
+    ns_sc["_vnf_screenshot_after_draw"](iface_sc)
+    assert cap_sc == [{}]
+    ns_m, _, now_m, cap_m, _, _ = visual_capture_model()
+    ns_m["vnf_player"].visual_scenes = False
+    ns_m["_vnf_register_visual_screen"]("owned", kind="map")
+    visual_capture_observe(ns_m)
+    now_m[0] = 0.5
+    visual_capture_draw(ns_m)
+    assert [c["triggers"] for c in cap_m] == [["selected_view"]]

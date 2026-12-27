@@ -24,8 +24,12 @@ function_node = lru_cache(maxsize=None)(function_node)
 def cached_read_only_shim_ast(monkeypatch):
     # Generated cases execute fresh namespaces, but need not repeatedly parse
     # and search the same large shim. Neither helper rewrites the source AST.
-    monkeypatch.setattr(test_shim_static, "parse_shim_python", parse_shim_python)
-    monkeypatch.setattr(test_shim_static, "function_node", function_node)
+    import shim_loader
+    import shim_spec_helpers
+
+    for target in (shim_loader, shim_spec_helpers, test_shim_static):
+        monkeypatch.setattr(target, "parse_shim_python", parse_shim_python)
+        monkeypatch.setattr(target, "function_node", function_node)
 
 
 class Action:

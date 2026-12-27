@@ -27,7 +27,7 @@ def test_worker_proof_requires_spawn_authority_and_job_membership(tmp_path, monk
                for pid in (4, 10, 11, 12, 13, 14)}
     spawned = records[10]
     monkeypatch.setattr(ownership, 'read_owned_process', lambda pid: records[pid])
-    monkeypatch.setattr(ownership, '_windows_process_rows', lambda: [
+    monkeypatch.setattr(ownership, '_windows_toolhelp_entries', lambda: [
         dict(pid=pid, parent_pid=parent) for pid, parent in ((11, 10), (12, 11), (13, 9), (14, 99), (4, 0))])
     dead = {'reused_spawn': 10, 'reused_child': 11}.get(case)
     monkeypatch.setattr(ownership, 'owned_process_state',

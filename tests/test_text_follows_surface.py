@@ -18,7 +18,7 @@ import pytest
 
 from test_shim_static import SHIM, load_shim_functions
 from test_bridge_http import provisioned_bridge, _assign_slot  # noqa: F401
-from scripted_game import call, game, running_bridge  # noqa: F401
+from scripted_game import call, game, install_virtual_host_clock, running_bridge, virtual_clock, virtual_game  # noqa: F401
 from vnflight import handlers
 from vnflight.act_settle import (
     TEXT_FOLLOWS_MAX_SECONDS, _ActSettleEvidence, _act_settle_verdict, text_follows_marker,
@@ -143,22 +143,24 @@ def surface(fx, hold, serial=7):
     return base, client
 
 
-def timed_wait(client, timeout=8.0):
-    started = time.monotonic()
+def timed_wait(client, clock, timeout=8.0):
+    started = clock.monotonic()
     waited = client.wait(timeout=timeout)
-    return waited, time.monotonic() - started
+    return waited, clock.monotonic() - started
 
 
-def test_an_undeclared_surface_returns_at_once(provisioned_bridge):
+def test_an_undeclared_surface_returns_at_once(provisioned_bridge, monkeypatch):
+    clock = install_virtual_host_clock(monkeypatch, server=getattr(provisioned_bridge, "server", None))
     _, client = surface(provisioned_bridge, None)
-    waited, elapsed = timed_wait(client)
+    waited, elapsed = timed_wait(client, clock)
     assert waited.stop_reason == 'decision'
     assert elapsed < 3.0
 
 
-def test_a_declared_surface_is_held_up_to_its_bound(provisioned_bridge):
+def test_a_declared_surface_is_held_up_to_its_bound(provisioned_bridge, monkeypatch):
+    clock = install_virtual_host_clock(monkeypatch, server=getattr(provisioned_bridge, "server", None))
     _, client = surface(provisioned_bridge, 4.0)
-    waited, elapsed = timed_wait(client)
+    waited, elapsed = timed_wait(client, clock)
     assert waited.stop_reason == 'decision'
     assert 3.9 <= elapsed < 6.0
     # Held once: the client remembers the surface, so a later act or wait
@@ -166,22 +168,18 @@ def test_a_declared_surface_is_held_up_to_its_bound(provisioned_bridge):
     assert client.text_follows_hold(client._last_poll_game_state) == 0.0
 
 
-def test_the_hold_ends_when_the_text_arrives(provisioned_bridge):
+def test_the_hold_ends_when_the_text_arrives(provisioned_bridge, monkeypatch):
+    clock = install_virtual_host_clock(monkeypatch, server=getattr(provisioned_bridge, "server", None))
     fx = provisioned_bridge
     base, client = surface(fx, 5.0)
     def question():
-        time.sleep(0.5)
         fx.post(base + '/event', {'type': 'screen_text', 'texts': ['What will you do this weekend?'],
                                   'screens': ['_transient']})
         fx.post(base + '/event', {'type': 'game_state', 'interaction_serial': 8,
                                   'modal_texts_by_screen': {'_transient': ['What will you do this weekend?']},
                                   'awaited_screens': ['_transient']})
-    writer = threading.Thread(target=question)
-    writer.start()
-    try:
-        waited, elapsed = timed_wait(client)
-    finally:
-        writer.join()
+    clock.after(0.5, question)
+    waited, elapsed = timed_wait(client, clock)
     assert waited.stop_reason == 'decision'
     assert elapsed < 4.0  # the 5 s hold ended with the text
     assert any(e.get('type') == 'screen_text' for e in waited.events)
@@ -277,8 +275,8 @@ def test_an_expired_surface_stays_released_in_the_next_cli_call(tmp_path, monkey
 
 
 @pytest.mark.parametrize('show_first', [False, True])
-def test_a_wait_after_state_on_a_declared_choice_receives_its_question(game, show_first):  # noqa: F811
-    g = game('surface-review')
+def test_a_wait_after_state_on_a_declared_choice_receives_its_question(virtual_game, show_first):  # noqa: F811
+    g = virtual_game('surface-review')
     frame = g.frame
     g.frame = lambda *a, **k: frame(*a, _text_follows=3.0, **k)
     g.menu('m1', ['East', 'West'])
@@ -286,12 +284,8 @@ def test_a_wait_after_state_on_a_declared_choice_receives_its_question(game, sho
         _, first, _ = call(g.ctx, 'state')
         assert 'East' in first, first
     question = 'Which road do you take?'
-    timer = threading.Timer(2.2, lambda: g.ev('narration', text=question))
-    timer.start()
-    try:
-        _, text, elapsed = call(g.ctx, 'wait', {'timeout': 5})
-    finally:
-        timer.join()
+    g.after(2.2, lambda: g.ev('narration', text=question))
+    _, text, elapsed = call(g.ctx, 'wait', {'timeout': 5})
     assert question in text, (elapsed, text)
 
 
@@ -331,8 +325,8 @@ def test_released_surfaces_respect_the_size_bound():
     assert len(restored._text_follows_seen) <= 32
 
 
-def test_state_explains_only_an_active_surface_hold(game):
-    g = game("surface-note")
+def test_state_explains_only_an_active_surface_hold(virtual_game):
+    g = virtual_game("surface-note")
     frame = g.frame
     g.frame = lambda *a, **k: frame(*a, _text_follows=5.0, **k)
     g.menu("m1", ["East", "West"])
@@ -344,7 +338,7 @@ def test_state_explains_only_an_active_surface_hold(game):
     assert "East" in text and "text is still arriving" not in text
 
 
-def test_screen_button_waits_for_the_declared_question(monkeypatch):
+def test_screen_button_waits_for_the_declared_question(monkeypatch, simulated_host_time):
     ctx = NS(client=NS())
     marker = text_follows_marker({"_text_follows": 5, "interaction_serial": 1})
     marked = {"buttons": "Garden", "_data": {"_text_follows": marker}}
@@ -356,10 +350,10 @@ def test_screen_button_waits_for_the_declared_question(monkeypatch):
     assert out == arrived
 
 
-def test_declared_screen_text_can_arrive_without_another_frame(game):
+def test_declared_screen_text_can_arrive_without_another_frame(virtual_game):
     from test_load_screen_decision_wait import ROWS, BUTTONS, SCREEN
 
-    g = game("screen-text")
+    g = virtual_game("screen-text")
     row = dict(id="panel:Hide", index=1, source="button", type="nav", screen="panel",
                display_label="Close", action_names=["Hide"], action_strs=["Hide screen=panel"])
     button = dict(id=row["id"], index=1, screen="panel", label="Close", actions=["Hide"],

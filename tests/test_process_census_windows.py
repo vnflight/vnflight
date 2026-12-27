@@ -126,3 +126,50 @@ def test_batch_decoder_refuses_unbound_or_malformed_rows(monkeypatch, payload):
     monkeypatch.setattr(ownership.subprocess, 'check_output', lambda *a, **kw: payload)
     with pytest.raises(ValueError):
         ownership._windows_command_lines([10])
+
+
+@pytest.mark.parametrize('target', ['source', 'built'])
+@pytest.mark.parametrize('born', [95.0, 100.5, 101.5], ids=['stable', 'reused-during-walk', 'reused-after-walk'])
+def test_toolhelp_snapshot_cutoff_rejects_pid_reused_during_walk(monkeypatch, target, born):
+    import ctypes
+    from pathlib import Path
+    import runpy
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    epoch = 11644473600
+    if target == 'source':
+        capture = ownership.capture_launched_children
+    else:
+        built_path = Path(__file__).resolve().parents[1] / 'dist' / 'vnflight.py'
+        capture = runpy.run_path(str(built_path))['capture_launched_children']
+    ns = capture.__globals__
+    now = [100.0]
+    kernel = Mock()
+
+    def snapshot(*_args):
+        now[0] = 100.1
+        return 123
+
+    def first(_handle, out):
+        now[0] = 101.0
+        out._obj.pid, out._obj.parent, out._obj.name = 101, 100, 'engine.exe'
+        return True
+
+    def identity(pid):
+        assert pid == 101
+        now[0] = 102.0
+        return dict(pid=101, created_at=epoch + born, executable=r'C:\test\engine.exe')
+
+    kernel.CreateToolhelp32Snapshot.side_effect = snapshot
+    kernel.Process32FirstW.side_effect = first
+    kernel.Process32NextW.return_value = False
+    proxy = SimpleNamespace(**dict(vars(ctypes), WinDLL=lambda *a, **k: kernel, get_last_error=lambda: 18))
+    monkeypatch.setitem(ns, 'ctypes', proxy)
+    monkeypatch.setitem(ns, '_WIN32_OWNERSHIP_KERNEL', None)
+    monkeypatch.setitem(ns, 'time', SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setitem(ns, 'read_owned_process', identity)
+    monkeypatch.setitem(ns, 'owned_process_state', lambda _rec: 'alive')
+    root = dict(pid=100, created_at=epoch + 90.0, executable=r'C:\test\launcher.exe')
+    found = capture(root, handle_held=True)
+    assert [row['pid'] for row in found] == ([101] if born == 95.0 else [])

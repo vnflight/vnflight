@@ -19,8 +19,9 @@ clocks:
 """
 from __future__ import annotations
 
+from typing import Mapping
+
 from collections import OrderedDict
-from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
 import json
@@ -28,82 +29,60 @@ import math
 import time
 from typing import Any
 
-from .action_outcome import (
-    DELIVERY_NOT_SENT,
-    DELIVERY_QUEUED,
-    DELIVERY_SENT,
-    DELIVERY_UNKNOWN,
-)
+from .action_outcome import (DELIVERY_NOT_SENT, DELIVERY_QUEUED, DELIVERY_SENT, DELIVERY_UNKNOWN)
 from .admission_outcome import operation_error_class
 from .diagnostics import diagnostic
 from .reservations import Busy
 from .save_names import load_retry_args
 from .shim_schema import (
-    ADJUSTMENT_RESULT_FIELDS,
-    DRAG_PHASES,
-    DRAG_RESULT_FIELDS,
-    EXTERNAL_LINK_RESULT_FIELDS,
-    TIMER_RESULT_FIELDS,
-    drag_result_error,
+    ADJUSTMENT_RESULT_FIELDS, DRAG_PHASES, DRAG_RESULT_FIELDS, EXTERNAL_LINK_RESULT_FIELDS,
+    TIMER_RESULT_FIELDS, drag_result_error,
 )
 
 
 ACT_PROCESS_CLOCK_FIELDS = frozenset({
-    "last_event_at", "settle_observed_at", "settle_observed_first_at",
-    "applied_elapsed_at", "dispatched_at", "reserved_at",
-    "decision_deadline",
+    "last_event_at", "settle_observed_at", "settle_observed_first_at", "applied_elapsed_at",
+    "dispatched_at", "reserved_at", "decision_deadline",
 })
 
 ACT_RESULT_ENVELOPE_KEYS = frozenset({
-    "type", "command", "success", "nonce", "_seq", "timestamp",
-    "action_id", "error", "request_fingerprint",
-    "_source_id", "_source_seq", "_source_ts", "_shim_instance", "_source_lane",
-    "_applied_source_id", "_applied_source_seq",
-    "click_render_floor", "choice_render_floor", "drag_render_floor", "settled_by",
-    "receipt_position", "late_outcome_confirmed", "retired_reason",
+    "type", "command", "success", "nonce", "_seq", "timestamp", "action_id", "error",
+    "request_fingerprint", "_source_id", "_source_seq", "_source_ts", "_shim_instance", "_source_lane",
+    "_applied_source_id", "_applied_source_seq", "click_render_floor", "choice_render_floor",
+    "drag_render_floor", "settled_by", "receipt_position", "late_outcome_confirmed", "retired_reason",
 }) | ACT_PROCESS_CLOCK_FIELDS
 
 FAILED_RECEIPT_FIELDS = (
-    "binding_validation", "binding_counts", "target_hovered", "click_executed",
-    "execution_applied", "observation_unconfirmed", "retry_safe",
-    "outcome_unconfirmed", "mutation_may_have_applied",
-    "click_render_pending", "observation_reason",
-    *ADJUSTMENT_RESULT_FIELDS, *TIMER_RESULT_FIELDS,
+    "binding_validation", "binding_counts", "target_hovered", "click_executed", "execution_applied",
+    "observation_unconfirmed", "retry_safe", "outcome_unconfirmed", "mutation_may_have_applied",
+    "click_render_pending", "observation_reason", *ADJUSTMENT_RESULT_FIELDS, *TIMER_RESULT_FIELDS,
 )
 
 TOMBSTONE_KEYS = frozenset({
-    "action_nonce", "action_id", "slot_id", "reset_generation",
-    "submitted_target", "request_fingerprint", "transaction_state", "resolved_as",
-    "resolved_label", "label", "screen", "interaction_type",
-    "request_id", "interaction_id", "accepted_at", "applied_at", "accepted_event_seq",
-    "settled_by", "error", "error_cli", "ended", "revision", "compacted",
-    "event_count", "events_truncated", "events_offloaded",
-    "events_journalled", "offloaded", "invocation",
-    "navigation_entered", "dispatched", "payload_signature", "outcome_unconfirmed",
-    "reason", "retired_reason", "late_outcome_confirmed", "success",
-    "click_executed", "execution_applied", "observation_unconfirmed",
-    "retry_safe", "observation_reason", "delivery",
-    "mutation_may_have_applied", "target_hovered", "receipt_position",
-    "click_render_pending", "story_entry",
+    "action_nonce", "action_id", "slot_id", "reset_generation", "submitted_target",
+    "request_fingerprint", "transaction_state", "resolved_as", "resolved_label", "label", "screen",
+    "interaction_type", "request_id", "interaction_id", "accepted_at", "applied_at",
+    "accepted_event_seq", "settled_by", "error", "error_cli", "ended", "revision", "compacted",
+    "event_count", "events_truncated", "events_offloaded", "events_journalled", "offloaded",
+    "invocation", "navigation_entered", "dispatched", "payload_signature", "outcome_unconfirmed",
+    "reason", "retired_reason", "late_outcome_confirmed", "success", "click_executed",
+    "execution_applied", "observation_unconfirmed", "retry_safe", "observation_reason", "delivery",
+    "mutation_may_have_applied", "target_hovered", "receipt_position", "click_render_pending",
+    "story_entry",
 }) | ADJUSTMENT_RESULT_FIELDS | DRAG_RESULT_FIELDS | EXTERNAL_LINK_RESULT_FIELDS | TIMER_RESULT_FIELDS
 
 ACTION_EVENT_TYPES = frozenset({
-    "narration", "dialogue", "say", "scene", "show", "hide",
-    "screen_text", "screen_content", "notification", "timed_choice_elapsed",
-    "choice_resolved", "choice_withdrawn", "input_resolved",
-    "command_result", "observation_started", "observation_progress",
-    "choice_request",
-    "input_request", "auto_skipped", "progress_change",
-    "stats_update", "inventory_update", "left_to_title", "ending",
-    "process_exiting", "process_gone", "gameplay_confirmed",
-    "game_started", "game_resumed",
+    "narration", "dialogue", "say", "scene", "show", "hide", "screen_text", "screen_content",
+    "notification", "timed_choice_elapsed", "choice_resolved", "choice_withdrawn", "input_resolved",
+    "command_result", "observation_started", "observation_progress", "choice_request", "input_request",
+    "auto_skipped", "progress_change", "stats_update", "inventory_update", "left_to_title", "ending",
+    "process_exiting", "process_gone", "gameplay_confirmed", "game_started", "game_resumed",
 })
 
 ACTION_TRAILING_EVENT_TYPES = frozenset({
-    "narration", "dialogue", "say", "scene", "show", "hide",
-    "screen_text", "screen_content", "notification", "auto_skipped",
-    "progress_change", "stats_update",
-    "inventory_update", "gameplay_confirmed",
+    "narration", "dialogue", "say", "scene", "show", "hide", "screen_text", "screen_content",
+    "notification", "auto_skipped", "progress_change", "stats_update", "inventory_update",
+    "gameplay_confirmed",
 })
 
 ACTION_OUTCOME_EVENT_TYPES = ACTION_EVENT_TYPES - {
@@ -111,26 +90,21 @@ ACTION_OUTCOME_EVENT_TYPES = ACTION_EVENT_TYPES - {
 }
 
 SUPERSEDING_COMMANDS = frozenset({
-    "advance", "back", "backward", "forward", "load", "next", "quit",
-    "replay", "rewind", "rollback", "start", "step", "story_back",
-    "story_forward",
+    "advance", "back", "backward", "forward", "load", "next", "quit", "replay", "rewind", "rollback",
+    "start", "step", "story_back", "story_forward",
 })
 
 MAX_REWIND_LANDINGS = 32
 REWIND_LANDING_ROWS = 64
 
 _INTERNAL_VIEW_KEYS = frozenset({
-    "events", "drain_index", "settle_observed", "command",
-    "invocation", "payload_signature",
-    "initial_request_signature",
-    "initial_request_content_signature", "initial_screen_signature",
+    "events", "drain_index", "settle_observed", "command", "invocation", "payload_signature",
+    "initial_request_signature", "initial_request_content_signature", "initial_screen_signature",
     "initial_screen_choice_content_signature", "initial_button_content_signature",
     "initial_interaction_serial", "click_render_floor", "choice_render_floor", "drag_render_floor",
-    "settle_observed_at", "settle_observed_by",
-    "settle_observed_first_at", "revision",
-    "dispatched", "dispatched_at", "reserved_at",
-    "last_event_at", "events_journalled",
-    "gate_released", "gate_released_by", "gate_released_at",
+    "settle_observed_at", "settle_observed_by", "settle_observed_first_at", "revision", "dispatched",
+    "dispatched_at", "reserved_at", "last_event_at", "events_journalled", "gate_released",
+    "gate_released_by", "gate_released_at",
 })
 
 
@@ -210,43 +184,27 @@ class GenerationFence:
             and self.source == source
         )
 
-    def __init__(
-        self,
-        generation: int,
-        next_action_id: int,
-        *,
-        snapshots: Any = (),
-        changes: dict[str, Any] | None = None,
-        load_event: dict[str, Any] | None = None,
-        source: Any = None,
-        request_id: Any = None,
-        issued_against: Any = None,
-        now_wall: float | None = None,
-        now_mono: float | None = None,
-    ) -> None:
+    def __init__(self, generation: int, next_action_id: int, *, snapshots: Any=(), changes: dict[str, Any] | None=None, load_event: dict[str, Any] | None=None, source: Any=None, request_id: Any=None, issued_against: Any=None, now_wall: float | None=None, now_mono: float | None=None) -> None:
         wall = time.time() if now_wall is None else now_wall
         mono = time.monotonic() if now_mono is None else now_mono
         self.record = dict(
-            reset_generation=generation,
-            next_action_id=next_action_id,
-            terminal_snapshots=copy.deepcopy(snapshots),
-            timestamp=wall,
-            reset_request_id=request_id,
+            reset_generation=generation, next_action_id=next_action_id,
+            terminal_snapshots=copy.deepcopy(snapshots), timestamp=wall, reset_request_id=request_id,
             reset_issued_against=issued_against,
         )
         self.changes = changes
         self.kind = "reset" if changes is not None else "load"
         self.load_event = copy.deepcopy(load_event)
         self.source = copy.deepcopy(source)
-        self.completion: list[Any] = []
+        self.completion = []
         self.started = mono
         self.failed = False
         self.durable = False
         self.state = "pending_write"
-        self.publication_error: str | None = None
+        self.publication_error = None
         self.publication_failures = 0
 
-    def note_result(self, error: BaseException | None = None) -> None:
+    def note_result(self, error: BaseException | None=None) -> None:
         """Storage contention retries indefinitely; publication faults are bounded."""
         if error is None or isinstance(error, Busy) or operation_error_class(error) == "storage":
             self.publication_error = None
@@ -289,9 +247,7 @@ def sanitize_act_invocation(value: Any) -> dict[str, Any] | None:
     if isinstance(original_target, str):
         original_target = original_target[:512]
     return {
-        "server_instance_id": server_id,
-        "call_id": call_id,
-        "original_target": original_target,
+        "server_instance_id": server_id, "call_id": call_id, "original_target": original_target,
         "attempt_kind": attempt_kind,
     }
 
@@ -304,15 +260,7 @@ def touch_transaction(record: dict[str, Any]) -> None:
     record["revision"] = int(record.get("revision", 0) or 0) + 1
 
 
-def retire_act_record(
-    record: dict[str, Any],
-    state: str,
-    *,
-    reason: str | None = None,
-    error: str | None = None,
-    delivery: str | None = None,
-    **fields: Any,
-) -> dict[str, Any]:
+def retire_act_record(record: dict[str, Any], state: str, *, reason: str | None=None, error: str | None=None, delivery: str | None=None, **fields: Any) -> dict[str, Any]:
     """Move an act transaction to a terminal state and bump its revision."""
     delivery = delivery or (
         DELIVERY_SENT
@@ -333,9 +281,7 @@ def retire_act_record(
     return dict(record)
 
 
-def build_transaction_view(
-    record: dict[str, Any], *, deduplicated: bool = False,
-) -> dict[str, Any]:
+def build_transaction_view(record: dict[str, Any], *, deduplicated: bool=False) -> dict[str, Any]:
     state = str(record.get("transaction_state", "accepted"))
     view = {
         key: value
@@ -367,32 +313,18 @@ def build_transaction_view(
     return view
 
 
-def mark_settled_window(
-    nonce: str | None, settled_at: float | None, *, now_mono: float,
-) -> tuple[str | None, float | None, int]:
+def mark_settled_window(nonce: str | None, settled_at: float | None, *, now_mono: float) -> tuple[str | None, float | None, int]:
     """Compute ``(last_settled_nonce, last_settled_at, post_settle_events)``."""
     if nonce is None:
         return None, None, 0
     return nonce, (now_mono if settled_at is None else min(now_mono, settled_at)), 0
 
 
-def check_post_settle_attribution(
-    last_nonce: str | None,
-    last_settled_at: float | None,
-    post_events: int,
-    *,
-    now_mono: float,
-    max_events: int = 25,
-    grace: float = 5.0,
-) -> tuple[str | None, str | None, float | None, int]:
+def check_post_settle_attribution(last_nonce: str | None, last_settled_at: float | None, post_events: int, *, now_mono: float, max_events: int=25, grace: float=5.0) -> tuple[str | None, str | None, float | None, int]:
     """Return ``(attributed_nonce, new_last_nonce, new_settled_at, new_post_events)``."""
     if last_nonce is None:
         return None, None, last_settled_at, post_events
-    if (
-        post_events >= max_events
-        or last_settled_at is None
-        or now_mono - last_settled_at > grace
-    ):
+    if (post_events >= max_events or last_settled_at is None or now_mono - last_settled_at > grace):
         return None, None, None, 0
     return last_nonce, last_nonce, last_settled_at, post_events + 1
 
@@ -438,13 +370,7 @@ def receipt_position(event: dict[str, Any]) -> list[Any] | None:
     return [source, position] if isinstance(source, str) and type(position) is int else None
 
 
-def act_receipt_mode(
-    record: dict[str, Any] | None,
-    event: dict[str, Any],
-    *,
-    retired_instance: bool,
-    current_generation: int,
-) -> str | None:
+def act_receipt_mode(record: dict[str, Any] | None, event: dict[str, Any], *, retired_instance: bool, current_generation: int) -> str | None:
     """How an act receipt applies to its transaction: 'live', 'late' or None."""
     if (
         record is None
@@ -570,12 +496,8 @@ def drag_receipt_matches(record: dict[str, Any], event: dict[str, Any]) -> bool:
     if any(
         record.get(key) is True and event.get(key) is False
         for key in (
-            "input_started",
-            "press_delivered",
-            "movement_observed",
-            "release_delivered",
-            "execution_applied",
-            "gesture_completed",
+            "input_started", "press_delivered", "movement_observed", "release_delivered",
+            "execution_applied", "gesture_completed",
         )
     ):
         return False
@@ -594,22 +516,11 @@ def drag_receipt_matches(record: dict[str, Any], event: dict[str, Any]) -> bool:
     return True
 
 
-def apply_drag_receipt_record(
-    record: dict[str, Any],
-    event: dict[str, Any],
-    *,
-    now_wall: float,
-    now_mono: float,
-) -> bool:
+def apply_drag_receipt_record(record: dict[str, Any], event: dict[str, Any], *, now_wall: float, now_mono: float) -> bool:
     """Apply a drag receipt to *record*; return True if active_action_nonce should clear."""
     for key in (
-        *DRAG_RESULT_FIELDS,
-        *EXTERNAL_LINK_RESULT_FIELDS,
-        "execution_pending",
-        "outcome_unconfirmed",
-        "observation_unconfirmed",
-        "reason",
-        "error",
+        *DRAG_RESULT_FIELDS, *EXTERNAL_LINK_RESULT_FIELDS, "execution_pending", "outcome_unconfirmed",
+        "observation_unconfirmed", "reason", "error",
     ):
         if key in event:
             record[key] = copy.deepcopy(event[key])
@@ -618,34 +529,22 @@ def apply_drag_receipt_record(
     if event.get("success") is False:
         copy_receipt_error(record, event)
         retire_act_record(
-            record,
-            "failed",
-            delivery=DELIVERY_SENT,
-            execution_pending=False,
-            drag_render_pending=False,
-            retry_safe=event.get("retry_safe") is True,
+            record, "failed", delivery=DELIVERY_SENT, execution_pending=False,
+            drag_render_pending=False, retry_safe=event.get("retry_safe") is True,
         )
         return True
     if event.get("execution_pending"):
         record["transaction_state"] = "accepted"
     else:
         record.update(
-            transaction_state="applied",
-            execution_pending=False,
-            drag_render_pending=True,
-            applied_at=now_wall,
-            applied_elapsed_at=now_mono,
+            transaction_state="applied", execution_pending=False, drag_render_pending=True,
+            applied_at=now_wall, applied_elapsed_at=now_mono,
         )
         record["drag_render_floor"] = (
-            event["_source_id"],
-            event["_source_seq"],
-            event["timeline_serial"],
+            event["_source_id"], event["_source_seq"], event["timeline_serial"],
         )
         for key in (
-            "settle_observed",
-            "settle_observed_at",
-            "settle_observed_by",
-            "settle_observed_first_at",
+            "settle_observed", "settle_observed_at", "settle_observed_by", "settle_observed_first_at",
         ):
             record.pop(key, None)
     touch_transaction(record)
@@ -666,14 +565,7 @@ class ActReceiptDecision:
     observe_pending_settle: bool = False
 
 
-def _decide_late_act_receipt(
-    updated: dict[str, Any],
-    event: Mapping[str, Any],
-    *,
-    active_action_nonce: str | None,
-    now_wall: float,
-    now_mono: float,
-) -> tuple[dict[str, Any], str | None, Any]:
+def _decide_late_act_receipt(updated: dict[str, Any], event: Mapping[str, Any], *, active_action_nonce: str | None, now_wall: float, now_mono: float) -> tuple[dict[str, Any], str | None, Any]:
     """Compute updated record, next active nonce, and stamped action_id for a late receipt."""
     next_active = active_action_nonce
     if updated.get("transaction_state") == "accepted" and next_active == event.get("nonce"):
@@ -721,18 +613,7 @@ def _decide_late_act_receipt(
     return updated, next_active, action_id
 
 
-def decide_act_receipt(
-    record: Mapping[str, Any],
-    event: Mapping[str, Any],
-    *,
-    late: bool,
-    active_action_nonce: str | None,
-    now_wall: float,
-    now_mono: float,
-    shim_instance: str | None = None,
-    shim_timeline_serial: int | None = None,
-    initial_screen: tuple[str, str, str, Any] | None = None,
-) -> ActReceiptDecision:
+def decide_act_receipt(record: Mapping[str, Any], event: Mapping[str, Any], *, late: bool, active_action_nonce: str | None, now_wall: float, now_mono: float, shim_instance: str | None=None, shim_timeline_serial: int | None=None, initial_screen: tuple[str, str, str, Any] | None=None) -> ActReceiptDecision:
     """Compute a pure ``ActReceiptDecision`` for an admitted act receipt without mutating inputs.
 
     When a deferred receipt completes (``had_pending_receipt`` -> ``applied``),
@@ -755,21 +636,16 @@ def decide_act_receipt(
     updated["delivery"] = DELIVERY_SENT
     if late:
         updated, next_active, stamped_id = _decide_late_act_receipt(
-            updated,
-            receipt_event,
-            active_action_nonce=active_action_nonce,
-            now_wall=now_wall,
+            updated, receipt_event, active_action_nonce=active_action_nonce, now_wall=now_wall,
             now_mono=now_mono,
         )
         return ActReceiptDecision(
-            record=updated,
-            dequeue_act_nonce=nonce,
-            next_active_nonce=next_active,
+            record=updated, dequeue_act_nonce=nonce, next_active_nonce=next_active,
             stamped_action_id=stamped_id,
         )
 
     next_active = active_action_nonce
-    settled_nonce: str | None = None
+    settled_nonce = None
     retire_story_entry = False
     capture_initial_screen = False
     observe_pending_settle = False
@@ -785,10 +661,7 @@ def decide_act_receipt(
         if next_active == nonce:
             next_active = None
         retire_act_record(
-            updated,
-            "failed",
-            delivery=DELIVERY_SENT,
-            reason=receipt_event.get("reason") or None,
+            updated, "failed", delivery=DELIVERY_SENT, reason=receipt_event.get("reason") or None,
         )
     else:
         had_pending_receipt = bool(updated.get("execution_pending"))
@@ -857,13 +730,9 @@ def decide_act_receipt(
     updated["applied_elapsed_at"] = now_mono
     touch_transaction(updated)
     return ActReceiptDecision(
-        record=updated,
-        dequeue_act_nonce=nonce,
-        next_active_nonce=next_active,
-        settled_nonce=settled_nonce,
-        retire_story_entry=retire_story_entry,
-        capture_initial_screen=capture_initial_screen,
-        observe_pending_settle=observe_pending_settle,
+        record=updated, dequeue_act_nonce=nonce, next_active_nonce=next_active,
+        settled_nonce=settled_nonce, retire_story_entry=retire_story_entry,
+        capture_initial_screen=capture_initial_screen, observe_pending_settle=observe_pending_settle,
     )
 
 
@@ -872,13 +741,7 @@ def decide_act_receipt(
 # ---------------------------------------------------------------------------
 
 
-def transaction_settle_grace(
-    record: dict[str, Any],
-    *,
-    structural_grace: float = 0.75,
-    choice_attributed_grace: float = 15.0,
-    attributed_grace: float = 5.0,
-) -> float:
+def transaction_settle_grace(record: dict[str, Any], *, structural_grace: float=0.75, choice_attributed_grace: float=15.0, attributed_grace: float=5.0) -> float:
     """How much quiet this record's observed boundary needs to settle."""
     if record.get("settle_observed_by") != "attributed_state_change":
         if (
@@ -906,13 +769,7 @@ def transaction_settle_grace(
     return attributed_grace
 
 
-def admission_hold_expiry(
-    record: dict[str, Any],
-    *,
-    structural_grace: float = 0.75,
-    choice_attributed_grace: float = 15.0,
-    attributed_grace: float = 5.0,
-) -> float | None:
+def admission_hold_expiry(record: dict[str, Any], *, structural_grace: float=0.75, choice_attributed_grace: float=15.0, attributed_grace: float=5.0) -> float | None:
     if not record.get("settle_observed"):
         return None
     observed_first_at = record.get("settle_observed_first_at")
@@ -921,21 +778,12 @@ def admission_hold_expiry(
     if not isinstance(observed_first_at, (int, float)):
         return None
     return float(observed_first_at) + transaction_settle_grace(
-        record,
-        structural_grace=structural_grace,
-        choice_attributed_grace=choice_attributed_grace,
+        record, structural_grace=structural_grace, choice_attributed_grace=choice_attributed_grace,
         attributed_grace=attributed_grace,
     )
 
 
-def transaction_holds_admission(
-    record: dict[str, Any],
-    *,
-    now_mono: float,
-    structural_grace: float = 0.75,
-    choice_attributed_grace: float = 15.0,
-    attributed_grace: float = 5.0,
-) -> bool:
+def transaction_holds_admission(record: dict[str, Any], *, now_mono: float, structural_grace: float=0.75, choice_attributed_grace: float=15.0, attributed_grace: float=5.0) -> bool:
     state = record.get("transaction_state")
     if state == "accepted":
         return True
@@ -944,9 +792,7 @@ def transaction_holds_admission(
     if record.get("gate_released"):
         return False
     hold_until = admission_hold_expiry(
-        record,
-        structural_grace=structural_grace,
-        choice_attributed_grace=choice_attributed_grace,
+        record, structural_grace=structural_grace, choice_attributed_grace=choice_attributed_grace,
         attributed_grace=attributed_grace,
     )
     if hold_until is None:
@@ -954,21 +800,11 @@ def transaction_holds_admission(
     return now_mono < hold_until
 
 
-def shim_heartbeat_alive(
-    shim_seen_at: float | None, *, now_mono: float, idle_ttl: float = 30.0,
-) -> bool:
+def shim_heartbeat_alive(shim_seen_at: float | None, *, now_mono: float, idle_ttl: float=30.0) -> bool:
     return shim_seen_at is not None and now_mono - shim_seen_at < idle_ttl
 
 
-def release_idle_admission_record(
-    record: dict[str, Any],
-    *,
-    now_mono: float,
-    now_wall: float,
-    shim_alive: bool,
-    idle_ttl: float = 30.0,
-    live_multiplier: float = 4.0,
-) -> bool:
+def release_idle_admission_record(record: dict[str, Any], *, now_mono: float, now_wall: float, shim_alive: bool, idle_ttl: float=30.0, live_multiplier: float=4.0) -> bool:
     idle_since = float(record.get("last_event_at", record.get("applied_elapsed_at", now_mono)))
     idle_for = now_mono - idle_since
     if idle_for < idle_ttl:
@@ -1006,19 +842,7 @@ def settle_transaction_record(record: dict[str, Any]) -> bool:
     return True
 
 
-def finalize_transaction_if_quiet(
-    record: dict[str, Any],
-    *,
-    now_mono: float,
-    now_wall: float,
-    click_timeout: float = 10.0,
-    structural_grace: float = 0.75,
-    choice_attributed_grace: float = 15.0,
-    attributed_grace: float = 5.0,
-    shim_seen_at: float | None = None,
-    idle_ttl: float = 30.0,
-    live_multiplier: float = 4.0,
-) -> tuple[bool, str | None, float | None]:
+def finalize_transaction_if_quiet(record: dict[str, Any], *, now_mono: float, now_wall: float, click_timeout: float=10.0, structural_grace: float=0.75, choice_attributed_grace: float=15.0, attributed_grace: float=5.0, shim_seen_at: float | None=None, idle_ttl: float=30.0, live_multiplier: float=4.0) -> tuple[bool, str | None, float | None]:
     """Advance an applied transaction at a settle boundary, timeout, or idle gate.
 
     Returns ``(changed, action, settled_at)`` where ``action`` is one of
@@ -1041,9 +865,7 @@ def finalize_transaction_if_quiet(
     if record.get("settle_observed"):
         observed_at = float(record.get("settle_observed_at", now_mono))
         grace = transaction_settle_grace(
-            record,
-            structural_grace=structural_grace,
-            choice_attributed_grace=choice_attributed_grace,
+            record, structural_grace=structural_grace, choice_attributed_grace=choice_attributed_grace,
             attributed_grace=attributed_grace,
         )
         if now_mono - observed_at < grace:
@@ -1056,11 +878,7 @@ def finalize_transaction_if_quiet(
         return False, None, None
     alive = shim_heartbeat_alive(shim_seen_at, now_mono=now_mono, idle_ttl=idle_ttl)
     if release_idle_admission_record(
-        record,
-        now_mono=now_mono,
-        now_wall=now_wall,
-        shim_alive=alive,
-        idle_ttl=idle_ttl,
+        record, now_mono=now_mono, now_wall=now_wall, shim_alive=alive, idle_ttl=idle_ttl,
         live_multiplier=live_multiplier,
     ):
         return True, "released_gate", None
@@ -1091,40 +909,20 @@ def compact_transaction_record(record: dict[str, Any], *, total_events: int) -> 
 # ---------------------------------------------------------------------------
 
 
-def keep_rewind_landing(
-    landings: OrderedDict[str, dict[str, Any]],
-    nonce: str,
-    record: dict[str, Any],
-    *,
-    max_landings: int = MAX_REWIND_LANDINGS,
-) -> None:
+def keep_rewind_landing(landings: OrderedDict[str, dict[str, Any]], nonce: str, record: dict[str, Any], *, max_landings: int=MAX_REWIND_LANDINGS) -> None:
     landings[nonce] = record
     landings.move_to_end(nonce)
     while len(landings) > max_landings:
         landings.popitem(last=False)
 
 
-def abandon_rewind_landing(
-    landings: OrderedDict[str, dict[str, Any]],
-    nonce: str | None,
-    *,
-    max_landings: int = MAX_REWIND_LANDINGS,
-) -> None:
+def abandon_rewind_landing(landings: OrderedDict[str, dict[str, Any]], nonce: str | None, *, max_landings: int=MAX_REWIND_LANDINGS) -> None:
     """Record once that no landing will be kept for *nonce*."""
     if isinstance(nonce, str) and nonce and nonce not in landings:
         keep_rewind_landing(landings, nonce, dict(abandoned=True), max_landings=max_landings)
 
 
-def capture_rewind_landing(
-    landings: OrderedDict[str, dict[str, Any]],
-    awaiting: str | None,
-    capture: dict[str, Any] | None,
-    event: dict[str, Any],
-    *,
-    pending_type: str | None = None,
-    max_landings: int = MAX_REWIND_LANDINGS,
-    max_rows: int = REWIND_LANDING_ROWS,
-) -> tuple[str | None, dict[str, Any] | None]:
+def capture_rewind_landing(landings: OrderedDict[str, dict[str, Any]], awaiting: str | None, capture: dict[str, Any] | None, event: dict[str, Any], *, pending_type: str | None=None, max_landings: int=MAX_REWIND_LANDINGS, max_rows: int=REWIND_LANDING_ROWS) -> tuple[str | None, dict[str, Any] | None]:
     """Advance ``(awaiting, capture)`` and update ``landings`` for *event*."""
     etype = event.get("type")
     nonce = event.get("rewind_nonce")
@@ -1181,11 +979,8 @@ def capture_rewind_landing(
                 landings,
                 capture["nonce"],
                 dict(
-                    rows=capture["rows"],
-                    status=dict(status),
-                    frame_seq=event.get("_seq"),
-                    truncated=bool(capture.get("truncated")),
-                    pending_type=pending_type,
+                    rows=capture["rows"], status=dict(status), frame_seq=event.get("_seq"),
+                    truncated=bool(capture.get("truncated")), pending_type=pending_type,
                 ),
                 max_landings=max_landings,
             )

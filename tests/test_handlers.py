@@ -18,544 +18,14 @@ from vnflight import format as vnflight_format
 # Mock client
 # ---------------------------------------------------------------------------
 
-def _state_with_decision(raw):
-    """Script the current bridge wire contract, including its authority."""
-    if not raw:
-        return {}
-    import hashlib
-    from vnflight.bridge import GameState
-    from vnflight.action_surface import request_decision_id
-    from vnflight.decision import decision_interactions, decision_target_key
-    raw = dict(raw)
-    signature = "{}\x1f{}".format(
-        GameState._actionable_screen_signature(raw.get("game_state")),
-        GameState._actionable_request_signature(raw.get("pending_request")))
-    raw.setdefault("decision", dict(instance_id=raw.get("instance_id", "scripted-bridge"),
-        reset_generation=raw.get("reset_generation", 0), epoch=0, timeline_serial=1,
-        request_id=request_decision_id(raw.get("pending_request")),
-        target_occurrences={decision_target_key(row): 1 for row in decision_interactions(raw)},
-        surface=hashlib.sha256(signature.encode()).hexdigest()))
-    return raw
-
-
-def _scraped_button_state(raw):
-    """Declare that these fixture buttons passed the shim's native scrape.
-
-    Raw diagnostic buttons alone intentionally cannot authorize an act. These
-    older settle fixtures describe a completed scrape, so give them its control
-    identities explicitly; tests of missing/covered controls do not use this.
-    """
-    raw = dict(raw)
-    game = dict(raw.get('game_state') or {})
-    buttons = game.get('screen_buttons') or (raw.get('screen') or {}).get('buttons') or []
-    if buttons and 'interactions' not in game:
-        pending = raw.get('pending_request') or {}
-        labels = pending.get('choices') or []
-        covered = (raw.get('screen') or {}).get('overlay_active')
-        choices = [] if covered else [dict(
-            id='fixture-choice:' + str(number), display_label=label,
-            source='choice', type='choice', index=number)
-            for number, label in enumerate(labels, 1)]
-        game['interactions'] = choices + [dict(
-            row, id=row.get('id', row['label']), display_label=row['label'],
-            source='button', type=row.get('type', 'button'),
-            index=row.get('index', number), action_names=row.get('actions', []))
-            for number, row in enumerate(buttons, len(choices) + 1)
-            if not (row['label'] in labels and 'ChoiceReturn' in row.get('actions', []))]
-        raw['game_state'] = game
-    return _state_with_decision(raw)
-
-
-def _script_button_states(client, before, *after):
-    """Advance the fixture only after submission, never on a preflight read."""
-    client._state = _scraped_button_state(before)
-    states = list(after) or [before]
-
-    def state():
-        client.calls.append(('state', {}))
-        if not any(name in ('act', 'act_transaction') for name, _ in client.calls):
-            return client._state
-        return _scraped_button_state(states.pop(0) if len(states) > 1 else states[0])
-
-    client.state = state
-
-@dataclass
-class MockWaitResult:
-    events: list = field(default_factory=list)
-    pending: dict | None = None
-    stream_closed: bool = False
-    screen: dict | None = None
-    transaction: dict | None = None
-    foreign_action_boundary: bool = False
-
-
-class MockClient(ActionDeliveryOwnership):
-    """Minimal mock satisfying the GameClient protocol."""
-
-    def __init__(self):
-        self.slot_prefix = "/test"
-        self.bridge_url = "http://127.0.0.1:18385"
-        self.last_request_id = None
-        self.last_choices = None
-        self.last_actionable_snapshot = None
-        self.observed_actionable_snapshot = None
-        self.cursor = 0
-
-        # Configurable responses.
-        self._wait_result = MockWaitResult()
-        self._pending = None
-        self._screenshot = None
-        self._screen = None
-        self._screen_provider = None
-        self._state = {}
-        self._game_state = None
-        self._transcript = []
-        self._command_results = {}
-        self._act_result = {"ok": True}
-        self._input_result = {"ok": True, "success": True, "confirmed": True}
-        self._prefetched_events = []
-        self._delivered_action_events = set()
-        # Transactional act support.  Mirrors BridgeClient.act_transaction:
-        # a successful submission returns an ACCEPTED acknowledgment (no
-        # resolved_as yet), and the settled record — carrying the shim's
-        # resolution — is served by a scoped wait(action_nonce=...).
-        self._act_transaction_result: dict | None = None
-        self._act_transactions: dict[str, dict] = {}
-        self._active_action_nonces: list[str] = []
-        self._last_command_nonce: str | None = None
-        self._next_mock_action_id = 1
-
-        # Call tracking.
-        self.calls: list[tuple[str, Any]] = []
-
-    @property
-    def presented_decision(self):
-        # This fixture models a caller already shown its configured starting
-        # scene. Real BridgeClient tests exercise missing/stale presentations.
-        # Once any public response publishes a decision, preserve that exact
-        # record across later internal reads.
-        if not hasattr(self, "_fixture_presented"):
-            from vnflight.format import build_state_data, format_state_text, presented_controls
-            raw = dict(self._state)
-            raw.setdefault("pending_request", self._pending)
-            raw.setdefault("screen", self._screen)
-            if self._game_state:
-                raw.setdefault("game_state", self._game_state)
-            raw = _state_with_decision(raw)
-            data = build_state_data(raw)
-            rendered = format_state_text(data, verbose=True)
-            pending = data.get("_pending_raw") or {}
-            self._fixture_presented = dict(
-                request_id=self.last_request_id or pending.get("id"),
-                choices=self.last_choices or (pending.get("choices") if not self.last_request_id or self.last_request_id == pending.get("id") else None),
-                snapshot=self.last_actionable_snapshot,
-                decision=raw["decision"],
-                controls=presented_controls(data, rendered))
-        return self._fixture_presented
-
-    @presented_decision.setter
-    def presented_decision(self, value):
-        self._fixture_presented = value
-
-    def reset_action_event_delivery(self):
-        self._delivered_action_events.clear()
-
-    def retire_auto_action_nonces(
-        self, reason, *, preserve_nonce=None, preserve_nonces=None,
-    ):
-        preserved = set(preserve_nonces or ())
-        if preserve_nonce is not None:
-            preserved.add(preserve_nonce)
-        self._active_action_nonces = [
-            nonce for nonce in self._active_action_nonces
-            if nonce in preserved
-        ]
-
-    def claim_undelivered_action_events(
-        self, events, *, reset_generation=None,
-    ):
-        claimed = []
-        for event in events:
-            key = (event.get("action_id", 0), event.get("_seq", 0))
-            if key[0] > 0 and key[1] > 0:
-                if key in self._delivered_action_events:
-                    continue
-                self._delivered_action_events.add(key)
-            claimed.append(event)
-        return claimed
-
-    def _record_delivered_action_events(self, keys, reset_generation=None):
-        self._delivered_action_events.update(keys)
-
-    def claim_prefetched_visible_prefix(
-        self, before_seq, *, ordinary_action_id=None, action_scoped=False,
-    ):
-        from vnflight.client import BridgeClient
-        return BridgeClient.claim_prefetched_visible_prefix(
-            self,
-            before_seq,
-            ordinary_action_id=ordinary_action_id,
-            action_scoped=action_scoped,
-        )
-
-    @property
-    def action_calls(self) -> list[tuple[str, Any]]:
-        """User-facing action calls only (excludes side-effect HTTP probes)."""
-        return [
-            c for c in self.calls
-            if c[0] not in (
-                "_get", "_send_command", "act_transaction",
-                "action_transaction",
-            )
-        ]
-
-    def wait(self, timeout=60, **kw):
-        self.calls.append(("wait", {"timeout": timeout, **kw}))
-        result = self._wait_result
-        nonce = kw.get("action_nonce")
-        if nonce and getattr(result, "transaction", None) is None:
-            record = self._act_transactions.get(nonce)
-            if record is not None:
-                result = replace(result, transaction=dict(record))
-        return result
-
-    def pending(self, *, timeout=3.0):
-        self.calls.append(("pending", {"timeout": timeout}))
-        return self._pending
-
-    def act(self, target, _nonce=None):
-        self.calls.append(("act", target))
-        return self._act_result
-
-    def act_transaction(
-        self, target, *, action_nonce=None, accept_timeout=15.0,
-        deadline=None, invocation=None, expected_snapshot=None, expected_interaction=None, expected_decision=None, expected_epoch=None,
-    ):
-        """Accept an act and return the durable acknowledgment.
-
-        Submission is delegated to ``self.act`` so a test that stubs the
-        submission (transport timeouts, resync retries) exercises the
-        transactional path with its stub intact; ``act`` records the
-        ``("act", target)`` call as before.
-        """
-        call = {
-            "target": target, "action_nonce": action_nonce,
-            "accept_timeout": accept_timeout,
-        }
-        if invocation is not None:
-            call["invocation"] = invocation
-        self.calls.append(("act_transaction", call))
-        if self._act_transaction_result is not None:
-            return dict(self._act_transaction_result)
-        base = dict(self.act(target) or {})
-        if not base.get("success", base.get("ok")):
-            # A rejected submission never becomes a transaction — the real
-            # client returns the bridge's 400/409 body unchanged.
-            return base
-        nonce = action_nonce or f"mock-nonce-{self._next_mock_action_id}"
-        action_id = self._next_mock_action_id
-        self._next_mock_action_id += 1
-        self._last_command_nonce = nonce
-        if nonce not in self._active_action_nonces:
-            self._active_action_nonces.append(nonce)
-        settled = {
-            "action_nonce": nonce,
-            "action_id": action_id,
-            "transaction_state": "settled",
-            "pending": False,
-            "ok": True,
-            "success": True,
-            "submitted_target": target,
-            "resolved_as": base.get("resolved_as", "choice"),
-        }
-        # The applied/settled record carries the shim's full resolution
-        # payload, matching what the bridge copies off the act command_result.
-        for key, value in base.items():
-            if key in {"ok", "success", "error"}:
-                continue
-            settled.setdefault(key, value)
-        self._act_transactions[nonce] = settled
-        ack = {
-            "action_nonce": nonce,
-            "action_id": action_id,
-            "transaction_state": "accepted",
-            "pending": True,
-            "ok": True,
-            "success": True,
-            "submitted_target": target,
-            "reset_generation": 0,
-        }
-        return ack
-
-    def action_transaction(self, action_nonce, *, timeout=3.0):
-        """Peek at a transaction (never drains, never acknowledges)."""
-        self.calls.append(("action_transaction", action_nonce))
-        record = self._act_transactions.get(action_nonce)
-        return dict(record) if record is not None else None
-
-    def discard_rendered_action_transaction(
-        self, action_nonce, *, action_id=None, timeout=1.5,
-    ):
-        self.calls.append(("discard_rendered_action_transaction", {
-            "action_nonce": action_nonce,
-            "action_id": action_id,
-            "timeout": timeout,
-        }))
-        if action_nonce in self._active_action_nonces:
-            self._active_action_nonces.remove(action_nonce)
-        record = self._act_transactions.get(action_nonce)
-        return MockWaitResult(
-            transaction=dict(record) if record is not None else None,
-        )
-
-    def _retire_auto_action_nonce(self, action_nonce, reason):
-        self.calls.append(("_retire_auto_action_nonce", {
-            "action_nonce": action_nonce,
-            "reason": reason,
-        }))
-        if action_nonce in self._active_action_nonces:
-            self._active_action_nonces.remove(action_nonce)
-
-    def input_text(self, text, *, deadline=None, request_id=None):
-        self.calls.append(("input_text", text))
-        if deadline is not None or request_id is not None:
-            self.calls.append(("input_text_options", {
-                "deadline": deadline,
-                "request_id": request_id,
-            }))
-        return self._input_result
-
-    def poll(self, timeout=0, include_prefetched=True):
-        self.calls.append(("poll", {"timeout": timeout, "include_prefetched": include_prefetched}))
-        return []
-
-    def screenshot(self):
-        self.calls.append(("screenshot", {}))
-        return self._screenshot
-
-    def state(self, *, timeout=3.0):
-        self.calls.append(("state", {"timeout": timeout}))
-        from vnflight.client import actionable_state_snapshot
-        from vnflight.presentation import presentation_from_state
-        raw = dict(self._state)
-        if not raw and self._pending is not None:
-            raw["pending_request"] = self._pending
-        if self._game_state:
-            raw.setdefault("game_state", self._game_state)
-        raw = _state_with_decision(raw)
-        # A read fills the read caches; only a published reply binds.
-        self.observed_actionable_snapshot = actionable_state_snapshot(raw)
-        self.last_presentation = presentation_from_state(raw)
-        return raw
-
-    def game_state(self, *, timeout=2.0):
-        self.calls.append(("game_state", {"timeout": timeout}))
-        return self._game_state
-
-    def transcript(self, last=20):
-        self.calls.append(("transcript", last))
-        return self._transcript[:last]
-
-    def command(self, cmd_name, **args):
-        self.calls.append(("command", (cmd_name, args)))
-        return self._command_results.get(cmd_name, {"ok": True})
-
-    def _wait_command_result(self, cmd_name, timeout=3.0, after_seq=None, match=None):
-        self.calls.append(("_wait_command_result", {
-            "command": cmd_name,
-            "timeout": timeout,
-            "after_seq": after_seq,
-            "match": match is not None,
-        }))
-        result = self._command_results.get(cmd_name)
-        if result is not None and match is not None and not match(result):
-            return None
-        return result
-
-    def set_auto_advance(self, enabled, delay=None, *, deadline=None):
-        payload = {"enabled": enabled, "delay": delay}
-        if deadline is not None:
-            payload["deadline"] = deadline
-        self.calls.append(("set_auto_advance", payload))
-        return {"ok": True}
-
-    def _get(self, path, timeout=5.0):
-        self.calls.append(("_get", path))
-        if path == "/state":
-            return (200, _state_with_decision(self._state))
-        if path == "/screen":
-            screen = (
-                self._screen_provider()
-                if callable(self._screen_provider) else self._screen
-            )
-            return (200, {"screen": screen})
-        return (404, None)
-
-    def _send_command(self, name, args=None, nonce=None, *, timeout=15.0):
-        self.calls.append(("_send_command", (name, args)))
-        return (True, f"Command '{name}' sent.")
-
-
-# ---------------------------------------------------------------------------
-# Scripted bridge client — opt-in realistic poll model
-# ---------------------------------------------------------------------------
-
-def ScriptedBridgeClient(
-    url: str = "http://127.0.0.1:18385",
-    *,
-    slot_prefix: str = "/1",
-    transcript: list[dict] | None = None,
-    screen: dict | None = None,
-    state: dict | None = None,
-):
-    """Build a real ``BridgeClient`` wired to a scripted HTTP transport.
-
-    Opt-in fidelity helper for SEQUENCE tests.  ``MockClient.poll()`` returns
-    ``[]`` and the class carries no ``_state_poll_serial``, so it models none
-    of the poll contract; fence tests built on it can only hand-set
-    ``cursor``, ``_state_poll_serial`` and ``_prefetched_events``, which makes
-    them predicate tables rather than sequences.
-
-    This helper overrides nothing but the transport.  ``poll()``, ``wait()``,
-    ``state()``, ``screen()`` and the cross-lane delivery ledger are the
-    production implementations, so a test moves the cursor, the prefetch
-    stash, the ``ordinary_action_id`` fence + retention, ledger recording
-    (``_delivered_action_events``), ``_state_poll_serial`` and
-    ``_last_poll_foreign_action_boundary`` exactly the way a live bridge
-    moves them.
-
-    The scripted bridge keeps ONE durable transcript and answers ``/state``
-    with the rows after ``since`` — the contract the real bridge offers — so a
-    cursor that has passed a row cannot see it again, and an exhausted
-    transcript yields the empty-but-successful 200 that advances
-    ``_state_poll_serial`` without advancing the cursor.
-
-    Usage::
-
-        client = ScriptedBridgeClient()
-        client.push_events({"type": "narration", "text": "x", "_seq": 120})
-        client.poll(timeout=0)          # -> [row]; cursor 120, serial 1
-        client.poll(timeout=0)          # -> [];    cursor 120, serial 2
-
-    The class is built lazily so this module keeps its import-inside-the-test
-    convention (the package/single-file ``vnflight`` shadowing dance in
-    conftest happens before any test body runs).
-    """
-    from vnflight.client import BridgeClient
-
-    class _ScriptedBridgeClient(BridgeClient):
-
-        def __init__(self):
-            super().__init__(url, slot_prefix=slot_prefix, credential=scripted_credential(url, slot_prefix))
-            self.script_transcript: list[dict] = [
-                dict(event) for event in (transcript or [])
-            ]
-            self.script_screen: dict | None = screen
-            # Non-transcript /state fields (status, pending_request,
-            # game_state, reset_generation, ...) merged into every response.
-            self.script_state: dict = dict(state or {})
-            # Per-nonce receipts, for a sequence that has more than one act
-            # in the registry at once.  Falls back to script_state's single
-            # "transaction" so existing single-act tests are unaffected.
-            self.script_transactions: dict[str, dict] = {}
-            # Optional ``(path, payload) -> (code, body) | None`` hook, so a
-            # sequence can script POST /command answers (an acceptance, a 409)
-            # instead of the blanket 200.
-            self.post_handler = None
-            self.script_status_code = 200
-            self.http_calls: list[tuple[str, dict]] = []
-            self.http_posts: list[tuple[str, dict]] = []
-
-        # -- scripting ---------------------------------------------------
-
-        def push_events(self, *events: dict) -> None:
-            """Append durable rows a later ``/state`` read will observe."""
-            self.script_transcript.extend(dict(event) for event in events)
-
-        def set_screen(self, new_screen: dict | None) -> None:
-            self.script_screen = new_screen
-
-        def set_transaction(
-            self, transaction: dict | None, *, nonce: str | None = None,
-        ) -> None:
-            """Script the scoped receipt ``GET /transaction`` answers with.
-
-            Lets a sequence test drive the act settle policy's E1 (the
-            bridge's own structural settle) through the production scoped
-            drain instead of hand-building a WaitResult.  With *nonce*, the
-            receipt answers only that nonce; without it, it is the fallback
-            for every nonce.
-            """
-            if nonce is None:
-                self.script_state["transaction"] = transaction
-            elif transaction is None:
-                self.script_transactions.pop(nonce, None)
-            else:
-                self.script_transactions[nonce] = transaction
-
-        def state_reads(self) -> int:
-            return sum(1 for path, _ in self.http_calls if path == "/state")
-
-        # -- transport ---------------------------------------------------
-
-        def _state_payload(self, params: dict | None) -> dict:
-            try:
-                since = int((params or {}).get("since") or 0)
-            except (TypeError, ValueError):
-                since = 0
-            seqs = [
-                int(event.get("_seq", 0) or 0)
-                for event in self.script_transcript
-            ]
-            payload = dict(self.script_state)
-            payload.setdefault("status", "playing")
-            payload["transcript"] = [
-                dict(event)
-                for event, seq in zip(self.script_transcript, seqs)
-                if seq > since
-            ]
-            payload["event_counter"] = max(seqs) if seqs else 0
-            payload.setdefault("screen", self.script_screen)
-            return _state_with_decision(payload)
-
-        def _get(self, path, params=None, timeout=5.0):
-            self.http_calls.append((path, dict(params or {})))
-            if self.script_status_code != 200:
-                return self.script_status_code, None
-            if path == "/state":
-                return 200, self._state_payload(params)
-            if path == "/screen":
-                return 200, {"screen": self.script_screen}
-            if path == "/pending":
-                return 200, {
-                    "pending": self.script_state.get("pending_request"),
-                }
-            if path == "/transaction":
-                requested = str((params or {}).get("action_nonce") or "")
-                transaction = self.script_transactions.get(
-                    requested, self.script_state.get("transaction"))
-                if transaction is None:
-                    return 404, None
-                return 200, {"transaction": dict(transaction)}
-            if path == "/game_state":
-                return 200, self._state_payload(None)
-            if path == "/transcript":
-                return 200, {
-                    "transcript": [
-                        dict(event) for event in self.script_transcript
-                    ],
-                }
-            return 404, None
-
-        def _post(self, path, data, timeout=5.0):
-            self.http_posts.append((path, dict(data or {})))
-            if self.post_handler is not None:
-                answered = self.post_handler(path, dict(data or {}))
-                if answered is not None:
-                    return answered
-            return 200, {"ok": True}
-
-    return _ScriptedBridgeClient()
+from host_spec_helpers import (
+    MockClient,
+    MockWaitResult,
+    ScriptedBridgeClient,
+    _scraped_button_state,
+    _script_button_states,
+    _state_with_decision,
+)
 
 
 def _menu_state(*labels, request_id="menu-1"):
@@ -1915,9 +1385,10 @@ def test_handle_wait_keeps_overlay_without_positive_reopen_evidence(ctx, refresh
     assert "Close" in result.get("buttons", "")
 
 
-def test_handle_wait_bounds_all_post_wait_composition_reads(ctx):
-    import time
+def test_handle_wait_bounds_all_post_wait_composition_reads(ctx, simulated_host_time):
     from vnflight.handlers import handle_wait
+
+    time = simulated_host_time
 
     pending = {
         "type": "choice_request", "id": "quick-menu",
@@ -2472,7 +1943,7 @@ def test_wait_after_action_is_a_rescrape_hint_not_a_story_entry():
         {"resolved_as": "button", "label": "Start"}) is True
 
 
-def test_story_entry_button_act_drains_transition_batches_to_decision():
+def test_story_entry_button_act_drains_transition_batches_to_decision(simulated_host_time):
     from vnflight.handlers import HandlerContext, handle_act
 
     class SequencedWaitClient(MockClient):
@@ -2532,6 +2003,7 @@ def test_story_entry_button_act_drains_transition_batches_to_decision():
             self.calls.append(("wait", {"timeout": timeout, **kw}))
             if self._wait_results:
                 return self._wait_results.pop(0)
+            simulated_host_time.sleep(min(0.05, max(0.005, float(timeout))))
             return MockWaitResult()
 
     ctx = HandlerContext(client=SequencedWaitClient())
@@ -2553,7 +2025,7 @@ def test_story_entry_button_act_drains_transition_batches_to_decision():
     assert "Done" not in result["buttons"]
 
 
-def test_story_entry_keeps_early_overlay_rows_before_later_narration():
+def test_story_entry_keeps_early_overlay_rows_before_later_narration(simulated_host_time):
     """The Start drain must not rewrite text outside the sequence plan."""
     from vnflight.handlers import (
         HandlerContext,
@@ -2610,6 +2082,7 @@ def test_story_entry_keeps_early_overlay_rows_before_later_narration():
             self.calls.append(("wait", {"timeout": timeout, **kw}))
             if self._wait_results:
                 return self._wait_results.pop(0)
+            simulated_host_time.sleep(min(0.05, max(0.005, float(timeout))))
             return MockWaitResult()
 
     result = handle_act(
@@ -2692,7 +2165,9 @@ class _OverlayToggleWaitClient(MockClient):
         self.wait_calls += 1
         if self.wait_calls == 1:
             return self._first_wait
-        # Post-transition silence: no events, no pending, nothing to render.
+        # Post-transition silence: advance virtual clock as a quiet wait would.
+        from vnflight import handlers
+        handlers.time.sleep(min(0.25, max(0.01, float(timeout))))
         return MockWaitResult()
 
 
@@ -2713,15 +2188,13 @@ def _overlay_toggle_panel_wait(transaction_state="settled"):
 
 
 def _overlay_toggle_settle(client, *, pre_rendered, timeout=4.0):
-    import time
-
     from vnflight import handlers
     from vnflight.handlers import HandlerContext
 
     result = dict(client._act_result)
     result["action_nonce"] = "n1"
     ctx = HandlerContext(client=client)
-    started = time.monotonic()
+    started = handlers.time.monotonic()
     handlers._settle_wait_after_action(
         ctx,
         result,
@@ -2733,10 +2206,10 @@ def _overlay_toggle_settle(client, *, pre_rendered, timeout=4.0):
         pre_pending_id=None,
         pre_was_button_only=True,
     )
-    return result, time.monotonic() - started
+    return result, handlers.time.monotonic() - started
 
 
-def test_overlay_act_returns_on_the_new_rendered_surface():
+def test_overlay_act_returns_on_the_new_rendered_surface(simulated_host_time):
     """act('LOG') must return the panel, not wait out the act budget."""
     client = _OverlayToggleWaitClient(_overlay_toggle_panel_wait())
     pre = dict(_OVERLAY_TOGGLE_HUB)
@@ -2749,7 +2222,7 @@ def test_overlay_act_returns_on_the_new_rendered_surface():
     assert elapsed < 2.0
 
 
-def test_overlay_drain_still_runs_without_a_settled_receipt():
+def test_overlay_drain_still_runs_without_a_settled_receipt(simulated_host_time):
     """No settle evidence means the successor may still be rendering."""
     client = _OverlayToggleWaitClient(_overlay_toggle_panel_wait(transaction_state="applied"))
     pre = dict(_OVERLAY_TOGGLE_HUB)
@@ -2760,7 +2233,7 @@ def test_overlay_drain_still_runs_without_a_settled_receipt():
     assert elapsed >= 1.0
 
 
-def test_overlay_drain_still_runs_on_the_pre_act_surface():
+def test_overlay_drain_still_runs_on_the_pre_act_surface(simulated_host_time):
     """Re-presenting the surface the act was aimed at is not an arrival.
 
     This is the numeric-act snapshot contract: act N resolves against the
@@ -2792,7 +2265,7 @@ def test_overlay_drain_still_runs_on_the_pre_act_surface():
     assert elapsed >= 1.0
 
 
-def test_story_entry_start_still_drains_its_opening():
+def test_story_entry_start_still_drains_its_opening(simulated_host_time):
     """Start has no post-act controls yet, so the drain must still run."""
     story_only = MockWaitResult(
         events=[{"type": "narration", "text": "The cursor blinks."}],
@@ -3163,7 +2636,7 @@ def _settle_observer(client, **overrides):
     return ctx, handlers._ActSettleObserver(ctx, **options)
 
 
-def test_settle_loop_returns_on_the_bridge_receipt_and_a_new_surface():
+def test_settle_loop_returns_on_the_bridge_receipt_and_a_new_surface(monkeypatch, simulated_host_time):
     """(a) An overlay toggle is done the moment E1 and E4 hold.
 
     Sequence test on a real BridgeClient: the loop must not spend a single
@@ -3171,6 +2644,7 @@ def test_settle_loop_returns_on_the_bridge_receipt_and_a_new_surface():
     no longer the one the act was aimed at.
     """
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     client = ScriptedBridgeClient()
     pre = dict(_OVERLAY_TOGGLE_HUB)
@@ -3197,13 +2671,14 @@ def test_settle_loop_returns_on_the_bridge_receipt_and_a_new_surface():
     assert time.monotonic() - started < 1.0
 
 
-def test_settle_loop_keeps_polling_while_the_surface_is_the_pre_act_one():
+def test_settle_loop_keeps_polling_while_the_surface_is_the_pre_act_one(monkeypatch, simulated_host_time):
     """The numeric-act snapshot contract, inside the new loop.
 
     Re-presenting the surface the act was aimed at is not an arrival, so a
     settled receipt alone must not end the act.
     """
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     client = ScriptedBridgeClient()
     pre = dict(_OVERLAY_TOGGLE_HUB)
@@ -3231,9 +2706,10 @@ def test_settle_loop_keeps_polling_while_the_surface_is_the_pre_act_one():
     ({"settled_by": "quiet"}, False), ({"story_entry": True}, False),
     ({"wait_after_action": True}, False), ({"interaction_type": "choice"}, False),
 ])
-def test_identical_title_navigation_uses_execution_receipt(override, done):
+def test_identical_title_navigation_uses_execution_receipt(monkeypatch, simulated_host_time, override, done):
     from vnflight import handlers
     from vnflight.act_settle import _ACT_SETTLE_DONE
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
     client = ScriptedBridgeClient()
     client._last_gameplay_seen = False
     page = {"buttons": [{"label": ">", "screen": "menu"},
@@ -3260,8 +2736,9 @@ def test_identical_title_navigation_uses_execution_receipt(override, done):
     {}, {"wait_after_action": None, "story_entry": None},
     {"wait_after_action": False, "story_entry": False},
 ])
-def test_screen_settle_recognizes_identical_navigation_after_execution(monkeypatch, completed, annotations):
+def test_screen_settle_recognizes_identical_navigation_after_execution(monkeypatch, simulated_host_time, completed, annotations):
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
     client = ScriptedBridgeClient()
     ctx, _ = _settle_observer(client)
     page = {"buttons": [">", "Return"], "_data": {"buttons": []}}
@@ -3283,9 +2760,10 @@ def test_screen_settle_recognizes_identical_navigation_after_execution(monkeypat
     assert (elapsed < 1.5) is completed
 
 
-def test_quiet_after_a_post_action_sample_returns_without_a_timer():
+def test_quiet_after_a_post_action_sample_returns_without_a_timer(monkeypatch, simulated_host_time):
     """(d) E1 and E2 and not E5 is a complete answer -- no 3/5/8 s wait."""
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     client = ScriptedBridgeClient(state={"game_state": {
         "_source_id": "shim-1", "_source_seq": 41, "_seq": 41,
@@ -3332,34 +2810,39 @@ def test_story_entry_hands_the_story_back_and_the_next_wait_continues(
     continues from the same cursor -- no duplicated line, no gap.
     """
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
-    from vnflight import act_settle, handlers
+    from scripted_game import install_virtual_host_clock
+    from vnflight import act_settle, handlers, settle as settle_mod
 
-    # Both bindings: the verdict rule reads act_settle's copy, the observer's
-    # handback clock reads the name handlers imported.
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
+
+    # All bindings: the verdict rule reads act_settle's copy, the observer's
+    # handback clock reads settle's copy.
     monkeypatch.setattr(handlers, "_ACT_STORY_HANDBACK_SECONDS", 2.0)
     monkeypatch.setattr(act_settle, "_ACT_STORY_HANDBACK_SECONDS", 2.0)
+    monkeypatch.setattr(settle_mod, "_ACT_STORY_HANDBACK_SECONDS", 2.0)
 
     client = ScriptedBridgeClient()
     ctx, settle = _settle_observer(client, story_entry=True)
     settle.note_transaction({"transaction_state": "settled"})
 
-    stop = threading.Event()
+    active = [True]
     emitted = []
+    seq = [100]
 
-    def narrate():
-        seq = 100
-        while not stop.is_set():
-            seq += 1
-            emitted.append(seq)
-            client.push_events({
-                "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
-            })
-            time.sleep(0.2)
+    def emit_next():
+        if not active[0]:
+            return
+        seq[0] += 1
+        emitted.append(seq[0])
+        client.push_events({
+            "type": "narration",
+            "text": "Line {}.".format(seq[0]),
+            "_seq": seq[0],
+        })
+        clock.after(0.2, emit_next)
 
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
+    emit_next()
     try:
         result = {}
         started = time.monotonic()
@@ -3382,8 +2865,7 @@ def test_story_entry_hands_the_story_back_and_the_next_wait_continues(
 
         continuation = handlers.handle_wait(ctx, {"timeout": 2})
     finally:
-        stop.set()
-        narrator.join(timeout=2)
+        active[0] = False
 
     wait_lines = [
         line for line in str(continuation.get("text") or "").splitlines()
@@ -3413,10 +2895,15 @@ def test_unbroken_burst_hands_back_without_waiting_for_the_bridge_settle(
     Sequence test on a real BridgeClient: the receipt never settles, and the
     act must still hand back within a couple of seconds of the bound.
     """
-    from vnflight import act_settle, handlers
+    from scripted_game import install_virtual_host_clock
+    from vnflight import act_settle, handlers, settle as settle_mod
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     monkeypatch.setattr(handlers, "_ACT_STORY_HANDBACK_SECONDS", 3.0)
     monkeypatch.setattr(act_settle, "_ACT_STORY_HANDBACK_SECONDS", 3.0)
+    monkeypatch.setattr(settle_mod, "_ACT_STORY_HANDBACK_SECONDS", 3.0)
 
     client = ScriptedBridgeClient()
     ctx, settle = _settle_observer(client, story_entry=True)
@@ -3427,21 +2914,21 @@ def test_unbroken_burst_hands_back_without_waiting_for_the_bridge_settle(
     })
     assert settle.evidence({}).bridge_settled is False
 
-    stop = threading.Event()
+    active = [True]
+    seq = [100]
 
-    def narrate():
-        seq = 100
-        while not stop.is_set():
-            seq += 1
-            client.push_events({
-                "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
-            })
-            time.sleep(0.4)
+    def emit_next():
+        if not active[0]:
+            return
+        seq[0] += 1
+        client.push_events({
+            "type": "narration",
+            "text": "Line {}.".format(seq[0]),
+            "_seq": seq[0],
+        })
+        clock.after(0.4, emit_next)
 
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
+    emit_next()
     try:
         result = {}
         # The act's own first wait has already rendered a line by the time the
@@ -3452,8 +2939,7 @@ def test_unbroken_burst_hands_back_without_waiting_for_the_bridge_settle(
             ctx, result, {"timeout": 45}, opening, settle)
         elapsed = time.monotonic() - started
     finally:
-        stop.set()
-        narrator.join(timeout=3)
+        active[0] = False
 
     assert settle.story_handback is True, (
         "an unbroken burst never reached the handback"
@@ -3469,7 +2955,7 @@ def test_unbroken_burst_hands_back_without_waiting_for_the_bridge_settle(
     assert str(result.get("text") or "").strip()
 
 
-def test_start_does_not_finish_in_the_boot_lull(monkeypatch):
+def test_start_does_not_finish_in_the_boot_lull(monkeypatch, simulated_host_time):
     """act('Start') returned "starting" in 7.6 s.
 
     Clicking Start changes the surface immediately and the bridge settles in
@@ -3482,6 +2968,7 @@ def test_start_does_not_finish_in_the_boot_lull(monkeypatch):
     not started the act keeps polling; once it has, the same evidence ends it.
     """
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     client = ScriptedBridgeClient()
     pre = {"buttons": "  1: Start"}
@@ -3571,36 +3058,40 @@ def test_a_long_opening_hands_back_instead_of_blocking_the_wait(monkeypatch):
     long opening simply held it to its full budget.
     """
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
-    from vnflight import act_settle, handlers
+    from scripted_game import install_virtual_host_clock
+    from vnflight import act_settle, handlers, settle as settle_mod
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     monkeypatch.setattr(handlers, "_ACT_STORY_HANDBACK_SECONDS", 2.0)
     monkeypatch.setattr(act_settle, "_ACT_STORY_HANDBACK_SECONDS", 2.0)
+    monkeypatch.setattr(settle_mod, "_ACT_STORY_HANDBACK_SECONDS", 2.0)
 
     client = ScriptedBridgeClient()
     ctx = handlers.HandlerContext(client=client)
-    stop = threading.Event()
+    active = [True]
+    seq = [100]
 
-    def narrate():
-        seq = 100
-        while not stop.is_set():
-            seq += 1
-            client.push_events({
-                "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
-            })
-            time.sleep(0.3)
+    def emit_next():
+        if not active[0]:
+            return
+        seq[0] += 1
+        client.push_events({
+            "type": "narration",
+            "text": "Line {}.".format(seq[0]),
+            "_seq": seq[0],
+        })
+        clock.after(0.3, emit_next)
 
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
+    emit_next()
     try:
         started = time.monotonic()
         first = handlers.handle_wait(ctx, {"timeout": 30})
         elapsed = time.monotonic() - started
         second = handlers.handle_wait(ctx, {"timeout": 5})
     finally:
-        stop.set()
-        narrator.join(timeout=3)
+        active[0] = False
 
     assert elapsed < 8.0, elapsed
     assert first.get("story_continues") is True
@@ -4142,10 +3633,15 @@ def test_numeric_choice_into_a_long_burst_hands_back_from_the_scoped_drain(
     menu is consumed and no successor is claimed.
     """
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
-    from vnflight import act_settle, handlers
+    from scripted_game import install_virtual_host_clock
+    from vnflight import act_settle, handlers, settle as settle_mod
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     monkeypatch.setattr(handlers, "_ACT_STORY_HANDBACK_SECONDS", 4.0)
     monkeypatch.setattr(act_settle, "_ACT_STORY_HANDBACK_SECONDS", 4.0)
+    monkeypatch.setattr(settle_mod, "_ACT_STORY_HANDBACK_SECONDS", 4.0)
 
     client = ScriptedBridgeClient()
     ctx = handlers.HandlerContext(client=client)
@@ -4154,34 +3650,31 @@ def test_numeric_choice_into_a_long_burst_hands_back_from_the_scoped_drain(
     client._active_action_nonces.append("n1")
     client._action_nonce_started["n1"] = time.time()
 
-    stop = threading.Event()
+    active = [True]
     emitted = []
+    seq = [100]
 
-    def narrate():
-        seq = 100
-        while not stop.is_set():
-            seq += 1
-            emitted.append(seq)
-            receipt["events"] = receipt["events"] + [{
-                "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
-                "action_id": 7,
-            }]
-            receipt["delivery_end"] = seq
-            time.sleep(0.3)
+    def emit_next():
+        if not active[0]:
+            return
+        seq[0] += 1
+        emitted.append(seq[0])
+        receipt["events"] = receipt["events"] + [{
+            "type": "narration",
+            "text": "Line {}.".format(seq[0]),
+            "_seq": seq[0],
+            "action_id": 7,
+        }]
+        receipt["delivery_end"] = seq[0]
+        clock.after(0.3, emit_next)
 
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
+    emit_next()
     try:
         result = {}
         issued_at = time.monotonic()
         _choice_handoff_settle(ctx, result, _choice_handoff_act_params(issued_at))
         elapsed = time.monotonic() - issued_at
-    finally:
-        pass
 
-    try:
         # The whole point: it did not run to the caller's 60 s budget, and it
         # landed at the constant rather than a chunk boundary beyond it.
         assert elapsed < handlers._ACT_STORY_HANDBACK_SECONDS + 2.0, elapsed
@@ -4201,8 +3694,7 @@ def test_numeric_choice_into_a_long_burst_hands_back_from_the_scoped_drain(
         # The successor menu arrives only once the burst ends, exactly as the
         # bridge settles a choice receipt.
         time.sleep(0.6)
-        stop.set()
-        narrator.join(timeout=2)
+        active[0] = False
         receipt["transaction_state"] = "settled"
         receipt["settled_pending"] = {
             "type": "choice_request",
@@ -4212,8 +3704,7 @@ def test_numeric_choice_into_a_long_burst_hands_back_from_the_scoped_drain(
         client.script_state["pending_request"] = receipt["settled_pending"]
         continuation = handlers.handle_wait(ctx, {"timeout": 10})
     finally:
-        stop.set()
-        narrator.join(timeout=2)
+        active[0] = False
 
     wait_lines = _choice_handoff_story_lines(continuation.get("text"))
     assert wait_lines, "the wait must continue the same story"
@@ -4230,16 +3721,20 @@ def test_the_scoped_handback_is_measured_from_when_the_act_was_issued(
 ):
     """The bound is wall time, not qualified time.
 
-    Recorded runs measured act hand-backs at a median 31.9 s against a 20 s
-    constant,
+    recorded,
     because the clock only started once the receipt's own scoped drain had
     returned.  Give the act a head start and the hand-back must arrive
     EARLIER, not at the same distance from the settle loop's first look.
     """
-    from vnflight import act_settle, handlers
+    from scripted_game import install_virtual_host_clock
+    from vnflight import act_settle, handlers, settle as settle_mod
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     monkeypatch.setattr(handlers, "_ACT_STORY_HANDBACK_SECONDS", 4.0)
     monkeypatch.setattr(act_settle, "_ACT_STORY_HANDBACK_SECONDS", 4.0)
+    monkeypatch.setattr(settle_mod, "_ACT_STORY_HANDBACK_SECONDS", 4.0)
 
     client = ScriptedBridgeClient()
     ctx = handlers.HandlerContext(client=client)
@@ -4248,23 +3743,23 @@ def test_the_scoped_handback_is_measured_from_when_the_act_was_issued(
     client._active_action_nonces.append("n1")
     client._action_nonce_started["n1"] = time.time()
 
-    stop = threading.Event()
+    active = [True]
+    seq = [200]
 
-    def narrate():
-        seq = 200
-        while not stop.is_set():
-            seq += 1
-            receipt["events"] = receipt["events"] + [{
-                "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
-                "action_id": 7,
-            }]
-            receipt["delivery_end"] = seq
-            time.sleep(0.3)
+    def emit_next():
+        if not active[0]:
+            return
+        seq[0] += 1
+        receipt["events"] = receipt["events"] + [{
+            "type": "narration",
+            "text": "Line {}.".format(seq[0]),
+            "_seq": seq[0],
+            "action_id": 7,
+        }]
+        receipt["delivery_end"] = seq[0]
+        clock.after(0.3, emit_next)
 
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
+    emit_next()
     try:
         # The act was issued two seconds before this settle call -- pre-act
         # reads, submission, acceptance.  Those seconds are inside the bound.
@@ -4274,8 +3769,7 @@ def test_the_scoped_handback_is_measured_from_when_the_act_was_issued(
         _choice_handoff_settle(ctx, result, _choice_handoff_act_params(issued_at))
         elapsed = time.monotonic() - started
     finally:
-        stop.set()
-        narrator.join(timeout=2)
+        active[0] = False
 
     assert result.get("story_continues") is True
     # 4 s bound, 2 s already spent: the drain may hold roughly two more.
@@ -4285,14 +3779,18 @@ def test_the_scoped_handback_is_measured_from_when_the_act_was_issued(
     )
 
 
-def test_a_choice_whose_menu_appears_early_still_returns_on_the_decision():
+def test_a_choice_whose_menu_appears_early_still_returns_on_the_decision(monkeypatch):
     """The hand-back must not delay an act that simply finished.
 
     The successor menu lands well inside the hand-back window; the receipt
     settles with it and the act returns on E1+E3, with the menu, and without
     the story-continues marker.
     """
+    from scripted_game import install_virtual_host_clock
     from vnflight import handlers
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     client = ScriptedBridgeClient()
     ctx = handlers.HandlerContext(client=client)
@@ -4301,18 +3799,24 @@ def test_a_choice_whose_menu_appears_early_still_returns_on_the_decision():
     client._active_action_nonces.append("n1")
     client._action_nonce_started["n1"] = time.time()
 
-    def resolve():
-        seq = 300
-        for _ in range(4):
-            seq += 1
+    for idx in range(4):
+        seq = 301 + idx
+
+        def push_line(s=seq):
             receipt["events"] = receipt["events"] + [{
                 "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
+                "text": "Line {}.".format(s),
+                "_seq": s,
                 "action_id": 7,
             }]
-            receipt["delivery_end"] = seq
-            time.sleep(0.4)
+            receipt["delivery_end"] = s
+
+        if idx == 0:
+            push_line()
+        else:
+            clock.after(0.4 * idx, push_line)
+
+    def settle_menu():
         receipt["transaction_state"] = "settled"
         receipt["settled_pending"] = {
             "type": "choice_request",
@@ -4321,15 +3825,11 @@ def test_a_choice_whose_menu_appears_early_still_returns_on_the_decision():
         }
         client.script_state["pending_request"] = receipt["settled_pending"]
 
-    resolver = threading.Thread(target=resolve, daemon=True)
-    resolver.start()
-    try:
-        result = {}
-        issued_at = time.monotonic()
-        _choice_handoff_settle(ctx, result, _choice_handoff_act_params(issued_at))
-        elapsed = time.monotonic() - issued_at
-    finally:
-        resolver.join(timeout=5)
+    clock.after(1.6, settle_menu)
+    result = {}
+    issued_at = time.monotonic()
+    _choice_handoff_settle(ctx, result, _choice_handoff_act_params(issued_at))
+    elapsed = time.monotonic() - issued_at
 
     assert elapsed < handlers._ACT_STORY_HANDBACK_SECONDS, elapsed
     assert not result.get("story_continues")
@@ -4360,10 +3860,15 @@ def test_act_during_unread_burst_returns_story_before_accepting_new_choice(
     monkeypatch,
 ):
     monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
-    from vnflight import act_settle, handlers
+    from scripted_game import install_virtual_host_clock
+    from vnflight import act_settle, handlers, settle as settle_mod
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     monkeypatch.setattr(handlers, "_ACT_STORY_HANDBACK_SECONDS", 3.0)
     monkeypatch.setattr(act_settle, "_ACT_STORY_HANDBACK_SECONDS", 3.0)
+    monkeypatch.setattr(settle_mod, "_ACT_STORY_HANDBACK_SECONDS", 3.0)
 
     client = ScriptedBridgeClient()
     ctx = handlers.HandlerContext(client=client)
@@ -4383,26 +3888,27 @@ def test_act_during_unread_burst_returns_story_before_accepting_new_choice(
     # The bridge's own reattribution, scripted: rows belong to the prior act
     # until the successor is DISPATCHED, and to the successor after that.
     owner = {"receipt": prior, "action_id": 7}
-    stop = threading.Event()
+    active = [True]
+    seq = [100]
 
-    def narrate():
-        seq = 100
-        while not stop.is_set():
-            seq += 1
-            receipt = owner["receipt"]
-            row = {
-                "type": "narration",
-                "text": "Line {}.".format(seq),
-                "_seq": seq,
-                "action_id": owner["action_id"],
-            }
-            receipt["events"] = receipt["events"] + [dict(row)]
-            receipt["delivery_end"] = seq
-            # push_event puts every row on BOTH lanes: the owning receipt's
-            # scoped drain and the ordinary transcript.  Delivering each row
-            # exactly once across the two is the client ledger's job.
-            client.push_events(dict(row))
-            time.sleep(0.3)
+    def emit_next():
+        if not active[0]:
+            return
+        seq[0] += 1
+        receipt = owner["receipt"]
+        row = {
+            "type": "narration",
+            "text": "Line {}.".format(seq[0]),
+            "_seq": seq[0],
+            "action_id": owner["action_id"],
+        }
+        receipt["events"] = receipt["events"] + [dict(row)]
+        receipt["delivery_end"] = seq[0]
+        # push_event puts every row on BOTH lanes: the owning receipt's
+        # scoped drain and the ordinary transcript.  Delivering each row
+        # exactly once across the two is the client ledger's job.
+        client.push_events(dict(row))
+        clock.after(0.3, emit_next)
 
     def answer_post(path, payload):
         if path != "/command" or payload.get("name") != "act":
@@ -4449,8 +3955,7 @@ def test_act_during_unread_burst_returns_story_before_accepting_new_choice(
         }
 
     client.post_handler = answer_post
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
+    emit_next()
     try:
         handback = handlers.handle_wait(ctx, {"timeout": 20})
         # The successor menu is on screen by the time the agent answers it.
@@ -4462,12 +3967,10 @@ def test_act_during_unread_burst_returns_story_before_accepting_new_choice(
             "_result_deadline": started + 15,
         })
         act_elapsed = time.monotonic() - started
-        stop.set()
-        narrator.join(timeout=3)
+        active[0] = False
         tail = handlers.handle_wait(ctx, {"timeout": 3})
     finally:
-        stop.set()
-        narrator.join(timeout=3)
+        active[0] = False
 
     assert handback.get("story_continues") is True
     assert act_settle.act_story_handback_hint() in handback["warning"]
@@ -4510,7 +4013,7 @@ def test_act_during_unread_burst_returns_story_before_accepting_new_choice(
 # ---------------------------------------------------------------------------
 
 
-def test_a_numeric_act_recovered_mid_scene_carries_the_handback_hint():
+def test_a_numeric_act_recovered_mid_scene_carries_the_handback_hint(monkeypatch):
     """The ~13.2 s exit path: a numeric act that never dispatched a click.
 
     ``_bind_numeric_act_target`` refuses a number when nothing is numbered --
@@ -4520,7 +4023,11 @@ def test_a_numeric_act_recovered_mid_scene_carries_the_handback_hint():
     pass.  Recorded runs had 7 of those: continuing story, no menu, no marker,
     all at ~13.2 s (a 1.5 s state-change probe plus the recovery drain's cap).
     """
+    from scripted_game import install_virtual_host_clock
     from vnflight import act_settle, handlers
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     client = ScriptedBridgeClient()
     ctx = handlers.HandlerContext(client=client)
@@ -4529,24 +4036,19 @@ def test_a_numeric_act_recovered_mid_scene_carries_the_handback_hint():
     client.last_request_id = "menu-1"
     client.presented_decision = dict(request_id="menu-1", choices=None, snapshot=None)
 
-    def narrate():
-        time.sleep(0.5)
-        client.push_events(
+    clock.after(
+        0.5,
+        lambda: client.push_events(
             {"type": "narration", "text": "Line 501.", "_seq": 501},
             {"type": "dialogue", "text": "Line 502.", "_seq": 502},
-        )
-
-    narrator = threading.Thread(target=narrate, daemon=True)
-    narrator.start()
-    try:
-        issued = time.monotonic()
-        result = handlers.handle_act(ctx, {
-            "target": "4",
-            "timeout": 8,
-            "_result_deadline": issued + 8,
-        })
-    finally:
-        narrator.join(timeout=3)
+        ),
+    )
+    issued = time.monotonic()
+    result = handlers.handle_act(ctx, {
+        "target": "4",
+        "timeout": 8,
+        "_result_deadline": issued + 8,
+    })
 
     # Nothing was ever clicked -- no act reached the bridge.
     assert not [
@@ -4605,7 +4107,7 @@ def test_the_finalize_pass_stays_silent_where_wording_already_exists(shape):
     assert "story_continues" not in result
 
 
-def test_a_silent_game_still_stops_at_the_story_drains_idle_cap():
+def test_a_silent_game_still_stops_at_the_story_drains_idle_cap(monkeypatch, simulated_host_time):
     """The drains' own caps stay the fallback for games that say nothing.
 
     The hand-back clock only runs while story is arriving, so a genuinely
@@ -4613,6 +4115,7 @@ def test_a_silent_game_still_stops_at_the_story_drains_idle_cap():
     story-gap drain's idle window rather than the caller's whole budget.
     """
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     client = ScriptedBridgeClient()
     ctx, settle = _settle_observer(client)
@@ -4701,7 +4204,7 @@ def test_choice_act_returns_when_the_successor_menu_renders():
     assert client.wait_calls >= 4
 
 
-def test_screen_action_cleanup_keeps_the_actions_own_script_lines():
+def test_screen_action_cleanup_keeps_the_actions_own_script_lines(monkeypatch, simulated_host_time):
     """Screen path: a say line is not "rendered state".
 
     Sequence test on a real ``BridgeClient``.  The action's own NVL line is
@@ -4711,6 +4214,7 @@ def test_screen_action_cleanup_keeps_the_actions_own_script_lines():
     holds it, otherwise on the next wait -- and exactly once.
     """
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     client = ScriptedBridgeClient(state={"status": "running"})
     client.set_screen({
@@ -4764,7 +4268,7 @@ def test_screen_action_cleanup_keeps_the_actions_own_script_lines():
     assert client._prefetched_events == []
 
 
-def test_act_settle_keeps_story_a_rejected_followup_wait_consumed():
+def test_act_settle_keeps_story_a_rejected_followup_wait_consumed(monkeypatch):
     """Wait path: a consumed wait is never droppable.
 
     Sequence test on a real ``BridgeClient``.  The post-settle follow-up wait
@@ -4774,7 +4278,11 @@ def test_act_settle_keeps_story_a_rejected_followup_wait_consumed():
     between a console screen and its next menu -- must not take the script
     lines it drained with it.
     """
+    from scripted_game import install_virtual_host_clock
     from vnflight import handlers
+
+    clock = install_virtual_host_clock(monkeypatch)
+    monkeypatch.setitem(globals(), "time", clock)
 
     console_pending = {
         "type": "choice_request", "id": "console-1",
@@ -4812,21 +4320,20 @@ def test_act_settle_keeps_story_a_rejected_followup_wait_consumed():
 
     alert = "ALERT: ANTENNA ARRAY DAMAGE DETECTED"
     repair = "A local bypass requires one spare coupling."
-    stop = threading.Event()
 
-    def interlude():
-        # The click's own frame lands first: the rendered surface changes
-        # while the consumed console menu is still the bridge's pending.
-        if stop.wait(1.8):
-            return
-        client.set_screen({"buttons": [
+    ctx = handlers.HandlerContext(client=client)
+    pre_rendered = handlers.handle_state(
+        ctx, {"brief": False, "_suppress_details": True})
+
+    clock.after(
+        1.8,
+        lambda: client.set_screen({"buttons": [
             {"label": "01 ARIA TRUST PROTOCOL"},
             {"label": "Step away from the console. (used)"},
-        ]})
-        # Then the console screen closes into a scripted NVL page: story keeps
-        # arriving with no decision behind it.
-        if stop.wait(1.2):
-            return
+        ]}),
+    )
+
+    def close_into_nvl():
         client.script_state["pending_request"] = None
         client.script_state["status"] = "running"
         client.set_screen({"buttons": []})
@@ -4837,38 +4344,30 @@ def test_act_settle_keeps_story_a_rejected_followup_wait_consumed():
              "mode": "nvl", "_seq": 138},
         )
 
-    ctx = handlers.HandlerContext(client=client)
-    pre_rendered = handlers.handle_state(
-        ctx, {"brief": False, "_suppress_details": True})
-    worker = threading.Thread(target=interlude, daemon=True)
-    worker.start()
-    try:
-        result = {
-            "ok": True, "success": True, "resolved_as": "button",
-            "interaction_type": "choice", "wait_after_action": True,
-            "label": "Step away from the console.",
-            "action_nonce": "n27", "action_id": 27,
-        }
-        handlers._settle_wait_after_action(
-            ctx,
-            result,
-            {"timeout": 4, "action_nonce": "n27",
-             "_result_deadline": time.monotonic() + 16},
-            button_context=True,
-            pre_state_sig=handlers._state_signature(pre_rendered),
-            pre_rendered=pre_rendered,
-            pre_visible_sig=handlers._visible_output_signature(pre_rendered),
-            pre_pending_id=None,
-            pre_was_button_only=True,
-            acted_request_id=None,
-            pre_act_seq=100,
-        )
-        act_text = handlers.render_tool_result_text(result)
-        follow_up = handlers.render_tool_result_text(
-            handlers.handle_wait(ctx, {"timeout": 2}))
-    finally:
-        stop.set()
-        worker.join(timeout=3)
+    clock.after(3.0, close_into_nvl)
+    result = {
+        "ok": True, "success": True, "resolved_as": "button",
+        "interaction_type": "choice", "wait_after_action": True,
+        "label": "Step away from the console.",
+        "action_nonce": "n27", "action_id": 27,
+    }
+    handlers._settle_wait_after_action(
+        ctx,
+        result,
+        {"timeout": 4, "action_nonce": "n27",
+         "_result_deadline": time.monotonic() + 16},
+        button_context=True,
+        pre_state_sig=handlers._state_signature(pre_rendered),
+        pre_rendered=pre_rendered,
+        pre_visible_sig=handlers._visible_output_signature(pre_rendered),
+        pre_pending_id=None,
+        pre_was_button_only=True,
+        acted_request_id=None,
+        pre_act_seq=100,
+    )
+    act_text = handlers.render_tool_result_text(result)
+    follow_up = handlers.render_tool_result_text(
+        handlers.handle_wait(ctx, {"timeout": 2}))
 
     delivered = "\n".join([act_text, follow_up])
     assert opening in delivered
@@ -7407,9 +6906,12 @@ class TestHandleAct:
         assert "pending" not in result
         assert result["_stale_pending_suppressed"] is True
 
-    def test_choice_story_under_stale_menu_advances_before_returning(self, ctx):
+    def test_choice_story_under_stale_menu_advances_before_returning(
+        self, ctx, monkeypatch, simulated_host_time
+    ):
         """Do not hand a caller the dead menu covering a post-choice say."""
         from vnflight.handlers import handle_act
+        monkeypatch.setitem(globals(), "time", simulated_host_time)
 
         stale_pending = {
             "type": "choice_request",
@@ -12299,7 +11801,7 @@ class TestActLabelPrecedence:
         assert not out.get("_act_not_submitted"), out
         assert any(path == "/command" for path, _ in client.http_posts)
 
-    def test_pre_action_drain_preserves_unowned_prefetch_order(self):
+    def test_pre_action_drain_preserves_unowned_prefetch_order(self, simulated_host_time):
         from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
 
         state = _menu_state("Proceed")
@@ -12325,7 +11827,7 @@ class TestActLabelPrecedence:
         assert "FIRST" not in again and "SECOND" not in again
 
     @pytest.mark.parametrize("internal_act_wait", [False, True])
-    def test_plain_wait_fetches_unowned_prefix_before_scoped_story(self, internal_act_wait):
+    def test_plain_wait_fetches_unowned_prefix_before_scoped_story(self, internal_act_wait, simulated_host_time):
         from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
 
         state = _menu_state("Proceed")
@@ -12352,7 +11854,9 @@ class TestActLabelPrecedence:
 
     @pytest.mark.parametrize("fmt", ["text", "json"])
     @pytest.mark.parametrize("earlier_state", ["settled", "applied"])
-    def test_act_hands_back_unread_previous_transaction_before_submission(self, fmt, earlier_state):
+    def test_act_hands_back_unread_previous_transaction_before_submission(
+        self, fmt, earlier_state, simulated_host_time
+    ):
         import json
         from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
 
@@ -16311,7 +15815,7 @@ class TestTransactionalActRegressions:
 
     # -- The resolution probe's GET timeout is the remaining budget ---------
 
-    def test_probe_survives_a_slow_bridge_within_its_budget(self):
+    def test_probe_survives_a_slow_bridge_within_its_budget(self, simulated_host_time):
         """A 0.5 s GET inside a 2 s probe budget must succeed.
 
         The read timeout used to be capped at _ACT_APPLY_PROBE_POLL_SECONDS
@@ -16319,8 +15823,6 @@ class TestTransactionalActRegressions:
         was a 100 ms one, so under any real bridge latency the peek always
         timed out and settle routing silently fell back to prediction.
         """
-        import time as _time
-
         from vnflight.handlers import _probe_act_resolution, HandlerContext
 
         class SlowBridgeClient(MockClient):
@@ -16332,7 +15834,7 @@ class TestTransactionalActRegressions:
                 self.timeouts.append(timeout)
                 if timeout < 0.5:
                     return None  # the GET would have expired first
-                _time.sleep(0.5)
+                simulated_host_time.sleep(0.5)
                 return {
                     "action_nonce": action_nonce, "action_id": 4,
                     "transaction_state": "applied", "pending": True,
@@ -16728,7 +16230,7 @@ class TestPassiveOverlayText:
             {"id": 2, "text": "DOCUMENT TAIL", "channel": "story"},
         ]
 
-    def test_wait_reconciles_sampled_stats_with_live_state(self):
+    def test_wait_reconciles_sampled_stats_with_live_state(self, simulated_host_time):
         from vnflight.handlers import HandlerContext, handle_wait
 
         client = MockClient()
@@ -16754,7 +16256,7 @@ class TestPassiveOverlayText:
         assert "(-10)" not in out["status"]
         assert "Time left: 4h 25m" in out["_footer"]
 
-    def test_wait_keeps_update_newer_than_cached_game_state(self):
+    def test_wait_keeps_update_newer_than_cached_game_state(self, simulated_host_time):
         from vnflight.handlers import HandlerContext, handle_wait
 
         client = MockClient()
@@ -16774,7 +16276,7 @@ class TestPassiveOverlayText:
         assert "time_remaining: 285 (-10)" in out["status"]
         assert "time_remaining: 295" not in out["status"]
 
-    def test_wait_omits_summary_that_contradicts_delivered_stats(self):
+    def test_wait_omits_summary_that_contradicts_delivered_stats(self, simulated_host_time):
         from vnflight.handlers import HandlerContext, handle_wait
 
         client = MockClient()
@@ -16815,7 +16317,7 @@ class TestPassiveOverlayText:
             {"stat": "aria_integrity", "value": 90, "delta": -2},
         ]
 
-    def test_transcript_rescue_is_not_replayed_by_the_next_drain(self):
+    def test_transcript_rescue_is_not_replayed_by_the_next_drain(self, simulated_host_time):
         from vnflight.handlers import HandlerContext, handle_wait
 
         client = MockClient()
@@ -16850,7 +16352,7 @@ class TestPassiveOverlayText:
         assert rescued["text"].splitlines() == ["First.", "Rescued late."]
         assert drained["text"] == "Actually new."
 
-    def test_transcript_rescue_skips_rows_delivered_by_a_newer_action(self):
+    def test_transcript_rescue_skips_rows_delivered_by_a_newer_action(self, simulated_host_time):
         """An old nonce must not rescue a newer act twice."""
         from vnflight.client import BridgeClient
         from vnflight.handlers import HandlerContext, handle_wait
@@ -16901,7 +16403,7 @@ class TestPassiveOverlayText:
         ]
         assert (87, 263) in ledger._delivered_action_events
 
-    def test_transcript_rescue_uses_future_transaction_generation(self):
+    def test_transcript_rescue_uses_future_transaction_generation(self, simulated_host_time):
         """A successor receipt can precede authoritative /state catch-up."""
         from vnflight.client import BridgeClient
         from vnflight.handlers import HandlerContext, handle_wait
@@ -22199,7 +21701,7 @@ class TestStalePendingDrop:
         client._wait_result = MockWaitResult(events=[], pending=dict(self._PENDING))
         return HandlerContext(client=client), client
 
-    def test_pending_absent_from_live_state_is_dropped(self):
+    def test_pending_absent_from_live_state_is_dropped(self, simulated_host_time):
         from vnflight.handlers import handle_wait
         ctx, client = self._ctx_with_pending()
         # Healthy /state with NO pending_request: the request was resolved
@@ -22208,7 +21710,7 @@ class TestStalePendingDrop:
         out = handle_wait(ctx, {"timeout": 0.1})
         assert "pending" not in out
 
-    def test_pending_still_active_in_state_is_kept(self):
+    def test_pending_still_active_in_state_is_kept(self, simulated_host_time):
         from vnflight.handlers import handle_wait
         ctx, client = self._ctx_with_pending()
         client._state = {
@@ -22219,7 +21721,7 @@ class TestStalePendingDrop:
         out = handle_wait(ctx, {"timeout": 0.1})
         assert "CHOICE REQUIRED" in out.get("pending", "")
 
-    def test_transient_no_pending_read_is_tolerated(self):
+    def test_transient_no_pending_read_is_tolerated(self, simulated_host_time):
         from vnflight.handlers import handle_wait
         ctx, client = self._ctx_with_pending()
         with_pending = {
@@ -22241,7 +21743,7 @@ class TestStalePendingDrop:
         out = handle_wait(ctx, {"timeout": 0.1})
         assert "CHOICE REQUIRED" in out.get("pending", "")
 
-    def test_empty_state_response_keeps_pending(self):
+    def test_empty_state_response_keeps_pending(self, simulated_host_time):
         from vnflight.handlers import handle_wait
         ctx, client = self._ctx_with_pending()
         client._state = {}
@@ -23024,7 +22526,7 @@ class TestModalOverlayPresentation:
         self._open_panel(client)
 
         with patch(
-            "vnflight.handlers._resolve_label_interaction"
+            "vnflight.act_resolution._resolve_label_interaction"
         ) as mock_resolve:
             result = handle_act(ctx, {"target": "Call Marcus", "wait": False})
 
@@ -23288,6 +22790,10 @@ def _panel_opening_bridge(tag, name, rows, *, panel_delay=0.0,
 
 class TestModalPanelOpeningAct:
     """The act that opens a panel must render the panel, not just its CLOSE."""
+
+    @pytest.fixture(autouse=True)
+    def _virtual_panel_clock(self, monkeypatch, simulated_host_time):
+        monkeypatch.setitem(globals(), "time", simulated_host_time)
 
     def test_open_act_renders_the_log_panel_body(self):
         from vnflight.handlers import (
@@ -23727,8 +23233,9 @@ def test_console_render_binding_does_not_authorize_changed_return_target(ctx):
     assert not any(name == "act_transaction" for name, _ in ctx.client.calls)
 
 @pytest.mark.parametrize("has_story", [False, True])
-def test_failed_act_drains_receipt_in_its_original_response(ctx, monkeypatch, has_story):
+def test_failed_act_drains_receipt_in_its_original_response(ctx, monkeypatch, simulated_host_time, has_story):
     from vnflight import handlers
+    monkeypatch.setitem(globals(), "time", simulated_host_time)
     ctx.client._state = _menu_state('Start')
 
     failure = {"action_nonce": "cancelled", "transaction_state": "failed",

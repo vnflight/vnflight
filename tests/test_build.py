@@ -148,6 +148,81 @@ class TestBuildScript:
         )
         assert result.returncode == 0, result.stderr
 
+    def test_vnflight_py_executes_multihop_stop_cleanup(self):
+        """Flattened single-file runtime must resolve all stop cleanup helpers without stripped-alias errors."""
+        code = textwrap.dedent(
+            """
+            from contextlib import nullcontext
+            import runpy
+            from types import SimpleNamespace
+
+            ns = runpy.run_path("dist/vnflight.py", run_name="artifact_test")
+            mod_g = ns["stop_reservation"].__globals__
+            rec = lambda pid: {"pid": pid, "created_at": pid, "executable": "/owned/bin"}
+            for mode in ("root_alive", "root_dead", "write_error", "limit"):
+                root, mid, child = rec(1000), rec(1001), rec(1100)
+                descendants = [mid] if mode != "limit" else [rec(i) for i in range(1001, 1033)]
+                known = {"status": "pending", "process": root, "slot_id": 1, "launched_children": list(descendants)}
+                doc = {"reservations": {"a": known}}
+                ended, calls = set(), []
+                if mode == "root_dead":
+                    ended.add(1000)
+
+                def capture(parent, *, handle_held, _root=root, _mid=mid, _child=child, _desc=descendants, _ended=ended):
+                    if parent == _root:
+                        return list(_desc)
+                    if parent == _mid and handle_held and _mid["pid"] in _ended:
+                        return [_child]
+                    return []
+
+                def mutate(fn, _doc=doc, _mid=mid, _ended=ended, _mode=mode):
+                    if fn.__name__ == "merge" and _mid["pid"] in _ended and _mode == "write_error":
+                        raise OSError("transient write failure")
+                    fn(_doc)
+                    return _doc
+
+                def terminate(r, _calls=calls, _ended=ended, _child=child, _mode=mode):
+                    _calls.append(r["pid"])
+                    if r == _child and _mode == "limit":
+                        return False
+                    _ended.add(r["pid"])
+                    return True
+
+                client = SimpleNamespace(
+                    free_slot=lambda *_: (True, {}),
+                    _request=lambda *_a: (200, {"cleanup": {"pending": True}}),
+                )
+                rt = SimpleNamespace(
+                    selected=lambda _, _k=known: ("a", _k.copy()),
+                    mutate=mutate,
+                    binding=SimpleNamespace(bridge_url="http://127.0.0.1:9", bridge_launch_id="b"),
+                    client=lambda **_kw: client,
+                    reservation_status=lambda *_a, **_kw: (200, {"state": "pending"}),
+                )
+                mod_g["probe_bridge"] = lambda _: {"bridge_launch_id": "b"}
+                mod_g["owned_process_state"] = lambda r, _ended=ended: "dead" if r["pid"] in _ended else "alive"
+                mod_g["terminate_owned_process"] = terminate
+                mod_g["held_owned_process"] = lambda r, _ended=ended: nullcontext(r["pid"] not in _ended)
+                mod_g["capture_launched_children"] = capture
+                if mode == "limit":
+                    try:
+                        ns["stop_reservation"](rt, "a", quit_wait=0, release_install=False, warnings=[], retained_raises=True)
+                    except ns["StopIncomplete"]:
+                        pass
+                    else:
+                        raise AssertionError("expected StopIncomplete")
+                    assert 1100 in calls and child in known["launched_children"] and len(known["launched_children"]) == 32
+                else:
+                    ns["stop_reservation"](rt, "a", quit_wait=0, release_install=False, warnings=[], retained_raises=True)
+                    assert 1100 in calls and 1100 in ended and known["status"] == "ended"
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            capture_output=True, text=True, cwd=_root, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+
     def test_vnflight_py_parses(self):
         source = open(os.path.join(_root, "dist", "vnflight.py"), encoding="utf-8").read()
         ast.parse(source)
@@ -535,3 +610,41 @@ def test_mcp_cli_usage_error_omits_option_values(unknown):
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     assert result.returncode == 2 and "error" in result.stderr
     assert "sample-value" not in result.stderr + result.stdout
+
+
+def test_artifact_exports_private_hub_http_request_helper():
+    import io
+    import runpy
+    import urllib.error
+
+    ns = runpy.run_path(os.path.join(_root, "dist", "vnflight.py"), run_name="artifact_http_helper_test")
+    helper = ns.get("_http_request")
+    assert callable(helper)
+    seen = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self):
+            return b'{"ok": true, "slots": [1]}'
+
+    def _fake_urlopen(req, timeout=5.0):
+        seen.append((req.get_method(), req.full_url, req.data, timeout))
+        if req.full_url.endswith("/conflict"):
+            raise urllib.error.HTTPError(
+                req.full_url, 409, "Conflict", hdrs=None, fp=io.BytesIO(b'{"error": "busy"}')
+            )
+        return _FakeResp()
+
+    helper.__globals__["bridge_urlopen"] = _fake_urlopen
+    code, payload = helper("POST", "http://127.0.0.1:19500/status", {"probe": 1}, timeout=1.5)
+    assert code == 200 and payload == {"ok": True, "slots": [1]}
+    assert seen[0] == ("POST", "http://127.0.0.1:19500/status", b'{"probe": 1}', 1.5)
+    err_code, err_payload = helper("GET", "http://127.0.0.1:19500/conflict", timeout=1.0)
+    assert err_code == 409 and err_payload == {"error": "busy"}

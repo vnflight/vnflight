@@ -9,64 +9,30 @@ returned ``ResolvedActPlan`` once onto ``_ActCall``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import os
 from typing import Any
+
+import os
 
 from .action_outcome import DELIVERY_NOT_SENT, refusal
 from .action_surface import (
-    describe_surface_change,
-    interaction_fingerprint,
-    presentation_information,
-    selectable_row,
+    describe_surface_change, interaction_fingerprint, presentation_information, selectable_row,
 )
-from .decision import (
-    DecisionRef,
-    decision_interactions,
-    decision_still_valid,
-    decision_target_key,
-)
+from .decision import (DecisionRef, decision_interactions, decision_still_valid, decision_target_key)
 from .format import (
-    InteractionMatch,
-    PresentedSurface,
-    _button_category_value,
-    _button_is_disabled,
-    _categorize_button,
-    _interaction_is_story_choice_candidate,
-    _is_suppressed_pending_choice,
-    _normalize_interaction_disabled,
-    _normalize_label,
-    _pending_choice_id,
-    _resolve_label_interaction,
-    build_state_data,
-    button_label_for_display_index,
-    choice_label_for_display,
-    modal_overlay_panel_name,
-    numbered_button_count,
-    pending_interaction_label,
-    pending_numbered_choice_count,
-    resolve_with_shown_choices,
-    tool_ref,
+    InteractionMatch, PresentedSurface, _button_category_value, _button_is_disabled, _categorize_button,
+    _interaction_is_story_choice_candidate, _is_suppressed_pending_choice,
+    _normalize_interaction_disabled, _normalize_label, _pending_choice_id, _resolve_label_interaction,
+    build_state_data, button_label_for_display_index, choice_label_for_display,
+    modal_overlay_panel_name, numbered_button_count, pending_interaction_label,
+    pending_numbered_choice_count, resolve_with_shown_choices, tool_ref,
 )
 from .lifecycle import item_is_default_focus_chrome, item_is_disabled
 from .presentation import presentation_decision, presentation_snapshot
-from .presented_table import (
-    PresentedTable,
-    closed_section_refusal,
-    same_row,
-    shown_target_current,
-)
+from .presented_table import (PresentedTable, closed_section_refusal, same_row, shown_target_current)
 from .render_text import render_game_label
-from .settle import (
-    _button_runs_start_action,
-    _rendered_button_labels,
-    _rendered_choice_labels,
-)
+from .settle import (_button_runs_start_action, _rendered_button_labels, _rendered_choice_labels)
 from .target_matching import (
-    control_label_key,
-    control_label_match_kind,
-    digit_label_conflicts,
-    match_control_label,
+    control_label_key, control_label_match_kind, digit_label_conflicts, match_control_label,
 )
 
 
@@ -75,7 +41,7 @@ from .target_matching import (
 # ---------------------------------------------------------------------------
 
 
-def _coerce_bool(value: Any, default: bool = False) -> bool:
+def _coerce_bool(value: Any, default: bool=False) -> bool:
     """Coerce a tool param to bool, tolerating string forms."""
     if value is None:
         return default
@@ -116,8 +82,8 @@ def _add_choice_candidate(items: list[Any], seen: dict[tuple[str, str, str], int
 
 def _pending_choice_items(state: dict | None) -> list[Any]:
     pending = (state or {}).get("pending_request") or {}
-    items: list[Any] = []
-    seen: dict[tuple[str, str, str], int] = {}
+    items = []
+    seen = {}
     for item in pending.get("full_items") or []:
         if not isinstance(item, dict) or _is_suppressed_pending_choice(item):
             continue
@@ -152,7 +118,7 @@ def _pending_choice_items(state: dict | None) -> list[Any]:
         label = itr.get("display_label") or itr.get("label")
         if not label:
             continue
-        candidate: dict[str, Any] = {"label": label}
+        candidate = {"label": label}
         for key in ("annotation", "id", "index"):
             if itr.get(key) is not None:
                 candidate[key] = itr[key]
@@ -162,7 +128,7 @@ def _pending_choice_items(state: dict | None) -> list[Any]:
 
 def _numbered_choice_labels(choices: Any) -> list[str]:
     """Normalized labels of the numbered (non-caption/disabled) choices."""
-    labels: list[str] = []
+    labels = []
     for choice in choices or []:
         if isinstance(choice, dict):
             if (
@@ -190,12 +156,7 @@ def _numbered_choices_unchanged(read_choices: Any, pre_rendered: dict | None) ->
     return bool(curr) and prev == curr
 
 
-def _hidden_behind_panel_refusal_text(
-    target: str | None,
-    panel: str,
-    *,
-    game_menu: bool = False,
-) -> str:
+def _hidden_behind_panel_refusal_text(target: str | None, panel: str, *, game_menu: bool=False) -> str:
     recovery = (
         "Use Return or {} to close the panel, or act on another visible menu control.".format(
             tool_ref("back")
@@ -207,12 +168,7 @@ def _hidden_behind_panel_refusal_text(
     return "Did not act \u2014 {} is hidden behind {}. {}".format(subject, panel, recovery)
 
 
-def _modal_overlay_hidden_label_refusal(
-    target: str,
-    rendered: dict | None,
-    *,
-    unresolved: bool = False,
-) -> dict | None:
+def _modal_overlay_hidden_label_refusal(target: str, rendered: dict | None, *, unresolved: bool=False) -> dict | None:
     """Refuse a label act aimed at a surface an open modal panel is covering."""
     data = (rendered or {}).get("_data")
     if not isinstance(data, dict):
@@ -228,8 +184,7 @@ def _modal_overlay_hidden_label_refusal(
             if str(label).strip()
         }
         covered_match, covered_ties, _ = match_control_label(
-            target,
-            [dict(display_label=label) for label in hidden.get("labels") or []],
+            target, [dict(display_label=label) for label in hidden.get("labels") or []],
         )
         if normalized in covered or (unresolved and (covered_match or covered_ties)):
             panel = str(hidden.get("panel") or "the panel")
@@ -240,8 +195,7 @@ def _modal_overlay_hidden_label_refusal(
                     _modal_overlay_hides_target=True,
                 )
             return refusal(
-                "target_hidden_by_panel",
-                _hidden_behind_panel_refusal_text(target, panel),
+                "target_hidden_by_panel", _hidden_behind_panel_refusal_text(target, panel),
                 _modal_overlay_hides_target=True,
             )
     if not unresolved or not data.get("_modal_overlay_screens"):
@@ -277,13 +231,11 @@ def _hidden_choice_labels(rendered: dict | None) -> set[str]:
     }
 
 
-def _ambiguous_act_candidate_desc(itr: dict, controls: list | None = None) -> str:
+def _ambiguous_act_candidate_desc(itr: dict, controls: list | None=None) -> str:
     label = render_game_label(itr.get("display_label") or "")
     if len(label) > 60:
         label = label[:57].rstrip() + "..."
-    is_choice = itr.get("source") == "choice" or (
-        not itr.get("source") and itr.get("type") == "choice"
-    )
+    is_choice = itr.get("source") == "choice" or (not itr.get("source") and itr.get("type") == "choice")
     label = '"{}"'.format(label)
     for row in controls or ():
         if (
@@ -304,11 +256,7 @@ def _ambiguous_act_candidate_desc(itr: dict, controls: list | None = None) -> st
     return label
 
 
-def _ambiguous_act_target_refusal(
-    target: object,
-    candidates: list,
-    controls: list | None = None,
-) -> dict:
+def _ambiguous_act_target_refusal(target: object, candidates: list, controls: list | None=None) -> dict:
     """Refuse a label act that reached more than one interaction."""
     described = "; ".join(
         _ambiguous_act_candidate_desc(itr, controls)
@@ -348,8 +296,7 @@ def _target_was_visible_before_act(target: object, rendered: dict | None) -> boo
         return True
     labels = _rendered_choice_labels(rendered) + _rendered_button_labels(rendered)
     match = _resolve_label_interaction(
-        target_str,
-        [{"display_label": label} for label in dict.fromkeys(labels)],
+        target_str, [{"display_label": label} for label in dict.fromkeys(labels)],
     )
     return match.matched is not None
 
@@ -359,7 +306,7 @@ def _target_was_visible_in_snapshot(target: object, snapshot: dict | None) -> bo
     target_str = str(target or "").strip()
     if not target_str or target_str.isdigit() or not isinstance(snapshot, dict):
         return False
-    labels: list[str] = []
+    labels = []
     for surface in (snapshot.get("request"), snapshot.get("screen")):
         if not isinstance(surface, dict):
             continue
@@ -375,13 +322,12 @@ def _target_was_visible_in_snapshot(target: object, snapshot: dict | None) -> bo
                 if label:
                     labels.append(label)
     match = _resolve_label_interaction(
-        target_str,
-        [{"display_label": label} for label in dict.fromkeys(labels)],
+        target_str, [{"display_label": label} for label in dict.fromkeys(labels)],
     )
     return match.matched is not None
 
 
-def _all_options_disabled_hint(state: str = "other") -> str:
+def _all_options_disabled_hint(state: str='other') -> str:
     if state == "none":
         return "Every listed option is disabled and no other control on screen is usable."
     return "Every listed option is disabled; use {} on one of the other controls shown.".format(
@@ -411,7 +357,7 @@ def _disabled_options_state(rendered: dict) -> str | None:
         for row in list(data.get("buttons") or []) + list(pending.get("actions") or [])
         if isinstance(row, dict) and row.get("id")
     }
-    shown: list[tuple[Any, dict]] = []
+    shown = []
     if rendered.get("pending"):
         for row in (surface.pending or {}).get("actions") or []:
             source = sources.get(row.get("id"), row)
@@ -504,11 +450,7 @@ def _open_panel_note(rendered: dict | None) -> str:
     return " The {} panel is open.".format(panel) if panel else " A panel is open."
 
 
-def _control_operation_refusal(
-    control: dict | None,
-    operation: str,
-    rendered: dict | None = None,
-) -> dict | None:
+def _control_operation_refusal(control: dict | None, operation: str, rendered: dict | None=None) -> dict | None:
     """Operation permission is independent of a control's shared number."""
     if control is None:
         return None
@@ -546,18 +488,13 @@ def _act_target_mode(params: dict) -> str:
     return mode if mode in ("number", "label") else "auto"
 
 
-def _act_target_mode_error(
-    params: dict,
-    target_keys: tuple[str, ...] = ("target",),
-) -> dict | None:
+def _act_target_mode_error(params: dict, target_keys: tuple[str, ...]=('target',)) -> dict | None:
     if "action_nonce" in params and (
         not isinstance(params["action_nonce"], str) or not params["action_nonce"].strip()
     ):
         return refusal(
-            "invalid_arguments",
-            "action_nonce must be a non-empty string when supplied.",
-            accepted=False,
-            submission_attempted=False,
+            "invalid_arguments", "action_nonce must be a non-empty string when supplied.",
+            accepted=False, submission_attempted=False,
         )
     mode = params.get("by")
     if mode not in (None, "", "auto", "number", "label"):
@@ -576,13 +513,9 @@ def _act_target_mode_error(
     return None
 
 
-def _label_only_match(
-    target: Any,
-    interactions: Any,
-    hidden_choice_labels: Any = None,
-) -> InteractionMatch:
-    originals: dict[int, dict] = {}
-    pool: list[dict] = []
+def _label_only_match(target: Any, interactions: Any, hidden_choice_labels: Any=None) -> InteractionMatch:
+    originals = {}
+    pool = []
     for row in interactions or []:
         row_copy = dict(row)
         row_copy.pop("id", None)
@@ -598,10 +531,10 @@ def _label_only_match(
     )
 
 
-def _digit_target_refusal(target: Any, controls: Any, tool: str = "act") -> dict | None:
+def _digit_target_refusal(target: Any, controls: Any, tool: str='act') -> dict | None:
     from .format import _TEXT_INTERFACE
 
-    def by(mode: str) -> str:
+    def by(mode):
         return 'by="{}"'.format(mode) if _TEXT_INTERFACE[0] == "mcp" else "--by " + mode
 
     conflicts = digit_label_conflicts(target, controls or [])
@@ -623,8 +556,8 @@ def _digit_target_refusal(target: Any, controls: Any, tool: str = "act") -> dict
         )
     alternatives_rows = numbered + conflicts
 
-    def alternative(row: dict) -> str:
-        ways: list[str] = []
+    def alternative(row):
+        ways = []
         if row.get("number") is not None:
             ways.append("number {} with {}".format(row["number"], by("number")))
         elif len(conflicts) == 1 and row is conflicts[0]:
@@ -653,12 +586,9 @@ def _digit_target_refusal(target: Any, controls: Any, tool: str = "act") -> dict
 def _describe_decision_change(before: dict | None, after: dict | None) -> str | None:
     before, after = before or {}, after or {}
     names = {
-        "request_id": "menu re-registered",
-        "timeline_serial": "timeline",
-        "interaction_owner": "interaction owner",
-        "epoch": "rollback epoch",
-        "instance_id": "game instance",
-        "reset_generation": "slot reset",
+        "request_id": "menu re-registered", "timeline_serial": "timeline",
+        "interaction_owner": "interaction owner", "epoch": "rollback epoch",
+        "instance_id": "game instance", "reset_generation": "slot reset",
     }
     parts = [label for key, label in names.items() if before.get(key) != after.get(key)]
     rows = describe_surface_change(before.get("surface_rows"), after.get("surface_rows"))
@@ -692,8 +622,7 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
         return None
     same_identity = dict(call.expected_decision, surface=current_decision.get("surface"))
     if not decision_still_valid(
-        DecisionRef.from_binding(same_identity, numbered=True),
-        current_decision,
+        DecisionRef.from_binding(same_identity, numbered=True), current_decision,
         presentation_only=True,
     ):
         return None
@@ -703,7 +632,7 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
     if not current:
         return None
 
-    def key(row: dict) -> tuple:
+    def key(row):
         return (row.get("number"), row.get("label"), row.get("source"), row.get("section"))
 
     picked = [row for row in shown if row.get("number") == call.idx]
@@ -726,8 +655,7 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
         ]
         if not found:
             return refusal(
-                "stale_numbered_surface",
-                "Did not act: that choice is no longer on screen.",
+                "stale_numbered_surface", "Did not act: that choice is no longer on screen.",
                 _stale_numeric_act=True,
             )
         if len(found) > 1:
@@ -739,12 +667,12 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
         number = found[0].get("number")
     now_row = next((item for item in current if item.get("number") == number), row)
 
-    def recorded(rows: Any, control: dict) -> list[dict]:
+    def recorded(rows, control):
         is_choice = control.get("source") == "choice"
         if not control.get("id") and not is_choice:
             return []
 
-        def same(it: dict) -> bool:
+        def same(it):
             if control.get("id"):
                 return it.get("id") == control.get("id")
             return pending_interaction_label(it) == control.get("label")
@@ -765,8 +693,7 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
 
     before = recorded(call.table.interactions, row)
     after = recorded(
-        call.pre_data.get("_decision_interactions", call.pre_data.get("_interactions")),
-        now_row,
+        call.pre_data.get("_decision_interactions", call.pre_data.get("_interactions")), now_row,
     )
     if (
         len(before) != 1
@@ -829,12 +756,7 @@ def _available_navigation_hint(table_interactions: Any, interactions: Any) -> st
     return " Available navigation includes {}.".format(", ".join(labels[:5])) if labels else ""
 
 
-def _information_stem_refusal(
-    target_str: str,
-    table_interactions: Any,
-    matched: dict,
-    interactions: Any,
-) -> dict | None:
+def _information_stem_refusal(target_str: str, table_interactions: Any, matched: dict, interactions: Any) -> dict | None:
     if not presentation_information(matched):
         return None
     label = control_label_key(matched.get("display_label") or matched.get("label"), exact=True)
@@ -859,103 +781,42 @@ def _numbered_buttons_beside(read: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 2. Frozen ResolvedActPlan & zero-callback target resolution decisions
+# 2. Zero-callback target preflight, resolution & binding decisions on call
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class ResolvedActPlan:
-    """Immutable value plan produced by pure target preflight & resolution."""
-
-    target_str: str
-    is_numeric: bool
-    by: str = "auto"
-    idx: int | None = None
-    target_is_interaction_id: bool = False
-    expected_snapshot: dict | None = None
-    expected_interaction: dict | None = None
-    drag_target: str | None = None
-    expected_target_interaction: dict | None = None
-    expected_decision: dict | None = None
-    expected_epoch: tuple | None = None
-    do_wait: bool = True
-    seen_mode: bool = False
-    seen_number: int | None = None
-    starts_timeline: bool = False
-    retry_match_updates: dict[str, Any] = field(default_factory=dict)
-
-
-def apply_resolved_act_plan(call: Any, plan: ResolvedActPlan) -> None:
-    """Apply an immutable ``ResolvedActPlan`` onto a mutable ``_ActCall`` once."""
-    call.target_str = plan.target_str
-    call.is_numeric = plan.is_numeric
-    call.by = plan.by
-    call.idx = plan.idx
-    call.target_is_interaction_id = plan.target_is_interaction_id
-    call.expected_snapshot = plan.expected_snapshot
-    call.expected_interaction = plan.expected_interaction
-    call.drag_target = plan.drag_target
-    call.expected_target_interaction = plan.expected_target_interaction
-    call.expected_decision = plan.expected_decision
-    call.expected_epoch = plan.expected_epoch
-    call.do_wait = plan.do_wait
-    call.seen_mode = plan.seen_mode
-    call.seen_number = plan.seen_number
-    call.starts_timeline = plan.starts_timeline
-    if plan.retry_match_updates and isinstance(call.params.get("_retry_match"), dict):
-        call.params["_retry_match"].update(plan.retry_match_updates)
-
-
-def parse_initial_act_selector(
-    *,
-    target: Any,
-    params: dict[str, Any],
-    default_wait: bool,
-    operation: str,
-    presented: PresentedTable,
-    instance_id: str | None,
-    reset_generation: Any,
-    last_rendered_epoch: Any,
-) -> ResolvedActPlan:
-    """Pure initial selector normalization and presented-epoch capture."""
+def parse_initial_act_selector(call: Any, *, default_wait: bool, instance_id: str | None, reset_generation: Any, last_rendered_epoch: Any) -> Any:
+    """Initial selector normalization and presented-epoch capture on ``call``."""
+    target = call.target
+    params = call.params
     target_str = str(target).strip()
     by = _act_target_mode(params)
     looks_numeric = isinstance(target, int) and not isinstance(target, bool) or (
         target_str.isascii() and target_str.isdigit()
     )
     is_numeric = looks_numeric and by != "label"
-    idx = int(target_str) if is_numeric else None
-    do_wait = _coerce_bool(params.get("wait"), default_wait)
-    expected_decision = presented.decision if (is_numeric or operation == "drag") else None
-    expected_epoch = None
-    if (is_numeric or operation == "drag") and instance_id is not None:
-        expected_epoch = last_rendered_epoch or (instance_id, reset_generation)
-    return ResolvedActPlan(
-        target_str=target_str,
-        is_numeric=is_numeric,
-        by=by,
-        idx=idx,
-        do_wait=do_wait,
-        expected_decision=expected_decision,
-        expected_epoch=expected_epoch,
+    call.target_str = target_str
+    call.is_numeric = is_numeric
+    call.by = by
+    call.idx = int(target_str) if is_numeric else None
+    call.do_wait = _coerce_bool(params.get("wait"), default_wait)
+    need_surface = is_numeric or call.operation == "drag"
+    call.expected_decision = call.table.decision if need_surface else None
+    call.expected_epoch = (
+        (last_rendered_epoch or (instance_id, reset_generation))
+        if need_surface and instance_id is not None
+        else None
     )
+    return call
 
 
-def validate_pre_act_state_read(
-    *,
-    is_numeric: bool,
-    operation: str,
-    presented: PresentedTable,
-    pre_state_result: dict[str, Any] | None,
-    last_rendered_epoch: Any,
-    current_epoch: tuple[Any, Any],
-) -> dict[str, Any] | None:
-    """Pure preflight validation of the pre-act state read before resolution."""
-    read_now = (pre_state_result or {}).get("_data") or {}
+def validate_pre_act_state_read(call: Any, *, last_rendered_epoch: Any, current_epoch: tuple[Any, Any]) -> dict[str, Any] | None:
+    """Validate the pre-act state read before target resolution."""
+    read_now = (call.pre_state_result or {}).get("_data") or {}
     pending_now = read_now.get("pending") or {}
     if (
-        is_numeric
-        and operation == "act"
+        call.is_numeric
+        and call.operation == "act"
         and pending_now.get("type") == "input"
         and not pending_now.get("covered")
         and not _numbered_buttons_beside(read_now)
@@ -974,7 +835,7 @@ def validate_pre_act_state_read(
             "load_presentation_pending",
             "Did not act: the restored frame is not ready. Observe the pending load or read state again.",
         )
-    if (is_numeric or operation == "drag") and not presented:
+    if (call.is_numeric or call.operation == "drag") and not call.table:
         if read_now.get("unread_story"):
             return refusal(
                 "unread_story",
@@ -1003,118 +864,76 @@ def validate_pre_act_state_read(
     return None
 
 
-def detect_timeline_start_action(
-    *,
-    operation: str,
-    is_numeric: bool,
-    idx: int | None,
-    target_str: str,
-    pre_state_result: dict[str, Any] | None,
-    pre_data: dict[str, Any],
-) -> bool:
+def detect_timeline_start_action(call: Any) -> bool:
     """Whether this act targets a title-screen Start / New Game control."""
-    timeline_label = target_str
-    if is_numeric:
+    timeline_label = call.target_str
+    if call.is_numeric:
         timeline_label = (
-            _button_label_for_rendered_index(pre_state_result, idx)
-            or _choice_label_for_rendered_index(pre_state_result, idx)
-            or target_str
+            _button_label_for_rendered_index(call.pre_state_result, call.idx)
+            or _choice_label_for_rendered_index(call.pre_state_result, call.idx)
+            or call.target_str
         )
-    pre_lifecycle = pre_data.get("_lifecycle") or {}
+    pre_lifecycle = (call.pre_data or {}).get("_lifecycle") or {}
     return bool(
-        operation == "act"
+        call.operation == "act"
         and pre_lifecycle.get("context") in {"main_menu", "menu"}
         and (
             _normalize_label(timeline_label) in {"start", "new game", "newgame"}
             or _button_runs_start_action(
-                {},
-                pre_state_result,
-                button_context=True,
-                target=timeline_label,
+                {}, call.pre_state_result, button_context=True, target=timeline_label,
             )
         )
     )
 
 
-def _bind_snapshot_expected_interaction(
-    *,
-    expected_snapshot: dict | None,
-    expected_interaction: dict | None,
-    pre_data: dict[str, Any],
-    target_str: str,
-) -> dict | None:
+def _bind_snapshot_expected_interaction(*, expected_snapshot: dict | None, expected_interaction: dict | None, pre_data: dict[str, Any], target_str: str) -> dict | None:
     if expected_snapshot is None:
         return expected_interaction
-    interactions = pre_data.get("_interactions") or []
+    interactions = (pre_data or {}).get("_interactions") or []
     selected = [it for it in interactions if it.get("id") == target_str]
     if len(selected) == 1:
         return interaction_fingerprint(selected[0])
     return expected_interaction
 
 
-def resolve_drag_endpoints(
-    *,
-    params: dict[str, Any],
-    table: PresentedTable,
-    pre_data: dict[str, Any],
-    pre_state_result: dict[str, Any] | None,
-    read_actionable_snapshot: Any,
-    pre_actionable_snapshot: Any,
-    expected_decision: dict | None,
-    expected_epoch: tuple | None,
-    current_epoch: tuple[Any, Any],
-    expected_snapshot: dict | None,
-    do_wait: bool,
-) -> tuple[ResolvedActPlan | None, dict[str, Any] | None]:
-    """Pure two-endpoint drag resolution against one frozen surface."""
+def resolve_drag_endpoints(call: Any, *, current_epoch: tuple[Any, Any]) -> Any:
+    """Two-endpoint drag resolution against one frozen surface."""
 
-    def refuse(reason: str, message: str) -> dict[str, Any]:
-        return refusal(
-            reason,
-            message,
-            operation="drag",
-            input_started=False,
-            release_delivered=False,
-        )
+    def refuse(reason, message):
+        return refusal(reason, message, operation="drag", input_started=False, release_delivered=False)
 
-    if expected_epoch is not None and expected_epoch != current_epoch:
-        return None, refuse(
-            "stale_game_instance",
-            "Did not drag: the game timeline changed. Read state again.",
+    if call.expected_epoch is not None and call.expected_epoch != current_epoch:
+        return refuse(
+            "stale_game_instance", "Did not drag: the game timeline changed. Read state again.",
         )
     if (
-        read_actionable_snapshot is None
-        or pre_actionable_snapshot is None
-        or read_actionable_snapshot != pre_actionable_snapshot
+        call.read_actionable_snapshot is None
+        or call.pre_actionable_snapshot is None
+        or call.read_actionable_snapshot != call.pre_actionable_snapshot
     ):
-        return None, refuse(
-            "stale_numbered_surface",
-            "Did not drag: the displayed surface changed. Read state again.",
+        return refuse(
+            "stale_numbered_surface", "Did not drag: the displayed surface changed. Read state again.",
         )
     if not decision_still_valid(
-        DecisionRef.from_binding(expected_decision, numbered=True),
-        presentation_decision(pre_data),
+        DecisionRef.from_binding(call.expected_decision, numbered=True),
+        presentation_decision(call.pre_data),
         presentation_only=True,
     ):
-        return None, refuse(
-            "stale_numbered_surface",
-            "Did not drag: the displayed choices changed. Read state again.",
+        return refuse(
+            "stale_numbered_surface", "Did not drag: the displayed choices changed. Read state again.",
         )
-    shown = table.controls or []
+    shown = call.table.controls or []
     from .format import presented_controls
 
-    current = presented_controls(pre_data, pre_state_result or {})
-    live = pre_data.get("_interactions") or []
-    mode = _act_target_mode(params)
-    endpoints: list[dict[str, Any]] = []
-    for selector, role in (
-        (params["source"], "drag_source"),
-        (params["drop_target"], "drop_target"),
-    ):
+    current = presented_controls(call.pre_data, call.pre_state_result or {})
+    live = call.pre_data.get("_interactions") or []
+    mode = _act_target_mode(call.params)
+    endpoints = []
+    for selector, role in ((call.params["source"], "drag_source"), (call.params["drop_target"], "drop_target")):
         if mode == "auto":
-            conflict = _digit_target_refusal(selector, table.digit_candidates(), "drag")
+            conflict = _digit_target_refusal(selector, call.table.digit_candidates(), "drag")
             if conflict is not None:
-                return None, conflict
+                return conflict
         numeric = selector.isascii() and selector.isdigit() and mode != "label"
         rows = [
             row
@@ -1128,22 +947,20 @@ def resolve_drag_endpoints(
                         (row.get("label"), render_game_label(row.get("label") or ""))
                         if mode == "label"
                         else (
-                            row.get("id"),
-                            row.get("label"),
-                            render_game_label(row.get("label") or ""),
+                            row.get("id"), row.get("label"), render_game_label(row.get("label") or ""),
                         )
                     )
                 )
             )
         ]
         if len(rows) != 1:
-            return None, refuse(
+            return refuse(
                 "drag_target_ambiguous" if rows else "drag_target_unavailable",
                 "Did not drag: each endpoint must uniquely name a displayed control.",
             )
         row = rows[0]
         now = [item for item in current if item.get("id") == row.get("id")]
-        before = [item for item in (table.interactions or []) if item.get("id") == row.get("id")]
+        before = [item for item in (call.table.interactions or []) if item.get("id") == row.get("id")]
         matched = [item for item in live if item.get("id") == row.get("id")]
         if (
             len(now) != 1
@@ -1152,90 +969,56 @@ def resolve_drag_endpoints(
             or any(now[0].get(k) != row.get(k) for k in ("number", "id", "label", "source"))
             or interaction_fingerprint(before[0]) != interaction_fingerprint(matched[0])
         ):
-            return None, refuse(
-                "stale_numbered_surface",
-                "Did not drag: an endpoint changed since it was displayed.",
+            return refuse(
+                "stale_numbered_surface", "Did not drag: an endpoint changed since it was displayed.",
             )
         endpoint = matched[0]
         op_refusal = _control_operation_refusal(endpoint, role)
         if op_refusal is not None:
-            return None, refuse(op_refusal["reason"], op_refusal["error"])
+            return refuse(op_refusal["reason"], op_refusal["error"])
         endpoints.append(endpoint)
     if endpoints[0]["id"] == endpoints[1]["id"]:
-        return None, refuse(
-            "drag_same_endpoint",
-            "The source and target must be different controls.",
-        )
-    return (
-        ResolvedActPlan(
-            target_str=endpoints[0]["id"],
-            is_numeric=False,
-            by=mode,
-            idx=None,
-            target_is_interaction_id=True,
-            expected_snapshot=expected_snapshot,
-            expected_interaction=interaction_fingerprint(endpoints[0]),
-            drag_target=endpoints[1]["id"],
-            expected_target_interaction=interaction_fingerprint(endpoints[1]),
-            expected_decision=expected_decision,
-            expected_epoch=expected_epoch,
-            do_wait=do_wait,
-        ),
-        None,
-    )
+        return refuse("drag_same_endpoint", "The source and target must be different controls.")
+    call.target_str = endpoints[0]["id"]
+    call.is_numeric = False
+    call.by = mode
+    call.idx = None
+    call.target_is_interaction_id = True
+    call.expected_interaction = interaction_fingerprint(endpoints[0])
+    call.drag_target = endpoints[1]["id"]
+    call.expected_target_interaction = interaction_fingerprint(endpoints[1])
+    return None
 
 
-def resolve_numeric_act_target(
-    *,
-    target_str: str,
-    by: str,
-    idx: int | None,
-    operation: str,
-    do_wait: bool,
-    starts_timeline: bool,
-    table: PresentedTable,
-    pre_data: dict[str, Any],
-    pre_state_result: dict[str, Any] | None,
-    read_request_id: Any,
-    pre_pending_id: Any,
-    read_choices: Any,
-    read_actionable_snapshot: Any,
-    pre_actionable_snapshot: Any,
-    expected_decision: dict | None,
-    expected_snapshot: dict | None,
-    expected_interaction: dict | None,
-    expected_epoch: tuple | None,
-    current_epoch: tuple[Any, Any],
-    seen_follow_result: dict | bool | None,
-    seen_number: int | None,
-) -> tuple[ResolvedActPlan | None, dict[str, Any] | None, bool]:
-    """Pure numeric target resolution; returns ``(plan, refusal, needs_empty_fallback)``."""
-    if by == "auto":
-        conflict = _digit_target_refusal(target_str, table.digit_candidates(), operation)
+def resolve_numeric_act_target(call: Any, *, current_epoch: tuple[Any, Any], seen_follow_result: dict | bool | None) -> tuple[Any, Any]:
+    """Numeric target resolution on ``call``; returns ``(refusal, needs_empty_fallback)``."""
+    table = call.table
+    pre_data = call.pre_data
+    idx = call.idx
+    if call.by == "auto":
+        conflict = _digit_target_refusal(call.target_str, table.digit_candidates(), call.operation)
         if conflict is not None:
-            return None, conflict, False
+            return conflict, False
     if isinstance(seen_follow_result, dict):
-        return None, seen_follow_result, False
+        return seen_follow_result, False
     seen_mode = seen_follow_result is True
 
     current_decision = presentation_decision(pre_data)
     if not seen_mode and current_decision is not None:
         if not decision_still_valid(
-            DecisionRef.from_binding(expected_decision, numbered=True),
-            current_decision,
+            DecisionRef.from_binding(call.expected_decision, numbered=True), current_decision,
             presentation_only=True,
         ):
-            change = _describe_decision_change(expected_decision, current_decision)
+            change = _describe_decision_change(call.expected_decision, current_decision)
             return (
-                None,
                 refusal(
                     "stale_numbered_surface",
                     "Did not act: the displayed choices changed. Read state again.",
                     _stale_numeric_act=True,
                     stale_details={
-                        "rendered_request_id": read_request_id,
-                        "current_request_id": pre_pending_id,
-                        "rendered_choices": list(read_choices or []),
+                        "rendered_request_id": call.read_request_id,
+                        "current_request_id": call.pre_pending_id,
+                        "rendered_choices": list(call.read_choices or []),
                         "current_choices": list(
                             (pre_data.get("_pending_raw") or {}).get("choices") or []
                         ),
@@ -1246,58 +1029,51 @@ def resolve_numeric_act_target(
             )
     if (
         not seen_mode
-        and read_request_id
-        and pre_pending_id
-        and read_request_id != pre_pending_id
-        and read_actionable_snapshot is None
+        and call.read_request_id
+        and call.pre_pending_id
+        and call.read_request_id != call.pre_pending_id
+        and call.read_actionable_snapshot is None
         and (
-            read_choices is None
-            or read_choices != (pre_data.get("_pending_raw") or {}).get("choices")
+            call.read_choices is None
+            or call.read_choices != (pre_data.get("_pending_raw") or {}).get("choices")
         )
     ):
         return (
-            None,
             refusal(
                 "stale_numbered_surface",
                 "Did not act: the state changed since you last looked. Read state and choose again.",
                 _stale_numeric_act=True,
                 stale_details={
-                    "rendered_request_id": read_request_id,
-                    "current_request_id": pre_pending_id,
-                    "rendered_choices": list(read_choices or []),
-                    "current_choices": list(
-                        (pre_data.get("_pending_raw") or {}).get("choices") or []
-                    ),
+                    "rendered_request_id": call.read_request_id,
+                    "current_request_id": call.pre_pending_id,
+                    "rendered_choices": list(call.read_choices or []),
+                    "current_choices": list((pre_data.get("_pending_raw") or {}).get("choices") or []),
                 },
             ),
             False,
         )
     if (
         not seen_mode
-        and read_actionable_snapshot is not None
-        and pre_actionable_snapshot is not None
-        and read_actionable_snapshot != pre_actionable_snapshot
+        and call.read_actionable_snapshot is not None
+        and call.pre_actionable_snapshot is not None
+        and call.read_actionable_snapshot != call.pre_actionable_snapshot
     ):
         return (
-            None,
             refusal(
                 "stale_numbered_surface",
                 "Did not act: the state changed since you last looked. Read state and choose again.",
                 _stale_numeric_act=True,
                 stale_details={
-                    "rendered_request_id": read_request_id,
-                    "current_request_id": pre_pending_id,
-                    "rendered_choices": list(read_choices or []),
-                    "current_choices": list(
-                        (pre_data.get("_pending_raw") or {}).get("choices") or []
-                    ),
+                    "rendered_request_id": call.read_request_id,
+                    "current_request_id": call.pre_pending_id,
+                    "rendered_choices": list(call.read_choices or []),
+                    "current_choices": list((pre_data.get("_pending_raw") or {}).get("choices") or []),
                 },
             ),
             False,
         )
-    if expected_epoch is not None and expected_epoch != current_epoch:
+    if call.expected_epoch is not None and call.expected_epoch != current_epoch:
         return (
-            None,
             refusal(
                 "stale_game_instance",
                 "Did not act: the game timeline changed since you last looked. Read state and choose again.",
@@ -1308,17 +1084,15 @@ def resolve_numeric_act_target(
 
     from .format import presented_controls
 
-    current = presented_controls(pre_data, pre_state_result or {})
+    current = presented_controls(pre_data, call.pre_state_result or {})
     if not current:
-        return None, None, True
+        return None, True
 
     shown = table.controls
     if shown is None:
         return (
-            None,
             {
-                "ok": False,
-                "reason": "numbered_surface_not_presented",
+                "ok": False, "reason": "numbered_surface_not_presented",
                 "error": "Read state again before choosing a number.",
             },
             False,
@@ -1327,10 +1101,9 @@ def resolve_numeric_act_target(
     if not matches:
         closed = table.closed_entry(number=idx)
         if closed is not None:
-            return None, closed_section_refusal(closed, str(idx)), False
+            return closed_section_refusal(closed, str(idx)), False
     if len(matches) != 1:
         return (
-            None,
             refusal(
                 "index_out_of_range",
                 "Index {} is out of range: {} option(s) displayed; disabled controls have no number. Read state again.".format(
@@ -1341,15 +1114,13 @@ def resolve_numeric_act_target(
         )
 
     row = matches[0]
-    number_now = seen_number if seen_mode else idx
+    number_now = call.seen_number if seen_mode else idx
     now_rows = [r for r in current if r.get("number") == number_now]
     fields = ("label", "source") if row.get("source") == "choice" else ("id", "label", "source")
     if len(now_rows) != 1 or any(row.get(k) != now_rows[0].get(k) for k in fields):
         return (
-            None,
             refusal(
-                "stale_numbered_surface",
-                "Did not act: displayed controls changed. Read state again.",
+                "stale_numbered_surface", "Did not act: displayed controls changed. Read state again.",
                 _stale_numeric_act=True,
             ),
             False,
@@ -1393,7 +1164,6 @@ def resolve_numeric_act_target(
     matched = matching[0] if len(matching) == 1 else None
     if row["source"] == "choice" and candidates and matched is None:
         return (
-            None,
             refusal(
                 "numbered_identity_mismatch",
                 "Did not act: the displayed choice has no unique interaction. Read state again.",
@@ -1404,7 +1174,6 @@ def resolve_numeric_act_target(
     if matched is not None and row["source"] == "choice":
         if pending_interaction_label(matched) != row.get("label"):
             return (
-                None,
                 refusal(
                     "numbered_identity_mismatch",
                     "Did not act: the displayed choice does not match its interaction. Read state again.",
@@ -1412,15 +1181,13 @@ def resolve_numeric_act_target(
                 ),
                 False,
             )
-    op_refusal = _control_operation_refusal(matched or row, operation, pre_state_result)
+    op_refusal = _control_operation_refusal(matched or row, call.operation, call.pre_state_result)
     if op_refusal is not None:
-        return None, op_refusal, False
+        return op_refusal, False
     if row["source"] == "button" and candidates and matched is None:
         return (
-            None,
             {
-                "ok": False,
-                "_unmapped_numbered_button": True,
+                "ok": False, "_unmapped_numbered_button": True,
                 "error": "Numbered button has no unambiguous interaction identity. Read state again.",
             },
             False,
@@ -1434,24 +1201,20 @@ def resolve_numeric_act_target(
         and matched.get("index") == resolved_idx
         and not matched.get("disabled")
     )
-    resolved_target_str = target_str
+    resolved_target_str = call.target_str
     resolved_is_id = False
     resolved_is_numeric = True
     if not direct_choice and (
         identity or row["source"] == "button" or row.get("label") != "[unlabelled choice]"
     ):
         if not identity and sum(r.get("label") == row.get("label") for r in shown) != 1:
-            return (
-                None,
-                {"ok": False, "error": "Numbered control has no unambiguous identity."},
-                False,
-            )
+            return {"ok": False, "error": "Numbered control has no unambiguous identity."}, False
         resolved_target_str = str(identity or row["label"])
         resolved_is_id = bool(identity)
         resolved_is_numeric = False
         resolved_idx = None
 
-    next_expected_interaction = expected_interaction
+    next_expected_interaction = call.expected_interaction
     if matched:
         previous = [
             it
@@ -1464,7 +1227,6 @@ def resolve_numeric_act_target(
             expected_fp = interaction_fingerprint(previous[0])
             if interaction_fingerprint(matched) != expected_fp:
                 return (
-                    None,
                     refusal(
                         "stale_numbered_surface",
                         "Did not act: the selected binding changed since it was displayed. Read state again.",
@@ -1475,7 +1237,6 @@ def resolve_numeric_act_target(
             next_expected_interaction = expected_fp
         elif matched.get("binding_revision") is not None:
             return (
-                None,
                 refusal(
                     "numbered_binding_not_presented",
                     "Did not act: the displayed control has no saved binding evidence. Read state again.",
@@ -1485,165 +1246,99 @@ def resolve_numeric_act_target(
         else:
             next_expected_interaction = interaction_fingerprint(matched)
 
-    next_expected_decision = expected_decision
-    next_expected_snapshot = expected_snapshot
+    call.target_str = resolved_target_str
+    call.is_numeric = resolved_is_numeric
+    call.idx = resolved_idx
+    call.target_is_interaction_id = resolved_is_id
+    call.expected_interaction = next_expected_interaction
+    call.seen_mode = seen_mode
     if seen_mode:
-        next_expected_decision = presentation_decision(pre_data)
-        next_expected_snapshot = (
+        call.expected_decision = presentation_decision(pre_data)
+        call.expected_snapshot = (
             None
-            if not resolved_is_numeric or next_expected_decision is not None
+            if not resolved_is_numeric or call.expected_decision is not None
             else presentation_snapshot(pre_data)
         )
-
-    return (
-        ResolvedActPlan(
-            target_str=resolved_target_str,
-            is_numeric=resolved_is_numeric,
-            by=by,
-            idx=resolved_idx,
-            target_is_interaction_id=resolved_is_id,
-            expected_snapshot=next_expected_snapshot,
-            expected_interaction=next_expected_interaction,
-            expected_decision=next_expected_decision,
-            expected_epoch=expected_epoch,
-            do_wait=do_wait,
-            seen_mode=seen_mode,
-            seen_number=seen_number,
-            starts_timeline=starts_timeline,
-        ),
-        None,
-        False,
-    )
+    return None, False
 
 
-def resolve_label_act_target(
-    *,
-    raw_target: Any,
-    target_str: str,
-    by: str,
-    operation: str,
-    do_wait: bool,
-    starts_timeline: bool,
-    table: PresentedTable,
-    pre_data: dict[str, Any],
-    pre_state_result: dict[str, Any] | None,
-    expected_snapshot: dict | None,
-    expected_interaction: dict | None,
-    expected_epoch: tuple | None,
-    current_epoch: tuple[Any, Any],
-    live_state: Any,
-    shown_fence_record: Any,
-    last_shown_decision: Any,
-    decision_prefix_delivered: bool,
-) -> tuple[ResolvedActPlan | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Pure label/id target resolution against a pre-fetched live decision state."""
-    if expected_epoch is not None and expected_epoch != current_epoch:
-        return (
-            None,
-            refusal(
-                "stale_game_instance",
-                "Did not act: the game timeline changed since you last looked. Read state and choose again.",
-                _stale_numeric_act=True,
-            ),
-            None,
+def resolve_label_act_target(call: Any, *, current_epoch: tuple[Any, Any], live_state: Any, shown_fence_record: Any, last_shown_decision: Any, decision_prefix_delivered: bool) -> Any:
+    """Label/id target resolution on ``call`` against a pre-fetched live decision state."""
+    target_str = call.target_str
+    raw_target = getattr(call, "target", target_str)
+    table = call.table
+    if call.expected_epoch is not None and call.expected_epoch != current_epoch:
+        return refusal(
+            "stale_game_instance",
+            "Did not act: the game timeline changed since you last looked. Read state and choose again.",
+            _stale_numeric_act=True,
         )
     if not isinstance(live_state, dict) or not live_state.get("decision"):
-        return (
-            None,
-            refusal(
-                "act_state_unavailable",
-                "Did not act: the current decision could not be read. Read state and try again.",
-            ),
-            None,
+        return refusal(
+            "act_state_unavailable",
+            "Did not act: the current decision could not be read. Read state and try again.",
         )
 
     interactions = _normalize_interaction_disabled(decision_interactions(live_state))
     live = {"_data": build_state_data(live_state)}
     covered = _modal_overlay_hidden_label_refusal(target_str, live)
     if covered is not None:
-        return None, covered, None
+        return covered
 
     hidden_labels = _hidden_choice_labels(live)
-    resolver = _label_only_match if by == "label" else _resolve_label_interaction
-    printed = None if by == "label" else (live["_data"].get("pending") or {}).get("choices")
+    resolver = _label_only_match if call.by == "label" else _resolve_label_interaction
+    printed = None if call.by == "label" else (live["_data"].get("pending") or {}).get("choices")
     match = resolve_with_shown_choices(
-        resolver,
-        target_str,
-        interactions,
-        _pending_choice_items(live_state),
-        hidden_labels,
+        resolver, target_str, interactions, _pending_choice_items(live_state), hidden_labels,
         printed=printed,
     )
     if match.ambiguous:
-        return None, _ambiguous_act_target_refusal(target_str, match.ambiguous, table.controls), None
+        return _ambiguous_act_target_refusal(target_str, match.ambiguous, table.controls)
 
     matched = match.matched
     exact_match = match.exact
     if matched and not exact_match and not selectable_row(matched):
-        unavailable = _information_stem_refusal(
-            target_str, table.interactions, matched, interactions
-        )
+        unavailable = _information_stem_refusal(target_str, table.interactions, matched, interactions)
         if unavailable:
-            return None, unavailable, None
+            return unavailable
 
-    matched_updates = dict(matched) if isinstance(matched, dict) else None
+    params = getattr(call, "params", None)
+    if isinstance(matched, dict) and isinstance(params, dict) and isinstance(params.get("_retry_match"), dict):
+        params["_retry_match"].update(matched)
+
     if (
         isinstance(shown_fence_record, dict)
         and isinstance(matched, dict)
         and not shown_target_current(shown_fence_record, live_state.get("decision"), matched)
         and not decision_prefix_delivered
     ):
-        return (
-            None,
-            refusal(
-                "unread_story",
-                "Did not act: unread story came before this option appeared. "
-                "Call {} before choosing.".format(tool_ref("wait")),
-            ),
-            matched_updates,
+        return refusal(
+            "unread_story",
+            "Did not act: unread story came before this option appeared. "
+            "Call {} before choosing.".format(tool_ref("wait")),
         )
 
-    op_refusal = _control_operation_refusal(matched, operation, pre_state_result)
+    op_refusal = _control_operation_refusal(matched, call.operation, call.pre_state_result)
     if op_refusal is not None:
-        return None, op_refusal, matched_updates
+        return op_refusal
 
     next_expected_decision = live_state.get("decision")
-
-    def _refusal_plan(
-        dec: Any,
-        inter: dict[str, Any] | None = expected_interaction,
-        is_id: bool = False,
-    ) -> ResolvedActPlan:
-        return ResolvedActPlan(
-            target_str=target_str,
-            is_numeric=False,
-            by=by,
-            idx=None,
-            target_is_interaction_id=is_id,
-            expected_snapshot=expected_snapshot,
-            expected_interaction=inter,
-            expected_decision=dec,
-            expected_epoch=expected_epoch,
-            do_wait=do_wait,
-            starts_timeline=starts_timeline,
-            retry_match_updates=matched_updates or {},
-        )
+    call.is_numeric = False
+    call.idx = None
+    call.target_is_interaction_id = False
+    call.expected_decision = next_expected_decision
 
     if matched and not exact_match and table.closed_sections:
         closed = table.closed_entry(row=matched)
         if closed is not None:
-            return (
-                _refusal_plan(next_expected_decision),
-                closed_section_refusal(closed, repr(str(raw_target).strip())),
-                matched_updates,
-            )
+            return closed_section_refusal(closed, repr(str(raw_target).strip()))
 
     if matched and not exact_match:
         expected_fp = interaction_fingerprint(matched)
         previous = resolve_with_shown_choices(
             resolver, str(raw_target).strip(), table.interactions or [], []
         )
-        same_decision: Any = decision_still_valid(
+        same_decision = decision_still_valid(
             DecisionRef.from_binding(table.decision), next_expected_decision
         )
         if same_decision and table.delivers(matched) is not None:
@@ -1653,43 +1348,34 @@ def resolve_label_act_target(
             and interaction_fingerprint(previous.matched) == expected_fp
             and _shown_partial_target(table, matched)
             and decision_still_valid(
-                DecisionRef.from_binding(table.decision, target=expected_fp),
-                next_expected_decision,
+                DecisionRef.from_binding(table.decision, target=expected_fp), next_expected_decision,
                 interactions=interactions,
             )
         )
         if not same_decision and not same_shown_row:
             if not table.decision and not table.controls and not last_shown_decision:
-                return (
-                    _refusal_plan(next_expected_decision),
-                    refusal(
-                        "unread_partial_label",
-                        "Did not act: {!r} is part of a label, and no state has "
-                        "been read yet to show which control it means. {} first, "
-                        "or send the full label.".format(
-                            str(raw_target).strip(), tool_ref("state", verb="Read")
-                        ),
+                return refusal(
+                    "unread_partial_label",
+                    "Did not act: {!r} is part of a label, and no state has "
+                    "been read yet to show which control it means. {} first, "
+                    "or send the full label.".format(
+                        str(raw_target).strip(), tool_ref("state", verb="Read")
                     ),
-                    matched_updates,
                 )
             change = _describe_decision_change(table.decision, next_expected_decision)
-            return (
-                _refusal_plan(next_expected_decision),
-                refusal(
-                    "stale_presented_surface",
-                    "Did not act: the displayed choices changed. Read state again.",
-                    stale_details={"change": change},
-                ),
-                matched_updates,
+            return refusal(
+                "stale_presented_surface",
+                "Did not act: the displayed choices changed. Read state again.",
+                stale_details={"change": change},
             )
         next_expected_decision = table.decision
 
     if not matched:
         panel_refusal = _modal_overlay_hidden_label_refusal(target_str, live, unresolved=True)
         if panel_refusal is not None:
-            return _refusal_plan(next_expected_decision), panel_refusal, None
-        picker = "menu" in (pre_data.get("_live_prompt_screens") or ())
-        note = _open_panel_note(pre_state_result) if interactions and not picker else ""
+            return panel_refusal
+        picker = "menu" in ((call.pre_data or {}).get("_live_prompt_screens") or ())
+        note = _open_panel_note(call.pre_state_result) if interactions and not picker else ""
         if note:
             note += " Use its controls, or close it ({}) first if the target is outside it.".format(
                 tool_ref("back")
@@ -1701,23 +1387,19 @@ def resolve_label_act_target(
             )
         elif not note:
             guidance = _available_navigation_hint(table.interactions, interactions) or guidance
-        return (
-            _refusal_plan(next_expected_decision),
-            refusal(
-                "target_not_visible",
-                "Did not act - target {!r} is not in the rendered choices or controls.{}{}".format(
-                    target_str, note, guidance
-                ),
-                _target_not_visible_at_act=True,
+        return refusal(
+            "target_not_visible",
+            "Did not act - target {!r} is not in the rendered choices or controls.{}{}".format(
+                target_str, note, guidance
             ),
-            None,
+            _target_not_visible_at_act=True,
         )
 
-    next_expected_interaction = expected_interaction
+    next_expected_interaction = call.expected_interaction
     if not matched.get("_request_only"):
         next_expected_interaction = interaction_fingerprint(matched)
     resolved_target_str = target_str
-    resolved_is_id = bool(target_str == matched.get("id") and by != "label")
+    resolved_is_id = bool(target_str == matched.get("id") and call.by != "label")
     if not resolved_is_id:
         identity = matched.get("id")
         label = str(matched.get("display_label") or "")
@@ -1730,66 +1412,32 @@ def resolve_label_act_target(
             or label.strip().isdigit()
             or any(str(row.get("id")) == label.strip() for row in interactions)
         ):
-            return (
-                _refusal_plan(next_expected_decision, next_expected_interaction, resolved_is_id),
-                refusal(
-                    "label_identity_unavailable",
-                    "Did not act: that label's row has no stable identity yet. "
-                    "Read state again, then repeat the act.",
-                ),
-                matched_updates,
+            call.expected_interaction = next_expected_interaction
+            call.target_is_interaction_id = resolved_is_id
+            return refusal(
+                "label_identity_unavailable",
+                "Did not act: that label's row has no stable identity yet. "
+                "Read state again, then repeat the act.",
             )
         else:
             resolved_target_str = label
 
-    next_expected_interaction = _bind_snapshot_expected_interaction(
-        expected_snapshot=expected_snapshot,
-        expected_interaction=next_expected_interaction,
-        pre_data=pre_data,
-        target_str=resolved_target_str,
+    call.target_str = resolved_target_str
+    call.target_is_interaction_id = resolved_is_id
+    call.expected_decision = next_expected_decision
+    call.expected_interaction = _bind_snapshot_expected_interaction(
+        expected_snapshot=call.expected_snapshot, expected_interaction=next_expected_interaction,
+        pre_data=call.pre_data, target_str=resolved_target_str,
     )
-    return (
-        ResolvedActPlan(
-            target_str=resolved_target_str,
-            is_numeric=False,
-            by=by,
-            idx=None,
-            target_is_interaction_id=resolved_is_id,
-            expected_snapshot=expected_snapshot,
-            expected_interaction=next_expected_interaction,
-            expected_decision=next_expected_decision,
-            expected_epoch=expected_epoch,
-            do_wait=do_wait,
-            starts_timeline=starts_timeline,
-            retry_match_updates=matched_updates or {},
-        ),
-        None,
-        matched_updates,
-    )
+    return None
 
 
-def decide_numeric_act_binding(
-    *,
-    is_numeric: bool,
-    idx: int | None,
-    operation: str,
-    do_wait: bool,
-    read_request_id: Any,
-    pre_pending_id: Any,
-    read_choices: Any,
-    read_actionable_snapshot: Any,
-    pre_actionable_snapshot: Any,
-    pre_data: dict[str, Any],
-    pre_state_result: dict[str, Any] | None,
-) -> tuple[dict[str, Any] | None, bool]:
-    """Pure numeric range/staleness check; returns ``(refusal, try_autoadvance_recovery)``."""
-    if not (
-        is_numeric
-        and idx is not None
-        and isinstance((pre_state_result or {}).get("_data"), dict)
-    ):
+def decide_numeric_act_binding(call: Any) -> tuple[dict[str, Any] | None, bool]:
+    """Numeric range/staleness check on ``call``; returns ``(refusal, try_autoadvance_recovery)``."""
+    idx = call.idx
+    pre_state_result = call.pre_state_result
+    if not (call.is_numeric and idx is not None and isinstance((pre_state_result or {}).get("_data"), dict)):
         return None, False
-    assert pre_state_result is not None
     try:
         from .format import presented_controls
 
@@ -1810,7 +1458,7 @@ def decide_numeric_act_binding(
                 else 0
             )
             btn_n = numbered_button_count(rd.get("buttons"), rd.get("_button_categories"))
-        max_visible: int | None = choice_n + btn_n
+        max_visible = choice_n + btn_n
     except Exception:
         choice_n = max_visible = None
         rd = pre_state_result["_data"]
@@ -1854,11 +1502,8 @@ def decide_numeric_act_binding(
                 refusal(
                     "target_hidden_by_panel",
                     _hidden_behind_panel_refusal_text(
-                        None,
-                        str(hidden.get("panel") or "the panel"),
-                        game_menu=bool(
-                            (rd.get("_lifecycle") or {}).get("suspended_game_menu_pending")
-                        ),
+                        None, str(hidden.get("panel") or "the panel"),
+                        game_menu=bool((rd.get("_lifecycle") or {}).get("suspended_game_menu_pending")),
                     ),
                     _modal_overlay_hides_target=True,
                 ),
@@ -1875,7 +1520,7 @@ def decide_numeric_act_binding(
                 ),
                 False,
             )
-        try_recovery = bool(operation == "act" and do_wait and read_request_id)
+        try_recovery = bool(call.operation == "act" and call.do_wait and call.read_request_id)
         return _nothing_numbered_refusal(idx, rd), try_recovery
 
     if max_visible is not None and (idx < 1 or idx > max_visible):
@@ -1892,19 +1537,18 @@ def decide_numeric_act_binding(
     if choice_n is not None and idx > choice_n:
         return (
             refusal(
-                "numbered_control_unavailable",
-                "Numbered control is unavailable; read state again.",
+                "numbered_control_unavailable", "Numbered control is unavailable; read state again.",
                 _unmapped_numbered_button=True,
             ),
             False,
         )
-    if read_request_id and pre_pending_id and read_request_id != pre_pending_id:
+    if call.read_request_id and call.pre_pending_id and call.read_request_id != call.pre_pending_id:
         same_actionable = (
-            read_actionable_snapshot is not None
-            and read_actionable_snapshot == pre_actionable_snapshot
+            call.read_actionable_snapshot is not None
+            and call.read_actionable_snapshot == call.pre_actionable_snapshot
         )
-        same_visible_menu = read_actionable_snapshot is None and _numbered_choices_unchanged(
-            read_choices, pre_state_result
+        same_visible_menu = call.read_actionable_snapshot is None and _numbered_choices_unchanged(
+            call.read_choices, pre_state_result
         )
         if not (same_actionable or same_visible_menu):
             return (
@@ -1914,14 +1558,14 @@ def decide_numeric_act_binding(
                     "looked (the numbered choices were replaced). Call "
                     "{} to see the current decision, then act again.".format(tool_ref("wait")),
                     stale_details={
-                        "rendered_request_id": read_request_id,
-                        "current_request_id": pre_pending_id,
-                        "rendered_choices": list(read_choices or []),
+                        "rendered_request_id": call.read_request_id,
+                        "current_request_id": call.pre_pending_id,
+                        "rendered_choices": list(call.read_choices or []),
                         "current_choices": list(
-                            ((pre_data.get("_pending_raw") or {}).get("choices") or [])
+                            (((call.pre_data or {}).get("_pending_raw") or {}).get("choices") or [])
                         ),
-                        "rendered_snapshot_present": isinstance(read_actionable_snapshot, dict),
-                        "current_snapshot_present": isinstance(pre_actionable_snapshot, dict),
+                        "rendered_snapshot_present": isinstance(call.read_actionable_snapshot, dict),
+                        "current_snapshot_present": isinstance(call.pre_actionable_snapshot, dict),
                     },
                     _stale_numeric_act=True,
                 ),

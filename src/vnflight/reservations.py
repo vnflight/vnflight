@@ -201,6 +201,10 @@ class _ReservationRecord:
     def view(self):
         result = dict(game_launch_id=self.game_launch_id, slot_id=self.slot_id,
                       state=self.state, expires_at=self.expires_at)
+        if self.game_pid is not None:
+            result["was_claimed"] = True
+        elif self.state in ("ended", "cancelled", "expired"):
+            result["was_claimed"] = False
         if self.end_reason:
             result["end_reason"] = self.end_reason
         return result

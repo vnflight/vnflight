@@ -149,7 +149,7 @@ def _deliver_shim_post(gs: GameState, route: str, body: dict[str, Any]) -> tuple
 # ---------------------------------------------------------------------------
 
 
-def test_tx1_deadlines_bridge_expiry_deadline():
+def test_tx1_deadlines_bridge_expiry_deadline_act():
     # 1. bridge_expiry_deadline
     assert bridge_expiry_deadline(None, now_mono=50.0, now_wall=1000.0) is None
     assert bridge_expiry_deadline(1012.5, now_mono=50.0, now_wall=1000.0) == 62.5
@@ -209,6 +209,8 @@ def test_tx1_deadlines_bridge_expiry_deadline():
     stripped = transaction_without_process_clocks(with_clocks)
     assert stripped == {"action_nonce": "n1", "accepted_at": 100.0, "applied_at": 101.0}
 
+
+def test_tx1_deadlines_command_replay_args_command_replay_signature():
     # 5. command_replay_args & command_replay_signature
     named_args = {"slot": "named-camp", "name_derived": True, "display_name": "camp"}
     assert command_replay_args("save", named_args) == named_args
@@ -231,7 +233,7 @@ def test_tx1_deadlines_bridge_expiry_deadline():
         assert sanitize_act_invocation(invalid) is None
 
 
-def test_tx1_deadlines_part_2():
+def test_tx1_deadlines_sanitize_act_invocation_attempt():
     long_s = "s" * 200
     long_c = "c" * 200
     long_t = "t" * 600
@@ -261,7 +263,7 @@ def test_tx1_deadlines_part_2():
 # ---------------------------------------------------------------------------
 
 
-def test_tx2_retirement_views_post_settle_attribution_and_gate_revocation():
+def test_tx2_retirement_transaction_pending_touch_transaction():
     # 1. transaction_pending & touch_transaction
     for st_name in ("acceptance_unknown", "accepted", "applied"):
         assert transaction_pending(st_name) is True
@@ -321,6 +323,8 @@ def test_tx2_retirement_views_post_settle_attribution_and_gate_revocation():
         v_bad = build_transaction_view({"transaction_state": bad_state})
         assert v_bad["ok"] is False and v_bad["success"] is False and v_bad["pending"] is False
 
+
+def test_tx2_retirement_build_transaction_view_success():
     v_unconf = build_transaction_view({"transaction_state": "accepted", "dispatched": True, "reason": "shim_result_unconfirmed"})
     assert v_unconf["ok"] is False and v_unconf["success"] is False
     assert v_unconf["outcome_unconfirmed"] is True and v_unconf["recovery_required"] is True
@@ -425,7 +429,7 @@ def test_tx3_act_is_final_act_receipt_receipt_position():
     assert act_receipt_mode(rec_tl, ev_ok, retired_instance=True, current_generation=1) is None
 
 
-def test_tx3_act_part_2():
+def test_tx3_act_decide_receipt_transaction():
     live_rec: dict[str, Any] = {
         "action_nonce": "a1",
         "action_id": 7,
@@ -528,7 +532,7 @@ def test_tx3_act_story_entry_and_observe_settle_flags():
         assert dec_no_obs.observe_pending_settle is False
 
 
-def test_tx3_act_part_3():
+def test_tx3_act_decide_receipt_settle():
     dec_nav = decide_act_receipt(
         {"action_nonce": "nf", "action_id": 9, "transaction_state": "accepted", "dispatched": True},
         {"type": "command_result", "command": "act", "nonce": "nf", "success": True, "navigation_entered": True},
@@ -784,7 +788,7 @@ def test_tx3_live_vs_replaced_instance_parity(tmp_path, name):
         assert replaced == expected
 
 
-def test_tx3_replaced_instance_archive_journaling_and_unobserved_click_endings(tmp_path):
+def test_tx3_replaced_confirmed_late_success_survives_freeing(tmp_path):
     # 1. Confirmed late success survives freeing the slot into transaction archive; transcript untouched
     mgr = SlotManager(storage_dir=str(tmp_path / "arch"))
     slot = mgr.assign("owned_arch")
@@ -836,6 +840,8 @@ def test_tx3_replaced_instance_archive_journaling_and_unobserved_click_endings(t
     finally:
         gs2._durability.close(3)
 
+
+def test_tx3_replaced_unobserved_click_ends_unconfirmed_across(tmp_path):
     # 3. Unobserved click ends unconfirmed across (ran_before_replacement x reset/free)
     for ran_before in (False, True):
         for ending in ("reset", "free"):
@@ -880,7 +886,7 @@ def test_tx3_replaced_instance_archive_journaling_and_unobserved_click_endings(t
 # ---------------------------------------------------------------------------
 
 
-def test_tx4_click_part_1():
+def test_tx4_click_render_unconfirmed_fail():
     valid_click = {
         "click_render_pending": True,
         "click_executed": True,
@@ -927,7 +933,7 @@ def test_tx4_click_part_1():
     assert drag_rec_fail["observation_unconfirmed"] is True and drag_rec_fail["retry_safe"] is False
 
 
-def test_tx4_click_drag_receipt_matches_every_monotonic_identity_ch():
+def test_tx4_drag_receipt_monotonic_identity_checks_and_record_application():
     # 4. drag_receipt_matches: every monotonic & identity check
     first_phase = DRAG_PHASES[0]
     mid_phase = DRAG_PHASES[min(2, len(DRAG_PHASES) - 1)]
@@ -1026,7 +1032,7 @@ def test_tx4_click_drag_receipt_matches_every_monotonic_identity_ch():
 # ---------------------------------------------------------------------------
 
 
-def test_tx5_settle_part_1():
+def test_tx5_settle_transaction_grace_admission():
     preview_rec = {
         "settle_observed_by": "choice_request",
         "settled_by": "native_choice_screen_successor",
@@ -1084,6 +1090,8 @@ def test_tx5_settle_part_1():
     assert release_idle_admission_record(idle_rec, now_mono=40.0, now_wall=500.0, shim_alive=False, idle_ttl=30.0) is True
     assert idle_rec["gate_released_by"] == "abandoned_shim" and idle_rec["gate_released_at"] == 500.0
 
+
+def test_tx5_live_shim_idle_release_and_drag_settlement_finalization():
     live_idle_rec = {"applied_elapsed_at": 10.0}
     assert release_idle_admission_record(live_idle_rec, now_mono=129.9, now_wall=600.0, shim_alive=True, idle_ttl=30.0, live_multiplier=4.0) is False
     assert release_idle_admission_record(live_idle_rec, now_mono=130.0, now_wall=600.0, shim_alive=True, idle_ttl=30.0, live_multiplier=4.0) is True
@@ -1263,7 +1271,7 @@ def test_tx6_rewind_keep_rewind_landing_abandon_rewind_landing_bound():
     assert cap3 is None and landings["rw-3"] == {"abandoned": True}
 
 
-def test_tx6_rewind_part_2():
+def test_tx6_rewind_ordereddict_capture_landing():
     for boundary_ev in (
         {"type": "left_to_title"},
         {"type": "game_started"},
@@ -1726,15 +1734,7 @@ def test_tx7b_ticket_order_lost_input_reply_and_late_rows(monkeypatch):
         gs_late._durability.close()
 
 
-def test_tx7b_late_anomaly_min_wait_and_outage_command_nonces(monkeypatch):
-    import argparse
-    import time as _time
-    import urllib.error
-    from vnflight import client as client_mod, format as fmt_mod, handlers as h_mod
-    from vnflight.action_outcome import action_outcome, mcp_tool_failed, transport_timeout_before_submission
-    from vnflight.client import _command_observation_unavailable
-    from vnflight.presentation_lane import bridge_outage_message
-
+def test_tx7b_late_gamestate_push_close_resolved():
     gs_anom = GameState()
     try:
         gs_anom.push_event({"type": "narration", "text": "Line five", "_source_id": "shim-a", "_source_seq": 5})
@@ -1745,6 +1745,16 @@ def test_tx7b_late_anomaly_min_wait_and_outage_command_nonces(monkeypatch):
         assert gs_anom.anomaly_flag["_resolved_by"] == "narration"
     finally:
         gs_anom._durability.close()
+
+
+def test_tx7b_late_gamestate_push_pending_request(monkeypatch):
+    import argparse
+    import time as _time
+    import urllib.error
+    from vnflight import client as client_mod, format as fmt_mod, handlers as h_mod
+    from vnflight.action_outcome import action_outcome, mcp_tool_failed, transport_timeout_before_submission
+    from vnflight.client import _command_observation_unavailable
+    from vnflight.presentation_lane import bridge_outage_message
 
     gs_mw = GameState()
     try:
@@ -1805,10 +1815,8 @@ def test_tx7b_late_anomaly_min_wait_and_outage_command_nonces(monkeypatch):
             assert action_outcome(res_ul) == "unconfirmed" and resets
 
 
-def test_tx7b_part_3(tmp_path, monkeypatch):
+def test_tx7b_action_outcome_timeout_before(tmp_path, monkeypatch):
     import argparse
-    import os
-    import time as _time
     from handler_fakes import FakeClient
     from vnflight import archive_retention, client as client_mod, durability, format as fmt_mod, handlers as h_mod
     from vnflight.action_outcome import (
@@ -1863,6 +1871,12 @@ def test_tx7b_part_3(tmp_path, monkeypatch):
     mgr_so2 = SlotManager(storage_dir=str(to_dir))
     assert mgr_so2.get_transaction_archive(sid_so) is None and not mgr_so2._unavailable_archive_paths
 
+
+def test_tx7b_path_write_text_utime(tmp_path, monkeypatch):
+    import os
+    import time as _time
+    from vnflight import archive_retention, client as client_mod, durability, format as fmt_mod, handlers as h_mod
+
     ns_dead = tmp_path / "null_seal_dead"
     ns_dead.mkdir()
     j_dead = ns_dead / "transactions_story.jsonl"
@@ -1897,7 +1911,7 @@ def test_tx7b_part_3(tmp_path, monkeypatch):
             assert jk.exists() and mk.exists()
 
 
-def test_tx7b_part_4():
+def test_tx7b_bridgeclient_observe_instance_nonce():
     c_pl = BridgeClient()
     c_pl.instance_id = "old"
     c_pl._pending_load = {"nonce": "load", "instance_id": "old"}
@@ -2139,9 +2153,12 @@ from vnflight.shim_schema import SHIM_PROTOCOL_VERSION, shim_payload_error, tran
 from inmem_bridge_helpers import _inmem_bridge_client
 
 
-def test_tx7c_storage_error_text_enospc_backlog_full_preserves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tx7c_storage_error_text_formats_enospc_as_disk_full() -> None:
     # 1a. storage_error_text(ENOSPC) + backlog-full 503 preserves OS cause and logs once
     assert storage_error_text(OSError(errno.ENOSPC, "No space left on device")).startswith("disk full: ")
+
+
+def test_tx7c_storage_inmem_bridge_oserror_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     messages: list[str] = []
     monkeypatch.setattr("vnflight.bridge.diagnostic", lambda *a, **k: messages.append(str(a)))
     mgr, client, shim_call, _, _, _ = _inmem_bridge_client(tmp_path, "journal-enospc")
@@ -2224,7 +2241,7 @@ def test_tx7c_storage_error_text_enospc_backlog_full_preserves(tmp_path: Path, m
     assert "relaunch" in transport_health(report)["message"]
 
 
-def test_tx7c_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any) -> None:
+def test_tx7c_bridgeclient_screenshot_error_inmem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any) -> None:
     sc_client = BridgeClient("http://127.0.0.1:9")
     monkeypatch.setattr(
         sc_client,
@@ -2276,7 +2293,7 @@ def test_tx7c_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_
 
 @pytest.mark.parametrize("expire_by_clock", [True, False])
 def test_tx_external_link_settlement_clears_active_nonce_and_bounds_trailing_story(expire_by_clock: bool) -> None:
-    from test_target_activation_settlement import scenario
+    from host_spec_helpers import target_activation_scenario as scenario
 
     p = scenario()
     game = p.game
@@ -2307,7 +2324,7 @@ def test_tx_external_link_settlement_clears_active_nonce_and_bounds_trailing_sto
 
 
 def test_tx_external_link_settlement_preserves_distinct_active_action() -> None:
-    from test_target_activation_settlement import scenario
+    from host_spec_helpers import target_activation_scenario as scenario
 
     p = scenario()
     game = p.game
@@ -2456,9 +2473,7 @@ def test_tx7d_reset_and_trim_sequence_gap_property(steps: list[str], memory_limi
             assert snap["transcript_floor"] == floor and [e["_seq"] for e in snap["transcript"]] == retained
 
 
-def test_tx7d_title_return_grace_and_command_replay_window(
-    tmp_path: Path
-) -> None:
+def test_tx7d_title_return_settle_grace_transient(tmp_path: Path) -> None:
     # 2a. Title return settle grace & transient JsonlStore.sync recovery
     for inferred in (False, True):
         for itype in ("choice", "nav"):
@@ -2512,6 +2527,12 @@ def test_tx7d_title_return_grace_and_command_replay_window(
             assert g_rw.observe_command_result(bad_cmd)[2]["reason"] == "command_replay_window_expired"
     finally:
         g_rw._durability.close()
+
+
+def test_tx7d_title_gamestate_env_close_reset(tmp_path: Path) -> None:
+    def _env(g: GameState, nonce: str = "retry"):
+        st_g = g.get_state()
+        return {"name": "set", "args": {"setting": "owned", "value": 1}, "nonce": nonce, **{k: st_g[k] for k in ("instance_id", "reset_generation", "command_replay_epoch")}}
 
     for boundary in ("reset", "restart", "eviction"):
         rw_d = tmp_path / f"rw_b_{boundary}"
@@ -3019,12 +3040,9 @@ def test_tx_delivery_lifecycle_hover_unconfirmed_and_single_terminal_owner(tmp_p
     assert offenders == []
 
 
-def test_tx_non_execution_evidence_matrix_and_reason_vocabulary_invariants() -> None:
-    import ast as _ast
-    import re
+def test_tx_non_action_executed_act_receipt() -> None:
     from vnflight import handlers, shim_schema
     from vnflight.action_outcome import action_not_executed, action_verdict
-    from vnflight.shim_schema import ACTION_REASON_CATEGORIES, BRIDGE_ERROR_RULES, reason_category
 
     receipts = [
         ({"transaction_state": "failed", "delivery": "sent", "execution_applied": False, "reason": "stale_surface"}, True),
@@ -3046,6 +3064,13 @@ def test_tx_non_execution_evidence_matrix_and_reason_vocabulary_invariants() -> 
         assert (action_verdict(res).kind == "refused") is not_exec
         if rec.get("reason") == "stale_surface" and rec.get("delivery") == "sent":
             assert handlers._act_retryable_refusal(res) == "stale_surface"
+
+
+def test_tx_non_resolve_path_read_text() -> None:
+    import ast as _ast
+    import re
+    from vnflight import handlers, shim_schema
+    from vnflight.shim_schema import ACTION_REASON_CATEGORIES, BRIDGE_ERROR_RULES, reason_category
 
     root_dir = Path(shim_schema.__file__).resolve().parents[2]
     src_dir = root_dir / "src" / "vnflight"
@@ -3113,7 +3138,7 @@ def test_tx_non_execution_evidence_matrix_and_reason_vocabulary_invariants() -> 
 def test_tx_lazy_settle_grace_and_trailing_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from test_lease_clock import Clock, submit
+    from host_spec_helpers import Clock, submit_lease_command as submit
 
     for kind in ("request", "outcome"):
         clk = Clock(0)
@@ -3319,11 +3344,7 @@ def test_tx_deferred_story_entry_receipt_retires_dead_menu_before_screen_baselin
         gs._durability.close()
 
 
-def test_tx_compaction_preserves_confirmed_delivery_and_native_afm_avoids_held_line_settle(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vnflight.shim_schema import shim_payload_error
-
+def test_tx_compaction_gamestate_compact_transaction_locked() -> None:
     gs_cmp = GameState()
     try:
         record = {
@@ -3341,6 +3362,10 @@ def test_tx_compaction_preserves_confirmed_delivery_and_native_afm_avoids_held_l
         assert gs_cmp._transaction_view_locked(record)["delivery"] == "sent"
     finally:
         gs_cmp._durability.close()
+
+
+def test_tx_compaction_gamestate_claim_emit_submit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight.shim_schema import shim_payload_error
 
     for native_afm, exp_settled in ((False, True), (True, False)):
         now = [1000.0]
@@ -3405,8 +3430,8 @@ def test_tx_repeated_options_only_prompt_call_settles_first_answer_and_admits_ne
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from shim_spec_helpers import called_prompt_binding, prompt_interact, prompt_pipeline
-    from test_settlement_truth import fake_clock
-    from test_target_activation_settlement import scenario
+    from host_spec_helpers import fake_clock
+    from host_spec_helpers import target_activation_scenario as scenario
     from vnflight.action_surface import is_interaction_successor
 
     def _succ_st(*rows: dict[str, Any]) -> dict[str, Any]:
@@ -3460,3 +3485,181 @@ def test_tx_repeated_options_only_prompt_call_settles_first_answer_and_admits_ne
                 assert sc.game.submit_command_with_ack(cmd)[0]
             finally:
                 sc.game._durability.close()
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_tx_lost_receipt_requires_recovery_blocks_successor_and_accepts_late_completion(
+    scheduled: bool,
+) -> None:
+    gs = GameState()
+    try:
+        gs.set_pending_request({"type": "choice_request", "id": "menu", "choices": ["Go"]})
+        cmd = {"name": "act", "args": {"index": 1}, "nonce": "lost", "reset_generation": 0}
+        assert gs.submit_command_with_ack(cmd)[0]
+        gs.consume_command()
+        if scheduled:
+            gs.push_event({
+                "type": "command_result", "command": "act", "nonce": "lost",
+                "success": True, "execution_pending": True,
+            })
+        gs._act_transactions["lost"]["dispatched_at"] -= gs._ACTION_LEASE_TTL + 1
+        view = gs.get_action_transaction("lost")
+        assert view["transaction_state"] == "accepted"
+        assert view["recovery_required"] and not view["ok"] and not view["retry_safe"]
+        ok_next, msg_next, ack_next = gs.submit_command_with_ack(dict(cmd, nonce="next"))
+        assert not ok_next and ack_next["reason"] == "action_recovery_required" and "stop" in msg_next
+
+        gs.push_event({"type": "command_result", "command": "act", "nonce": "lost", "success": True})
+        recovered = gs.get_action_transaction("lost")
+        assert recovered["transaction_state"] == "applied" and recovered["ok"]
+        assert not recovered.get("recovery_required")
+    finally:
+        gs._durability.close()
+        gs._close_log()
+
+
+_TX_TIMELINE_BOUNDARIES = [
+    dict(type="game_started"),
+    dict(type="game_resumed", reason="rollback"),
+    dict(type="process_exiting", reason="quit"),
+    dict(type="left_to_title"),
+]
+
+
+def _tx_submit_sample_choice(gs: GameState, nonce: str = "act") -> None:
+    gs.push_event(dict(type="narration", text="Before"))
+    gs.set_pending_request(dict(type="choice_request", id="menu", choices=["A", "B"]))
+    ok, message, ack = gs.submit_command_with_ack(
+        dict(name="act", nonce=nonce, reset_generation=gs.reset_generation, args={"index": 1})
+    )
+    assert ok, (message, ack)
+
+
+@pytest.mark.parametrize("event", _TX_TIMELINE_BOUNDARIES)
+@pytest.mark.parametrize("sent", [False, True])
+def test_tx_timeline_boundary_never_orphans_an_act(event: dict[str, Any], sent: bool) -> None:
+    gs = GameState()
+    try:
+        _tx_submit_sample_choice(gs)
+        if sent:
+            assert gs.consume_command()["nonce"] == "act"
+        gs.push_event(dict(event))
+        record = gs._act_transactions["act"]
+        if sent:
+            assert any(c.get("nonce") == "act" for c in gs.pending_commands)
+            record["reserved_at"] -= 10
+            record["dispatched_at"] -= 10
+            assert gs.consume_command() is None
+            retired = gs.get_action_transaction("act")
+            assert retired["transaction_state"] == "failed"
+            assert retired["outcome_unconfirmed"] is True
+            assert not gs.pending_commands
+        else:
+            assert record["transaction_state"] == "failed"
+            assert not any(c.get("nonce") == "act" for c in gs.pending_commands)
+    finally:
+        gs._durability.close()
+        gs._close_log()
+
+
+@pytest.mark.parametrize("event", _TX_TIMELINE_BOUNDARIES)
+def test_tx_every_timeline_boundary_supersedes_submitted_input(event: dict[str, Any]) -> None:
+    gs = GameState()
+    try:
+        gs.push_event(dict(type="narration", text="Before"))
+        gs.set_pending_request(dict(type="input_request", id="input", prompt="Name?"))
+        assert gs.submit_action(
+            dict(
+                type="input",
+                request_id="input",
+                text="Mira",
+                instance_id=gs.instance_id,
+                reset_generation=gs.reset_generation,
+            )
+        )[0]
+        gs.push_event(dict(event))
+        assert gs.pending_request is None and gs.pending_action is None
+        assert gs.get_input_result("input")["status"] == "superseded"
+    finally:
+        gs._durability.close()
+        gs._close_log()
+
+
+def test_tx_ack_and_settle_preserve_cursor_and_revision_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gs = GameState(storage_dir=str(tmp_path))
+    restored = None
+    try:
+        gs.configure_identity(1, "probe", 4242)
+        _tx_submit_sample_choice(gs)
+        gs.consume_command()
+        gs.push_event(
+            dict(type="command_result", command="act", nonce="act", success=True, resolved_as="choice", interaction_type="choice")
+        )
+        gs.push_event(dict(type="narration", text="Outcome"))
+        end = gs.get_action_transaction("act")["delivery_end"] - 1
+        assert end > 0
+        ready, release = threading.Event(), threading.Event()
+        persist = gs._persist_transaction_snapshot
+
+        def delayed(snapshot):
+            if threading.current_thread().name == "ack":
+                ready.set()
+                assert release.wait(5)
+            return persist(snapshot)
+
+        monkeypatch.setattr(gs, "_persist_transaction_snapshot", delayed)
+        result: list[str] = []
+        worker = threading.Thread(name="ack", target=lambda: result.append(gs.acknowledge_action_events("act", end)))
+        worker.start()
+        try:
+            assert ready.wait(5)
+            gs.push_event(dict(type="command_result", command="advance", nonce="advance", success=True))
+        finally:
+            release.set()
+            worker.join(5)
+        assert result == ["ok"]
+        gs._durability.close()
+        gs._close_log()
+        restored = GameState(storage_dir=str(tmp_path))
+        restored.configure_identity(1, "probe", 4242)
+        record = restored._act_transactions["act"]
+        assert record["transaction_state"] == "settled"
+        assert record["drain_index"] == end
+    finally:
+        gs._durability.close()
+        gs._close_log()
+        if restored is not None:
+            restored._durability.close()
+            restored._close_log()
+
+
+def test_tx_failed_ack_is_retried_before_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gs = GameState(storage_dir=str(tmp_path))
+    restored = None
+    try:
+        gs.configure_identity(1, "probe", 4242)
+        _tx_submit_sample_choice(gs)
+        gs.consume_command()
+        gs.push_event(dict(type="command_result", command="act", nonce="act", success=True))
+        end = gs.get_action_transaction("act")["delivery_end"]
+        persist = gs._persist_transaction
+        monkeypatch.setattr(gs, "_persist_transaction", lambda _snapshot: False)
+        assert gs.acknowledge_action_events("act", end) == "persist_failed"
+        assert gs.acknowledge_action_events("act", end) == "persist_failed"
+        monkeypatch.setattr(gs, "_persist_transaction", persist)
+        assert gs.acknowledge_action_events("act", end) == "ok"
+        gs._durability.close()
+        gs._close_log()
+        restored = GameState(storage_dir=str(tmp_path))
+        restored.configure_identity(1, "probe", 4242)
+        assert restored._act_transactions["act"]["drain_index"] == end
+    finally:
+        gs._durability.close()
+        gs._close_log()
+        if restored is not None:
+            restored._durability.close()
+            restored._close_log()

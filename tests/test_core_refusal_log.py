@@ -144,10 +144,10 @@ def test_queue_is_bounded_by_bytes(monkeypatch, tmp_path):
 def test_client_decision_refusal_records_the_failed_check(bridge, data_dir, monkeypatch):
     # "Did not act: the decision changed" on an identical screen left no
     # clue; the refusal record now names the check that failed.
-    from vnflight import client as client_module
+    from vnflight import client_decisions
     client, game, rows, ctx = make_hub(bridge, "owned-core-refusal-change")
     handlers.handle_tool(ctx, "state", {})
-    monkeypatch.setattr(client_module, "decision_change", lambda *a, **kw: "target_occurrence 3 -> 7")
+    monkeypatch.setattr(client_decisions, "decision_change", lambda *a, **kw: "target_occurrence 3 -> 7")
     result = handlers.handle_tool(ctx, "act", dict(target="Tavern", wait=False, auto_retry=False))
     assert result.get("reason") == "timeline_superseded"
     assert "target_occurrence" not in handlers.render_tool_result_text(result)

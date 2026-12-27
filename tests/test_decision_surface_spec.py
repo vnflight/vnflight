@@ -191,7 +191,7 @@ def test_a1_decision_interactions_branches():
 # ---------------------------------------------------------------------------
 
 
-def test_a2_a3_fingerprint_and_decision_change_diagnostics():
+def test_a2_a3_interaction_fingerprint_control_operations():
     ops = ["drag_source", "drop_target"]
     drag_row = {
         "id": "d1", "display_label": "Gem", "screen": "board", "type": "drag",
@@ -207,6 +207,8 @@ def test_a2_a3_fingerprint_and_decision_change_diagnostics():
     drag_tuple_ops = dict(drag_row, operations=("drag_source",))
     assert interaction_fingerprint(drag_tuple_ops)["operations"] == ("drag_source",)
 
+
+def test_a2_a3_interaction_fingerprint_decision_target():
     btn = {"id": "b1", "display_label": "Çağrı", "screen": "hud", "type": "other", "source": "button"}
     choice = {"id": "c1", "display_label": "Yes", "screen": "choice", "type": "choice", "source": "choice"}
     btn_fp = interaction_fingerprint(btn)
@@ -517,7 +519,7 @@ def test_a7_playback_line_predicates_truth_table():
     assert line_awaits_click({"auto_advance_requested": False, "native_afm_enabled": False, "pause_reason": None, "line_awaits_click": None}) is False
 
 
-def test_a8_projections_choice_content_request_signatures():
+def test_a8_choice_screen_content_and_action_request_signatures():
     # Choice content & request signatures
     assert choice_screen_content_signature(None) == ""
     assert choice_screen_content_signature({"interactions": [{"type": "button", "label": "Save"}]}) == ""
@@ -572,6 +574,8 @@ def test_a8_projections_choice_content_request_signatures():
     assert _is_choice_row({"type": "choice"}) is True
     assert _is_choice_row({"source": "button", "type": "choice"}) is False
 
+
+def test_a8_projections_project_presented_actionable_index():
     raw_items = [
         {"id": "c1", "source": "choice", "type": "choice", "label": "Pick", "index": 1},
         {"id": "b1", "source": "button", "type": "other", "label": "Act", "index": 5},
@@ -611,7 +615,7 @@ def test_a8_projections_choice_content_request_signatures():
     assert choice_screen_content_signature({"interactions": [{"type": "choice", "label": "Go"}], "choices": None}) != ""
 
 
-def test_a8_projections_part_2():
+def test_a8_projections_project_bridge_actionable_request():
     assert project_bridge_actionable_items(["raw_str", {"id": "1", "label": "Go", "ignored": 9}]) == [
         "raw_str", {"id": "1", "label": "Go"},
     ]

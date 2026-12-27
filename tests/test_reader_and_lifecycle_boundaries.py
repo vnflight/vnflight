@@ -9,10 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from credential_helpers import provision, shim_request
+import credential_helpers
+from credential_helpers import provision
+from in_memory_bridge_transport import InMemoryBridgeTransport
 from test_handlers import MockClient, _scraped_button_state
 from test_operator_session_retention import URL as DEAD_URL, dead_bridge_identity, record as op_record, seed as op_seed
-from test_session_runtime import running_bridge
 from vnflight import format as vnflight_format
 from vnflight import handlers, launch_isolation, save_scan, session_runtime
 from vnflight.bridge import SlotManager
@@ -24,6 +25,19 @@ from vnflight.lib import _acquire_launch_lockfile, _release_launch_lockfile
 from vnflight.presented_table import without_screen
 from vnflight.result_json import friendly_json_result
 from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+
+
+@pytest.fixture
+def running_bridge(tmp_path, monkeypatch):
+    transport = InMemoryBridgeTransport(tmp_path / "bridge", load_archives=False).install(monkeypatch)
+    try:
+        yield transport
+    finally:
+        transport.close()
+
+
+def shim_request(client: BridgeClient, method: str, url: str, payload: dict | None = None):
+    return credential_helpers.shim_request(client, method, url, payload)
 
 
 def _push_shim_event(client: BridgeClient, payload: dict, *, seq: int | None = None):
@@ -283,7 +297,7 @@ def test_deferred_requests_age_from_observation_and_acted_prompts_stay_consumed(
     # Fetch through /pending on a wait that has to defer the decision.
     # A cached decision returned directly is intentionally consumed.
     client.cursor = 100
-    client._last_poll_pending_at = time.monotonic() - 5
+    client._last_poll_pending_at = running_bridge.clock.monotonic() - 5
     with monkeypatch.context() as patch:
         class SecondPoll(Exception):
             pass

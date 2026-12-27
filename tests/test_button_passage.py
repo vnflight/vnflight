@@ -1,7 +1,7 @@
 """An ordinary click can begin a passage while the preferences shortcut stays up."""
 import pytest
 
-from scripted_game import call, game, running_bridge  # noqa: F401
+from scripted_game import call, game, running_bridge, virtual_clock, virtual_game  # noqa: F401
 
 
 def panel(g, name, screen, action, status, **frame):
@@ -19,8 +19,8 @@ AFM = dict(auto_advance_requested=True, mode='afm', native_afm_enabled=True,
 
 
 @pytest.mark.parametrize("render_pending", [False, True])
-def test_settled_button_reads_ordinary_story_through_the_next_menu(game, render_pending):
-    g = game('passage')
+def test_settled_button_reads_ordinary_story_through_the_next_menu(virtual_game, render_pending):
+    g = virtual_game('passage')
     panel(g, 'Route', 'routes', 'Jump', AFM)
     assert 'Route' in call(g.ctx, 'state')[1]
 
@@ -31,10 +31,10 @@ def test_settled_button_reads_ordinary_story_through_the_next_menu(game, render_
         panel(g, 'Options', '_focus_list', 'ShowMenu', AFM)
         g.ev('narration', text='A new trail.')
         panel(g, 'Options', '_focus_list', 'ShowMenu', AFM)
-        if g.stop.wait(2.5):
-            return
-        g.ev('narration', text='Two paths.')
-        g.menu('fork', ['Left', 'Right'])
+        g.after(2.5, lambda: (
+            g.ev('narration', text='Two paths.'),
+            g.menu('fork', ['Left', 'Right']),
+        ))
     g.script['act'] = click
     result, text, _ = call(g.ctx, 'act', {'target': '1', 'timeout': 12})
     assert text.count('A new trail.') == text.count('Two paths.') == 1, (text, result.get('settled_by'))
@@ -43,8 +43,8 @@ def test_settled_button_reads_ordinary_story_through_the_next_menu(game, render_
 
 @pytest.mark.parametrize("screen,awaiting", [("_focus_list", True), ("toolbar", True), ("toolbar", False),
                                               ("focus_tools", True), ("focus_tools", False)])
-def test_wait_ignores_preferences_shortcut_while_narration_advances(game, monkeypatch, screen, awaiting):
-    g = game('passage-wait')
+def test_wait_ignores_preferences_shortcut_while_narration_advances(virtual_game, monkeypatch, screen, awaiting):
+    g = virtual_game('passage-wait')
     g.ev('narration', text='A new trail.')
     if screen == "focus_tools":
         from test_navigation_passage import focus_rows
@@ -92,8 +92,8 @@ def test_a_prompt_or_a_paused_game_is_not_a_playback_shortcut():
 
 
 @pytest.mark.parametrize("redraw", [False, True])
-def test_act_reads_past_an_auto_forward_redraw_with_a_menu_shortcut(game, redraw):
-    g = game("shortcut-redraw")
+def test_act_reads_past_an_auto_forward_redraw_with_a_menu_shortcut(virtual_game, redraw):
+    g = virtual_game("shortcut-redraw")
     panel(g, "Route", "routes", "Jump", AFM)
     assert "Route" in call(g.ctx, "state")[1]
     between = dict(AFM, line_awaits_click=False)
@@ -104,14 +104,14 @@ def test_act_reads_past_an_auto_forward_redraw_with_a_menu_shortcut(game, redraw
         g.ev("narration", text="First page.", mode="nvl")
         panel(g, "Options", "_focus_list", "ShowMenu", AFM if redraw else between)
         if redraw:
-            if g.stop.wait(.5):
-                return
-            g.ev("narration", text="Second page.", mode="nvl")
-            panel(g, "Options", "_focus_list", "ShowMenu", between)
-        if g.stop.wait(3.0):
-            return
-        g.ev("narration", text="A question.", mode="nvl")
-        g.menu("fork", ["Left", "Right"])
+            g.after(0.5, lambda: (
+                g.ev("narration", text="Second page.", mode="nvl"),
+                panel(g, "Options", "_focus_list", "ShowMenu", between),
+            ))
+        g.after(3.5 if redraw else 3.0, lambda: (
+            g.ev("narration", text="A question.", mode="nvl"),
+            g.menu("fork", ["Left", "Right"]),
+        ))
 
     g.script["act"] = click
     _, text, _ = call(g.ctx, "act", {"target": "1", "timeout": 12})
@@ -145,8 +145,8 @@ def test_a_redraw_requires_positive_evidence_of_a_playback_shortcut():
 @pytest.mark.parametrize("passage,reading,split", [
     (True, False, False), (False, False, False), (False, True, False), (True, False, True), (True, False, "early"), (True, False, "menu"),
     (True, False, "shim-redraw")])
-def test_completed_click_before_a_first_line_reads_once_or_names_wait(game, passage, reading, split):
-    g = game("early-frame")
+def test_completed_click_before_a_first_line_reads_once_or_names_wait(virtual_game, passage, reading, split):
+    g = virtual_game("early-frame")
     label = "[image button, middle center, x320 y240]"
     panel(g, label, "_focus_list", "Jump", AFM)
     assert label in call(g.ctx, "state")[1]
@@ -160,18 +160,31 @@ def test_completed_click_before_a_first_line_reads_once_or_names_wait(game, pass
         if split == "shim-redraw":
             g.ev("narration", text="The path widens.")
             g.frame(new=True, click_completed_nonce=command["nonce"])
-        elif split != "menu":
+            g.after(2.3, lambda: (
+                g.ev("narration", text="A fork."),
+                g.menu("fork", ["Left", "Right"]),
+            ))
+            return
+        if split != "menu":
             panel(g, "Options", "_focus_list", "ShowMenu", dict(AFM, line_awaits_click=reading),
                   click_completed_nonce=command["nonce"])
-        if split != "shim-redraw":
-            if not passage or g.stop.wait(.05 if split in ("early", "menu") else 2.1):
-                return
+        if not passage:
+            return
+        first_delay = 0.05 if split in ("early", "menu") else 2.1
+
+        def send_first():
             g.ev("narration", text="The path widens.")
             panel(g, "Options", "_focus_list", "ShowMenu", AFM)
-        if split != "menu" and g.stop.wait(2.3):
-            return
-        g.ev("narration", text="A fork.")
-        g.menu("fork", ["Left", "Right"])
+            if split == "menu":
+                g.ev("narration", text="A fork.")
+                g.menu("fork", ["Left", "Right"])
+            else:
+                g.after(2.3, lambda: (
+                    g.ev("narration", text="A fork."),
+                    g.menu("fork", ["Left", "Right"]),
+                ))
+
+        g.after(first_delay, send_first)
 
     g.script["act"] = click
     if split:
@@ -190,9 +203,9 @@ def test_completed_click_before_a_first_line_reads_once_or_names_wait(game, pass
 
 
 @pytest.mark.parametrize("image", [False, True])
-def test_first_line_probe_requires_an_image_and_no_decision(game, monkeypatch, image):
+def test_first_line_probe_requires_an_image_and_no_decision(virtual_game, monkeypatch, image):
     from vnflight import handlers
-    g = game("no-probe")
+    g = virtual_game("no-probe")
     label = "[image button, middle center, x320 y240]" if image else "Open"
     panel(g, label, "_focus_list", "Jump", AFM)
     assert label in call(g.ctx, "state")[1]
@@ -220,8 +233,8 @@ def test_first_line_probe_requires_an_image_and_no_decision(game, monkeypatch, i
 
 
 @pytest.mark.parametrize("restore_cli", [False, True])
-def test_plain_wait_reports_the_submitted_menu_choice_once(game, restore_cli, tmp_path, monkeypatch):
-    g = game("menu-receipt")
+def test_plain_wait_reports_the_submitted_menu_choice_once(virtual_game, restore_cli, tmp_path, monkeypatch):
+    g = virtual_game("menu-receipt")
     g.menu("fork", ["Left", "Right"])
     assert "2: Right" in call(g.ctx, "wait", {"timeout": 3})[1]
 
@@ -253,12 +266,12 @@ def test_plain_wait_reports_the_submitted_menu_choice_once(game, restore_cli, tm
     assert "Selected" not in call(g.ctx, "wait", {"timeout": 2})[1]
 
 
-def test_debug_wait_names_the_screen_exit_in_both_frontends(game, monkeypatch, capsys):
+def test_debug_wait_names_the_screen_exit_in_both_frontends(virtual_game, monkeypatch, capsys):
     import argparse
     import json
     from vnflight import cli, mcp
 
-    g = game("screen-exit")
+    g = virtual_game("screen-exit")
     panel(g, "Route", "routes", "Return", AFM)
     poll = g.client.poll
     monkeypatch.setattr(g.client, "poll", lambda *a, **kw: poll(timeout=0))
@@ -272,7 +285,7 @@ def test_debug_wait_names_the_screen_exit_in_both_frontends(game, monkeypatch, c
 
 
 @pytest.mark.parametrize("reason", ["dialogue_links", "held_for_advance", None])
-def test_advance_reads_through_a_held_line(game, reason, monkeypatch):
+def test_advance_reads_through_a_held_line(virtual_game, reason, monkeypatch):
     from vnflight import presentation_lane
     flush = presentation_lane._merge_passive_overlay_text
     flushed = []
@@ -281,7 +294,7 @@ def test_advance_reads_through_a_held_line(game, reason, monkeypatch):
         return flush(*args, **kwargs)
     monkeypatch.setattr(presentation_lane, "_merge_passive_overlay_text", tracked)
     from scripted_game import HELD
-    g = game("advance")
+    g = virtual_game("advance")
     g.ev("context", context="in_game")
     g.ev("narration", text="Still unread.")
     g.frame(status=dict(HELD, pause_reason=reason), new=True)
@@ -289,9 +302,10 @@ def test_advance_reads_through_a_held_line(game, reason, monkeypatch):
     def advance(g, command):
         g.ev("command_result", command="advance", nonce=command["nonce"],
              success=True, execution_applied=True)
-        if not g.stop.wait(.12):
-            g.ev("narration", text="Past the old line.")
-            g.menu("fork", ["Left", "Right"])
+        g.after(0.12, lambda: (
+            g.ev("narration", text="Past the old line."),
+            g.menu("fork", ["Left", "Right"]),
+        ))
     g.script["advance"] = advance
     result, text, _ = call(g.ctx, "advance", {"timeout": 5})
     assert result.get("success") and text.count("Past the old line.") == 1, text
@@ -302,9 +316,9 @@ def test_advance_reads_through_a_held_line(game, reason, monkeypatch):
 
 
 @pytest.mark.parametrize("replaced", [False, True])
-def test_extra_button_drawn_at_final_menu_read(game, monkeypatch, replaced):
+def test_extra_button_drawn_at_final_menu_read(virtual_game, monkeypatch, replaced):
     from vnflight import handlers
-    g = game("trade")
+    g = virtual_game("trade")
     panel(g, "Trade", "topics", "Jump", AFM)
     call(g.ctx, "state")
     def click(g, command):
@@ -333,13 +347,13 @@ def test_extra_button_drawn_at_final_menu_read(game, monkeypatch, replaced):
     assert drawn and text.count("The offer.") == 1, text
     assert ("2: Take" in text) is not replaced, text
     if not replaced:
-        import threading
-        clicked = threading.Event()
+        clicked = []
         def take(g, command):
-            clicked.set()
+            clicked.append(True)
             g.ev("command_result", command="act", nonce=command["nonce"], success=True,
                  resolved_as="button", click_executed=True, execution_pending=False, label="Take")
         g.script["act"] = take
         _, reply, _ = call(g.ctx, "act", {"target": "2", "wait": False})
-        assert clicked.wait(2), reply
+        g.clock.sleep(0.05)
+        assert clicked, reply
         assert "shop:take" in str(g.log[-1]), g.log[-1]

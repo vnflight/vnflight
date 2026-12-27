@@ -406,15 +406,18 @@ def validate_session(value) -> dict:
             raise ValueError()
         for identity, record in reservations.items():
             _credential_text(identity, "game launch identity")
-            if set(record) - {"game_id", "slot_id", "slot_token", "shim_token_hash", "status", "process", "launch_file", "launch_resources", "installation", "cleanup_pending", "exit_observation", "cleanup_abandoned", "stop_requested", "launched_children", "older_engine"}:
+            if set(record) - {"game_id", "slot_id", "slot_token", "shim_token_hash", "status", "was_claimed", "process", "launch_file", "launch_resources", "installation", "cleanup_pending", "exit_observation", "cleanup_abandoned", "stop_requested", "launched_children", "provisional_children", "older_engine"}:
                 raise ValueError()
-            if 'launched_children' in record and (
-                    not isinstance(record['launched_children'], list) or len(record['launched_children']) > 32
-                    or not all(_valid_owned_record(child, persisted=True) for child in record['launched_children'])):
-                raise ValueError()
+            for child_field in ('launched_children', 'provisional_children'):
+                if child_field in record and (
+                        not isinstance(record[child_field], list) or len(record[child_field]) > 32
+                        or not all(_valid_owned_record(child, persisted=True) for child in record[child_field])):
+                    raise ValueError()
             if 'older_engine' in record and type(record['older_engine']) is not bool:
                 raise ValueError()
             if 'stop_requested' in record and type(record['stop_requested']) is not bool:
+                raise ValueError()
+            if 'was_claimed' in record and type(record['was_claimed']) is not bool:
                 raise ValueError()
             if 'cleanup_abandoned' in record:
                 abandoned = record['cleanup_abandoned']
@@ -475,7 +478,10 @@ def record_is_settled(record) -> bool:
     unverified exit (``cleanup_pending``). Every terminal-row sweep requires
     this part; none may skip it."""
     return (record["status"] in TERMINAL_RESERVATION_STATES
-            and not record.get("process") and not record.get("cleanup_pending"))
+            and not record.get("process")
+            and not record.get("launched_children")
+            and not record.get("provisional_children")
+            and not record.get("cleanup_pending"))
 
 
 def record_install_claim(record):

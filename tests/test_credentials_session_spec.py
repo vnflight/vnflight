@@ -370,12 +370,36 @@ def test_cr4_validate_session_schema_and_row_predicates(tmp_path):
     assert record_has_no_handoff({"launch_resources": {"claim": abs_dir}}) is False
 
 
+def test_cr4_provisional_children_schema_and_settlement_predicate():
+    proc = _valid_process()
+    sess = new_session(_binding(), Principal.AGENT)
+    sess["reservations"]["L1"] = {
+        "game_id": "g1",
+        "slot_id": 1,
+        "slot_token": "tok-1",
+        "status": "pending",
+        "provisional_children": [proc],
+    }
+    sess["active_reservation"] = "L1"
+    validated = validate_session(sess)
+    assert validated["reservations"]["L1"]["provisional_children"] == [proc]
+
+    for bad_list in ([proc] * 33, [{"pid": 1}], "not-a-list"):
+        cand = validate_session(sess)
+        cand["reservations"]["L1"]["provisional_children"] = bad_list
+        with pytest.raises(SessionFormatError):
+            validate_session(cand)
+
+    assert record_is_settled({"status": "ended", "provisional_children": []}) is True
+    assert record_is_settled({"status": "ended", "provisional_children": [proc]}) is False
+
+
 # ---------------------------------------------------------------------------
 # CR5 & CR6: File Storage, Locking, Reclamation, Retries & Envelope Authority
 # ---------------------------------------------------------------------------
 
 
-def test_cr5_file_posix_directory_sync_posix_o077(tmp_path, monkeypatch):
+def test_cr5_file_posix_directory_sync_o077_permission(tmp_path, monkeypatch):
     class MissingRoot:
         def __init__(self, p: str | PureWindowsPath) -> None:
             self.path = PureWindowsPath(p)
@@ -433,6 +457,8 @@ def test_cr5_file_posix_directory_sync_posix_o077(tmp_path, monkeypatch):
     with pytest.raises(CredentialError, match="Invalid typed credential JSON"):
         load_credential_file(cf_path)
 
+
+def test_cr5_file_session_cleanup_temporaries_injected_wall_clock(tmp_path, monkeypatch):
     # 3. _session_cleanup_temporaries with injected wall_clock & ACL pre-write protection
     s_path = tmp_path / "sub" / "s.json"
     restricted_calls: list[str] = []
@@ -484,7 +510,7 @@ def test_cr5_file_stale_recent_crash_temporaries_tmp(tmp_path):
     assert fresh_tmp.exists() and bad_len.exists() and bad_char.exists() and other_file.exists() and dir_tmp.is_dir()
 
 
-def test_cr6_locks_timeout_validation_reserved_coordination_path(tmp_path, monkeypatch):
+def test_cr6_locks_timeout_validation_and_reserved_admission_path_refusal(tmp_path):
     # 1. Timeout validation, reserved coordination path, linked admission lock refusal
     for bad_to in (float("nan"), float("inf"), -0.1):
         with pytest.raises(ValueError, match="timeout"):
@@ -506,6 +532,8 @@ def test_cr6_locks_timeout_validation_reserved_coordination_path(tmp_path, monke
             pass
     (tmp_path / ".credential-admission.lock").unlink()
 
+
+def test_cr6_locks_clock_injected_lock_contention_timeout(tmp_path, monkeypatch):
     # 2. Clock-injected lock contention timeout (0ms real sleep!) & re-entrant read under held lock
     p_lock = tmp_path / "locked.json"
     update_session(p_lock, lambda _v: None, initial=new_session(_binding()))
@@ -559,6 +587,8 @@ def test_cr6_locks_timeout_validation_reserved_coordination_path(tmp_path, monke
         pass
     assert prune_session_lock(p_idle) is True and not Path(str(p_idle) + ".lock").exists()
 
+
+def test_cr6_locks_path_session_lock_write(tmp_path):
     for kind in ("document", "empty", "foreign", "directory", "hardlink"):
         pk = tmp_path / f"keep_{kind}.json"
         with session_lock(pk):
@@ -578,7 +608,7 @@ def test_cr6_locks_timeout_validation_reserved_coordination_path(tmp_path, monke
         assert prune_session_lock(pk) is False and lk.exists()
 
 
-def test_cr6_locks_part_2(tmp_path, monkeypatch):
+def test_cr6_locks_session_lock_orig_sfl(tmp_path, monkeypatch):
     orig_sfl = c._session_file_lock
     p_rep = tmp_path / "rep_inode.json"
     with session_lock(p_rep):
@@ -798,9 +828,7 @@ def _assert_private_dacl(path: Path) -> None:
     assert control.value & 0x1000  # SE_DACL_PROTECTED
 
 
-def test_cs_credentials_credential_text_ord_ord_credential_bridge_url_po(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import copy
-
+def test_cs_credential_text_control_chars_and_bridge_url_port_bounds():
     # 1. _credential_text ord 32 (' ') vs ord 31, credential_bridge_url port=1 vs port=0, build_child_env ensure_ascii=True
     assert credential_bridge_url("http://127.0.0.1:1") == "http://127.0.0.1:1"
     with pytest.raises(CredentialError):
@@ -818,6 +846,10 @@ def test_cs_credentials_credential_text_ord_ord_credential_bridge_url_po(tmp_pat
         bridge_url="http://127.0.0.1:8385",
     )
     assert g_env["VNFLIGHT_GAME_ID"] == '"echoes \\u00e9"'
+
+
+def test_cs_resolve_credentials_rejects_mismatched_env_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import copy
 
     # 2. resolve_credentials: env credential bound to mismatched stored target rejected even when explicit overrides!
     b_target = _binding("b1", "g1", 1)
@@ -1034,7 +1066,7 @@ def test_cs_credentials_read_private_json_uses_session_lock_create_false(tmp_pat
     assert th_ok == [True]
 
 
-def test_cs_credentials_session_lock_gate_receives_max_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_cs_session_lock_admission_gate_deadline_and_lease_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # session_lock: gate receives max(0, deadline - now_fn()), and entered lease is released on post-enter timeout/error
     gate_timeouts: list[float] = []
     orig_sfl = c._session_file_lock
@@ -1090,6 +1122,8 @@ def test_cs_credentials_session_lock_gate_receives_max_deadline(tmp_path: Path, 
     Path(str(p_one_byte) + ".lock").write_bytes(b"1")  # st_size == 1, content != b'0'
     assert prune_session_lock(p_one_byte) is False and Path(str(p_one_byte) + ".lock").exists()
 
+
+def test_cs_credentials_write_text_utime_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     p_tmp_target = tmp_path / "cut.json"
     t_exact = tmp_path / "cut.json.abcdefgh.tmp"
     t_old = tmp_path / "cut.json.12345678.tmp"
@@ -1129,7 +1163,7 @@ def test_cs_launch_executable_resolution_windows_junction(tmp_path: Path, monkey
 
     # 1. Launch executable resolution (Windows junction relative to cwd, PATH preservation, protocol URL env stripping, POSIX spelling).
     if os.name == "nt":
-        from test_tool_safety_guards import junction
+        from host_spec_helpers import junction
         cfg_root = tmp_path / "configured root"
         cfg_root.mkdir()
         shell_dir = tmp_path / "shell" / "nested"
@@ -1189,12 +1223,10 @@ def test_cs_launch_executable_resolution_windows_junction(tmp_path: Path, monkey
             assert p_cap[0][0] == [posix_cmd, "game"] and p_cap[0][1]["cwd"] == str(tmp_path / "posix_root")
 
 
-def test_cs_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from types import SimpleNamespace as NS
+def test_cs_write_text_materialize_plan(tmp_path: Path):
     from unittest.mock import patch
     from vnflight import cli, handlers, launch_isolation, lib, mcp, process_ownership, session_runtime as sr
     from vnflight.launch_isolation import materialize_plan
-    from vnflight.session_runtime import StopIncomplete
     iso_src = tmp_path / "iso_src"
     iso_chap = iso_src / "game" / "chapters"
     iso_chap.mkdir(parents=True)
@@ -1249,7 +1281,11 @@ def test_cs_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert json.loads((sweep_priv / ".vnflight-private-project.json").read_text())["state"] != "complete"
     assert "materialization" not in sw_plan
 
-    # 3. Linux PID reuse proven via start_ticks + boot_id before reading foreign executable.
+
+def test_cs_owned_process_fail_touch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace as NS
+    from vnflight import cli, handlers, launch_isolation, lib, mcp, process_ownership, session_runtime as sr
+    from vnflight.session_runtime import StopIncomplete
     class FakeProcPath:
         def __init__(self, p: str): self.path = p
         def is_dir(self) -> bool: return True
@@ -1285,7 +1321,7 @@ def test_cs_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert seen_ret == [True]
 
 
-def test_cs_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+def test_cs_launch_session_throw_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     from argparse import Namespace
     from types import SimpleNamespace as NS
     from credential_helpers import scripted_credential
@@ -1380,7 +1416,7 @@ def test_cs_part_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pyte
     capsys.readouterr()
 
 
-def test_cs_part_4(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+def test_cs_main(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     from vnflight import cli, handlers, launch_isolation, lib, mcp, process_ownership, session_runtime as sr
     with monkeypatch.context() as mp:
         mp.setattr("sys.argv", ["vnflight", "--bridge", "http://127.0.0.1:99999", "state"])
@@ -1620,7 +1656,7 @@ def test_cs_cli_slot_lock_recheck_compares():
         assert cli._slot_lock_identity(base_rec) != cli._slot_lock_identity(rereg_rec)
 
 
-def test_cs_slotmanager_verify_registering_process_free_with(tmp_path: Path):
+def test_cs_slot_manager_process_verification_and_cleanup_emptiness(tmp_path: Path):
     import hashlib
     import secrets
     import threading
@@ -1709,6 +1745,10 @@ def test_cs_slotmanager_verify_registering_process_free_with(tmp_path: Path):
     mgr._pid_watchdog_thread = NS(join=lambda timeout=None: wd_joins.append(timeout))
     mgr.stop_pid_watchdog()
     assert wd_joins == [1.0]
+
+
+def test_cs_slotmanager_unicode_scalars():
+    from vnflight.bridge import SlotManager, _json_unicode_scalars
 
     assert _json_unicode_scalars({"a\ud800": ["x\udfff", 7]}) == {"a\ufffd": ["x\ufffd", 7]}
     with pytest.raises(ValueError, match="collide"):
@@ -1856,7 +1896,7 @@ def test_cs_bridge_deadline_reader_and_http_connection_deadlines(monkeypatch: py
             assert tries[0] == 1
 
 
-def test_cs_client_request_once_load_continuations_and_friendly_json(monkeypatch: pytest.MonkeyPatch):
+def test_cs_client_bridgeclient_request_once_command(monkeypatch: pytest.MonkeyPatch):
     from types import SimpleNamespace as NS
     from vnflight import client as client_mod, format as fmt_mod, result_json as rj
     from vnflight.client import BridgeClient
@@ -1919,6 +1959,10 @@ def test_cs_client_request_once_load_continuations_and_friendly_json(monkeypatch
         obs_ret = cl_cmd._command("load", _nonce="n-ret", _deadline=106.0)
         assert obs_ret.get("_load_observed") is True and obs_ret.get("confirmation") == "load_ready"
 
+
+def test_cs_client_text_interface_anomaly_display():
+    from vnflight import client as client_mod, format as fmt_mod, result_json as rj
+
     try:
         fmt_mod.set_text_interface("cli")
         anom_cli = fmt_mod.anomaly_display_lines([{"severity": "error", "kind": "renpy_exception", "summary": "Boom"}], ended=False)
@@ -1944,11 +1988,8 @@ def test_cs_client_request_once_load_continuations_and_friendly_json(monkeypatch
     assert rj_state.get('message') == "Command 'state' submitted."
 
 
-def test_cs_windows_iphlpapi_tcp_connection_ownership(monkeypatch: pytest.MonkeyPatch):
-    import ctypes
+def test_cs_windows_loopback_endpoint_ipv4address_ipv6address():
     import ipaddress
-    import socket
-    from ctypes import wintypes as w
     from vnflight import process_ownership as po
 
     assert po._loopback_endpoint(("127.0.0.1", "9500")) == (ipaddress.IPv4Address("127.0.0.1"), 9500)
@@ -1958,12 +1999,17 @@ def test_cs_windows_iphlpapi_tcp_connection_ownership(monkeypatch: pytest.Monkey
         with pytest.raises(ValueError):
             po.tcp_connection_owned_by(bad_pid, ("127.0.0.1", 50000), ("127.0.0.1", 9500))
 
+
+def test_cs_windows_pack_rows4_memmove_cast(monkeypatch: pytest.MonkeyPatch):
+    import ctypes
+    import ipaddress
+    import socket
+    from ctypes import wintypes as w
+    from vnflight import process_ownership as po
     class _Row4(ctypes.Structure):
         _fields_ = [("state", w.DWORD), ("local_addr", ctypes.c_ubyte * 4), ("local_port", w.DWORD), ("remote_addr", ctypes.c_ubyte * 4), ("remote_port", w.DWORD), ("pid", w.DWORD)]
-
     class _Row6(ctypes.Structure):
         _fields_ = [("local_addr", ctypes.c_ubyte * 16), ("local_scope", w.DWORD), ("local_port", w.DWORD), ("remote_addr", ctypes.c_ubyte * 16), ("remote_scope", w.DWORD), ("remote_port", w.DWORD), ("state", w.DWORD), ("pid", w.DWORD)]
-
     def _pack_rows4(rows_spec: list[tuple[str, int, str, int, int]]) -> bytes:
         arr = (_Row4 * len(rows_spec))()
         for idx, (la, lp, ra, rp, pid_v) in enumerate(rows_spec):
@@ -1974,7 +2020,6 @@ def test_cs_windows_iphlpapi_tcp_connection_ownership(monkeypatch: pytest.Monkey
             arr[idx].remote_port = socket.htons(rp)
             arr[idx].pid = pid_v
         return bytes(w.DWORD(len(rows_spec))) + bytes(arr)
-
     def _pack_rows6(rows_spec: list[tuple[str, int, str, int, int]]) -> bytes:
         arr = (_Row6 * len(rows_spec))()
         for idx, (la, lp, ra, rp, pid_v) in enumerate(rows_spec):
@@ -2033,7 +2078,7 @@ def test_cs_windows_iphlpapi_tcp_connection_ownership(monkeypatch: pytest.Monkey
             po.tcp_connection_owned_by(4242, ("127.0.0.1", 50001), ("127.0.0.1", 9500))
 
 
-def test_cs_part_4_4(monkeypatch: pytest.MonkeyPatch):
+def test_cs_owned_identity_operationgate_acquire(monkeypatch: pytest.MonkeyPatch):
     import secrets
     import threading
     from vnflight import (
@@ -2326,7 +2371,7 @@ def test_cs_win_exit_races_and_posix_proc_census_scoping(tmp_path: Path, monkeyp
             assert proc_own.runtime_process_state([tmp_path], creator={"linux_uid": c_uid}) == expected
 
 
-def test_cs_clientstate_read_state_locked_pending_reset_id_p(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cs_client_state_pending_reset_scope_validation_and_atomic_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     # 2e. ClientState._read_state_locked pending_reset_id / pending_reset_scope validation
     for idx, (reset_id, scope, valid) in enumerate(
         (
@@ -2484,7 +2529,7 @@ def test_cs_cli_command_hint_quoting_spaces_plain_windows(tmp_path: Path, monkey
             assert lib.cli_command_hint() == f"python '{folder}/vnflight.py'"
 
 
-def test_cs_part_2_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cs_chdir_cli_command_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     with monkeypatch.context() as mp:
         mp.delenv("VNFLIGHT_COMMAND", raising=False)
         elsewhere = tmp_path / "release" / "vnflight.py"
@@ -2566,7 +2611,7 @@ def test_cs_part_2_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: py
         gs._durability.close()
 
 
-def test_cs_part_3_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cs_fail_cmd_endedmenusess_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     class _EndedMenuSess:
         def state(self):
             return {"status": "ended", "context": {"context": "main_menu"}, "transcript": [{"type": "screen_content", "texts": ["Old room"]}, {"type": "narration", "text": "Old ending passage"}]}
@@ -2661,7 +2706,7 @@ def test_cs_part_3_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: py
         gs_lt._durability.close()
 
 
-def test_cs_part_4_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cs_copytree_path_ignore_patterns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     co_root = tmp_path / "checkout"
     pkg_dir = co_root / "src" / "vnflight"
     shutil.copytree(Path(handlers.__file__).parent, pkg_dir, ignore=shutil.ignore_patterns("__pycache__"))
@@ -2782,9 +2827,7 @@ def test_cs_auto_bridge_quiet_and_config_duplicate_keys(
     assert cfg4 is None and "profiles.default is reserved" in err4
 
 
-def test_cs_launch_preflight_ttl_replace_and_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cs_launch_command_preflight_before_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 5c. Launch command preflight before bridge start, launch file planted TTL ignored, replaced running copy reporting, and generate_prompt
     pf_dir = tmp_path / "pf_game"
     (pf_dir / "game").mkdir(parents=True)
@@ -2801,6 +2844,8 @@ def test_cs_launch_preflight_ttl_replace_and_prompt(
     lf_target.write_text(json.dumps({"written_at": time.time() - 60}), encoding="utf-8")
     assert _launch_file_awaiting_claim(lf_target) is True
 
+
+def test_cs_launch_credentialerror_object_splitlines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with monkeypatch.context() as mp:
         mp.setattr(session_runtime, "prepare_session_launch", lambda *_a, **_k: {})
         mp.setattr(
@@ -3115,7 +3160,7 @@ def test_cs_slotless_history_pruning_and_archive_retention(
     import secrets
     from credential_helpers import agent_environment, provision
     from inmem_bridge_helpers import _inmem_bridge_server
-    from test_operator_session_retention import record as ret_record
+    from host_spec_helpers import retention_record as ret_record
     from vnflight import archive_retention as retention, session_runtime as sr
     from vnflight.client import BridgeClient
 
@@ -3231,7 +3276,7 @@ def test_cs_stale_adapter_cleanup_and_manifest_version_guards(
 ) -> None:
     import argparse
     import hashlib
-    from test_cli import FakeClientState, _NO_MODS_CONFIG, _install_args, _make_install_root
+    from host_spec_helpers import FakeClientState, _NO_MODS_CONFIG, _install_args, _make_install_root
     from vnflight import cli, lib
 
     (tmp_path / "r1").mkdir()
@@ -3441,8 +3486,8 @@ def test_cs_empty_wait_nonce_named_saves_mcp_arg_filter_and_install_handoff(
 ) -> None:
     from argparse import Namespace
     import warnings
-    from test_cli import FakeClientState, ProfileCaptureSession
-    from test_handlers import MockClient
+    from host_spec_helpers import FakeClientState, ProfileCaptureSession
+    from host_spec_helpers import MockClient
     from vnflight import cli, handlers, lib, mcp, session_runtime
     from vnflight.credentials import CredentialError
     from vnflight.mod_fetch import validate_shim_api
@@ -3509,3 +3554,392 @@ def test_cs_empty_wait_nonce_named_saves_mcp_arg_filter_and_install_handoff(
     assert not caught1
     with pytest.raises(ValueError, match="requires shim API 3"):
         validate_shim_api({"requires_shim_api": 3}, shim_f)
+
+
+def test_cs_unknown_pid_liveness_and_empty_games_directory_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vnflight import cli, lib
+    from host_spec_helpers import FakeClientState
+
+    monkeypatch.setattr(lib, "pid_state", lambda _pid: "unknown")
+    assert lib._is_process_alive(1234) is True
+
+    empty_games = tmp_path / "empty_games"
+    empty_games.mkdir()
+    rc = cli.cmd_games(
+        Namespace(games_dir=str(empty_games), json=True, quiet=False),
+        FakeClientState(),
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["games"] == [] and "No games found" in payload["error"]
+
+
+@pytest.mark.parametrize(
+    "code,body,terminal",
+    [
+        (200, {"state": "ended"}, True),
+        (200, {"state": "expired"}, True),
+        (200, {"state": "cancelled"}, True),
+        (410, {"error": "reservation_retired"}, True),
+        (409, {"error": "reservation_identity_retired"}, True),
+        (403, {"error": "unknown_reservation"}, False),
+        (200, {"state": "claimed"}, False),
+        (200, {"state": "pending"}, False),
+        (410, {"error": "wrong_binding"}, False),
+        (409, {"error": "conflict"}, False),
+        (503, None, False),
+    ],
+)
+def test_cs_terminal_reservation_status_evidence(
+    code: int, body: dict[str, str] | None, terminal: bool
+) -> None:
+    from vnflight import session_runtime
+
+    assert session_runtime._reservation_terminal(code, body) is terminal
+
+
+@pytest.mark.parametrize(
+    "code,body",
+    [
+        (200, {"state": "ended"}),
+        (410, {"error": "reservation_retired"}),
+        (409, {"error": "reservation_identity_retired"}),
+    ],
+)
+def test_cs_terminal_reservation_status_allows_handoff_and_owned_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, body: dict[str, str]
+) -> None:
+    from vnflight import lib, session_runtime
+
+    runtime = NS(
+        data_dir=tmp_path,
+        binding=NS(bridge_url="http://127.0.0.1:1", bridge_launch_id="bridge"),
+        refresh=lambda: {
+            "reservations": {"old": dict(game_id="game", status="claimed", process={"pid": 123}, slot_id=1)}
+        },
+        reservation_status=lambda _identity: (code, body),
+    )
+    monkeypatch.setattr(session_runtime, "owned_process_state", lambda _record: "unknown")
+    monkeypatch.setattr(lib, "_launch_file_game_dir", lambda _root: tmp_path)
+    (tmp_path / lib.LAUNCH_FILE_NAME).write_text(json.dumps(dict(launch_id="old", claimed_by=123)), encoding="utf-8")
+    session_runtime.check_install_handoff(runtime, tmp_path)
+    monkeypatch.setattr(
+        session_runtime,
+        "probe_bridge",
+        lambda _url: dict(bridge_launch_id="bridge", shim_protocol_version=session_runtime.SHIM_PROTOCOL_VERSION),
+    )
+    stopped: list[str] = []
+
+    class _ReachedCleanup(Exception):
+        pass
+
+    def _stop(_rt: Any, identity: str, **_kw: Any) -> None:
+        stopped.append(identity)
+        raise _ReachedCleanup()
+
+    monkeypatch.setattr(session_runtime, "stop_reservation", _stop)
+    (tmp_path / "owned.exe").touch()
+    (tmp_path / "game").mkdir()
+    prepared = dict(
+        game={},
+        command="owned.exe",
+        timeout=1,
+        root=tmp_path,
+        install_root=tmp_path,
+        canonical="game",
+        store_launch=False,
+        shim_note="",
+    )
+    with pytest.raises(_ReachedCleanup):
+        session_runtime.launch_in_session(runtime, "game", None, None, prepared=prepared)
+    assert stopped == ["old"]
+
+def test_cs_first_run_template_installs_without_optional_mod_download(tmp_path: Path) -> None:
+    from host_spec_helpers import FakeClientState, _install_args, _make_install_root
+    from vnflight import cli
+
+    template = json.loads((Path(__file__).parents[1] / "vnflight.default.json").read_text(encoding="utf-8"))
+    root, install = _make_install_root(tmp_path)
+    template["games"] = {"mygame": {"game_dir": str(install)}}
+    (root / "vnflight.json").write_text(json.dumps(template), encoding="utf-8")
+    assert cli.cmd_install_shim(_install_args("mygame", root), FakeClientState()) == 0
+    assert (install / "game" / "vnflight.rpy").exists()
+
+
+@pytest.mark.parametrize("bridge_up", [True, False])
+def test_cs_launch_schema_defaults_fit_public_budget(monkeypatch: pytest.MonkeyPatch, bridge_up: bool) -> None:
+    from host_spec_helpers import MockClient
+    from vnflight import handlers, mcp
+
+    client = MockClient()
+    client.is_up = lambda **_kw: bridge_up
+    ctx = handlers.HandlerContext(client=client)
+    calls = []
+    ctx.hooks.run_cli = lambda *args, **kw: calls.append((args, kw)) or {"ok": True}
+    monkeypatch.setattr(handlers.time, "monotonic", lambda: 100.0)
+    tool = next(t for t in mcp.select_tools(mcp.parse_capabilities("all")) if t["name"] == "launch")
+    schema = tool["parameters"]
+    params = {name: row["default"] for name, row in schema["properties"].items() if "default" in row}
+    params.update(game_id="fixture", _transport_deadline=100 + mcp._MCP_TOOL_MUTATION_BUDGET_S)
+    result = handlers.handle_launch(ctx, params)
+    assert calls, result
+    assert result.get("reason") != "launch_timeout_exceeds_transport_window"
+
+
+def _cs_retired_uncertainty_client(monkeypatch: pytest.MonkeyPatch, kind: str):
+    import time as time_mod
+    from vnflight.client import BridgeClient
+
+    client = BridgeClient()
+    current = dict(status="running", instance_id="owned", reset_generation=1, pending_request=None, game_state={"_seq": 5})
+    client._observe_instance(dict(current))
+    if kind == "retired":
+        client._auto_action_nonce_retired["old"] = "outcome_unconfirmed"
+    else:
+        client._uncertain_act_commands["old"] = dict(
+            name="act", nonce="old", args={"id": "gone"}, decision_expires_at=time_mod.time() - 1
+        )
+        client._track_action_nonce("old")
+
+    def _get(path, params=None, **_kwargs):
+        if path == "/transaction":
+            assert params["action_nonce"] == "old"
+            return 404, {"error": "gone"}
+        if path in ("/state", "/status"):
+            return 200, dict(current)
+        return 200, dict(events=[], cursor=0)
+
+    monkeypatch.setattr(client, "_get", _get)
+    monkeypatch.setattr(client, "_post", lambda *_a, **_kw: pytest.fail("Retired payload was resent"))
+    return client
+
+
+@pytest.mark.parametrize("kind", ["retired", "expired_decision"])
+@pytest.mark.parametrize("frontend", ["cli", "mcp"])
+def test_cs_retired_uncertainty_directs_state_read_without_wait_loop(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str, frontend: str
+) -> None:
+    import re
+    import shlex
+    from vnflight import cli, format as vnflight_format
+    from vnflight.handlers import HandlerContext, handle_tool
+
+    client = _cs_retired_uncertainty_client(monkeypatch, kind)
+    if frontend == "mcp":
+        monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+        result = handle_tool(HandlerContext(client), "wait", dict(action_nonce="old", timeout=0.1))
+        warning = result["warning"]
+        assert "state()" in warning and "wait(" not in warning
+    else:
+        monkeypatch.setattr(cli, "_make_session", lambda *_a: client)
+        monkeypatch.setattr(cli, "_save_session", lambda *_a: None)
+        args = cli.build_parser().parse_args(["--json", "--debug-json", "wait", "--action-nonce", "old", "--timeout", ".1"])
+        assert cli.cmd_wait(args, None) == 3
+        result = json.loads(capsys.readouterr().out)
+        warning = result["warning"]
+        assert "wait --action-nonce" not in warning
+        guidance = re.search(r"`([^`]+)`", warning).group(1)
+        assert cli.build_parser().parse_args(shlex.split(guidance)).command == "state"
+    assert "unconfirmed" in warning and "will not be resent" in warning
+    assert result["transaction"]["pending"] is False
+
+
+@pytest.mark.parametrize("unreachable", [False, True])
+def test_cs_act_presentation_and_cli_guidance_preserve_retired_and_game_exception_text(
+    unreachable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vnflight import cli, format as vnflight_format
+    from vnflight.handlers import finalize_act_presentation
+
+    monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+    result = dict(
+        _bridge_unreachable=unreachable,
+        transaction=dict(action_nonce="old", transaction_state="acceptance_unknown", pending=False, reason="outcome_unconfirmed"),
+    )
+    result = finalize_act_presentation(result, actionable_decision=False)
+    assert result["action_outcome"] == "unconfirmed"
+    assert "state()" in result["warning"] and "wait(" not in result["warning"]
+
+    error = "ValueError in state() while calling wait()"
+    assert cli._cli_result_guidance(dict(reason="game_exception", error=error))["error"] == error
+# ---------------------------------------------------------------------------
+# Discovery spaced launch paths, numeric SDK sorting, private launch-file
+# ACL/mode preservation across shim claim, and optional briefing fault isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_cr_discovered_launch_preserves_spaced_paths_and_sorts_numeric_sdk_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    from vnflight import lib
+
+    monkeypatch.setattr(lib, "IS_WINDOWS", windows)
+    root = tmp_path / "My Projects"
+    sdk = root / "renpy-8.10.0-sdk"
+    sdk.mkdir(parents=True)
+    exe = sdk / ("renpy.exe" if windows else "renpy.sh")
+    exe.touch()
+    game = root / "My Game"
+    (game / "game").mkdir(parents=True)
+    (game / "game" / "vnflight.rpy").touch()
+    discovered = lib.discover_games(str(root))
+    assert len(discovered) == 1
+    assert lib._parse_launch_cmd(discovered[0]["launch_cmd"]) == [
+        os.path.relpath(exe, root),
+        os.path.relpath(game, root),
+    ]
+
+    sdk_root = tmp_path / "sdks"
+    sdk_root.mkdir()
+    for version in ("8.9.0", "8.10.0", "8.10.2", "7.5.2"):
+        vdir = sdk_root / ("renpy-" + version + "-sdk")
+        vdir.mkdir()
+        (vdir / ("renpy.exe" if windows else "renpy.sh")).touch()
+    assert [entry["version"] for entry in lib._discover_sdks(sdk_root)] == [
+        "8.10.2",
+        "8.10.0",
+        "8.9.0",
+        "7.5.2",
+    ]
+
+
+def test_cr_launch_file_stays_private_before_and_after_shim_claim(tmp_path: Path) -> None:
+    from shim_spec_helpers import _launch_file_namespace
+    from vnflight.lib import _write_launch_payload
+
+    target = tmp_path / "vnflight_launch.json"
+    path, error = _write_launch_payload(
+        tmp_path, target, "http://127.0.0.1:8385", "secret", None, None, "launch"
+    )
+    assert error is None and path
+    _assert_private_dacl(target)
+    ns, _ = _launch_file_namespace(tmp_path)
+    assert ns["_vnf_claim_launch_file"](json.loads(target.read_text(encoding="utf-8")))
+    _assert_private_dacl(target)
+
+
+def _cr_unreadable_briefing_fixture(tmp_path: Path) -> None:
+    (tmp_path / "vnflight.json").write_text(
+        json.dumps(
+            {
+                "games": {
+                    "island": {"briefing_text": "Explore the island."},
+                    "inn": {"briefing": "inn.md"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "inn.md").write_text("Innkeeper’s introduction.", encoding="cp1252")
+
+
+@pytest.mark.parametrize("json_output", [True, False])
+def test_cr_unreadable_optional_briefing_isolates_error_per_game_in_discovery_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], json_output: bool
+) -> None:
+    from vnflight import cli, lib
+
+    _cr_unreadable_briefing_fixture(tmp_path)
+    games = {game["id"]: game for game in lib.discover_games(str(tmp_path))}
+    assert games["island"]["has_briefing"] and "briefing_error" not in games["island"]
+    assert not games["inn"]["has_briefing"] and "not valid UTF-8" in games["inn"]["briefing_error"]
+
+    argv = ["--games-dir", str(tmp_path), *(["--json"] if json_output else []), "games"]
+    args = cli.build_parser().parse_args(argv)
+    rc = cli.COMMAND_MAP[args.command](args, None)
+    out = capsys.readouterr().out
+    assert rc == 0
+    if json_output:
+        listed = {game["id"]: game for game in json.loads(out)["games"]}
+        assert listed["island"]["short_desc"] == "Explore the island."
+        assert "not valid UTF-8" in listed["inn"]["briefing_error"]
+    else:
+        assert "Explore the island." in out and "briefing unreadable" in out
+
+
+def test_cr_briefing_command_and_autodiscovery_isolate_invalid_utf8_briefings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from vnflight import cli, lib
+
+    _cr_unreadable_briefing_fixture(tmp_path)
+    for target_game, expected_rc, needle in (
+        ("island", 0, "Explore the island."),
+        ("inn", 1, "not valid UTF-8"),
+    ):
+        args = cli.build_parser().parse_args(
+            ["--games-dir", str(tmp_path), "--json", "briefing", target_game]
+        )
+        rc = cli.COMMAND_MAP[args.command](args, None)
+        payload = json.loads(capsys.readouterr().out)
+        assert rc == expected_rc
+        assert needle in payload["briefing" if expected_rc == 0 else "error"]
+
+    auto_root = tmp_path / "auto"
+    for name in ("alpha", "beta"):
+        (auto_root / name / "game").mkdir(parents=True)
+        (auto_root / name / "game" / "vnflight.rpy").write_text("", encoding="utf-8")
+    (auto_root / "alpha" / "game_briefing.md").write_bytes(b"Caf\xe9 story.")
+    (auto_root / "beta" / "game_briefing.md").write_text("Beta story.", encoding="utf-8")
+    discovered = {game["id"]: game for game in lib.discover_games(str(auto_root))}
+    assert discovered["beta"]["short_desc"] == "Beta story."
+    assert "not valid UTF-8" in discovered["alpha"]["briefing_error"]
+
+
+@pytest.mark.parametrize("live_field", ["launched_children", "provisional_children"])
+@pytest.mark.parametrize("nonlive_state", ["dead", "mismatch", "unknown"])
+def test_cr_abandon_unverified_refuses_live_children_and_allows_dead_reused_or_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_field: str, nonlive_state: str
+) -> None:
+    from vnflight import session_runtime as sr
+    from vnflight.client import BridgeClient
+    from vnflight.credentials import CredentialBinding, CredentialError, record_has_no_handoff, record_is_settled
+
+    br_url = "http://127.0.0.1:9678"
+    data_dir = tmp_path / "abandon_data"
+    monkeypatch.setenv("VNFLIGHT_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("VNFLIGHT_SESSION_ENVELOPE", raising=False)
+    monkeypatch.delenv("VNFLIGHT_PRINCIPAL", raising=False)
+    monkeypatch.setattr(
+        sr,
+        "probe_bridge",
+        lambda _u: {"bridge_launch_id": "br-off", "shim_protocol_version": sr.SHIM_PROTOCOL_VERSION},
+    )
+    sr.persist_operator_bridge(str(data_dir), CredentialBinding(br_url, "br-off"), "fixture-admin")
+    rt = sr.open_session(bridge_url=br_url)
+    monkeypatch.setattr(sr, "probe_bridge", lambda _u: None)
+    monkeypatch.setattr(BridgeClient, "_request", lambda *_a, **_kw: (0, {"error": "connection_failed"}))
+    child_rec = {"pid": 44441, "created_at": 10.0, "executable": str((tmp_path / "child.exe").resolve())}
+    prov_rec = {"pid": 44442, "created_at": 11.0, "executable": str((tmp_path / "helper.exe").resolve())}
+    rt.mutate(
+        lambda doc: doc["reservations"].update(
+            r1={
+                "game_id": "fixture-game",
+                "slot_id": 1,
+                "slot_token": "fixture-slot-token-0001",
+                "status": "pending",
+                "cleanup_pending": True,
+                "launched_children": [child_rec],
+                "provisional_children": [prov_rec],
+            }
+        )
+    )
+    live_pid = 44441 if live_field == "launched_children" else 44442
+    monkeypatch.setattr(sr, "owned_process_state", lambda rec: "alive" if rec["pid"] == live_pid else nonlive_state)
+    with pytest.raises(CredentialError, match="matching game process is alive"):
+        sr.abandon_unverified_cleanup(rt, "r1")
+    retained = rt.refresh()["reservations"]["r1"]
+    assert not record_is_settled(retained)
+    assert retained.get("launched_children") == [child_rec]
+    assert retained.get("provisional_children") == [prov_rec]
+
+    monkeypatch.setattr(sr, "owned_process_state", lambda _rec: nonlive_state)
+    sr.abandon_unverified_cleanup(rt, "r1")
+    settled = rt.refresh()["reservations"]["r1"]
+    assert record_is_settled(settled) and record_has_no_handoff(settled)
+    assert settled["cleanup_abandoned"]["last_observation"] == child_rec

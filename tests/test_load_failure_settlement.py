@@ -1,18 +1,44 @@
 """Load transfer is pending until its own native after_load boundary."""
 import json
-import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 
+import credential_helpers
+from credential_helpers import provision
 from engine_inventory import sdk_fact
+from in_memory_bridge_transport import InMemoryBridgeTransport, SimulatedTransportClock
 from test_nativeop_load_traces import load_pipeline
 from test_load_readiness import client, reader, frame
 from test_load_readiness_bridge import begin, ready
+from vnflight import (
+    act_settle,
+    bridge as bridge_mod,
+    cli,
+    client as client_mod,
+    handlers,
+    presentation_lane,
+    settle,
+)
 from vnflight.bridge import GameState
-from credential_helpers import shim_request
-from session_fixtures import agent_sessions
+
+
+@pytest.fixture(autouse=True)
+def _virtual_transport_clock(monkeypatch):
+    sim = SimulatedTransportClock()
+    for mod in (act_settle, bridge_mod, cli, client_mod, handlers, presentation_lane, settle):
+        if hasattr(mod, "time"):
+            monkeypatch.setattr(mod, "time", sim)
+    return sim
+
+
+def _now():
+    return client_mod.time.monotonic()
+
+
+def shim_request(client_obj, method, url, data=None, timeout=5.0):
+    return credential_helpers.shim_request(client_obj, method, url, data=data, timeout=timeout)
 
 
 FACTS = json.loads((Path(__file__).parent/'fixtures/load_failure_settlement_sdk.json').read_text())
@@ -258,50 +284,54 @@ def test_load_observer_does_not_rehold_a_delivered_late_receipt(monkeypatch):
 
 
 @pytest.mark.parametrize('version', ['7.4.11', '8.5.2'])
-def test_failed_load_http_recovery_then_native_load_never_claims_the_old_slot(agent_sessions, version):
-    fixture = agent_sessions[0]
-    c, peer = fixture.client, fixture.shim_client
-    game = fixture.server.slots.get(c.credential.binding.slot_id)
-    submitted = c.command('load', slot='1-checkpoint', _deadline=time.monotonic() + .2)
-    nonce = submitted['command_nonce']
-    assert submitted['pending'] and not submitted['applied']
-    code, delivery = shim_request(peer, 'GET', peer._url('/command'))
-    assert code == 200 and delivery['command']['nonce'] == nonce
-    ns, events, cache, _, calls, _, restart, delayed = sdk_load(version)
-    responses = []
-    def publish(event):
-        events.append(event)
-        peer.fixture_source_sequence += 1
-        wire = dict(event, _shim_instance=peer.fixture_shim_instance,
-                    _source_lane='story', _source_seq=peer.fixture_source_sequence)
-        responses.append(shim_request(peer, 'POST', peer._url('/event'), wire))
-    ns['_vnf_client'].push_event_sync = publish
-    with pytest.raises(delayed if version == '8.5.2' else restart) as caught:
-        ns['_vnf_cmd_load']('load', {'slot': '1-checkpoint', 'nonce': nonce})
-    if version == '8.5.2':
-        publish(cache[nonce])  # A leased replay can deliver the pending receipt.
-        observed = c.command('load', _nonce=nonce, _deadline=time.monotonic() + .2)
-        assert observed['pending'] and not observed['applied']
-        with pytest.raises(restart):
-            caught.value.perform_unfreeze()
-    assert all(code == 200 for code, response in responses), responses
-    failed = c.command('load', _nonce=nonce, _deadline=time.monotonic() + 1)
-    assert failed['reason'] == 'load_failed_label' and not failed['success']
-    assert c._pending_load is None and not game.pending_commands
-    # The native recovery reaches its own restored frame, never the old nonce.
-    ns['renpy'].game.log = object()
-    ns['_vnf_after_load_callback']()
-    restoration = game.get_state()['restoration']
-    assert restoration['command_nonce'] is None and 'slot' not in restoration
-    publish(ready(restore_id=restoration['restore_id'], nonce=None, pending=False))
-    recovered = c.command('load', _nonce=nonce, _deadline=time.monotonic() + 1)
-    assert not recovered['success'] and recovered['reason'] == 'load_failed_label'
-    assert calls == ['1-checkpoint']
-    fresh = c.command('load', slot='1-second', _deadline=time.monotonic() + .2)
-    assert fresh['pending'] and fresh['command_nonce'] != nonce
-    code, delivery = shim_request(peer, 'GET', peer._url('/command'))
-    assert code == 200 and delivery['command']['nonce'] == fresh['command_nonce']
-    assert delivery['command']['args'] == {'slot': '1-second'}
+def test_failed_load_http_recovery_then_native_load_never_claims_the_old_slot(tmp_path, monkeypatch, version):
+    transport = InMemoryBridgeTransport(tmp_path / 'bridge_failed_load').install(monkeypatch)
+    try:
+        c = provision(transport, 'owned-failed-load')
+        peer = c
+        game = transport.slots.get(c.credential.binding.slot_id)
+        submitted = c.command('load', slot='1-checkpoint', _deadline=_now() + .2)
+        nonce = submitted['command_nonce']
+        assert submitted['pending'] and not submitted['applied']
+        code, delivery = shim_request(peer, 'GET', peer._url('/command'))
+        assert code == 200 and delivery['command']['nonce'] == nonce
+        ns, events, cache, _, calls, _, restart, delayed = sdk_load(version)
+        responses = []
+        def publish(event):
+            events.append(event)
+            peer.fixture_source_sequence += 1
+            wire = dict(event, _shim_instance=peer.fixture_shim_instance,
+                        _source_lane='story', _source_seq=peer.fixture_source_sequence)
+            responses.append(shim_request(peer, 'POST', peer._url('/event'), wire))
+        ns['_vnf_client'].push_event_sync = publish
+        with pytest.raises(delayed if version == '8.5.2' else restart) as caught:
+            ns['_vnf_cmd_load']('load', {'slot': '1-checkpoint', 'nonce': nonce})
+        if version == '8.5.2':
+            publish(cache[nonce])  # A leased replay can deliver the pending receipt.
+            observed = c.command('load', _nonce=nonce, _deadline=_now() + .2)
+            assert observed['pending'] and not observed['applied']
+            with pytest.raises(restart):
+                caught.value.perform_unfreeze()
+        assert all(code == 200 for code, response in responses), responses
+        failed = c.command('load', _nonce=nonce, _deadline=_now() + 1)
+        assert failed['reason'] == 'load_failed_label' and not failed['success']
+        assert c._pending_load is None and not game.pending_commands
+        # The native recovery reaches its own restored frame, never the old nonce.
+        ns['renpy'].game.log = object()
+        ns['_vnf_after_load_callback']()
+        restoration = game.get_state()['restoration']
+        assert restoration['command_nonce'] is None and 'slot' not in restoration
+        publish(ready(restore_id=restoration['restore_id'], nonce=None, pending=False))
+        recovered = c.command('load', _nonce=nonce, _deadline=_now() + 1)
+        assert not recovered['success'] and recovered['reason'] == 'load_failed_label'
+        assert calls == ['1-checkpoint']
+        fresh = c.command('load', slot='1-second', _deadline=_now() + .2)
+        assert fresh['pending'] and fresh['command_nonce'] != nonce
+        code, delivery = shim_request(peer, 'GET', peer._url('/command'))
+        assert code == 200 and delivery['command']['nonce'] == fresh['command_nonce']
+        assert delivery['command']['args'] == {'slot': '1-second'}
+    finally:
+        transport.close()
 
 
 @pytest.mark.parametrize("change", ["redirect", "replace", "renamed", "unchanged"])

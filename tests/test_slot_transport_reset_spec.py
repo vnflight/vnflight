@@ -402,7 +402,7 @@ def test_st5_snapshot_isolation_and_retained_reset_evidence(tmp_path):
                 rg._durability.close(2)
 
 
-def test_st5_journal_superseded_recovery_distinguishes_never_dispatch(tmp_path, monkeypatch):
+def test_st5_journal_superseded_recovery_distinguishes_dispatched_state(tmp_path):
     def recovered(p: Path) -> GameState:
         g = GameState()
         g._transaction_log_path = str(p)
@@ -462,6 +462,8 @@ def test_st5_journal_superseded_recovery_distinguishes_never_dispatch(tmp_path, 
         finally:
             g_scan._durability.close()
 
+
+def test_st5_journal_failed_fsync_generation_fence_blocks(tmp_path, monkeypatch):
     # 2. Failed fsync generation fence blocks mutations, tolerates repeated sync failures without duplicating meta, and auto-recovers!
     mgr = SlotManager(storage_dir=str(tmp_path / "mgr"))
     gs = mgr.get(mgr.assign("owned_fixture"))
@@ -495,7 +497,7 @@ def test_st5_journal_superseded_recovery_distinguishes_never_dispatch(tmp_path, 
         gs._durability.close(3)
 
 
-def test_st5_journal_part_2(tmp_path, monkeypatch, simulated_host_time):
+def test_st5_journal_gamestate_load_transaction(tmp_path, monkeypatch, simulated_host_time):
     def recovered(p: Path) -> GameState:
         g = GameState()
         g._transaction_log_path = str(p)
@@ -594,13 +596,8 @@ def test_st5_log_rotation_starts_new_file_with_full_surface(tmp_path, monkeypatc
         game._durability.close()
 
 
-def test_st6_reset_reset_discarding_held_title_screen(tmp_path, monkeypatch):
-    from argparse import Namespace
-    from credential_helpers import scripted_credential
-    from test_load_readiness_bridge import ready
-    from vnflight import cli
+def test_st6_reset_discarding_held_title_screen():
     from vnflight.client import BridgeClient, STATUS_ONLY, preserve_prefetched_events
-    from vnflight.lib import ClientState
     def _wire_client(gs: GameState, url: str = "http://127.0.0.1:9591", cred=None) -> BridgeClient:
         c = BridgeClient(url, credential=cred)
         def get(path, params=None, timeout=3.0, **_kw):
@@ -638,6 +635,27 @@ def test_st6_reset_reset_discarding_held_title_screen(tmp_path, monkeypatch):
             assert bool([e for e in evs if e.get("event_gap")]) is held_story
         finally:
             gs_t._durability.close()
+
+
+def test_st6_reset_native_load_observed_non_polling(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from credential_helpers import scripted_credential
+    from host_spec_helpers import ready_bridge_load as ready
+    from vnflight import cli
+    from vnflight.client import BridgeClient, STATUS_ONLY, preserve_prefetched_events
+    from vnflight.lib import ClientState
+    def _wire_client(gs: GameState, url: str = "http://127.0.0.1:9591", cred=None) -> BridgeClient:
+        c = BridgeClient(url, credential=cred)
+        def get(path, params=None, timeout=3.0, **_kw):
+            if path != "/state":
+                return 404, None
+            p = params or {}
+            since = int(p.get("since", 0))
+            st = gs.get_state(since=since, include_transcript=not p.get("status_only"))
+            return 200, json.loads(json.dumps(st, default=str))
+        c._get = get
+        c._refresh_dynamic_slot = lambda: None
+        return c
 
     # 2. Native load observed via a non-polling `state` call (MCP or CLI restart) preserves floor & reports 1 unread gap.
     for entry in ("mcp", "cli"):
@@ -732,7 +750,7 @@ def test_st6_reset_capped_full_state_read_emits(monkeypatch):
 
 
 def test_st6_new_bridge_instance_refetches_first_rows_and_two_observers_native_load():
-    from test_load_readiness_bridge import ready
+    from host_spec_helpers import ready_bridge_load as ready
     from vnflight.client import BridgeClient
     from vnflight.format import build_wait_data
 
@@ -1160,8 +1178,8 @@ def test_st8_generation_bridgehandler_setup_closed_socket_headerconnecti(tmp_pat
 def test_st_superseded_load_outcomes_across_queued_begun_and_applied_states(
     monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
 ) -> None:
-    from test_load_readiness import client as load_client, frame, reader as load_reader
-    from test_load_readiness_bridge import begin, load_command
+    from host_spec_helpers import load_readiness_client as load_client, load_readiness_frame as frame, load_readiness_reader as load_reader
+    from host_spec_helpers import begin_bridge_load as begin, bridge_load_command as load_command
     from vnflight import client as client_mod
     from vnflight.action_outcome import action_verdict, transport_timeout_before_submission
     from vnflight.shim_schema import reason_category
@@ -1258,11 +1276,8 @@ def test_st_superseded_load_outcomes_across_queued_begun_and_applied_states(
     assert title_waiting({"status": "running", "screen": {}}) is False
 
 
-def test_st_reset_log_flush_load_receipt_requirement_and_recover_transport_refusals(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
-) -> None:
+def test_st_reset_chdir_gamestate_push_failinglog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any) -> None:
     from vnflight import handlers
-    from vnflight.action_outcome import action_outcome
     from vnflight.client import BridgeClient
 
     with monkeypatch.context() as mp:
@@ -1323,6 +1338,10 @@ def test_st_reset_log_flush_load_receipt_requirement_and_recover_transport_refus
     finally:
         game_ld._durability.close()
 
+
+def test_st_reset_handle_recover_reason_execution() -> None:
+    from vnflight import handlers
+    from vnflight.action_outcome import action_outcome
     def _tr_ctx(code: int, body: Any):
         rep = {"state": "suspended", "suspension_id": "s1", "retryable": True}
         return NS(client=NS(_get=lambda *_a, **_k: (200, rep), _post=lambda *_a, **_k: (code, body)))
@@ -1437,3 +1456,72 @@ def test_st5_sourced_restart_reset_carries_tail_story_while_client_reset_clears(
                 assert transcript_gap(3, gm.transcript_floor, gm.transcript_floor_reason) == (4, 7)
         finally:
             gm._durability.close(5)
+
+@pytest.mark.parametrize("failure", ["flush", "archive", "reset"])
+def test_st_failed_teardown_keeps_live_input_deliverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import copy
+    import os
+    from vnflight.bridge import SlotManager
+
+    manager = SlotManager(storage_dir=str(tmp_path), load_archives=False)
+    sid = manager.assign("fixture", game_pid=os.getpid())
+    game = manager.get(sid)
+    try:
+        game.set_pending_request(dict(type="input_request", id="name", prompt="Name?"))
+        ok, message = game.submit_action(
+            dict(
+                type="input",
+                request_id="name",
+                text="Mira",
+                instance_id=game.instance_id,
+                reset_generation=game.reset_generation,
+            )
+        )
+        assert ok, message
+        nonce = game.pending_action["input_nonce"]
+        before = copy.deepcopy(game.get_input_result("name"))
+        with monkeypatch.context() as patch:
+            if failure in ("flush", "reset"):
+                patch.setattr(game, "_flush_transaction_events", lambda: False)
+            elif failure == "archive":
+                game._act_transactions["prior"] = dict(action_nonce="prior", transaction_state="settled")
+                patch.setattr(manager, "_persist_transaction_archive", lambda *_a, **_kw: False)
+            if failure == "reset":
+                assert not game.reset()
+            else:
+                assert manager.free_with_status(sid) == (False, "persistence_failed")
+        assert manager.get(sid) is game and game._slot_phase == "open"
+        assert game.get_input_result("name") == before
+        game.push_event(
+            dict(type="input_resolved", request_id="name", success=True, value="Mira", input_nonce=nonce, resolved_by="agent")
+        )
+        assert game.get_input_result("name")["status"] == "resolved" and game.pending_request is None
+    finally:
+        game._durability.close()
+        game._close_log()
+
+
+@pytest.mark.parametrize("value", [[], {}, None, 1])
+def test_st_transport_state_shape_is_refused_without_mutation(value: Any) -> None:
+    game = GameState()
+    try:
+        with pytest.raises(ValueError, match="transport state"):
+            game.transport_status({"state": value})
+        assert game.transport_status()["state"] == "healthy"
+    finally:
+        game._durability.close()
+        game._close_log()
+
+
+@pytest.mark.parametrize("fields", [{"suspension_id": [1]}, {"suspension_id": {}}, {"retryable": "no"}])
+def test_st_transport_recovery_fields_have_usable_types(fields: dict[str, Any]) -> None:
+    game = GameState()
+    try:
+        with pytest.raises(ValueError):
+            game.transport_status(dict(state="suspended", **dict({"suspension_id": "one"}, **fields)))
+        assert game.transport_status()["state"] == "healthy"
+    finally:
+        game._durability.close()
+        game._close_log()

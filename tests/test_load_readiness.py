@@ -1,14 +1,34 @@
 """Load application and coherent frame readiness are separate boundaries."""
 from argparse import Namespace
 import copy
-import time
 
 import pytest
+from in_memory_bridge_transport import InMemoryBridgeTransport, SimulatedTransportClock
 from vnflight.client import BridgeClient
-from vnflight import cli, handlers
+from vnflight import (
+    act_settle,
+    bridge as bridge_mod,
+    cli,
+    client as client_mod,
+    format as fmt_mod,
+    handlers,
+    presentation_lane,
+    settle,
+)
 from vnflight.lib import ClientState
-from test_client_elapsed_clock import clock  # noqa: F401 (fixture)
-from test_session_runtime import running_bridge  # noqa: F401 (fixture)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    sim = SimulatedTransportClock()
+    for mod in (act_settle, bridge_mod, cli, client_mod, handlers, presentation_lane, settle):
+        if hasattr(mod, "time"):
+            monkeypatch.setattr(mod, "time", sim)
+    return sim
+
+
+def _now():
+    return client_mod.time.monotonic()
 
 
 def frame(*, ready=False, applied=True, nonce="load", restore_id="restore", rows=(), generation=2):
@@ -102,7 +122,7 @@ def test_pending_load_retry_observes_without_post(monkeypatch):
     c = client()
     reader(monkeypatch, c, [frame(ready=True)])
     monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    assert c.command("load", slot="checkpoint", _nonce="load", _deadline=time.monotonic() + .2)["presentation_ready"]
+    assert c.command("load", slot="checkpoint", _nonce="load", _deadline=_now() + .2)["presentation_ready"]
 
 
 @pytest.mark.parametrize("change", ["instance", "restoration"])
@@ -137,7 +157,7 @@ def test_pending_load_checkpoint_keeps_cross_batch_boundary(monkeypatch, tmp_pat
     d.cursor = c.cursor
     reader(monkeypatch, d, [frame(ready=True)])
     monkeypatch.setattr(d, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    result = d.command("load", _nonce="load", _deadline=time.monotonic() + .2)
+    result = d.command("load", _nonce="load", _deadline=_now() + .2)
     assert result["_load_boundary"] == 11
     assert [e["text"] for e in d._prefetched_events if e.get("type") == "narration"] == ["fresh"]
 
@@ -162,7 +182,7 @@ def test_cli_restores_pending_load_across_expected_generation_change(monkeypatch
     assert restored._pending_load["nonce"] == "load"
     reader(monkeypatch, restored, [frame(ready=True)])
     monkeypatch.setattr(restored, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    assert restored.command("load", _nonce="load", _deadline=time.monotonic() + .2)["success"]
+    assert restored.command("load", _nonce="load", _deadline=_now() + .2)["success"]
 
 
 @pytest.mark.parametrize('entry', ['client', 'cli'])
@@ -203,7 +223,7 @@ def test_same_instance_load_is_observed_before_any_new_submission(monkeypatch, t
         assert c._pending_load['nonce'] == 'load'
         reader(monkeypatch, c, [live])
         monkeypatch.setattr(c, '_send_command', lambda *a, **k: pytest.fail('Load re-executed'))
-        result = c.command('load', _nonce='load', _deadline=time.monotonic() + .02)
+        result = c.command('load', _nonce='load', _deadline=_now() + .02)
         assert result['success'] is (change is None)
         if change in {'generation', 'boundary', 'missing'}:
             assert result['mutation_may_have_applied']
@@ -235,7 +255,7 @@ def test_load_response_binds_restored_controls_for_immediate_number(monkeypatch,
     reader(monkeypatch, c, [state])
     monkeypatch.setattr(c, "screen", lambda **kwargs: {})
     ctx = handlers.HandlerContext(c)
-    result = handlers.handle_load(ctx, {"slot": "checkpoint", "command_nonce": "load", "_transport_deadline": time.monotonic() + 1})
+    result = handlers.handle_load(ctx, {"slot": "checkpoint", "command_nonce": "load", "_transport_deadline": _now() + 1})
     assert "Leave" in result["pending"]
     assert c.last_request_id == "menu"
     submissions = []
@@ -261,7 +281,7 @@ def test_load_delivers_fresh_after_load_once_before_restored_controls(monkeypatc
     reader(monkeypatch, c, [state])
     monkeypatch.setattr(c, "screen", lambda **kwargs: {})
     ctx = handlers.HandlerContext(c)
-    loaded = handlers.handle_load(ctx, {"slot": "checkpoint", "command_nonce": "load", "_transport_deadline": time.monotonic() + 1})
+    loaded = handlers.handle_load(ctx, {"slot": "checkpoint", "command_nonce": "load", "_transport_deadline": _now() + 1})
     assert loaded.get("text", "").count("Fresh after-load consequence.") == 1
     assert "Stay" in loaded["pending"]
     assert not [e for e in c._prefetched_events if e.get("text") == "Fresh after-load consequence."]
@@ -284,10 +304,10 @@ def test_pending_load_without_payload_proof_allows_only_nonce_observation(monkey
     c._pending_load["args"] = retained
     reader(monkeypatch, c, [frame(ready=True)])
     monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    result = c.command("load", slot="checkpoint", _nonce="load", _deadline=time.monotonic() + .2)
+    result = c.command("load", slot="checkpoint", _nonce="load", _deadline=_now() + .2)
     assert result["reason"] == "load_in_progress"
     assert c._pending_load is not None
-    assert c.command("load", _nonce="load", _deadline=time.monotonic() + .2)["success"]
+    assert c.command("load", _nonce="load", _deadline=_now() + .2)["success"]
 
 
 def test_load_post_503_retains_observation_and_never_reexecutes(monkeypatch):
@@ -299,11 +319,11 @@ def test_load_post_503_retains_observation_and_never_reexecutes(monkeypatch):
         posts.append(args)
         return 503, {"error": "Response lost after enqueue"}
     monkeypatch.setattr(c, "_post", post)
-    first = c.command("load", slot="first", _fresh_nonce="load", _deadline=time.monotonic() + .5)
+    first = c.command("load", slot="first", _fresh_nonce="load", _deadline=_now() + .5)
     assert first["acceptance_unknown"]
     assert c._pending_load["nonce"] == "load"
     reader(monkeypatch, c, [frame(ready=True)])
-    assert c.command("load", _nonce="load", _deadline=time.monotonic() + .5)["success"]
+    assert c.command("load", _nonce="load", _deadline=_now() + .5)["success"]
     assert len(posts) == 1
 
 
@@ -344,7 +364,7 @@ def test_retained_load_invalidation_blocks_retry_before_first_observation(monkey
                                              "superseded": True, "superseded_by": "reset"}]}
     reader(monkeypatch, c, [state])
     monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    result = c.command("load", _nonce="load", _deadline=time.monotonic() + .2)
+    result = c.command("load", _nonce="load", _deadline=_now() + .2)
     assert result["reason"] == "load_superseded"
     assert c._pending_load is None
 
@@ -361,8 +381,8 @@ def test_unaccepted_load_503_redelivers_exact_pinned_body_once(monkeypatch):
         return (503, {"error": "Not accepted"}) if len(posts) == 1 else (200, {"message": "Accepted"})
     monkeypatch.setattr(c, "_get", get)
     monkeypatch.setattr(c, "_post", post)
-    assert c.command("load", slot="first", _fresh_nonce="load", _deadline=time.monotonic() + .5)["acceptance_unknown"]
-    result = c.command("load", _nonce="load", _deadline=time.monotonic() + .5)
+    assert c.command("load", slot="first", _fresh_nonce="load", _deadline=_now() + .5)["acceptance_unknown"]
+    result = c.command("load", _nonce="load", _deadline=_now() + .5)
     assert result["presentation_ready"]
     assert posts == [{"name": "load", "nonce": "load", "args": {"slot": "first"},
                       "instance_id": "bridge", "reset_generation": 2, "command_replay_epoch": 0}] * 2
@@ -378,10 +398,10 @@ def test_pinned_redelivery_rejection_retires_unknown_load(monkeypatch, reason):
         posts.append(copy.deepcopy(body))
         return (503, {"error": "Not accepted"}) if len(posts) == 1 else (409, {"reason": reason, "error": "Timeline changed during admission"})
     monkeypatch.setattr(c, "_post", post)
-    c.command("load", slot="first", _fresh_nonce="load", _deadline=time.monotonic() + .5)
+    c.command("load", slot="first", _fresh_nonce="load", _deadline=_now() + .5)
     # A changed generation in the GET cannot refresh the submitted pins.
     reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 3, "event_counter": 10}])
-    result = c.command("load", _nonce="load", _deadline=time.monotonic() + .5)
+    result = c.command("load", _nonce="load", _deadline=_now() + .5)
     assert result["reason"] == reason
     assert c._pending_load is None
     assert posts[1] == posts[0]
@@ -416,7 +436,7 @@ def test_late_load_failure_receipt_ends_the_pending_load(monkeypatch):
     monkeypatch.setattr(c, "_send_command", lambda name, args=None, nonce=None, **k: sent.append(
         (name, args)) or (_ for _ in ()).throw(RuntimeError("sent")))
     with pytest.raises(RuntimeError):
-        c.command("load", slot="other", _deadline=time.monotonic() + .5)
+        c.command("load", slot="other", _deadline=_now() + .5)
     assert sent == [("load", {"slot": "other"})]
 
 
@@ -442,7 +462,7 @@ def test_resume_reads_kept_receipt_when_full_read_is_capped(monkeypatch):
         return 200, {"command_result": {"type": "command_result", "command": "load", "nonce": "load",
                                         "success": False, "error": "Save 'checkpoint' not found."}}
     monkeypatch.setattr(c, "_post", post)
-    result = c.command("load", _nonce="load", _deadline=time.monotonic() + .4)
+    result = c.command("load", _nonce="load", _deadline=_now() + .4)
     assert result["error"] == "Save 'checkpoint' not found."
     assert posts == [("/command-result", {"name": "load", "nonce": "load"})]
     assert c._pending_load is None
@@ -462,35 +482,48 @@ def test_uncapped_full_read_asks_no_receipt_store(monkeypatch):
 # applied restoration, superseded by the return to the title.
 
 @pytest.mark.parametrize("receipt", [True, False])
-def test_a_load_the_game_leaves_at_once_is_reported_applied(running_bridge, monkeypatch, receipt):  # noqa: F811
-    from scripted_game import Game
-    g = Game(running_bridge, "load-left-at-once", monkeypatch)
+def test_a_load_the_game_leaves_at_once_is_reported_applied(tmp_path, monkeypatch, receipt):
+    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["mcp"])
+    transport = InMemoryBridgeTransport(tmp_path / "bridge_left_at_once").install(monkeypatch)
     try:
-        g.ev("narration", text="Before the load.")
-        handlers.handle_tool(g.ctx, "wait", {"timeout": 1})
+        client_obj, shim_peer, gs = transport.provision_slot("load-left-at-once")
+        assert gs is not None
+        ctx = handlers.HandlerContext(client_obj)
+        shim_peer.push_event({"type": "narration", "text": "Before the load."})
+        handlers.handle_tool(ctx, "wait", {"timeout": 1})
 
-        def load(game, command):
-            nonce = command["nonce"]
-            game.ev("game_resumed", reason="load", restore_id="restore", command_nonce=nonce)
-            if receipt:  # The shim's success receipt: the load applied.
-                game.ev("command_result", command="load", nonce=nonce, success=True, slot="1-end",
-                        restore_id="restore", presentation_ready=False)
-            game.ev("left_to_title")
-        g.script["load"] = load
-        result = handlers.handle_tool(g.ctx, "load", {"slot": "1-end"})
+        def on_after_dispatch(method, path, status, _body):
+            if method == "POST" and path.endswith("/command") and status == 200:
+                cmd = gs.consume_command()
+                if cmd and cmd.get("name") == "load":
+                    nonce = cmd["nonce"]
+                    shim_peer.push_event({"type": "game_resumed", "reason": "load", "restore_id": "restore", "command_nonce": nonce})
+                    if receipt:
+                        shim_peer.push_event({
+                            "type": "command_result",
+                            "command": "load",
+                            "nonce": nonce,
+                            "success": True,
+                            "slot": "1-end",
+                            "restore_id": "restore",
+                            "presentation_ready": False,
+                        })
+                    shim_peer.push_event({"type": "left_to_title"})
+
+        transport.after_dispatch_hooks.append(on_after_dispatch)
+        result = handlers.handle_tool(ctx, "load", {"slot": "1-end"})
         text = handlers.render_tool_result_text(result)
         if not receipt:
-            # Nothing proves the load applied: its outcome stays unknown.
             assert result.get("outcome_unconfirmed") is True, result
             return
         assert result.get("success") is True and result.get("applied") is True, result
         assert result.get("outcome_unconfirmed") is not True and "unconfirmed" not in text.lower(), text
         assert "[Game loaded" in text and "[Returned to the title.]" in text, text
         assert text.index("[Game loaded") < text.index("[Returned to the title.]"), text
-        follow = handlers.render_tool_result_text(handlers.handle_tool(g.ctx, "wait", {"timeout": 1}))
+        follow = handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1}))
         assert "[Game loaded" not in follow and "[Returned to the title.]" not in follow, follow
     finally:
-        g.close()
+        transport.close()
 
 
 @pytest.mark.parametrize("ready", [True, False])
@@ -503,7 +536,7 @@ def test_recovered_superseded_load_says_whether_it_was_shown(monkeypatch, ready)
                  restoration_invalidations=[old],
                  restoration=dict(command_nonce="next", restore_id="second", boundary_seq=20))
     reader(monkeypatch, c, [state])
-    result = c.command("load", _nonce="load", _deadline=time.monotonic() + 1)
+    result = c.command("load", _nonce="load", _deadline=_now() + 1)
     assert result.get("applied") is True, result
     assert bool(result.get("left_before_ready")) is (not ready), result
     assert bool(result.get("left_after_ready")) is ready, result
@@ -531,7 +564,7 @@ def test_superseded_load_outcome_answers_only_its_own_slot(monkeypatch, applied,
     reader(monkeypatch, c, [dict(instance_id="bridge", reset_generation=3, event_counter=21,
                                  restoration_invalidations=[old])])
     monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    result = c.command("load", slot=requested, _nonce="load", _deadline=time.monotonic() + .2)
+    result = c.command("load", slot=requested, _nonce="load", _deadline=_now() + .2)
     if requested != "1-first":
         assert result["reason"] == "load_retry_payload_mismatch", result
         assert result["success"] is False and not result.get("applied"), result
@@ -553,7 +586,7 @@ def test_discarded_queued_load_answers_only_its_own_slot(monkeypatch, requested)
     c.instance_id, c._instance_reset_generation = game.instance_id, game.reset_generation
     _bridge_reader(monkeypatch, c, game)
     monkeypatch.setattr(c, "_send_command", lambda *a, **k: pytest.fail("Load re-executed"))
-    result = c.command("load", slot=requested, _nonce="load-1", _deadline=time.monotonic() + .2)
+    result = c.command("load", slot=requested, _nonce="load-1", _deadline=_now() + .2)
     assert result["reason"] == ("load_superseded_before_dispatch" if requested == "1-save"
                                 else "load_retry_payload_mismatch"), result
 
@@ -587,7 +620,7 @@ def test_failed_load_keeps_unread_story_a_capped_full_read_left_out(monkeypatch)
     assert game.get_state()["transcript_truncated"]  # The full read is capped.
     c = _capped_client(game)
     _bridge_reader(monkeypatch, c, game)
-    result = c.command("load", _nonce="missing", _deadline=time.monotonic() + 2)
+    result = c.command("load", _nonce="missing", _deadline=_now() + 2)
     assert result.get("error") == "No such slot.", result
     held = c._prefetched_events
     assert not [row for row in held if row.get("event_gap")], held[:2]

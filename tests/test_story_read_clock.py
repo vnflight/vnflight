@@ -143,7 +143,9 @@ def test_preview_needs_a_trackable_interaction_and_no_publication_refusal():
                                      ["Knock."] * 4, ["Room %d secured." % i for i in range(4)]])
 def test_growing_terminal_extends_the_read_until_the_menu(game, monkeypatch, passage):
     import threading
+    from vnflight import settle as settle_mod
     monkeypatch.setattr(handlers, "WAIT_IDLE_SECONDS", 2.0)
+    monkeypatch.setattr(settle_mod, "WAIT_IDLE_SECONDS", 2.0)
     g = game("growing-terminal")
     g.frame()
 

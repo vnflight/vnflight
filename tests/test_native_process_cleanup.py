@@ -54,7 +54,12 @@ def test_all_scoped_subprocess_helpers_use_the_job(method):
         assert target.subprocess is subprocess
         assert len(report['spawned_processes']) == 1
         assert ledger.finish()['owned_process_cleanup_verified']
-        assert report['process_job']['total_processes'] == 1
+        expected_total = (
+            2
+            if os.name == 'nt' and sys.implementation.name == 'cpython' and sys.prefix != sys.base_prefix
+            else 1
+        )
+        assert report['process_job']['total_processes'] == expected_total
     finally:
         ledger.finish()
 

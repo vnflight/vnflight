@@ -136,10 +136,15 @@ finally:
                 pass
             time.sleep(.05)
         assert saved is not None, 'Private creator did not publish its owned bridge'
+        from vnflight.process_ownership import adopt_spawned_process, capture_spawned_process
         path, record = Path(saved['path']), saved['process']
         owner = json.loads(path.with_suffix('.bridge.json').read_text(encoding='utf-8'))
-        current_creator = read_owned_process(creator.pid)
-        assert owner['creator_process']['pid'] == creator.pid
+        adopted_creator = adopt_spawned_process(
+            capture_spawned_process(creator),
+            owner['creator_process']['pid'],
+        )
+        assert adopted_creator is not None
+        current_creator = read_owned_process(adopted_creator['pid'])
         _assert_same_creator_process(owner['creator_process'], current_creator)
         assert owned_process_state(owner['creator_process']) == 'alive'
         assert session_runtime.prune_private_runtimes(tmp_path) == 0

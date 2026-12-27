@@ -39,8 +39,41 @@ def rewinding_game(server, monkeypatch, *, landing_delay, returned_from=3):
     return game
 
 
+def virtual_rewinding_game(server, monkeypatch, *, landing_delay, returned_from=3):
+    from scripted_game import VirtualGame, install_virtual_host_clock
+
+    clock = install_virtual_host_clock(monkeypatch, server=server)
+    monkeypatch.setitem(globals(), "time", clock)
+    game = VirtualGame(server, "rewinds", monkeypatch, clock)
+    game.hold = 0
+
+    def rewind(peer, command):
+        peer.hold += 1
+        line = "Landing line %d." % peer.hold
+        peer.ev("command_result", command="rewind", nonce=command["nonce"], success=True, error=None,
+                causal_boundary=True)
+
+        def finish():
+            peer.ev("game_resumed", reason="rollback", landed_after=dict(who=None, what=line),
+                    rewind_nonce=command["nonce"])
+            peer.ev("dialogue", character="Harper", text=line, mode="adv")
+            status = dict(HELD, rewind_hold=peer.hold, rewind_nonce=command["nonce"])
+            if peer.hold >= returned_from:
+                status["rewind_returned"] = True
+            peer.frame(status=status, new=True)
+
+        if landing_delay > 0:
+            peer.after(landing_delay, finish)
+        else:
+            finish()
+
+    game.script["rewind"] = rewind
+    game.frame(status=dict(HELD, rewind_hold=0))
+    return game
+
+
 def test_each_rewind_reply_names_its_own_landing_and_hold(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0.3)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0.3)
     try:
         replies = []
         for _ in range(3):
@@ -64,7 +97,7 @@ def _rewind(game, **params):
 
 
 def test_a_slow_landing_is_this_rewinds_not_the_previous_one(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=2.5)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=2.5)
     try:
         # The previous rewind came back to its start; this one moves.
         game.frame(status=dict(HELD, rewind_hold=0, rewind_returned=True), new=True)
@@ -77,7 +110,7 @@ def test_a_slow_landing_is_this_rewinds_not_the_previous_one(running_bridge, mon
 
 
 def test_a_rewind_recovered_after_later_rewinds_names_no_later_landing(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0.1)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0.1)
     try:
         _, first = _rewind(game)
         nonce = game.log[0]["nonce"]
@@ -100,7 +133,7 @@ def test_rewinds_sent_together_each_name_their_own_landing(running_bridge, monke
     monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
     # A batch: each call follows the previous reply within ~0.2 s while every
     # landing arrives seconds after its receipt.
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=1.5)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=1.5)
     try:
         texts = []
         for gap in (0.0, 0.2, 0.02):
@@ -250,7 +283,7 @@ def test_the_same_nonce_always_describes_the_same_landing(running_bridge, monkey
 
 
 def test_without_a_kept_landing_the_reply_points_to_state(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0.1)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0.1)
     original = game.script["rewind"]
 
     def untagged(peer, command):
@@ -298,7 +331,7 @@ def test_three_rewinds_sent_together_holds_11_to_13(running_bridge, monkeypatch)
     monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
     # Three rewinds arrive about 0.1 s apart and run in order.
     # The third returns to its starting point.
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0.05, returned_from=13)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0.05, returned_from=13)
     game.hold = 10
     try:
         texts = []
@@ -331,7 +364,7 @@ def _act(game, target):
 
 
 def test_a_restored_menu_is_acted_on_by_the_number_the_rewind_printed(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0)
     game.script["rewind"] = lambda peer, command: _menu_landing(peer, command, 1)
     game.script["act"] = lambda peer, command: peer.ack_choice(command, "Second gate")
     try:
@@ -484,7 +517,7 @@ def test_a_menu_landing_read_back_says_it_landed_on_a_menu(running_bridge, monke
 
 
 def test_a_shim_that_tags_no_landing_is_not_waited_out(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0)
 
     def untagged(peer, command):
         peer.hold += 1
@@ -586,10 +619,18 @@ def test_what_the_rewind_did_survives_a_failed_screen_read(running_bridge, monke
 def _menu_rewind_after(peer, command, delay):
     nonce = command["nonce"]
     peer.ev("command_result", command="rewind", nonce=nonce, success=True)
-    time.sleep(delay)
-    peer.ev("game_resumed", reason="rollback", rewind_nonce=nonce)
-    peer.ev("narration", text="The toll has doubled.")
-    peer.menu("restored", ["Pay toll", "Turn back"], status=dict(HELD, rewind_nonce=nonce, rewind_hold=1))
+
+    def emit():
+        peer.ev("game_resumed", reason="rollback", rewind_nonce=nonce)
+        peer.ev("narration", text="The toll has doubled.")
+        peer.menu("restored", ["Pay toll", "Turn back"], status=dict(HELD, rewind_nonce=nonce, rewind_hold=1))
+
+    if hasattr(peer, "after") and delay > 0:
+        peer.after(delay, emit)
+    else:
+        if delay > 0:
+            time.sleep(delay)
+        emit()
 
 
 def _keep_landing_reads(game, monkeypatch, kept, before=None):
@@ -644,7 +685,7 @@ def test_a_menu_landing_points_to_state_for_its_controls(running_bridge, monkeyp
 
 
 def test_reads_after_the_landing_fit_the_response_deadline(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0)
     game.script["rewind"] = lambda p, c: _menu_rewind_after(p, c, 0.7)
     get = game.client._get
     reads = []
@@ -725,7 +766,7 @@ def test_an_empty_screen_read_keeps_what_the_rewind_did(running_bridge, monkeypa
 
 
 def test_a_players_own_hold_does_not_stand_in_for_a_slow_landing(running_bridge, monkeypatch):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0)
     landing = game.script["rewind"]
 
     def rewind(peer, command):
@@ -735,10 +776,13 @@ def test_a_players_own_hold_does_not_stand_in_for_a_slow_landing(running_bridge,
         nonce = command["nonce"]
         peer.ev("command_result", command="rewind", nonce=nonce, success=True)
         peer.frame(status=dict(HELD, rewind_hold=7), new=True)
-        time.sleep(1.5)
-        peer.ev("game_resumed", reason="rollback", rewind_nonce=nonce)
-        peer.ev("dialogue", character="Harper", text="The slow landing.", mode="adv")
-        peer.frame(status=dict(HELD, rewind_hold=8, rewind_nonce=nonce), new=True)
+
+        def finish():
+            peer.ev("game_resumed", reason="rollback", rewind_nonce=nonce)
+            peer.ev("dialogue", character="Harper", text="The slow landing.", mode="adv")
+            peer.frame(status=dict(HELD, rewind_hold=8, rewind_nonce=nonce), new=True)
+
+        peer.after(1.5, finish)
 
     game.script["rewind"] = rewind
     try:
@@ -751,7 +795,7 @@ def test_a_players_own_hold_does_not_stand_in_for_a_slow_landing(running_bridge,
 
 @pytest.mark.parametrize("abandoned_by", ["released", "player_rollback", "load"])
 def test_a_landing_that_will_not_be_kept_is_not_waited_out(running_bridge, monkeypatch, abandoned_by):  # noqa: F811
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0)
 
     def rewind(peer, command):
         nonce = command["nonce"]
@@ -1060,14 +1104,16 @@ def test_an_act_never_releases_a_newer_rewinds_hold(running_bridge, monkeypatch)
 def test_a_slow_act_confirmed_in_its_reply_releases_its_hold(running_bridge, monkeypatch):  # noqa: F811
     """Confirmed only by the reply's settle, the act still releases the hold it was admitted on."""
     from scripted_game import AUTO
-    game = rewinding_game(running_bridge, monkeypatch, landing_delay=0)
+    game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0)
     game.script["rewind"] = lambda peer, command: _menu_landing(peer, command, 1)
 
     def act(peer, command):
-        time.sleep(2.6)
-        peer.ack_choice(command, "Second gate")
-        peer.ev("narration", text="Branch started.")
-        peer.frame(status=dict(HELD, rewind_hold=1), new=True)
+        def finish():
+            peer.ack_choice(command, "Second gate")
+            peer.ev("narration", text="Branch started.")
+            peer.frame(status=dict(HELD, rewind_hold=1), new=True)
+
+        peer.after(2.6, finish)
 
     def release(peer, command):
         released = command["args"]["hold"] == 1

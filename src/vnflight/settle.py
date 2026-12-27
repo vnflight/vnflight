@@ -2,63 +2,36 @@
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 from contextvars import ContextVar
-from dataclasses import dataclass
 import inspect
 import re
 import sys
 import time
-from typing import Any, Callable, TypeVar
+from types import SimpleNamespace
 
 from .act_settle import (
-    ACT_STORY_PAUSE_SECONDS,
-    STORY_CAP_SECONDS,
-    STORY_COMPOSITION_SECONDS,
-    WAIT_IDLE_SECONDS,
-    _ACT_POST_ACTION_MIN_WAIT_FLOOR,
-    _ACT_PRE_GAMEPLAY_WAIT_SECONDS,
-    _ACT_SETTLE_CONTINUE,
-    _ACT_SETTLE_QUIET_SECONDS,
-    _ACT_SETTLE_STORY_HANDBACK,
-    _ACT_STORY_HANDBACK_SECONDS,
-    _ActSettleEvidence,
-    _STORY_ENTRY_LABELS,
-    _act_settle_positive_verdict,
-    _act_settle_verdict,
-    _post_action_sample_is_after,
-    navigation_receipt_completed,
-    story_handback_seconds,
+    ACT_STORY_PAUSE_SECONDS, STORY_CAP_SECONDS, STORY_COMPOSITION_SECONDS, WAIT_IDLE_SECONDS,
+    _ACT_POST_ACTION_MIN_WAIT_FLOOR, _ACT_PRE_GAMEPLAY_WAIT_SECONDS, _ACT_SETTLE_CONTINUE,
+    _ACT_SETTLE_QUIET_SECONDS, _ACT_SETTLE_STORY_HANDBACK, _ACT_STORY_HANDBACK_SECONDS,
+    _ActSettleEvidence, _STORY_ENTRY_LABELS, _act_settle_positive_verdict, _act_settle_verdict,
+    _post_action_sample_is_after, navigation_receipt_completed, story_handback_seconds,
     text_follows_remaining,
 )
 from .action_surface import (
-    _utility_selection_signature,
-    auto_reading_line,
-    line_awaits_click,
-    line_held_by_playback,
-    playback_in_progress,
-    playback_shortcut,
-    screen_signature,
-    selectable_row,
+    _utility_selection_signature, auto_reading_line, line_awaits_click, line_held_by_playback,
+    playback_in_progress, playback_shortcut, screen_signature, selectable_row,
     utility_selection_signature,
 )
 from .call_scope import cancellation_requested
 from .delivery_ownership import ActionDeliveryOwnership
 from .format import (
-    PresentedSurface,
-    _button_category_value,
-    _button_display_label,
-    _categorize_button,
-    _is_suppressed_pending_choice,
-    _normalize_label,
-    categorize_buttons_indexed,
-    get_category_meta,
-    has_selectable_prompt_button,
-    interaction_is_numbered_control,
-    presented_controls,
+    PresentedSurface, _button_category_value, _button_display_label, _categorize_button,
+    _is_suppressed_pending_choice, _normalize_label, categorize_buttons_indexed, get_category_meta,
+    has_selectable_prompt_button, interaction_is_numbered_control, presented_controls,
 )
 from .presented_table import _pending_request_id, same_row
-
-T = TypeVar("T")
 
 _STORY_TRANSITION_DRAIN_CHUNK_SECONDS = 8.0
 _SUCCESSOR_DECISION_CATEGORIES = ("choices", "topics", "shop")
@@ -109,12 +82,7 @@ def restore_prefetched_events(client: Any, events: list[dict]) -> None:
         pass
 
 
-def poll_preserving_events(
-    client: Any,
-    *,
-    timeout: float = 0.0,
-    include_prefetched: bool = True,
-) -> list[dict]:
+def poll_preserving_events(client: Any, *, timeout: float=0.0, include_prefetched: bool=True) -> list[dict]:
     """Poll a client without consuming events from the caller's next wait."""
     events = client.poll(timeout=timeout, include_prefetched=include_prefetched)
     restore_prefetched_events(client, events)
@@ -128,22 +96,10 @@ def rendered_state_signature(rendered: dict | None) -> tuple:
     pending = data.get("pending") or {}
     buttons = data.get("buttons") or []
     return (
-        data.get("status"),
-        pending.get("id"),
-        tuple(
-            (
-                b.get("label"),
-                b.get("screen", ""),
-                bool(b.get("disabled")),
-            )
-            for b in buttons
-        ),
-        rendered.get("text"),
-        rendered.get("pending"),
-        rendered.get("buttons"),
-        rendered.get("brief"),
-        rendered.get("_footer"),
-        utility_selection_signature(data.get("_interactions") or []),
+        data.get("status"), pending.get("id"),
+        tuple((b.get("label"), b.get("screen", ""), bool(b.get("disabled"))) for b in buttons),
+        rendered.get("text"), rendered.get("pending"), rendered.get("buttons"), rendered.get("brief"),
+        rendered.get("_footer"), utility_selection_signature(data.get("_interactions") or []),
         utility_selection_signature(buttons),
     )
 
@@ -181,10 +137,7 @@ def rendered_action_surface_signature(rendered: dict | None) -> tuple:
             else (str(c), False)
             for c in pending.get("choices") or []
         ),
-        tuple(
-            (b.get("label"), b.get("screen", ""), bool(b.get("disabled")))
-            for b in buttons
-        ),
+        tuple((b.get("label"), b.get("screen", ""), bool(b.get("disabled"))) for b in buttons),
         rendered.get("pending") or "",
         rendered.get("buttons") or "",
         utility_selection_signature(data.get("_interactions") or []),
@@ -194,21 +147,7 @@ def rendered_action_surface_signature(rendered: dict | None) -> tuple:
     )
 
 
-def wait_for_stable_change(
-    *,
-    fetch: Callable[[], T | None],
-    signature: Callable[[T | None], tuple],
-    initial: T | None = None,
-    initial_signature: tuple | None = None,
-    timeout: float = 3.0,
-    settle_delay: float = 0.6,
-    poll_interval: float = 0.3,
-    accept: Callable[[T], bool] | None = None,
-    return_initial_when_stable: bool = False,
-    interrupted: Callable[[], bool] | None = None,
-    clock: Callable[[], float] | None = None,
-    sleep: Callable[[float], None] | None = None,
-) -> T | None:
+def wait_for_stable_change(*, fetch: Callable[[], T | None], signature: Callable[[T | None], tuple], initial: T | None=None, initial_signature: tuple | None=None, timeout: float=3.0, settle_delay: float=0.6, poll_interval: float=0.3, accept: Callable[[T], bool] | None=None, return_initial_when_stable: bool=False, interrupted: Callable[[], bool] | None=None, clock: Callable[[], float] | None=None, sleep: Callable[[float], None] | None=None) -> T | None:
     """Return the latest value after it changes and remains stable briefly."""
     _now = time.monotonic if clock is None else clock
     _sleep = time.sleep if sleep is None else sleep
@@ -263,25 +202,15 @@ class StoryWindow:
 
     _DIGIT_RUN_RE = re.compile(r"\d+")
 
-    def __init__(
-        self,
-        since: float | None,
-        seconds: float,
-        idle_seconds: float | None,
-        *,
-        now: float | None = None,
-        clock: Callable[[], float] | None = None,
-    ) -> None:
+    def __init__(self, since: float | None, seconds: float, idle_seconds: float | None, *, now: float | None=None, clock: Callable[[], float] | None=None) -> None:
         self._clock = clock
         self.started = since
         self.seconds = seconds
         self.idle_seconds = idle_seconds
-        self.last_activity = (
-            (time.monotonic() if clock is None else clock()) if now is None else now
-        )
-        self.last_story: float | None = None
-        self._screen_lines: dict[str, None] = {}
-        self._panels: dict[tuple[str, ...], tuple[Any, ...]] = {}
+        self.last_activity = ((time.monotonic() if clock is None else clock()) if now is None else now)
+        self.last_story = None
+        self._screen_lines = {}
+        self._panels = {}
 
     def new_story(self, event: dict) -> bool:
         """Clock evidence only. Always deliver the original, unfiltered batch."""
@@ -342,48 +271,25 @@ class StoryWindow:
         return min(self.started + self.seconds, self.last_activity + self.idle_seconds)
 
 
-STORY_READ: ContextVar[StoryWindow | None] = ContextVar("story_read", default=None)
+STORY_READ = ContextVar("story_read", default=None)
 
 
 class WaitStoryHandback:
     """Deliver batches to the caller first, then test story and decision boundaries."""
 
     _STORY_EVENT_TYPES = (
-        "narration",
-        "dialogue",
-        "notification",
-        "auto_skipped",
-        "screen_text",
-        "screen_content",
+        "narration", "dialogue", "notification", "auto_skipped", "screen_text", "screen_content",
     )
     _DECISION_EVENT_TYPES = (
-        "choice_request",
-        "input_request",
-        "left_to_title",
-        "process_exiting",
-        "process_gone",
+        "choice_request", "input_request", "left_to_title", "process_exiting", "process_gone",
         "reservation_ended",
     )
     _RESOLVED_EVENT_TYPES = (
-        "choice_resolved",
-        "choice_withdrawn",
-        "request_resolved",
-        "input_resolved",
+        "choice_resolved", "choice_withdrawn", "request_resolved", "input_resolved",
     )
     caption_probe: str | None = None
 
-    def __init__(
-        self,
-        inner: Callable[[Any], Any] | None,
-        *,
-        seconds: float,
-        armed: bool,
-        since: float | None = None,
-        idle_seconds: float | None = None,
-        answered_requests: tuple = (),
-        window: StoryWindow | None = None,
-        clock: Callable[[], float] | None = None,
-    ) -> None:
+    def __init__(self, inner: Callable[[Any], Any] | None, *, seconds: float, armed: bool, since: float | None=None, idle_seconds: float | None=None, answered_requests: tuple=(), window: StoryWindow | None=None, clock: Callable[[], float] | None=None) -> None:
         self._clock = clock
         self._answered_requests = answered_requests
         self._inner = inner
@@ -395,7 +301,7 @@ class WaitStoryHandback:
         self.idle_fired = False
         self.fired = False
 
-    def _now(self, now: float | None = None) -> float:
+    def _now(self, now: float | None=None) -> float:
         if now is not None:
             return now
         return time.monotonic() if self._clock is None else self._clock()
@@ -412,7 +318,7 @@ class WaitStoryHandback:
             and not pending.get("_auto_advancing")
         )
 
-    def poll_budget(self, remaining: float, *, now: float | None = None) -> float:
+    def poll_budget(self, remaining: float, *, now: float | None=None) -> float:
         if self.caption_probe:
             return remaining
         if self._armed and self.window.idle_seconds is not None:
@@ -424,7 +330,7 @@ class WaitStoryHandback:
             return min(remaining, max(0.1, until - self._now(now)))
         return remaining
 
-    def __call__(self, batch: Any, *, now: float | None = None) -> bool | None:
+    def __call__(self, batch: Any, *, now: float | None=None) -> bool | None:
         if self._inner is not None:
             inner_verdict = self._inner(batch)
             if inner_verdict:
@@ -471,9 +377,7 @@ class WaitStoryHandback:
 # ---------------------------------------------------------------------------
 
 
-def _is_story_decision_button(
-    btn: object, categories: tuple = ("choices", "topics")
-) -> bool:
+def _is_story_decision_button(btn: object, categories: tuple=('choices', 'topics')) -> bool:
     """An enabled screen button that offers a story decision (choices, topics)."""
     return (
         isinstance(btn, dict)
@@ -494,11 +398,7 @@ def _decision_button_labels(rendered: dict | None) -> frozenset[str]:
     )
 
 
-def _button_decision_successor(
-    rendered: dict | None,
-    pre_rendered: dict | None,
-    pre_left: bool = False,
-) -> bool:
+def _button_decision_successor(rendered: dict | None, pre_rendered: dict | None, pre_left: bool=False) -> bool:
     """Does *rendered* draw a new decision as buttons, not the pre-click one?"""
     shown = _decision_button_labels(rendered)
     return bool(shown) and (pre_left or shown != _decision_button_labels(pre_rendered))
@@ -548,7 +448,7 @@ def _rendered_successor_controls(rendered: dict) -> bool:
         else []
     )
 
-    def paired_button(row: Any) -> dict | None:
+    def paired_button(row):
         if not isinstance(row, dict) or row.get("source") != "button":
             return None
         if row.get("id") is not None:
@@ -562,7 +462,7 @@ def _rendered_successor_controls(rendered: dict) -> bool:
             ]
         return matches[0] if len(matches) == 1 else None
 
-    def numbered_control(row: Any) -> bool:
+    def numbered_control(row):
         button = paired_button(row)
         if button is not None:
             return any(same_row(button, shown) for shown in numbered)
@@ -610,14 +510,9 @@ def _rendered_has_script_story(rendered: dict | None) -> bool:
 def _visible_output_signature(rendered: dict | None) -> tuple:
     rendered = rendered or {}
     return (
-        rendered.get("text") or "",
-        tuple(repr(item) for item in (rendered.get("story") or [])),
-        rendered.get("screen_text") or "",
-        rendered.get("pending") or "",
-        rendered.get("buttons") or "",
-        rendered.get("brief") or "",
-        rendered.get("status") or "",
-        rendered.get("_footer") or "",
+        rendered.get("text") or "", tuple(repr(item) for item in (rendered.get("story") or [])),
+        rendered.get("screen_text") or "", rendered.get("pending") or "", rendered.get("buttons") or "",
+        rendered.get("brief") or "", rendered.get("status") or "", rendered.get("_footer") or "",
         bool(rendered.get("stream_closed")),
     )
 
@@ -630,28 +525,15 @@ def _has_game_menu_controls(rendered: dict | None) -> bool:
     )
 
 
-def _action_surface_changed(
-    rendered: dict | None,
-    pre_surface_sig: tuple | None,
-    *,
-    game_menu: bool = False,
-) -> bool:
+def _action_surface_changed(rendered: dict | None, pre_surface_sig: tuple | None, *, game_menu: bool=False) -> bool:
     if not isinstance(rendered, dict) or pre_surface_sig is None:
         return False
-    if not (
-        _meaningful_rendered_output(rendered)
-        or (game_menu and _has_game_menu_controls(rendered))
-    ):
+    if not (_meaningful_rendered_output(rendered) or (game_menu and _has_game_menu_controls(rendered))):
         return False
     return rendered_action_surface_signature(rendered) != pre_surface_sig
 
 
-def _rendered_surface_left_pre_act_screen(
-    rendered: dict | None,
-    pre_surface_sig: tuple | None,
-    *,
-    game_menu: bool = False,
-) -> bool:
+def _rendered_surface_left_pre_act_screen(rendered: dict | None, pre_surface_sig: tuple | None, *, game_menu: bool=False) -> bool:
     """True when *rendered* is a new actionable surface, not the pre-act one."""
     if not isinstance(rendered, dict):
         return False
@@ -666,7 +548,7 @@ def _rendered_surface_left_pre_act_screen(
 def _rendered_choice_labels(rendered: dict | None) -> list[str]:
     data = (rendered or {}).get("_data") or {}
     pending = data.get("pending") or {}
-    labels: list[str] = []
+    labels = []
     if isinstance(pending, dict):
         for choice in pending.get("choices") or []:
             label = choice.get("label") if isinstance(choice, dict) else choice
@@ -686,7 +568,7 @@ def _rendered_choice_labels(rendered: dict | None) -> list[str]:
 
 def _rendered_button_labels(rendered: dict | None) -> list[str]:
     data = (rendered or {}).get("_data") or {}
-    labels: list[str] = []
+    labels = []
     for button in data.get("buttons") or []:
         label = button.get("label") if isinstance(button, dict) else button
         label = str(label or "").strip()
@@ -708,10 +590,7 @@ def _rendered_has_map_buttons(rendered: dict | None) -> bool:
     return False
 
 
-def _rendered_buttons_repeat_pre_choices(
-    rendered: dict | None,
-    pre_rendered: dict | None,
-) -> bool:
+def _rendered_buttons_repeat_pre_choices(rendered: dict | None, pre_rendered: dict | None) -> bool:
     pre_labels = set(_rendered_choice_labels(pre_rendered))
     btn_labels = set(_rendered_button_labels(rendered))
     return bool(pre_labels and btn_labels and pre_labels <= btn_labels)
@@ -756,20 +635,12 @@ def _pending_auto_advancing(rendered: dict) -> bool:
     )
 
 
-def _only_menu_shortcut(
-    rendered: dict,
-    *,
-    include_navigation: bool = False,
-    toolbar: bool = False,
-) -> bool:
+def _only_menu_shortcut(rendered: dict, *, include_navigation: bool=False, toolbar: bool=False) -> bool:
     data = rendered.get("_data") or {}
     if any(
         data.get(k)
         for k in (
-            "_live_prompt_screens",
-            "_overlay_active",
-            "_modal_overlay_screens",
-            "timed_choice",
+            "_live_prompt_screens", "_overlay_active", "_modal_overlay_screens", "timed_choice",
             "pending",
         )
     ):
@@ -831,7 +702,7 @@ def _delivered_rollback_hold(rendered: dict) -> bool:
     )
 
 
-def _rendered_game_controls(rendered: dict, *, compact_only: bool = False) -> bool:
+def _rendered_game_controls(rendered: dict, *, compact_only: bool=False) -> bool:
     """Does the reply list buttons beyond persistent navigation and HUD info?"""
     data = rendered.get("_data") or {}
     if "buttons" not in data:
@@ -877,11 +748,7 @@ def _rendered_game_controls(rendered: dict, *, compact_only: bool = False) -> bo
     )
 
 
-def _story_tail_has_boundary(
-    rendered: dict,
-    *,
-    allow_derived_terminal: bool = False,
-) -> bool:
+def _story_tail_has_boundary(rendered: dict, *, allow_derived_terminal: bool=False) -> bool:
     """True when a story-tail drain reached a real presentation boundary."""
     del allow_derived_terminal
     if (
@@ -899,9 +766,7 @@ def _story_tail_has_boundary(
         return _has_actionable_rendered_state(rendered)
     if _pending_auto_advancing(rendered):
         return False
-    return _rendered_numbered_controls(rendered) or _rendered_game_controls(
-        rendered, compact_only=True
-    )
+    return _rendered_numbered_controls(rendered) or _rendered_game_controls(rendered, compact_only=True)
 
 
 def wait_reached_stop(result: dict) -> bool:
@@ -945,14 +810,12 @@ def _before_first_line(rendered: dict) -> bool:
 def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:
     """Does *rendered* offer something to operate that the pre-act screen did not?"""
 
-    def parts(render: Any) -> tuple[list[dict], list[Any]]:
+    def parts(render):
         if not isinstance(render, dict):
             return [], []
         data = render.get("_data") if isinstance(render.get("_data"), dict) else {}
         buttons = list(render.get("buttons") or []) + list(data.get("buttons") or [])
-        controls = list(render.get("input_controls") or []) + list(
-            data.get("input_controls") or []
-        )
+        controls = list(render.get("input_controls") or []) + list(data.get("input_controls") or [])
         return [b for b in buttons if isinstance(b, dict)], controls
 
     buttons, controls = parts(rendered)
@@ -960,7 +823,7 @@ def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:
         return True
     enabled = [b for b in buttons if b.get("label") and selectable_row(b)]
     labels = {_normalize_label(str(b["label"])) for b in enabled}
-    categories: dict[str, str] = {}
+    categories = {}
     try:
         for category, rows in categorize_buttons_indexed(enabled).items():
             for row in rows:
@@ -987,7 +850,7 @@ def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:
     return False
 
 
-def _rendered_text_follows(client: Any, rendered: dict, now: float | None = None) -> bool:
+def _rendered_text_follows(client: Any, rendered: dict, now: float | None=None) -> bool:
     """Is this reply's surface one whose declared text is still on its way?"""
     data = rendered.get("_data") or {}
     marker = rendered.get("_text_follows") or data.get("_text_follows")
@@ -1000,14 +863,7 @@ def _rendered_text_follows(client: Any, rendered: dict, now: float | None = None
     return text_follows_remaining(marker, seen, time.monotonic() if now is None else now) > 0
 
 
-def _button_runs_start_action(
-    result: dict,
-    pre_rendered: dict | None,
-    *,
-    button_context: bool = False,
-    target: object = None,
-    actions: frozenset[str] = frozenset({"Start"}),
-) -> bool:
+def _button_runs_start_action(result: dict, pre_rendered: dict | None, *, button_context: bool=False, target: object=None, actions: frozenset[str]=frozenset({'Start'})) -> bool:
     """Does the clicked button run Ren'Py's Start(), whatever its label says?"""
     resolved = result.get("resolved_as")
     if resolved != "button" and not (resolved is None and button_context):
@@ -1066,12 +922,7 @@ def _float_param(params: dict, *keys: str, default: float) -> float:
     return default
 
 
-def _story_transition_drain_deadline(
-    params: dict,
-    default: float = STORY_CAP_SECONDS,
-    *,
-    now: float | None = None,
-) -> float:
+def _story_transition_drain_deadline(params: dict, default: float=STORY_CAP_SECONDS, *, now: float | None=None) -> float:
     current_now = time.monotonic() if now is None else now
     followup_timeout = params.get("timeout", default)
     try:
@@ -1079,9 +930,7 @@ def _story_transition_drain_deadline(
     except (TypeError, ValueError):
         followup_timeout = default
     hard_cap = _float_param(
-        params,
-        "_story_transition_hard_timeout",
-        "story_transition_hard_timeout",
+        params, "_story_transition_hard_timeout", "story_transition_hard_timeout",
         default=STORY_CAP_SECONDS,
     )
     deadline = current_now + min(max(0.1, followup_timeout), max(0.1, hard_cap))
@@ -1091,17 +940,10 @@ def _story_transition_drain_deadline(
     return deadline
 
 
-def _story_transition_idle_deadline(
-    params: dict,
-    hard_deadline: float,
-    *,
-    now: float | None = None,
-) -> float:
+def _story_transition_idle_deadline(params: dict, hard_deadline: float, *, now: float | None=None) -> float:
     current_now = time.monotonic() if now is None else now
     idle_seconds = _float_param(
-        params,
-        "_story_transition_idle_timeout",
-        "story_transition_idle_timeout",
+        params, "_story_transition_idle_timeout", "story_transition_idle_timeout",
         default=WAIT_IDLE_SECONDS,
     )
     if idle_seconds <= 0:
@@ -1110,18 +952,11 @@ def _story_transition_idle_deadline(
     return min(hard_deadline, window.deadline if window else current_now + idle_seconds)
 
 
-def _story_transition_wait_params(
-    params: dict,
-    hard_deadline: float,
-    idle_deadline: float,
-    *,
-    now: float | None = None,
-) -> dict:
+def _story_transition_wait_params(params: dict, hard_deadline: float, idle_deadline: float, *, now: float | None=None) -> dict:
     current_now = time.monotonic() if now is None else now
     remaining = min(hard_deadline, idle_deadline) - current_now
-    followup_params: dict[str, Any] = {
-        "timeout": min(_STORY_TRANSITION_DRAIN_CHUNK_SECONDS, max(0.1, remaining)),
-        "_min_wait": 1,
+    followup_params = {
+        "timeout": min(_STORY_TRANSITION_DRAIN_CHUNK_SECONDS, max(0.1, remaining)), "_min_wait": 1,
     }
     if isinstance(params.get("_result_deadline"), (int, float)):
         followup_params["_result_deadline"] = params["_result_deadline"]
@@ -1134,12 +969,7 @@ def _story_transition_wait_params(
     return followup_params
 
 
-def _clamp_chunk_to_handback(
-    followup_params: dict,
-    settle: Any,
-    *,
-    now: float | None = None,
-) -> None:
+def _clamp_chunk_to_handback(followup_params: dict, settle: Any, *, now: float | None=None) -> None:
     """Never let a drain's poll chunk overshoot the story hand-back."""
     if getattr(settle, "quiet_poll", False):
         followup_params["timeout"] = min(
@@ -1177,35 +1007,16 @@ class _ActSettleObserver:
 
     _SAMPLE_INTERVAL_SECONDS = 0.5
 
-    def __init__(
-        self,
-        ctx: Any = None,
-        *,
-        pre_surface_sig: tuple | None,
-        story_entry: bool,
-        rescrape_expected: bool,
-        acted_request_id: str | None = None,
-        pre_pending_id: str | None = None,
-        pre_act_seq: int | None = None,
-        allow_empty_probe: bool = False,
-        allow_derived_terminal: bool = False,
-        issued_at: float | None = None,
-        handback_seconds: float | None = None,
-        pre_rendered: dict | None = None,
-        pre_gameplay_wait_seconds: float | None = None,
-        gameplay_seen: bool | None = None,
-    ) -> None:
+    def __init__(self, ctx: Any=None, *, pre_surface_sig: tuple | None, story_entry: bool, rescrape_expected: bool, acted_request_id: str | None=None, pre_pending_id: str | None=None, pre_act_seq: int | None=None, allow_empty_probe: bool=False, allow_derived_terminal: bool=False, issued_at: float | None=None, handback_seconds: float | None=None, pre_rendered: dict | None=None, pre_gameplay_wait_seconds: float | None=None, gameplay_seen: bool | None=None) -> None:
         self._ctx = ctx
         self._handback_seconds = handback_seconds
-        self._pre_gameplay_wait_seconds: float | None = (
+        self._pre_gameplay_wait_seconds = (
             float(pre_gameplay_wait_seconds)
             if isinstance(pre_gameplay_wait_seconds, (int, float))
             else None
         )
-        self._gameplay_seen: bool | None = (
-            gameplay_seen if isinstance(gameplay_seen, bool) else None
-        )
-        self._text_follows_seen: dict[Any, float] = {}
+        self._gameplay_seen = (gameplay_seen if isinstance(gameplay_seen, bool) else None)
+        self._text_follows_seen = {}
         self._pre_rendered = pre_rendered
         self.pre_surface_left = False
         self._issued_at = (
@@ -1221,24 +1032,22 @@ class _ActSettleObserver:
         self._stale_request_ids = {
             request_id for request_id in (acted_request_id, pre_pending_id) if request_id
         }
-        self._admission_seq = (
-            pre_act_seq if type(pre_act_seq) is int and pre_act_seq > 0 else None
-        )
-        self._source_id: str | None = None
-        self._source_seq: int | None = None
+        self._admission_seq = (pre_act_seq if type(pre_act_seq) is int and pre_act_seq > 0 else None)
+        self._source_id = None
+        self._source_seq = None
         self._allow_derived_terminal = bool(allow_derived_terminal)
         self._empty_probe_rounds = 2 if allow_empty_probe else 0
         self._settled = False
         self._navigation_completed = False
         self._applied = False
-        self._pre_gameplay_since: float | None = None
+        self._pre_gameplay_since = None
         self._post_action_sample = False
-        self._last_sample_at: float | None = None
-        self._story_seen_at: float | None = None
-        self._story_signature: tuple | None = None
-        self._script_story_at: float | None = None
-        self._script_story_signature: str | None = None
-        self._settled_story_since: float | None = None
+        self._last_sample_at = None
+        self._story_seen_at = None
+        self._story_signature = None
+        self._script_story_at = None
+        self._script_story_signature = None
+        self._settled_story_since = None
         self.verdict = _ACT_SETTLE_CONTINUE
         self.positive = False
         self.story_handback = False
@@ -1272,14 +1081,12 @@ class _ActSettleObserver:
         elif self._empty_probe_rounds:
             self._empty_probe_rounds -= 1
 
-    def note_game_state_sample(self, sample: Any, *, now: float | None = None) -> bool:
+    def note_game_state_sample(self, sample: Any, *, now: float | None=None) -> bool:
         """Record a post-action game_state sample directly without bridge I/O."""
         if isinstance(now, (int, float)):
             self._last_sample_at = float(now)
         if _post_action_sample_is_after(
-            sample,
-            source_id=self._source_id,
-            source_seq=self._source_seq,
+            sample, source_id=self._source_id, source_seq=self._source_seq,
             admission_seq=self._admission_seq,
         ):
             self._post_action_sample = True
@@ -1304,9 +1111,7 @@ class _ActSettleObserver:
             )
         )
 
-    def _sample_is_post_action(
-        self, now: float, sampled_game_state: Any = _UNSET_SAMPLE
-    ) -> bool:
+    def _sample_is_post_action(self, now: float, sampled_game_state: Any=_UNSET_SAMPLE) -> bool:
         if sampled_game_state is _SKIP_SAMPLE:
             return self._post_action_sample
         if sampled_game_state is not _UNSET_SAMPLE:
@@ -1324,7 +1129,7 @@ class _ActSettleObserver:
             sample = None
         return self.note_game_state_sample(sample, now=now)
 
-    def _effective_pre_gameplay_wait_seconds(self, override: float | None = None) -> float:
+    def _effective_pre_gameplay_wait_seconds(self, override: float | None=None) -> float:
         if isinstance(override, (int, float)):
             return float(override)
         if self._pre_gameplay_wait_seconds is not None:
@@ -1333,13 +1138,7 @@ class _ActSettleObserver:
         val = getattr(handlers_mod, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", _ACT_PRE_GAMEPLAY_WAIT_SECONDS)
         return float(val) if isinstance(val, (int, float)) else _ACT_PRE_GAMEPLAY_WAIT_SECONDS
 
-    def _pre_gameplay(
-        self,
-        now: float,
-        *,
-        gameplay_seen: bool | None = None,
-        pre_gameplay_wait_seconds: float | None = None,
-    ) -> bool:
+    def _pre_gameplay(self, now: float, *, gameplay_seen: bool | None=None, pre_gameplay_wait_seconds: float | None=None) -> bool:
         seen = gameplay_seen if isinstance(gameplay_seen, bool) else self._gameplay_seen
         if seen is None:
             client = getattr(self._ctx, "client", None)
@@ -1353,21 +1152,12 @@ class _ActSettleObserver:
             pre_gameplay_wait_seconds
         )
 
-    def evidence(
-        self,
-        rendered: Any,
-        *,
-        now: float | None = None,
-        sampled_game_state: Any = _UNSET_SAMPLE,
-        gameplay_seen: bool | None = None,
-        pre_gameplay_wait_seconds: float | None = None,
-    ) -> _ActSettleEvidence:
+    def evidence(self, rendered: Any, *, now: float | None=None, sampled_game_state: Any=_UNSET_SAMPLE, gameplay_seen: bool | None=None, pre_gameplay_wait_seconds: float | None=None) -> _ActSettleEvidence:
         now = time.monotonic() if now is None else now
         rendered = rendered if isinstance(rendered, dict) else {}
         if _rendered_has_story_text(rendered):
             story_signature = (
-                rendered.get("text") or "",
-                tuple(repr(item) for item in (rendered.get("story") or [])),
+                rendered.get("text") or "", tuple(repr(item) for item in (rendered.get("story") or [])),
                 rendered.get("screen_text") or "",
             )
             if story_signature != self._story_signature:
@@ -1410,15 +1200,12 @@ class _ActSettleObserver:
             story_flowing=story_flowing,
             terminal=bool(rendered_ended(rendered) or rendered.get("_title_boundary")),
             story_boundary=_story_tail_has_boundary(
-                rendered,
-                allow_derived_terminal=self._allow_derived_terminal,
+                rendered, allow_derived_terminal=self._allow_derived_terminal,
             ),
             action_applied=self._applied or self._settled,
             pending_surface=bool(rendered.get("pending")),
             pre_gameplay=self._pre_gameplay(
-                now,
-                gameplay_seen=gameplay_seen,
-                pre_gameplay_wait_seconds=pre_gameplay_wait_seconds,
+                now, gameplay_seen=gameplay_seen, pre_gameplay_wait_seconds=pre_gameplay_wait_seconds,
             ),
             story_entry=self._story_entry,
             rescrape_expected=self._rescrape_expected,
@@ -1464,21 +1251,10 @@ class _ActSettleObserver:
         evidence.handback_seconds = self._handback_seconds
         return evidence
 
-    def judge(
-        self,
-        rendered: Any,
-        *,
-        now: float | None = None,
-        sampled_game_state: Any = _UNSET_SAMPLE,
-        gameplay_seen: bool | None = None,
-        pre_gameplay_wait_seconds: float | None = None,
-    ) -> str:
+    def judge(self, rendered: Any, *, now: float | None=None, sampled_game_state: Any=_UNSET_SAMPLE, gameplay_seen: bool | None=None, pre_gameplay_wait_seconds: float | None=None) -> str:
         """Evaluate the policy against the currently rendered output."""
         evidence = self.evidence(
-            rendered,
-            now=now,
-            sampled_game_state=sampled_game_state,
-            gameplay_seen=gameplay_seen,
+            rendered, now=now, sampled_game_state=sampled_game_state, gameplay_seen=gameplay_seen,
             pre_gameplay_wait_seconds=pre_gameplay_wait_seconds,
         )
         if isinstance(rendered, dict) and _meaningful_rendered_output(rendered):
@@ -1513,24 +1289,7 @@ class _ActSettleObserver:
         return self.positive and self.verdict != _ACT_SETTLE_CONTINUE
 
 
-@dataclass(frozen=True)
-class InitialActionWaitPlan:
-    issued_at: float
-    act_deadline: float
-    handback_seconds: float | None
-    wait_params: dict[str, Any]
-
-
-def build_initial_action_wait_plan(
-    params: dict[str, Any],
-    *,
-    remaining_timeout: float,
-    story_window_setting: Any,
-    acted_request_id: str | None,
-    pre_pending_id: str | None,
-    now: float,
-    handback_seconds_fn: Callable[..., float] | None = None,
-) -> InitialActionWaitPlan:
+def build_initial_action_wait_plan(params: dict[str, Any], *, remaining_timeout: float, story_window_setting: Any, acted_request_id: str | None, pre_pending_id: str | None, now: float, handback_seconds_fn: Callable[..., float] | None=None) -> tuple[Any, Any, Any, Any]:
     """Build the scoped post-action wait envelope and story-handback window."""
     raw_issued = params.get("_act_issued_at")
     issued_at = float(raw_issued) if isinstance(raw_issued, (int, float)) else float(now)
@@ -1540,17 +1299,12 @@ def build_initial_action_wait_plan(
         if isinstance(raw_deadline, (int, float))
         else float(now) + remaining_timeout
     )
-    compute_handback = (
-        story_handback_seconds if handback_seconds_fn is None else handback_seconds_fn
-    )
+    compute_handback = story_handback_seconds if handback_seconds_fn is None else handback_seconds_fn
     handback_seconds = compute_handback(act_deadline - issued_at, story_window_setting)
-    wait_params: dict[str, Any] = {
-        "timeout": remaining_timeout,
-        "_min_wait": _ACT_POST_ACTION_MIN_WAIT_FLOOR,
-        "_handback_seconds": handback_seconds,
-        "_act_story_handback": True,
-        "_answered_requests": (acted_request_id, pre_pending_id),
-        "_handback_since": issued_at,
+    wait_params = {
+        "timeout": remaining_timeout, "_min_wait": _ACT_POST_ACTION_MIN_WAIT_FLOOR,
+        "_handback_seconds": handback_seconds, "_act_story_handback": True,
+        "_answered_requests": (acted_request_id, pre_pending_id), "_handback_since": issued_at,
     }
     if isinstance(raw_deadline, (int, float)):
         wait_params["_result_deadline"] = raw_deadline
@@ -1559,44 +1313,24 @@ def build_initial_action_wait_plan(
     if params.get("action_nonce"):
         wait_params["action_nonce"] = params["action_nonce"]
         wait_params["_return_on_admission"] = True
-    return InitialActionWaitPlan(
-        issued_at=issued_at,
-        act_deadline=act_deadline,
-        handback_seconds=handback_seconds,
-        wait_params=wait_params,
-    )
+    return issued_at, act_deadline, handback_seconds, wait_params
 
 
-@dataclass(frozen=True)
-class ScopedWaitSettlementDecision:
-    outcome: str
-    probe_image_click: bool = False
-    completed_button_done: bool = False
-    drain_params: dict[str, Any] | None = None
-
-
-def classify_scoped_wait_outcome(
-    *,
-    result: dict[str, Any],
-    wait_result: dict[str, Any],
-    scoped_transaction: dict[str, Any] | None,
-    params: dict[str, Any],
-    acted_request_id: str | None,
-    text_follows: bool,
-) -> ScopedWaitSettlementDecision:
+def classify_scoped_wait_outcome(*, result: dict[str, Any], wait_result: dict[str, Any], scoped_transaction: dict[str, Any] | None, params: dict[str, Any], acted_request_id: str | None, text_follows: bool) -> tuple[Any, Any]:
     """Classify the initial scoped wait outcome before entering the observer loop."""
     if scoped_transaction:
         if scoped_transaction.get("transaction_state") in {"accepted", "acceptance_unknown"}:
-            return ScopedWaitSettlementDecision(outcome="queued_only")
+            return "queued_only", None
         completed_button = _click_render_receipt_completed(
             scoped_transaction
         ) and not _button_action_is_story_entry(result)
-        probe_image = (
+        if (
             _completed_image_click(scoped_transaction, result)
             and _before_first_line(wait_result)
             and not text_follows
-        )
-        completed_btn_done = bool(
+        ):
+            return "image_click_check", None
+        if (
             completed_button
             and not (
                 _automatic_passage_frame(wait_result)
@@ -1604,18 +1338,8 @@ def classify_scoped_wait_outcome(
                 and not _story_tail_has_boundary(wait_result)
             )
             and not text_follows
-        )
-        if probe_image:
-            return ScopedWaitSettlementDecision(
-                outcome="image_click_check",
-                probe_image_click=True,
-                completed_button_done=completed_btn_done,
-            )
-        if completed_btn_done:
-            return ScopedWaitSettlementDecision(
-                outcome="completed_button",
-                completed_button_done=True,
-            )
+        ):
+            return "completed_button", None
     if (
         acted_request_id
         and (wait_result.get("_data") or {}).get("_ended_choice_request_id") == acted_request_id
@@ -1623,9 +1347,9 @@ def classify_scoped_wait_outcome(
         and scoped_transaction.get("transaction_state") in ("applied", "settled")
         and not _rendered_has_story_text(wait_result)
     ):
-        return ScopedWaitSettlementDecision(outcome="ended_choice_needs_wait")
+        return "ended_choice_needs_wait", None
     if wait_result.get("story_continues"):
-        return ScopedWaitSettlementDecision(outcome="story_continues_handback")
+        return "story_continues_handback", None
 
     drain_params = params
     if scoped_transaction and scoped_transaction.get("transaction_state") == "settled":
@@ -1634,10 +1358,10 @@ def classify_scoped_wait_outcome(
         drain_params["_ordinary_action_id"] = scoped_transaction.get("action_id")
         drain_params["_allow_empty_story_tail"] = True
         drain_params["_allow_derived_terminal_tail"] = True
-    return ScopedWaitSettlementDecision(outcome="observe", drain_params=drain_params)
+    return "observe", drain_params
 
 
-def clamp_followup_timeout(params: dict[str, Any], cap: float, default: float = 8.0) -> float:
+def clamp_followup_timeout(params: dict[str, Any], cap: float, default: float=8.0) -> float:
     """Parse ``params['timeout']`` and clamp it to *cap*."""
     raw = params.get("timeout", default)
     try:
@@ -1646,45 +1370,9 @@ def clamp_followup_timeout(params: dict[str, Any], cap: float, default: float = 
         return default
 
 
-@dataclass(frozen=True)
-class PostActionFollowupPlan:
-    story_handback_mode: str | None
-    repeats_pre_action_screen: bool
-    wait_pending_id: str | None
-    wait_has_same_empty_pending: bool
-    empty_pending_after_choice: bool
-    empty_pending_reserve: float
-    same_pending_after_choice_no_story: bool
-    wait_has_same_pending_after_button: bool
-    button_map_transition: bool
-    wait_has_changed_buttons_after_button: bool
-    wait_has_story_output: bool
-    wait_has_stale_button_shell: bool
-    wait_has_pending_after_button_overlay: bool
-    wait_has_same_pending_after_choice_story: bool
-    settle_proven: bool
-    needs_button_state_probe: bool
-    stale_scrape_risk: bool
-
-
-def classify_post_verdict_followups(
-    *,
-    result: dict[str, Any],
-    wait_result: dict[str, Any],
-    scoped_transaction: dict[str, Any] | None,
-    button_context: bool,
-    pre_state_sig: tuple | None,
-    pre_rendered: dict | None,
-    pre_visible_sig: tuple | None,
-    pre_pending_id: str | None,
-    acted_request_id: str | None,
-    act_deadline: Any,
-    story_handback: bool,
-    settle_positive: bool,
-    pre_game_menu: bool,
-) -> PostActionFollowupPlan:
+def classify_post_verdict_followups(*, result: dict[str, Any], wait_result: dict[str, Any], scoped_transaction: dict[str, Any] | None, button_context: bool, pre_state_sig: tuple | None, pre_rendered: dict | None, pre_visible_sig: tuple | None, pre_pending_id: str | None, acted_request_id: str | None, act_deadline: Any, story_handback: bool, settle_positive: bool, pre_game_menu: bool) -> Any:
     """Pure classification of post-observer settle and stale-shell follow-up checks."""
-    handback_mode: str | None = None
+    handback_mode = None
     if story_handback:
         handback_mode = "story_window" if _rendered_game_controls(result) else "story_continues"
 
@@ -1803,59 +1491,34 @@ def classify_post_verdict_followups(
         )
     )
     stale_scrape_risk = bool(button_map_transition or _rendered_has_map_buttons(pre_rendered))
-    return PostActionFollowupPlan(
-        story_handback_mode=handback_mode,
-        repeats_pre_action_screen=repeats_pre,
-        wait_pending_id=wait_pending_id,
-        wait_has_same_empty_pending=same_empty_pending,
-        empty_pending_after_choice=empty_pending_after_choice,
-        empty_pending_reserve=reserve,
+    return SimpleNamespace(
+        story_handback_mode=handback_mode, repeats_pre_action_screen=repeats_pre,
+        wait_pending_id=wait_pending_id, wait_has_same_empty_pending=same_empty_pending,
+        empty_pending_after_choice=empty_pending_after_choice, empty_pending_reserve=reserve,
         same_pending_after_choice_no_story=same_pending_no_story,
         wait_has_same_pending_after_button=same_pending_after_button,
         button_map_transition=button_map_transition,
         wait_has_changed_buttons_after_button=changed_buttons_after_button,
-        wait_has_story_output=wait_has_story_output,
-        wait_has_stale_button_shell=stale_button_shell,
+        wait_has_story_output=wait_has_story_output, wait_has_stale_button_shell=stale_button_shell,
         wait_has_pending_after_button_overlay=pending_after_button_overlay,
         wait_has_same_pending_after_choice_story=same_pending_after_choice_story,
-        settle_proven=settle_proven,
-        needs_button_state_probe=needs_button_probe,
+        settle_proven=settle_proven, needs_button_state_probe=needs_button_probe,
         stale_scrape_risk=stale_scrape_risk,
     )
 
 
-def should_adopt_button_probe_render(
-    candidate: dict[str, Any],
-    *,
-    wait_result: dict[str, Any],
-    pre_rendered: dict | None,
-    pre_surface_left: bool,
-) -> bool:
+def should_adopt_button_probe_render(candidate: dict[str, Any], *, wait_result: dict[str, Any], pre_rendered: dict | None, pre_surface_left: bool) -> bool:
     """Whether a post-button state/wait probe produced a distinct successor surface."""
     data = candidate.get("_data") or {}
     return bool(
-        (
-            data.get("pending")
-            or _button_decision_successor(candidate, pre_rendered, pre_surface_left)
-        )
+        (data.get("pending") or _button_decision_successor(candidate, pre_rendered, pre_surface_left))
         and _visible_output_signature(candidate) != _visible_output_signature(wait_result)
     )
 
 
-def classify_final_button_state_probe(
-    *,
-    result: dict[str, Any],
-    button_context: bool,
-    settle_proven: bool,
-    pre_state_sig: tuple | None,
-    pre_pending_id: str | None,
-    wait_pending_id: str | None,
-    wait_has_story_output: bool,
-    wait_has_same_empty_pending: bool,
-    wait_has_same_pending_after_button: bool,
-) -> bool:
+def classify_final_button_state_probe(result: dict[str, Any], plan: Any, *, button_context: bool, pre_state_sig: tuple | None, pre_pending_id: str | None) -> bool:
     """Whether a button act needs a final state-change probe after follow-up drains."""
-    stale_wait_ids = {pid for pid in (pre_pending_id, wait_pending_id) if pid}
+    stale_wait_ids = {pid for pid in (pre_pending_id, plan.wait_pending_id) if pid}
     result_pending_id = _pending_request_id(result)
     result_has_fresh_pending = bool(
         result.get("pending")
@@ -1865,12 +1528,12 @@ def classify_final_button_state_probe(
     )
     return bool(
         button_context
-        and not settle_proven
+        and not plan.settle_proven
         and pre_state_sig is not None
         and not result_has_fresh_pending
         and (
-            not wait_has_story_output
-            or wait_has_same_empty_pending
-            or wait_has_same_pending_after_button
+            not plan.wait_has_story_output
+            or plan.wait_has_same_empty_pending
+            or plan.wait_has_same_pending_after_button
         )
     )

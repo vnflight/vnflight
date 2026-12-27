@@ -13,8 +13,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from test_handlers import _scraped_button_state, _state_with_decision
-from test_tree_sections import chooser, moved_on, session as tree_session
+from host_spec_helpers import _scraped_button_state, _state_with_decision
+from host_spec_helpers import chooser, moved_on, tree_session
 from vnflight import client as client_mod, format as fmt_mod, handlers, presented_table as pt, sections as sec
 from vnflight.action_outcome import refusal
 from vnflight.decision import decision_target_key, interaction_fingerprint
@@ -129,7 +129,7 @@ def test_fast_sections_short_name_edge_cases_end_contain():
     sec._present_sections(ctx, "sections", text_rep)
 
 
-def test_fast_sections_first_section_revealed_rows_true():
+def test_fast_sections_first_revealed_renders_groups_closed():
     # _present_sections with TWO closed sections:
     # 1) first section revealed ("rows": True -> renders "--- GROUPS (closed) ---" WITH rows) while second stays folded!
     two_closed_ctx = tree_session(chooser(group_collapse="closed", list_collapse="closed", items=["One"]))
@@ -172,6 +172,8 @@ def test_fast_sections_first_section_revealed_rows_true():
     t3 = handlers.handle_tool(c_fold, "state", {"format": "text"})
     assert "2 items, selected: Two" in t3["buttons"]
 
+
+def test_fast_sections_ambiguous_same_full_header_shared():
     # show_sections:
     # - ambiguous same full header vs ambiguous shared short name with distinct full headers!
     ambig_state = _scraped_button_state({
@@ -316,7 +318,7 @@ def test_fast_screen_rendered_binding_folded_quiet_omitted_screen():
     assert pt.rendered_binding({"buttons": "1: Go", "_data": None, "_pending_raw": {"id": "r", "choices": ["Go"]}}) == ("r", ["Go"], None)
 
 
-def test_fast_presented_build_table_missing_snapshot_none_nested(monkeypatch):
+def test_fast_presented_build_table_missing_snapshot_nested_wait():
     # build_table: missing snapshot -> None; nested wait holder -> stands=True!
     assert pt.build_table(("r", None, None), {"_data": {"_presentation": {"decision": {"d": 1}}}}) is None
     ctx_bt = tree_session(chooser(list_collapse="open"))
@@ -359,6 +361,8 @@ def test_fast_presented_build_table_missing_snapshot_none_nested(monkeypatch):
     folded_via_fold_as = pt.publish(f_ctx, copy.deepcopy(raw_rep), kind="screen", tool="custom", fold_as="state", epoch=f_ctx._presentation_lane_epoch)
     assert "LIST (closed)" in folded_via_fold_as["buttons"]
 
+
+def test_fast_presented_tool_queued_story_tools_refused_skips_queue(monkeypatch):
     # _publish_screen:
     # 1) tool in _QUEUED_STORY_TOOLS: refused skips queue check; applied with queued story withholds & clears table!
     q_calls = []
@@ -397,7 +401,7 @@ def test_fast_presented_build_table_missing_snapshot_none_nested(monkeypatch):
     monkeypatch.undo()
 
 
-def test_fast_presented_part_2():
+def test_fast_presented_publish_binding_pacing_guidance():
     timed = {"mode": "real_time", "start": "observed", "held": True, "observed": False}
     t_ctx = _ctx(observe_timed_choice=lambda t: True)
     rep_old_timer = {"timed_choice": dict(timed), "pacing_guidance": "Old timer sentence."}
@@ -459,7 +463,7 @@ def test_fast_presented_part_2():
         sec.present_sections = orig_ps
 
 
-def test_fast_marks_part_1():
+def test_fast_marks_presentedtable_decision_target_key():
     sc_inter = {"id": "_focus_list:1", "source": "button", "type": "choice", "category": "choices",
                 "display_label": "North", "action_names": ["ChoiceReturn"], "binding_revision": 4}
     dis_inter = {"id": "dis1", "source": "button", "display_label": "Off", "disabled": True, "binding_revision": 1}
@@ -514,6 +518,8 @@ def test_fast_marks_part_1():
     assert [c.get("label") for c in d_cands] == ["1", "2", "[8]", "7"]
     assert d_cands[-1] == {"label": "7", "id": "b7", "number": None}
 
+
+def test_fast_marks_uncategorized_enabled_action_kept_whitespace():
     # printed_rows:
     # - surface.pending is None -> returns button rows cleanly,
     # - malformed pending (PresentedSurface exception) -> returns button rows collected so far,
@@ -546,7 +552,7 @@ def test_fast_marks_part_1():
     ]
 
 
-def test_fast_marks_part_2():
+def test_fast_marks_unseen_entries_cat_members():
     u_data = {
         "_button_categories": {"map": {"header": "MAP"}, "bag": {"header": "BAG"}},
         "buttons": [
@@ -604,7 +610,7 @@ def test_fast_marks_part_2():
     assert sc_u_entries == [{"cat": None, "changed": False, "members": [{"number": 1, "id": None, "label": "OptA"}]}]
 
 
-def test_fast_row_identity_printed_as_and_closed_member():
+def test_fast_row_same_screen_holder():
     assert pt.row_section("bad") is None
     assert pt.row_section({"source": "choice", "category": "other"}) is None
     assert pt.row_section({"_request_only": True, "category": "other"}) is None
@@ -624,6 +630,8 @@ def test_fast_row_identity_printed_as_and_closed_member():
     assert pt.screen_holder({"buttons": "top", "wait": nested}) is not nested
     assert pt.screen_holder({"pending": "1: Pick", "wait": nested}) is not nested
 
+
+def test_fast_row_printed_as_choice_button_request_only_screen_cho():
     # printed_as: choice vs button, _request_only, _screen_choice (id-less vs id-bearing), one-sided id, pending vs buttons _scope!
     ch = {"source": "choice", "display_label": "Yes", "id": "c1"}
     req_ch = {"source": "choice", "display_label": "Yes", "id": "1", "_request_only": True}
@@ -684,6 +692,8 @@ def test_fast_row_identity_printed_as_and_closed_member():
     assert pt.retry_number("Missing", "label", t_bool, resolved=None) is None
     assert pt.retry_number("Al", "label", {"controls": [{"number": True, "id": "a", "label": "Alpha"}]}, resolved={"id": "a", "display_label": "Alpha", "source": "button"}) is None
 
+
+def test_fast_row_closed_member():
     closed = [
         "bad-entry",
         {"cat": "bag", "section": "BAG", "members": [
@@ -824,7 +834,7 @@ def test_fast_sections_ghost_empty_category_shown_cat():
     assert len(st_pin["_delivered_request_keys"]) == 2
 
 
-def test_fast_sections_screen_choice_true_ensures_stands_drops():
+def test_fast_sections_screen_choice_ensures_stands_drops_choice():
     # - same=True on an unnamed screen-choice surface where Choice 2 was NOT delivered (rebound/new):
     #   `_screen_choice=True` ensures `stands` drops Choice 2 instead of mistaking it for a request-pinned choice!
     raw_sc2 = _state_with_decision({
@@ -856,8 +866,8 @@ def test_fast_sections_screen_choice_true_ensures_stands_drops():
     assert [c["number"] for c in st_sc2["controls"]] == [1, 3]  # South (#2) dropped!
 
     # - Rebind already-shown row + earlier_changed idempotence
-    from test_sections_row_kinds import rebound
-    from test_tree_sections import act as tree_act, revised, sections as tree_sections
+    from host_spec_helpers import rebound_section_state as rebound
+    from host_spec_helpers import tree_act, revised, tree_sections
 
     ctx_reb = tree_session(chooser())
     first_rev = revised(1, "numbered")
@@ -883,6 +893,8 @@ def test_fast_sections_screen_choice_true_ensures_stands_drops():
     shown_m = sec.show_sections(ctx_menu.client, fresh_menu, {"show": ["LIST"]}, "text")
     assert pt.sections_table(ctx_menu, fresh_menu, shown_m["_sections_shown"], shown_m["_sections_unshown"]) is None
 
+
+def test_fast_sections_non_button_controls_pending_absent():
     ctx_btn_only = tree_session(chooser("Lore", list_collapse="closed"))
     ctx_btn_only.client.presented_decision = None
     with private_read(ctx_btn_only.client):

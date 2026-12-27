@@ -853,7 +853,7 @@ def test_d10_validate_ownership_tuples_and_install_delivered_ownership():
 # ---------------------------------------------------------------------------
 
 
-def test_d11_discard_receipt_late_command_anomaly_stream_and_failed_verdict(simulated_host_time):
+def test_d11_discard_discarding_rendered_screen_act_receipt():
     from handler_fakes import Fake, ProbeClient, SlotProbeClient
 
     # 1. Discarding a rendered screen-only act receipt keeps a held late command_result correction.
@@ -907,6 +907,10 @@ def test_d11_discard_receipt_late_command_anomaly_stream_and_failed_verdict(simu
     assert [(e.get("type"), e.get("_seq")) for e in res_cl.events] == [
         ("narration", 1), ("dialogue", 2), ("anomaly", 3), ("reservation_ended", 4),
     ]
+
+
+def test_d11_discard_fake_push_probeclient_seq():
+    from handler_fakes import Fake, ProbeClient, SlotProbeClient
 
     fake_once = Fake()
     fake_once.push(type="narration", text="before")
@@ -1196,7 +1200,7 @@ def test_d12_late_save_receipt_survives_cli(tmp_path: Path, monkeypatch: pytest.
     assert c_gen._command_receipt_watches == {}
 
 
-def test_d12_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_d12_bridgeclient_old_command_tag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     c_fail = BridgeClient("http://127.0.0.1:1")
     c_fail._command_receipt_watches["old"] = "save"
     with monkeypatch.context() as mp:
@@ -1259,7 +1263,7 @@ def test_d12_part_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         gs_z._durability.close()
 
 
-def test_d12_part_3(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_d12_bridgeclient_starting_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def _starting_client(pending_polls: int, slow_step: float = 0.01):
         cl = BridgeClient("http://127.0.0.1:1")
         cl._bridge_up = True
@@ -1440,15 +1444,10 @@ def test_d_client_unpositioned_receipt_trailing_story_and_superseded_read(
     assert code == 0 and body.get("superseded") or body.get("reason")
 
 
-def test_d_unread_ending_before_load_boundary_and_held_ending_dedup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
-) -> None:
+def test_d_unread_inmem_bridge_push_drain(tmp_path: Path) -> None:
     from inmem_bridge_helpers import _inmem_bridge_client
-    from test_load_readiness import client as load_client, frame, reader as load_reader
-    from test_load_readiness_bridge import ready
-    from vnflight import handlers
+    from host_spec_helpers import ready_bridge_load as ready
     from vnflight.format import build_wait_data
-
     def _drain_polls(cl: BridgeClient) -> list[dict[str, Any]]:
         out_ev: list[dict[str, Any]] = []
         for _ in range(4):
@@ -1496,6 +1495,16 @@ def test_d_unread_ending_before_load_boundary_and_held_ending_dedup(
     finally:
         gs_hb._durability.close()
 
+
+def test_d_unread_inmem_bridge_push_poll(tmp_path: Path) -> None:
+    from inmem_bridge_helpers import _inmem_bridge_client
+    from host_spec_helpers import ready_bridge_load as ready
+    def _drain_polls(cl: BridgeClient) -> list[dict[str, Any]]:
+        out_ev: list[dict[str, Any]] = []
+        for _ in range(4):
+            out_ev += cl.poll(timeout=0)
+        return out_ev
+
     mgr2, cl2, _, _, _, _ = _inmem_bridge_client(tmp_path, "end-load-2")
     gs2 = mgr2.get(cl2.credential.binding.slot_id)
     assert gs2 is not None
@@ -1521,8 +1530,8 @@ def test_d_wait_handler_and_agent_load_keep_unread_ending_before_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
 ) -> None:
     from inmem_bridge_helpers import _inmem_bridge_client
-    from test_load_readiness import client as load_client, frame, reader as load_reader
-    from test_load_readiness_bridge import ready
+    from host_spec_helpers import load_readiness_client as load_client, load_readiness_frame as frame, load_readiness_reader as load_reader
+    from host_spec_helpers import ready_bridge_load as ready
     from vnflight import handlers
 
     def _drain_polls(cl: BridgeClient) -> list[dict[str, Any]]:
@@ -1575,7 +1584,7 @@ def test_d_wait_handler_and_agent_load_keep_unread_ending_before_boundary(
 def test_d_prefix_holdback_and_unknown_nonce_outcome(
     monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
 ) -> None:
-    from test_handlers import MockClient, MockWaitResult
+    from host_spec_helpers import MockClient, MockWaitResult
     from vnflight import handlers
     from vnflight.action_outcome import action_recovery, action_verdict
 
@@ -1633,7 +1642,7 @@ def test_d_busy_lane_error_flag_and_local_encoding_refusal(
     import json
     import types
     from credential_helpers import scripted_credential
-    from test_mcp_capabilities import _capture_tool_arguments
+    from host_spec_helpers import _capture_tool_arguments
     from vnflight import client as client_mod, mcp
     from vnflight.presentation_lane import _presentation_call_busy_result
 
@@ -1688,8 +1697,8 @@ def test_d_completed_play_retirement_notes_and_adjust_nonce_dedup(
     from argparse import Namespace
     import copy
     import json
-    from test_adjust_client import client_wire
-    from test_cli import FakeClientState, _stub_handle_tool, _wait_args
+    from host_spec_helpers import client_wire
+    from host_spec_helpers import FakeClientState, _stub_handle_tool, _wait_args
     from vnflight import cli
     from vnflight.action_outcome import action_exit_code, action_outcome, action_recovery
     from vnflight.lib import ClientState
@@ -1843,7 +1852,7 @@ def test_d_back_receipt_withholds_pending_decision_while_story_is_unread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simulated_host_time: Any
 ) -> None:
     from inmem_bridge_helpers import _inmem_bridge_client
-    from test_back_ready_bridge import dispatch as back_dispatch
+    from host_spec_helpers import back_ready_dispatch as back_dispatch
     from vnflight import handlers
     from vnflight.mcp import _mcp_result_text
 
@@ -1951,18 +1960,13 @@ def test_d_cancelled_generic_commands_clear_or_retain_uncertain_tracking(
         gs_u._durability.close()
 
 
-def test_d_takeover_isolation_across_scoped_and_ordinary_waits(
-    simulated_host_time: Any,
-) -> None:
+def test_d_takeover_bridgeclient_scripted_credential_handlercont() -> None:
     import threading
     from credential_helpers import scripted_credential
-    from test_handlers import MockClient
     from vnflight import call_scope, presentation_lane as lane
-    from vnflight.action_outcome import finalize_action_result
     from vnflight.call_scope import observation_superseded
     from vnflight.client import _superseded_reply
     from vnflight.handlers import HandlerContext, _act_result_after_takeover
-
     url = "http://127.0.0.1:18385"
     cl = BridgeClient(url, credential=scripted_credential(url))
     ctx = HandlerContext(cl)
@@ -1994,6 +1998,16 @@ def test_d_takeover_isolation_across_scoped_and_ordinary_waits(
     th.join(3)
     assert not th.is_alive() and results[0]["presentation_lane_superseded"] and results[0]["stream_closed"] is True
     assert cl._stream_closed_seen is False and cl.wait(timeout=1, action_nonce="new").stream_closed is False
+
+
+def test_d_takeover_bridgeclient_reset_scripted_credential() -> None:
+    from credential_helpers import scripted_credential
+    from host_spec_helpers import MockClient
+    from vnflight import call_scope, presentation_lane as lane
+    from vnflight.action_outcome import finalize_action_result
+    from vnflight.client import _superseded_reply
+    from vnflight.handlers import HandlerContext, _act_result_after_takeover
+    url = "http://127.0.0.1:18385"
 
     for sub_case in ("finish", "poll_pending", "down_probe", "final_wait"):
         c_s = BridgeClient(url, credential=scripted_credential(url))

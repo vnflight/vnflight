@@ -177,7 +177,7 @@ def test_c2_screen_signature_distinguishes_every_tracked_dimension():
     assert screen_signature(dict(base, texts=["Gold: 5"])) == base_sig
 
 
-def test_c2_rendered_state_and_action_surface_signatures_and_rendered_ended(monkeypatch):
+def test_c2_rendered_ended_signature_action():
     assert rendered_ended(None) is False
     assert rendered_ended("bad") is False
     assert rendered_ended({"_data": "bad"}) is False
@@ -235,10 +235,11 @@ def test_c2_rendered_state_and_action_surface_signatures_and_rendered_ended(monk
     assert sig_nd[0] is None and sig_nd[2] == (("Ok", "", False),)
     assert sig_nd[3] == "" and sig_nd[4] == ""
 
-    # Real state vs wait handler parity with and without modal overlays (in-memory handler parity without HTTP).
+
+def test_c2_rendered_gamestate_configure_identity_push():
     import json
     from vnflight.bridge import GameState
-    from test_handlers import MockClient, MockWaitResult
+    from host_spec_helpers import MockClient, MockWaitResult
 
     for modal in ([], ["inventory"]):
         rows = [
@@ -287,7 +288,7 @@ class VirtualClock:
         self.now += dt
 
 
-def test_c3_wait_initial_none_call_signature_none():
+def test_c3_wait_initial_call_signature_explicit_initial_signatur():
     # initial=None must not call signature(None); explicit initial_signature overrides signature(initial).
     clk0 = VirtualClock(0.0)
     seq0 = iter(["X", "X", "X"])
@@ -346,6 +347,8 @@ def test_c3_wait_initial_none_call_signature_none():
     )
     assert out == "A"
 
+
+def test_c3_wait_unstable_timeout_returns_changed_value_over():
     # 3. Unstable B at timeout returns changed_value ("B") over initial; None fetches are skipped.
     clk = VirtualClock(0.0)
     seq = iter([None, "B", None])
@@ -454,7 +457,7 @@ def test_c3_wait_transient_resets_initial_stable_since():
 # ---------------------------------------------------------------------------
 
 
-def test_c4_story_window_dedup_scrolling_eviction_and_clocks():
+def test_c4_story_storywindow_capped_idle_approx():
     w = StoryWindow(None, 240.0, 20.0, now=5.0)
     assert w.started is None
     assert w.last_activity == 5.0
@@ -512,6 +515,9 @@ def test_c4_story_window_dedup_scrolling_eviction_and_clocks():
     w3 = StoryWindow(0.0, 100.0, 20.0, now=0.0)
     assert w3.new_story({"type": "screen_text", "screens": ["log"], "passive_overlay_delta": ["A", "B"], "overlay_texts": ["A", "B"]}) is True
     assert w3.new_story({"type": "screen_text", "screens": ["log"], "passive_overlay_delta": ["B"], "overlay_texts": ["B", "B"]}) is True
+
+
+def test_c4_story_unchanged_heading_hdr_count_scroll():
     # Unchanged heading ("Hdr", "Hdr" -> "Hdr", "Count 2") is NOT a scroll when previous[:1] == previous[-1:]!
     w4 = StoryWindow(0.0, 100.0, 20.0, now=0.0)
     assert w4.new_story({"type": "screen_text", "screens": ["hud"], "passive_overlay_delta": ["Hdr", "Count 1"], "overlay_texts": ["Hdr", "Count 1"]}) is True
@@ -547,7 +553,7 @@ def test_c4_story_window_dedup_scrolling_eviction_and_clocks():
 # ---------------------------------------------------------------------------
 
 
-def test_c5_wait_part_1():
+def test_c5_wait_virtualclock_waitstoryhandback_poll_budget():
     clk = VirtualClock(100.0)
     delivered = []
     hb = WaitStoryHandback(
@@ -605,6 +611,8 @@ def test_c5_wait_part_1():
     assert hb([]) is True
     assert hb.fired is True and hb.idle_fired is False
 
+
+def test_c5_wait_idle_without_story_sets_idle_fired():
     # Idle WITHOUT story sets idle_fired=True, fired=False.
     clk2 = VirtualClock(0.0)
     hb_quiet = WaitStoryHandback(None, seconds=240.0, armed=True, since=0.0, idle_seconds=20.0, clock=clk2)
@@ -1121,10 +1129,10 @@ def test_c9_drain_deadlines_clamping_and_observer_evidence() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
+def test_c10_initial_build_action_wait() -> None:
     from vnflight import settle as sm
 
-    init_plan = sm.build_initial_action_wait_plan(
+    issued_at, act_deadline, _, wait_params = sm.build_initial_action_wait_plan(
         {"action_nonce": "n-1", "format": "json", "_result_deadline": 50.0, "_act_issued_at": 10.0},
         remaining_timeout=40.0,
         story_window_setting=20.0,
@@ -1132,9 +1140,9 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         pre_pending_id="r-1",
         now=12.0,
     )
-    assert init_plan.issued_at == 10.0 and init_plan.act_deadline == 50.0
-    assert init_plan.wait_params["_return_on_admission"] is True
-    assert init_plan.wait_params["format"] == "json"
+    assert issued_at == 10.0 and act_deadline == 50.0
+    assert wait_params["_return_on_admission"] is True
+    assert wait_params["format"] == "json"
 
     assert sm.classify_scoped_wait_outcome(
         result={},
@@ -1143,7 +1151,7 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         params={},
         acted_request_id=None,
         text_follows=False,
-    ).outcome == "queued_only"
+    )[0] == "queued_only"
 
     tx_btn = {
         "transaction_state": "settled",
@@ -1159,7 +1167,7 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         params={},
         acted_request_id=None,
         text_follows=False,
-    ).outcome == "completed_button"
+    )[0] == "completed_button"
 
     tx_img = dict(tx_btn, resolved_label="[image button, pin]")
     lone_wait = {
@@ -1176,7 +1184,11 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         params={},
         acted_request_id=None,
         text_follows=False,
-    ).outcome == "image_click_check"
+    )[0] == "image_click_check"
+
+
+def test_c10_initial_classify_scoped_wait_outcome() -> None:
+    from vnflight import settle as sm
 
     assert sm.classify_scoped_wait_outcome(
         result={},
@@ -1185,7 +1197,7 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         params={},
         acted_request_id="r-1",
         text_follows=False,
-    ).outcome == "ended_choice_needs_wait"
+    )[0] == "ended_choice_needs_wait"
 
     assert sm.classify_scoped_wait_outcome(
         result={},
@@ -1194,9 +1206,9 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         params={},
         acted_request_id=None,
         text_follows=False,
-    ).outcome == "story_continues_handback"
+    )[0] == "story_continues_handback"
 
-    obs_dec = sm.classify_scoped_wait_outcome(
+    obs_outcome, obs_drain = sm.classify_scoped_wait_outcome(
         result={"story_entry": True},
         wait_result={},
         scoped_transaction={"transaction_state": "settled", "action_id": "a-9"},
@@ -1204,8 +1216,8 @@ def test_c10_initial_wait_plan_and_scoped_wait_classification() -> None:
         acted_request_id=None,
         text_follows=False,
     )
-    assert obs_dec.outcome == "observe"
-    assert obs_dec.drain_params is not None and obs_dec.drain_params["_ordinary_action_id"] == "a-9"
+    assert obs_outcome == "observe"
+    assert obs_drain is not None and obs_drain["_ordinary_action_id"] == "a-9"
 
 
 def test_c11_post_verdict_followups_and_button_probes() -> None:
@@ -1250,27 +1262,26 @@ def test_c11_post_verdict_followups_and_button_probes() -> None:
         wait_stale_btn, wait_result=wait_stale_btn, pre_rendered=pre_r, pre_surface_left=False
     ) is False
 
-    assert sm.classify_final_button_state_probe(
-        result={},
-        button_context=True,
+    probe_plan = SimpleNamespace(
         settle_proven=False,
-        pre_state_sig=("s1",),
-        pre_pending_id="r-old",
         wait_pending_id="r-old",
         wait_has_story_output=False,
         wait_has_same_empty_pending=True,
         wait_has_same_pending_after_button=True,
+    )
+    assert sm.classify_final_button_state_probe(
+        {},
+        probe_plan,
+        button_context=True,
+        pre_state_sig=("s1",),
+        pre_pending_id="r-old",
     ) is True
     assert sm.classify_final_button_state_probe(
-        result={"pending": "1. New", "_data": {"pending": {"id": "r-fresh"}}},
+        {"pending": "1. New", "_data": {"pending": {"id": "r-fresh"}}},
+        probe_plan,
         button_context=True,
-        settle_proven=False,
         pre_state_sig=("s1",),
         pre_pending_id="r-old",
-        wait_pending_id="r-old",
-        wait_has_story_output=False,
-        wait_has_same_empty_pending=True,
-        wait_has_same_pending_after_button=True,
     ) is False
 
 
@@ -1349,7 +1360,7 @@ def test_c12_timeout_sleep_and_rendered_control_predicates(monkeypatch: pytest.M
     assert sm._rendered_has_story_text({"story": [{"text": "Line"}]}) is True
 
 
-def test_c12_visible_signatures_auto_advancing_and_game_controls_branches() -> None:
+def test_c12_visible_output_signature_menu() -> None:
     from vnflight import settle as sm
 
     empty_sig = sm._visible_output_signature({})
@@ -1383,6 +1394,10 @@ def test_c12_visible_signatures_auto_advancing_and_game_controls_branches() -> N
         }
     }
     assert sm._only_menu_shortcut(tb_ok, toolbar=True) is True
+
+
+def test_c12_visible_menu_shortcut_automatic_passage() -> None:
+    from vnflight import settle as sm
     nav_short = {
         "_data": {
             "_interactions": [
@@ -1437,6 +1452,10 @@ def test_c12_visible_signatures_auto_advancing_and_game_controls_branches() -> N
         }
     }
     assert sm._rendered_game_controls(nav_with_story) is False
+
+
+def test_c12_visible_rendered_controls() -> None:
+    from vnflight import settle as sm
     nav_without_story = {
         "_data": {
             "buttons": [{"label": "Menu", "screen": "custom_nav", "_category": "navigation"}],
@@ -1522,12 +1541,12 @@ def test_c12_initial_plan_and_scoped_wait_outcome_edges() -> None:
     from vnflight import settle as sm
 
     # Plan & classification edge assertions.
-    p_def = sm.build_initial_action_wait_plan(
+    _, act_dl, hb_s, _ = sm.build_initial_action_wait_plan(
         {}, remaining_timeout=12.0, story_window_setting=5.0, acted_request_id=None, pre_pending_id=None, now=100.0
     )
-    assert p_def.act_deadline == pytest.approx(112.0) and p_def.handback_seconds == pytest.approx(5.0)
+    assert act_dl == pytest.approx(112.0) and hb_s == pytest.approx(5.0)
 
-    sc_img = sm.classify_scoped_wait_outcome(
+    sc_img_out, sc_img_dp = sm.classify_scoped_wait_outcome(
         result={},
         wait_result={"_data": {"_interactions": [{"source": "button", "action_names": ["ShowMenu"], "screen": "_focus_list", "enabled": True}]}},
         scoped_transaction={"transaction_state": "settled", "settled_by": "click_render_completed", "resolved_as": "button", "click_executed": True, "resolved_label": "[image button, x]"},
@@ -1535,9 +1554,9 @@ def test_c12_initial_plan_and_scoped_wait_outcome_edges() -> None:
         acted_request_id=None,
         text_follows=False,
     )
-    assert sc_img.probe_image_click is True and sc_img.completed_button_done is True
+    assert sc_img_out == "image_click_check" and sc_img_dp is None
 
-    sc_obs = sm.classify_scoped_wait_outcome(
+    sc_obs_out, sc_obs_dp = sm.classify_scoped_wait_outcome(
         result={"story_entry": True},
         wait_result={},
         scoped_transaction={"transaction_state": "settled", "action_id": "a1"},
@@ -1545,7 +1564,7 @@ def test_c12_initial_plan_and_scoped_wait_outcome_edges() -> None:
         acted_request_id=None,
         text_follows=False,
     )
-    assert sc_obs.drain_params == {
+    assert sc_obs_out == "observe" and sc_obs_dp == {
         "_ordinary_only": True,
         "_ordinary_action_id": "a1",
         "_allow_empty_story_tail": True,
@@ -1553,7 +1572,7 @@ def test_c12_initial_plan_and_scoped_wait_outcome_edges() -> None:
     }
 
 
-def test_c12_post_verdict_followups_choice_and_auto_advance_branches() -> None:
+def test_c12_post_classify_verdict_followups() -> None:
     from vnflight import settle as sm
 
     pre_menu = {
@@ -1620,6 +1639,10 @@ def test_c12_post_verdict_followups_choice_and_auto_advance_branches() -> None:
     assert p_same.wait_has_same_empty_pending is True and p_same.same_pending_after_choice_no_story is True
     assert p_same.empty_pending_after_choice is True and p_same.settle_proven is False
 
+
+def test_c12_raw_pending_auto_advancing_blocks_settle_proven() -> None:
+    from vnflight import settle as sm
+
     # raw_pending._auto_advancing without wait_result["pending"] still blocks settle_proven!
     p_raw_auto = sm.classify_post_verdict_followups(
         result={},
@@ -1644,7 +1667,7 @@ def test_c12_post_verdict_followups_choice_and_auto_advance_branches() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_c13_observer_initial_flags_and_predicate_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_c13_observer_actsettleobserver_note_transaction_judge() -> None:
     from vnflight import settle as sm
 
     obs = sm._ActSettleObserver(
@@ -1703,6 +1726,10 @@ def test_c13_observer_initial_flags_and_predicate_boundaries(monkeypatch: pytest
     }
     assert sm._rendered_successor_controls(r_idless_miss) is False
 
+
+def test_c13_observer_ignores_lone_focus_list_button_during_auto_passage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight import settle as sm
+
     # _rendered_game_controls: lone _focus_list button during automatic passage -> False!
     lone_auto = {
         "playback_status": {"auto_advance_requested": True, "line_awaits_click": True, "playback_phase": "reading", "line_in_progress": True},
@@ -1732,7 +1759,7 @@ def test_c13_observer_initial_flags_and_predicate_boundaries(monkeypatch: pytest
     assert sm._rendered_text_follows(c_ns, {"stream_closed": True, "_text_follows": {"key": ["k", 2], "seconds": 2.0}}) is False
 
 
-def test_c13_followup_plan_and_final_probe_boolean_matrix() -> None:
+def test_c13_followup_visible_signature_repeat_and_map_transition_probes() -> None:
     from vnflight import settle as sm
 
     # 1. repeats_pre_action_screen via exact visible signature without choice labels.
@@ -1791,6 +1818,10 @@ def test_c13_followup_plan_and_final_probe_boolean_matrix() -> None:
     )
     assert p_gm.wait_has_stale_button_shell is False
 
+
+def test_c13_followup_pending_after_button_overlay_and_final_state_probe() -> None:
+    from vnflight import settle as sm
+
     # 4. unverified_story_pending & pending_after_button_overlay & acted_request_id blocking settle_proven.
     p_ov = sm.classify_post_verdict_followups(
         result={}, wait_result={"pending": "1. P", "_data": {"pending": {"id": "r-act"}}},
@@ -1802,12 +1833,30 @@ def test_c13_followup_plan_and_final_probe_boolean_matrix() -> None:
 
     # 5. classify_final_button_state_probe: wait_has_story_output=True without same_pending -> False; False -> True!
     assert sm.classify_final_button_state_probe(
-        result={}, button_context=True, settle_proven=False, pre_state_sig=("s",), pre_pending_id=None,
-        wait_pending_id=None, wait_has_story_output=True, wait_has_same_empty_pending=False, wait_has_same_pending_after_button=False,
+        {},
+        SimpleNamespace(
+            settle_proven=False,
+            wait_pending_id=None,
+            wait_has_story_output=True,
+            wait_has_same_empty_pending=False,
+            wait_has_same_pending_after_button=False,
+        ),
+        button_context=True,
+        pre_state_sig=("s",),
+        pre_pending_id=None,
     ) is False
     assert sm.classify_final_button_state_probe(
-        result={}, button_context=True, settle_proven=False, pre_state_sig=("s",), pre_pending_id=None,
-        wait_pending_id=None, wait_has_story_output=False, wait_has_same_empty_pending=False, wait_has_same_pending_after_button=False,
+        {},
+        SimpleNamespace(
+            settle_proven=False,
+            wait_pending_id=None,
+            wait_has_story_output=False,
+            wait_has_same_empty_pending=False,
+            wait_has_same_pending_after_button=False,
+        ),
+        button_context=True,
+        pre_state_sig=("s",),
+        pre_pending_id=None,
     ) is True
 
 
@@ -1816,7 +1865,7 @@ def test_c13_followup_plan_and_final_probe_boolean_matrix() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_c14_predicate_and_observer_boundary_precision() -> None:
+def test_c14_predicate_rendered_successor_controls_choice_matching_butt() -> None:
     from vnflight import settle as sm
 
     # 1. _rendered_successor_controls choice row with matching button id -> False!
@@ -1871,6 +1920,10 @@ def test_c14_predicate_and_observer_boundary_precision() -> None:
     sm._clamp_chunk_to_handback(fp, None, now=10.0)
     assert fp["timeout"] == 5.0
 
+
+def test_c14_predicate_actsettleobserver_clock() -> None:
+    from vnflight import settle as sm
+
     # 6. _ActSettleObserver exact clock & state boundaries.
     samples = [{"_source_id": "s1", "_source_seq": 0}]
     client = SimpleNamespace(_last_gameplay_seen=False, game_state=lambda timeout=1.0: samples[0])
@@ -1912,28 +1965,28 @@ def test_c14_scoped_wait_and_followup_short_circuit_precision() -> None:
     from vnflight import settle as sm
 
     # 1. build_initial_action_wait_plan budget subtraction (50 - 40 = 10s < 20s).
-    p_sub = sm.build_initial_action_wait_plan(
+    _, _, hb_sub, _ = sm.build_initial_action_wait_plan(
         {"_act_issued_at": 40.0, "_result_deadline": 50.0},
         remaining_timeout=10.0, story_window_setting=None, acted_request_id=None, pre_pending_id=None, now=40.0,
     )
-    assert p_sub.handback_seconds == sm.story_handback_seconds(10.0, None)
-    assert p_sub.handback_seconds != sm.story_handback_seconds(90.0, None)
+    assert hb_sub == sm.story_handback_seconds(10.0, None)
+    assert hb_sub != sm.story_handback_seconds(90.0, None)
 
-    # 2. classify_scoped_wait_outcome: completed_button_done=True vs deferred during boundary-less automatic passage!
+    # 2. classify_scoped_wait_outcome: completed_button vs deferred during boundary-less automatic passage!
     tx_btn = {"transaction_state": "settled", "settled_by": "click_render_completed", "resolved_as": "button", "click_executed": True}
-    sc_done = sm.classify_scoped_wait_outcome(
+    sc_done_out, _ = sm.classify_scoped_wait_outcome(
         result={"label": "Btn"}, wait_result={"text": "Done"}, scoped_transaction=tx_btn, params={}, acted_request_id=None, text_follows=False,
     )
-    assert sc_done.outcome == "completed_button" and sc_done.completed_button_done is True
+    assert sc_done_out == "completed_button"
 
     auto_flow = {
         "playback_status": {"auto_advance_requested": True, "line_awaits_click": True, "playback_phase": "reading", "line_in_progress": True},
         "_data": {"story": [{"type": "narration", "text": "Flowing"}]},
     }
-    sc_flow = sm.classify_scoped_wait_outcome(
+    sc_flow_out, _ = sm.classify_scoped_wait_outcome(
         result={"label": "Btn"}, wait_result=auto_flow, scoped_transaction=tx_btn, params={}, acted_request_id=None, text_follows=False,
     )
-    assert sc_flow.outcome == "observe"
+    assert sc_flow_out == "observe"
 
     # 3. classify_post_verdict_followups short-circuits & should_adopt_button_probe_render false path.
     p_ch_btn = sm.classify_post_verdict_followups(
