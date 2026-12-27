@@ -4686,3 +4686,249 @@ def test_fp_cli_save_preserves_explicit_empty_name_for_handler_validation(
         if expected.get("name") == "":
             refused = handlers.handle_save(None, dict(expected))
             assert refused["reason"] == "invalid_save_arguments" and "blank" in refused["error"]
+
+
+from vnflight.format import build_state_data, build_wait_data, format_pending_text, format_wait_text
+from vnflight import handlers
+from vnflight.handlers import _drop_auto_taken_scene_row
+from host_spec_helpers import MockClient, MockWaitResult
+from vnflight import format as vnflight_format
+
+_at_TAKEN = 'I take a closer look.'
+
+
+def _at_game_state(label=_at_TAKEN):
+    # Runtime scenario: the sole NVL option exists only as a ChoiceReturn
+    # button while the shim waits out its auto-skip delay.
+    return {'type': 'game_state', '_seq': 384, '_auto_advancing': True, 'interactions': [
+        {'type': 'choice', 'source': 'choice', 'screen': 'nvl', 'index': 1, 'display_label': label,
+         'label': label, 'id': 'nvl:' + label, 'disabled': False, '_auto_advancing': True}]}
+
+
+def _at_composed(label=_at_TAKEN):
+    data = build_wait_data([
+        {'type': 'narration', 'text': 'She returns the cable.', '_seq': 386},
+        {'type': 'auto_skipped', 'label': _at_TAKEN, '_seq': 387},
+        {'type': 'narration', 'text': 'It’s a spare cable for the crane.', '_seq': 388},
+    ])
+    state = build_state_data({'game_state': _at_game_state(label), 'pending_request': None})
+    data['pending'], data['_pending_raw'] = state['pending'], state['_pending_raw']
+    return data
+
+
+def _at_shown(data):
+    out = format_wait_text(data)
+    return '\n'.join((out.get('text', ''), str(out.get('pending') or '')))
+
+
+def test_fp_at_the_sample_shows_an_auto_advancing_scene_row():
+    data = _at_composed()
+    assert data['_pending_raw']['_auto_advancing'] is True
+    assert 'THE SCENE CONTINUES' in _at_shown(data)
+
+
+def test_fp_at_a_row_taken_in_the_same_response_is_not_offered_again():
+    data = _at_composed()
+    assert _drop_auto_taken_scene_row(data, {handlers._normalize_label(_at_TAKEN)}) is True
+    text = _at_shown(data)
+    assert 'THE SCENE CONTINUES' not in text
+    assert text.count(_at_TAKEN) == 1  # only the note that it was taken
+
+
+def test_fp_at_a_different_successor_row_stays():
+    data = _at_composed(label='“Sounds like you’re not sure.”')
+    assert _drop_auto_taken_scene_row(data, {handlers._normalize_label(_at_TAKEN)}) is False
+    assert 'THE SCENE CONTINUES' in _at_shown(data)
+
+
+def test_fp_at_a_real_menu_with_the_taken_label_stays():
+    data = _at_composed()
+    data['_pending_raw'] = dict(data['_pending_raw'], _auto_advancing=False)
+    assert _drop_auto_taken_scene_row(data, {handlers._normalize_label(_at_TAKEN)}) is False
+
+
+def test_fp_at_an_auto_continuing_row_has_no_number(monkeypatch):
+    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    text = format_pending_text({'type': 'choice', 'auto_advancing': True,
+                                'choices': [{'index': 1, 'label': '[Ignore him.]'}]})
+    assert '1:' not in text
+    assert '(only option, will be taken automatically: [Ignore him.])' in text
+    assert 'wait()' in text
+
+
+def test_fp_at_a_bulleted_copy_of_the_label_is_not_a_description():
+    from vnflight.format import choice_line_suffix
+    label = '[Proceed into the depot.]'
+    assert choice_line_suffix({'label': label, 'description': '• ' + label}, 1) == ''
+    assert choice_line_suffix({'label': label, 'description': 'Costs a day'}, 1) == ' — Costs a day'
+
+
+_at_STORY = [
+    {'type': 'narration', 'text': 'She returns the cable.', '_seq': 386},
+    {'type': 'auto_skipped', 'label': _at_TAKEN, '_seq': 387},
+    {'type': 'narration', 'text': 'It’s a spare cable for the crane.', '_seq': 388},
+]
+
+
+def _at_stale_client(*waits):
+    # /state still serves the game_state sampled during the auto-skip delay.
+    client = MockClient()
+    client._game_state = _at_game_state()
+    client.cursor = 388
+    results = list(waits)
+    client.wait = lambda timeout=60, **kw: results.pop(0) if results else MockWaitResult()
+    return client
+
+
+def _at_rendered(result):
+    return handlers.render_tool_result_text(handlers.strip_internal_result_fields(result))
+
+
+def test_fp_at_the_final_decision_merge_cannot_restore_the_taken_row():
+    # Dropping before _merge_current_decision let the
+    # merge put the same stale row straight back.
+    ctx = handlers.HandlerContext(_at_stale_client(MockWaitResult(events=[dict(e) for e in _at_STORY])))
+    text = _at_rendered(handlers.handle_wait(ctx, {'timeout': 1}))
+    assert 'will be taken automatically' not in text and 'SCENE CONTINUES' not in text
+    assert text.count(_at_TAKEN) == 1
+    assert 'No choice yet' in text
+
+
+def test_fp_at_a_later_wait_cannot_restore_it_either():
+    # A tail drain or the agent's next wait reads the same stale sample
+    # without the auto_skipped row in its own events.
+    ctx = handlers.HandlerContext(_at_stale_client(MockWaitResult(events=[dict(e) for e in _at_STORY]),
+                                                MockWaitResult()))
+    handlers.handle_wait(ctx, {'timeout': 1})
+    assert 'will be taken automatically' not in _at_rendered(handlers.handle_wait(ctx, {'timeout': 1}))
+
+
+def test_fp_at_a_real_decision_ends_the_record_of_takes(simulated_host_time):
+    ctx = handlers.HandlerContext(_at_stale_client(MockWaitResult(events=[dict(e) for e in _at_STORY])))
+    handlers.handle_wait(ctx, {'timeout': 1})
+    assert ctx._auto_taken_labels == {handlers._normalize_label(_at_TAKEN)}
+    ctx.client._game_state = None
+    ctx.client.wait = lambda timeout=60, **kw: MockWaitResult(pending={
+        'type': 'choice_request', 'id': 'menu-2', 'choices': ['Buy rope', 'Leave']})
+    handlers.handle_wait(ctx, {'timeout': 1})
+    assert ctx._auto_taken_labels == set()
+
+
+def test_fp_at_a_different_successor_row_survives_the_whole_composition():
+    client = _at_stale_client(MockWaitResult(events=[dict(e) for e in _at_STORY]))
+    client._game_state = _at_game_state('“Sounds like you’re not sure.”')
+    text = _at_rendered(handlers.handle_wait(handlers.HandlerContext(client), {'timeout': 1}))
+    assert '(only option, will be taken automatically: “Sounds like you’re not sure.”)' in text
+
+
+def _at_hud_button(label, category):
+    return dict(type='button', source='button', screen='hud', id='hud:' + label, label=label,
+                display_label=label, _category=category, category=category, index=2,
+                disabled=False, actions=['ShowMenu'])
+
+
+def test_fp_at_persistent_navigation_does_not_end_the_record():
+    # A HUD Travel button cleared the record, and
+    # the next wait showed the taken row again.
+    client = _at_stale_client(MockWaitResult(events=[dict(e) for e in _at_STORY]), MockWaitResult())
+    travel = _at_hud_button('Travel', 'navigation')
+    client._game_state['interactions'].append(travel)
+    client._game_state['screen_buttons'] = [travel]
+    ctx = handlers.HandlerContext(client)
+    first = _at_rendered(handlers.handle_wait(ctx, {'timeout': 1}))
+    assert 'Travel' in first and 'will be taken automatically' not in first
+    assert ctx._auto_taken_labels
+    assert 'will be taken automatically' not in _at_rendered(handlers.handle_wait(ctx, {'timeout': 1}))
+
+
+def test_fp_at_a_topic_screen_ends_the_record():
+    ctx = handlers.HandlerContext(MockClient())
+    ctx._auto_taken_labels.add(handlers._normalize_label(_at_TAKEN))
+    handlers._forget_auto_taken_at_decision(ctx, {'buttons': [_at_hud_button('Ask about the road', 'topics')]})
+    assert ctx._auto_taken_labels == set()
+    ctx._auto_taken_labels.add(handlers._normalize_label(_at_TAKEN))
+    handlers._forget_auto_taken_at_decision(ctx, {'buttons': [_at_hud_button('Travel', 'navigation')]})
+    assert ctx._auto_taken_labels
+
+
+def _at_act_result_absorbing_the_take():
+    # Runtime scenario: the act kept its first wait's pending (the row, before
+    # the take) and carried the later wait's story onto it unpromoted.
+    client = _at_stale_client(MockWaitResult(), MockWaitResult(events=[dict(e) for e in _at_STORY]))
+    ctx = handlers.HandlerContext(client)
+    result = handlers.handle_wait(ctx, {'timeout': 1})
+    assert 'will be taken automatically' in _at_rendered(result)
+    handlers._merge_newer_render(result, handlers.handle_wait(ctx, {'timeout': 1}), keep_story=True, adopt_state=False)
+    return ctx, result
+
+
+def test_fp_at_the_unfiltered_act_lists_the_taken_option_again():
+    _, result = _at_act_result_absorbing_the_take()
+    text = _at_rendered(result)
+    assert 'only option, taken automatically: ' + _at_TAKEN in text
+    assert 'will be taken automatically: ' + _at_TAKEN in text
+
+
+def test_fp_at_the_act_result_does_not_re_offer_a_row_its_story_took():
+    ctx, result = _at_act_result_absorbing_the_take()
+    handlers._drop_auto_taken_from_act_result(ctx, result)
+    text = _at_rendered(result)
+    assert 'will be taken automatically' not in text and 'SCENE CONTINUES' not in text
+    assert text.count(_at_TAKEN) == 1
+    assert 'No choice yet' in text
+
+
+def test_fp_at_the_act_result_reads_the_take_from_its_own_story():
+    # Even when no wait recorded the take on the session.
+    ctx, result = _at_act_result_absorbing_the_take()
+    ctx._auto_taken_labels.clear()
+    result.setdefault('_story_rows', [{'type': 'narration', 'source': 'auto_skipped', 'label': _at_TAKEN}])
+    handlers._drop_auto_taken_from_act_result(ctx, result)
+    assert 'will be taken automatically' not in _at_rendered(result)
+
+
+def test_fp_at_the_act_result_keeps_a_different_successor_row():
+    ctx, result = _at_act_result_absorbing_the_take()
+    ctx._auto_taken_labels.clear()
+    ctx._auto_taken_labels.add(handlers._normalize_label('Something else.'))
+    result.pop('_story_rows', None)
+    result.pop('story', None)
+    for section in result.get('_story_render_sections') or ():
+        section.pop('auto_taken_label', None)
+    handlers._drop_auto_taken_from_act_result(ctx, result)
+    assert 'will be taken automatically: ' + _at_TAKEN in _at_rendered(result)
+
+
+def _at_flattened_act_result():
+    # Roadwarden button acts: promotion had already folded the story into
+    # text and its render sections; the result carried no story rows at all,
+    # and no wait recorded the take on the session.
+    ctx, result = _at_act_result_absorbing_the_take()
+    for layer in (result, result.get('_data') or {}, result.get('wait') or {}):
+        layer.pop('story', None)
+        layer.pop('_story_rows', None)
+    ctx._auto_taken_labels.clear()
+    return ctx, result
+
+
+def test_fp_at_a_flattened_act_keeps_both_the_taken_and_pending_rows():
+    _, result = _at_flattened_act_result()
+    text = _at_rendered(result)
+    assert 'only option, taken automatically: ' + _at_TAKEN in text
+    assert 'will be taken automatically: ' + _at_TAKEN in text
+
+
+def test_fp_at_the_act_result_reads_the_take_from_its_render_sections():
+    ctx, result = _at_flattened_act_result()
+    handlers._drop_auto_taken_from_act_result(ctx, result)
+    text = _at_rendered(result)
+    assert 'will be taken automatically' not in text and 'SCENE CONTINUES' not in text
+    assert text.count(_at_TAKEN) == 1
+
+
+def test_fp_at_a_flattened_result_keeps_a_different_successor_row():
+    ctx, result = _at_flattened_act_result()
+    for section in result.get('_story_render_sections') or ():
+        section.pop('auto_taken_label', None)
+    handlers._drop_auto_taken_from_act_result(ctx, result)
+    assert 'will be taken automatically: ' + _at_TAKEN in _at_rendered(result)

@@ -203,6 +203,7 @@ def test_the_engine_a_launcher_started_is_stopped_with_it(launch_fixture, monkey
     from vnflight.process_ownership import (capture_spawned_process, owned_process_state,
                                             read_owned_process, terminate_owned_process)
     fx = launch_fixture
+    fx.server.shutdown_grace_seconds = 600  # Stop leaves the bridge empty until the relaunch.
     fx.mode = 'no_claim'
     spawned = {}
     # A process this test starts beside the launcher: never the launch's.

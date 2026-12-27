@@ -50068,7 +50068,9 @@ def _decision_prefix_delivered(ctx: HandlerContext, raw: dict, *, story_only: bo
         if title_page:
             # The title page's own text and toasts are that page, not story
             # before it (F-6: the first state read "unread_story" at the title).
-            return e.get("type") in ("narration", "dialogue", "auto_skipped")
+            # An unread ending or return to the title is still what led here.
+            return e.get("type") in ("narration", "dialogue", "auto_skipped") or (not story_only and e.get("type") in (
+                "ending", "left_to_title"))
         return row_shown_in_story_order(e) or (not story_only and e.get("type") in (
             "game_resumed", "choice_request", "input_request"))
     held = list(getattr(ctx.client, "_prefetched_events", ()) or ())

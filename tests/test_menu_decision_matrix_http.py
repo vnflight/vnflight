@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 
-from credential_helpers import agent_environment, post_shim_row, provision, shim_request
+from credential_helpers import agent_environment, poll_shim_command, post_shim_row, provision
 from test_modal_reachability import engine
 from test_session_runtime import running_bridge  # noqa: F401
 from test_shim_static import exec_shim_nodes, shim_nodes
@@ -244,7 +244,7 @@ def run_decision(peer, directory, menu, scrape, selector, source, monkeypatch):
             assert selector == 'number' and (scrape == 'after_read' or menu['vis'] == 'after'), admitted
             # Unread rows before the new menu: the refusal says to call wait.
             assert admitted.get('reason') in ('stale_numbered_surface', 'unread_story'), admitted
-            code, body = shim_request(peer, 'GET', base + '/command')
+            code, body = poll_shim_command(peer, base + '/command')
             assert code == 200 and body.get('command') is None, body
             assert not receipts
             no_execution()
@@ -257,7 +257,7 @@ def run_decision(peer, directory, menu, scrape, selector, source, monkeypatch):
             target = str(controls[refreshed.index(source)]['number'])
             admitted = handlers.handle_act(ctx, {'target': target, 'wait': False})
         report['admitted'] = admitted
-        code, body = shim_request(peer, 'GET', base + '/command')
+        code, body = poll_shim_command(peer, base + '/command')
         assert code == 200, body
         executing = body.get('command')
         if not admitted.get('ok'):

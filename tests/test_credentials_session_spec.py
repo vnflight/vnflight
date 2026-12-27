@@ -3943,3 +3943,371 @@ def test_cr_abandon_unverified_refuses_live_children_and_allows_dead_reused_or_u
     settled = rt.refresh()["reservations"]["r1"]
     assert record_is_settled(settled) and record_has_no_handoff(settled)
     assert settled["cleanup_abandoned"]["last_observation"] == child_rec
+
+
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+
+from vnflight import handlers, session_runtime
+from vnflight.credentials import CredentialError
+
+
+def test_cr_iso_registration_receipt_retains_protocol_and_reinstall_guidance():
+    message = session_runtime._registration_failure_message(dict(
+        reason="shim_protocol_mismatch", shim_protocol_version=21))
+    assert "received protocol 21" in message
+    assert "expected protocol" not in message  # the receipt did not prove one
+    assert "install-shim" in message and "restart" in message
+
+
+@pytest.mark.parametrize("statuses,expected", [
+    (("claimed", "claimed"), None),
+    (("ended", "claimed"), "second"),
+    (("claimed", "ended"), "first"),
+    (("ended", "ended"), "second"),
+    (("expired", "cancelled"), "second"),
+])
+def test_cr_iso_game_selector_prefers_live_and_only_falls_back_to_latest_retired(statuses, expected):
+    document = dict(active_reservation="first", reservations={
+        key: dict(game_id="fixture", slot_id=index, status=status)
+        for index, (key, status) in enumerate(zip(("first", "second"), statuses), 1)})
+    if expected is None:
+        with pytest.raises(CredentialError, match="unique"):
+            session_runtime._session_selection(document, "fixture")
+    else:
+        assert session_runtime._session_selection(document, "FiXtUrE") == expected
+    assert session_runtime._session_selection(document, "1") == "first"
+
+
+@pytest.mark.parametrize("prefix", ["", "Cleanup diagnostic\n"])
+@pytest.mark.parametrize("body_success", [False, True])
+def test_cr_iso_stop_exposes_json_error_without_detaching_on_failed_exit(monkeypatch, prefix, body_success):
+    body = dict(success=body_success, game_launch_id="bound", slot_id=1,
+                error="Cleanup is unconfirmed; retain the session", reason="cleanup_pending")
+    raw = prefix + json.dumps(body, indent=2)
+    monkeypatch.setattr(handlers, "_run_cli", lambda *a, **kw: dict(error=raw, output=raw))
+    monkeypatch.setattr(handlers, "_reconcile_applied_timeline_jump",
+                        lambda *a, **kw: pytest.fail("failed stop detached its reservation"))
+    ctx = NS(client=NS(credential=NS(binding=NS(game_launch_id="bound"))))
+    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    result = handlers.handle_stop(ctx, dict(game="fixture"))
+    assert result["error"] == body["error"] and result["reason"] == "cleanup_pending"
+    assert result["ok"] is False and result["success"] is False
+    assert "output" not in result
+
+
+def test_cr_iso_ambiguous_stop_output_is_not_used_as_a_receipt(monkeypatch):
+    raw = '{"error": "first"}\n{"error": "second"}'
+    original = dict(error=raw, output=raw)
+    monkeypatch.setattr(handlers, "_run_cli", lambda *a, **kw: original)
+    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    assert handlers.handle_stop(NS(), dict(game="fixture")) == original
+
+
+@pytest.mark.parametrize("identity,ok", [
+    ("bound", True), ("other", True), ("bound", False), ("other", False)])
+def test_cr_iso_stop_only_detaches_a_successful_matching_receipt(monkeypatch, identity, ok):
+    raw = "Cleanup diagnostic\n" + json.dumps(dict(
+        success=ok, game_launch_id=identity, slot_id=1))
+    monkeypatch.setattr(handlers, "_run_cli", lambda *a, **kw: dict(ok=ok, output=raw))
+    monkeypatch.setattr(handlers, "_bridge_args", lambda *a: [])
+    detached = []
+    monkeypatch.setattr(handlers, "_reconcile_applied_timeline_jump",
+                        lambda *a, **kw: detached.append(kw))
+    ctx = NS(client=NS(credential=NS(binding=NS(game_launch_id="bound"))))
+    result = handlers.handle_stop(ctx, dict(game="fixture"))
+    assert result["ok"] is ok
+    assert bool(detached) == (ok and identity == "bound")
+
+
+def test_cr_iso_stop_with_a_misspelled_selector_stops_nothing():
+    # stop(game_id=...) once fell through to stopping the bound game.
+    from types import SimpleNamespace as NS
+    from vnflight import handlers
+    ctx = handlers.HandlerContext(NS(bridge_url='http://127.0.0.1:9', slot_prefix='/bound'))
+    calls = []
+    ctx.hooks.run_cli = lambda *args, **kwargs: calls.append(args) or {}
+    for params in ({'game_id': 'other'}, {'slot': '2'}):
+        result = handlers.handle_stop(ctx, params)
+        assert result['reason'] == 'invalid_arguments' and not calls
+
+
+import pytest as _iso_pytest
+
+
+@_iso_pytest.mark.parametrize('tool,args', [('act', {'target': 'Go'}), ('adjust', {'target': 'Volume', 'value': 1}),
+                                        ('drag', {'source': 'a', 'target': 'b'})])
+@_iso_pytest.mark.parametrize('key,value', [('timeout', float('inf')), ('result_timeout', float('nan')),
+                                        ('timeout', -1)])
+def test_cr_iso_an_unbounded_timeout_refuses_before_the_game_is_touched(tool, args, key, value):
+    # timeout=inf once ran the action in the game and then reported "not sent".
+    from unittest.mock import MagicMock
+    from vnflight import handlers
+
+    client = MagicMock()
+    result = handlers._dispatch_tool(handlers.HandlerContext(client), tool, dict(args, **{key: value}))
+    assert result['reason'] == 'invalid_timeout'
+    sent = [name for name, _a, _k in client.method_calls
+            if any(word in name for word in ('request', 'command', 'act', 'adjust', 'drag', 'wait'))]
+    assert sent == []
+
+
+def test_cr_iso_an_auto_skip_recovery_without_its_value_is_refused_not_read():
+    # Run as a read-only query it reported an unconfirmed change as nothing applied.
+    from unittest.mock import MagicMock
+    from vnflight import handlers
+    client = MagicMock()
+    result = handlers.handle_auto_skip(handlers.HandlerContext(client), {'command_nonce': 'n1'})
+    assert result['reason'] == 'invalid_arguments' and 'same command_nonce' in result['error']
+    assert not [name for name, _a, _k in client.method_calls if 'command' in name or 'request' in name]
+
+
+def _iso_stop_call(arguments):
+    import jsonschema
+    from types import SimpleNamespace as NS
+    from vnflight import handlers, mcp
+    schema = next(tool["parameters"] for tool in mcp._TOOLS if tool["name"] == "stop")
+    jsonschema.validate(arguments, schema)
+    calls = []
+    ctx = handlers.HandlerContext(NS(slot_prefix="/bound", bridge_url=None))
+    ctx.hooks.run_cli = lambda *args, **kwargs: calls.append(args) or {"ok": True}
+    handlers.handle_stop(ctx, mcp.normalize_tool_arguments(arguments))
+    return calls
+
+
+def test_cr_iso_stop_selectors_empty_omitted_named_and_format():
+    import jsonschema
+    # Only an omitted selector means the bound game.
+    assert _iso_stop_call({"game": ""}) == []
+    assert _iso_stop_call({})[0][-2:] == ("--", "bound")
+    assert _iso_stop_call({"game": "other"})[0][-2:] == ("--", "other")
+    # The documented per-call format is accepted; a misspelled selector is not.
+    assert _iso_stop_call({"game": "other", "format": "json"})[0][-2:] == ("--", "other")
+    with _iso_pytest.raises(jsonschema.ValidationError):
+        _iso_stop_call({"game_id": "other"})
+
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from host_spec_helpers import MockClient
+
+@pytest.fixture
+def _lso_client():
+    return MockClient()
+
+@pytest.fixture
+def _lso_ctx(_lso_client):
+    return handlers.HandlerContext(client=_lso_client)
+from vnflight import handlers, session_runtime
+from vnflight.action_outcome import action_verdict
+
+
+@pytest.fixture
+def _lso_replacement(_lso_ctx, monkeypatch, tmp_path):
+    (tmp_path / 'fixture-game.exe').touch()
+    (tmp_path / 'game').mkdir()
+    monkeypatch.setattr(session_runtime, 'prepare_session_launch',
+        lambda *a, **kw: dict(canonical='fixture', game={},
+                             command='fixture-game.exe', root=tmp_path))
+    clock = [100.0]
+    monkeypatch.setattr(handlers.time, 'monotonic', lambda: clock[0])
+    _lso_ctx.client.is_up = lambda **kw: True
+    _lso_ctx.client.session_runtime = SimpleNamespace(data_dir=tmp_path / 'private')
+    _lso_ctx.client.slot_prefix = '/old'
+    _lso_ctx.client.credential = SimpleNamespace(
+        binding=SimpleNamespace(game_launch_id='old-launch'))
+    return _lso_ctx, clock
+
+
+@pytest.mark.parametrize('elapsed,timeout,reason', [
+    (90, 91, 'launch_timeout_exceeds_transport_window'),
+    (180, 90, 'transport_timeout_after_pre_stop'),
+    (179.5, 90, 'launch_startup_reserve_exceeds_budget_after_pre_stop'),
+])
+def test_cr_lso_completed_stop_is_retained_when_launch_cannot_fit(
+        _lso_replacement, elapsed, timeout, reason):
+    ctx, clock = _lso_replacement
+    calls = []
+    receipt = dict(success=True, game_launch_id='old-launch', slot_id='old')
+
+    def run_cli(*args, **kwargs):
+        calls.append(args)
+        assert 'stop' in args
+        clock[0] += elapsed
+        return dict(ok=True, output=json.dumps(receipt))
+
+    ctx.hooks.run_cli = run_cli
+    result = handlers.handle_launch(ctx, dict(game_id='fixture', timeout=timeout,
+        _stop_existing=True, _transport_deadline=305.0))
+    assert result['reason'] == reason
+    assert 'prior game was stopped' in result['error'].lower()
+    assert action_verdict(result['prior_stop']).kind == 'applied'
+    assert result['prior_stop']['game_launch_id'] == 'old-launch'
+    assert len(calls) == 1 and ctx.client.slot_prefix == ''
+
+
+@pytest.mark.parametrize('uncertain', [False, True])
+def test_cr_lso_pre_stop_timeout_is_not_reported_as_a_refusal(_lso_replacement, uncertain):
+    ctx, clock = _lso_replacement
+    calls = []
+
+    def run_cli(*args, **kwargs):
+        calls.append(args)
+        assert 'stop' in args
+        if uncertain:
+            clock[0] += kwargs['timeout']
+            return dict(error='Command timed out', reason='cli_timeout')
+        return dict(ok=False, error='Stop refused')
+
+    ctx.hooks.run_cli = run_cli
+    result = handlers.handle_launch(ctx, dict(game_id='fixture', timeout=90,
+        _stop_existing=True, _transport_deadline=305.0))
+    assert len(calls) == 1 and ctx.client.slot_prefix == '/old'
+    assert result['prior_stop']['error'] in result['error']
+    if uncertain:
+        assert action_verdict(result).kind == 'unconfirmed'
+        assert action_verdict(result['prior_stop']).kind == 'unconfirmed'
+        assert 'may already have stopped' in result['error']
+        assert 'could not be stopped' not in result['error']
+        assert result['retry_safe'] is False
+    else:
+        assert action_verdict(result).kind == 'failed'
+        assert 'failed or was refused' in result['error']
+
+
+def test_cr_lso_pending_stop_cannot_authorize_replacement(_lso_replacement, monkeypatch):
+    ctx, _clock = _lso_replacement
+    monkeypatch.setattr(handlers, 'handle_stop', lambda *a: dict(
+        ok=True, success=True, transaction_state='accepted', execution_pending=True))
+    ctx.hooks.run_cli = lambda *a, **kw: pytest.fail('Pending stop cannot launch')
+    result = handlers.handle_launch(ctx, dict(game_id='fixture', _stop_existing=True))
+    assert 'stop is not confirmed' in result['error']
+    assert action_verdict(result['prior_stop']).kind == 'pending'
+    assert ctx.client.slot_prefix == '/old'
+
+
+def test_cr_lso_completed_stop_is_retained_when_the_new_launch_fails(_lso_replacement):
+    from vnflight import mcp
+    ctx, _clock = _lso_replacement
+    calls = []
+
+    def run_cli(*args, **kwargs):
+        if 'stop' in args:
+            calls.append('stop')
+            return dict(ok=True, output=json.dumps(
+                dict(success=True, game_launch_id='old-launch', slot_id='old')))
+        assert 'launch' in args
+        calls.append('launch')
+        return dict(output=json.dumps(dict(success=False, error='New game executable unavailable')))
+
+    ctx.hooks.run_cli = run_cli
+    result = handlers.handle_launch(ctx, dict(game_id='fixture', timeout=90,
+        _stop_existing=True, _transport_deadline=305.0))
+    assert calls == ['stop', 'launch'] and ctx.client.slot_prefix == ''
+    assert result['success'] is False
+    assert action_verdict(result).kind == 'failed'
+    assert action_verdict(result['prior_stop']).kind == 'applied'
+    assert result['prior_stop']['game_launch_id'] == 'old-launch'
+    text = mcp._mcp_result_text('launch', {}, result, 'text')
+    assert 'prior game was stopped' in text.lower()
+    assert 'New game executable unavailable' in text
+
+
+@pytest.mark.parametrize('failure', ['token', 'profile'])
+def test_cr_lso_completed_stop_is_retained_when_the_new_game_is_not_adopted(
+        _lso_replacement, failure):
+    from vnflight import mcp
+    ctx, _clock = _lso_replacement
+
+    def refresh():
+        if failure == 'token':
+            raise OSError('session read failed')
+
+    ctx.client.session_runtime.refresh = refresh
+    ctx.client.session_runtime.client = lambda selector: SimpleNamespace(
+        credential=ctx.client.credential)
+    ctx.client.bind_credential = lambda credential: None
+    launched = dict(success=True, slot_id=2)
+    if failure == 'profile':
+        launched.update(profile_error='profile command refused', profile_name='fast')
+
+    def run_cli(*args, **kwargs):
+        if 'stop' in args:
+            return dict(ok=True, output=json.dumps(
+                dict(success=True, game_launch_id='old-launch', slot_id='old')))
+        return dict(ok=True, output=json.dumps(launched))
+
+    ctx.hooks.run_cli = run_cli
+    result = handlers.handle_launch(ctx, dict(game_id='fixture', timeout=90,
+        _stop_existing=True, _transport_deadline=305.0))
+    assert result['partial_launch'] is True and result['slot_id'] == 2
+    assert result['reason'] == ('launch_token_adoption_failed' if failure == 'token'
+                                else 'launch_profile_failed')
+    assert action_verdict(result['prior_stop']).kind == 'applied'
+    assert result['prior_stop']['game_launch_id'] == 'old-launch'
+    text = mcp._mcp_result_text('launch', {}, result, 'text')
+    assert 'prior game was stopped' in text.lower()
+    assert 'slot 2' in text and 'not launched' not in text
+
+
+@pytest.mark.parametrize('child_ready', [True, False])
+@pytest.mark.parametrize('attaches', [True, False])
+def test_cr_lso_replacement_reports_slot_and_stop_whether_or_not_it_attaches(
+        _lso_replacement, child_ready, attaches):
+    from vnflight import mcp
+    from vnflight.format import set_text_interface, _TEXT_INTERFACE
+    ctx, _clock = _lso_replacement
+    bound = []
+
+    def refresh():
+        if not attaches:
+            raise OSError('session read failed')
+
+    ctx.client.session_runtime.refresh = refresh
+    ctx.client.session_runtime.client = lambda selector: SimpleNamespace(
+        credential='credential-' + selector)
+    ctx.client.bind_credential = bound.append
+    launched = dict(success=child_ready, slot_id=2, launch_id='new-launch')
+    if not child_ready:
+        launched.update(partial_launch=True, error='registered but not ready',
+                        slow_start=dict(registered=True, slot_id=2, game_id='fixture',
+                                        timeout=15, store=False))
+
+    def run_cli(*args, **kwargs):
+        if 'stop' in args:
+            return dict(ok=True, output=json.dumps(
+                dict(success=True, game_launch_id='old-launch', slot_id='old')))
+        return dict(ok=child_ready, output=json.dumps(launched))
+
+    ctx.hooks.run_cli = run_cli
+    previous = _TEXT_INTERFACE[0]
+    set_text_interface('mcp')
+    try:
+        result = handlers.handle_launch(ctx, dict(game_id='fixture', timeout=90,
+            _stop_existing=True, _transport_deadline=305.0))
+        text = mcp._mcp_result_text('launch', {}, result, 'text')
+    finally:
+        set_text_interface(previous)
+    assert result['slot_id'] == 2 and ctx.client.slot_prefix == '/2'
+    assert bound == (['credential-2'] if attaches else [])
+    if child_ready and attaches:
+        assert result['ok'] is True
+        return
+    assert result['partial_launch'] is True
+    assert action_verdict(result['prior_stop']).kind == 'applied'
+    assert result['prior_stop']['game_launch_id'] == 'old-launch'
+    assert 'prior game was stopped' in text.lower() and 'slot 2' in text
+    if not child_ready:
+        assert result['launch_id'] == 'new-launch' and result['slow_start']['slot_id'] == 2
+        assert result['recovery_attached'] is attaches
+    if not attaches:
+        assert 'session read failed' in text
+        # Waiting picks the game up only for a client attached to its slot.
+        assert 'wait()' not in text
+    else:
+        assert 'wait()' in text

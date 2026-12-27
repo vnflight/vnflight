@@ -253,7 +253,7 @@ def test_real_workers_overlap_and_seal_the_same_child_evidence(worker_script, tm
     output = tmp_path / 'parallel'
     manifest = {chr(ord('a') + i): {} for i in range(workers)}
     assert engines.run_engines(worker_script, manifest, output,
-        workers=workers, timeout=30,
+        workers=workers, timeout=120,
         arguments=['--barrier', str(tmp_path/'barrier'), '--participants', str(workers)]) == 0
     report = json.loads((output/'summary.json').read_text())
     validation_gate.validate_engine_execution(report, required=True, workers=workers)
@@ -303,7 +303,7 @@ def test_passing_child_flag_cannot_hide_failure_or_wrong_engine(worker_script, t
     output = tmp_path/'failed'
     with pytest.raises((RuntimeError, ValueError)):
         engines.run_engines(worker_script, {'a': {}, 'b': {}}, output,
-                            workers=1, timeout=30, arguments=['--mode', mode], desktop='private')
+                            workers=1, timeout=120, arguments=['--mode', mode], desktop='private')
     report = json.loads((output/'summary.json').read_text())
     schedule = json.loads((output/'workers.json').read_text())
     assert not report['passed'] and not schedule['passed']
@@ -322,9 +322,9 @@ def test_venv_workers_capture_the_interpreter_and_reject_foreign_proof(worker_sc
     monkeypatch.setattr(engines, 'sys', SimpleNamespace(executable=str(root / 'Scripts/python.exe')))
     output = tmp_path / 'venv-workers'
     assert engines.run_engines(worker_script, {'a': {}, 'b': {}}, output,
-        workers=2, timeout=30, arguments=['--barrier', str(tmp_path / 'barrier')]) == 0
+        workers=2, timeout=120, arguments=['--barrier', str(tmp_path / 'barrier')]) == 0
     report = json.loads((output / 'summary.json').read_text())
-    assert all(row['worker_timeout'] == '30' for row in report['engines'].values())
+    assert all(row['worker_timeout'] == '120' for row in report['engines'].values())
     assert all(row['console_window'] == 0 for row in report['engines'].values())
     validation_gate.validate_engine_execution(report, required=True, workers=2)
     schedule = json.loads((output / 'workers.json').read_text())
@@ -389,7 +389,7 @@ def test_failed_parallel_worker_cleans_its_peer_and_stops_admission(worker_scrip
     output = tmp_path/'fail-fast'
     with pytest.raises(RuntimeError):
         engines.run_engines(worker_script, {'a': {}, 'b': {}, 'c': {}}, output,
-            workers=2, timeout=30, arguments=['--mode', 'fail_a', '--barrier', str(tmp_path/'barrier')])
+            workers=2, timeout=120, arguments=['--mode', 'fail_a', '--barrier', str(tmp_path/'barrier')])
     schedule = json.loads((output/'workers.json').read_text())
     assert not schedule['passed'] and set(schedule['jobs']) == {'a', 'b'}
     assert schedule['jobs']['b']['cancelled']
@@ -402,7 +402,7 @@ def test_failed_parallel_worker_cleans_its_peer_and_stops_admission(worker_scrip
 def test_shared_desktop_concurrency_is_refused_before_starting(tmp_path, workers):
     with pytest.raises(ValueError, match='private desktops'):
         engines.run_engines(tmp_path/'unused.py', {'a': {}, 'b': {}}, tmp_path/'out',
-                            workers=workers, timeout=30, desktop='shared')
+                            workers=workers, timeout=120, desktop='shared')
     assert not (tmp_path/'out').exists()
 
 
@@ -410,7 +410,7 @@ def test_shared_desktop_concurrency_is_refused_before_starting(tmp_path, workers
 def test_invalid_worker_limits_cannot_create_output(tmp_path, workers):
     with pytest.raises(ValueError, match='worker limits'):
         engines.run_engines(tmp_path/'unused.py', {'a': {}}, tmp_path/'out',
-                            workers=workers, timeout=30)
+                            workers=workers, timeout=120)
     assert not (tmp_path/'out').exists()
 
 

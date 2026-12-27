@@ -1137,3 +1137,447 @@ def test_xk6b_restored_continuation_act_process_exit_and_archive_recovery(replay
     finally:
         for ags in restarted_mgr.transaction_archives.values():
             ags._durability.close()
+
+
+import contextlib
+import io
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from vnflight import cli
+from vnflight.bridge import GameState
+from vnflight.client import BridgeClient
+from vnflight.format import ENDING_ROW_TYPE, format_events
+from vnflight.handlers import HandlerContext, handle_tool
+from vnflight.lib import ClientState
+from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+
+
+def _crp_row(seq, text, kind="narration"):
+    return dict(type=kind, _seq=seq, text=text)
+
+
+def _crp_frame(identity, generation, rows, **extra):
+    return 200, dict(instance_id=identity, reset_generation=generation, status="connected",
+                     transcript=rows, event_counter=max([r["_seq"] for r in rows] or [0]), **extra)
+
+
+class _crp_Cli:
+    """A real client and session file; scripted /state answers (the last repeats)."""
+
+    def __init__(self, tmp_path, held, frames):
+        self.args = SimpleNamespace(json=True, quiet=False, all=True, wait_timeout=0)
+        self.client = BridgeClient()
+        self.state = ClientState(str(tmp_path), disabled=True)
+        self.key = cli._cli_state_key(self.client)
+        self.state.set_cursor(self.key, 12)
+        self.state.set_deferred_events(self.key, held)
+        self.state.set_continuation_metadata(self.key, dict(instance_id="old-run", instance_reset_generation=1))
+        self.frames = list(frames)
+
+    def get(self, path, params=None, **kwargs):
+        assert path == "/state", path
+        code, response = self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+        if code != 200:
+            return code, response
+        since = int((params or {}).get("since", 0))
+        return code, dict(response, transcript=[r for r in response["transcript"] if r["_seq"] > since])
+
+    @contextlib.contextmanager
+    def bound(self):
+        with patch.object(cli, "_select_cli_session", return_value=self.client), \
+                patch.object(self.client, "_get", self.get):
+            yield
+
+    def poll_all(self):
+        out = io.StringIO()
+        with self.bound(), contextlib.redirect_stdout(out):
+            rc = cli.cmd_poll(self.args, self.state)
+        return rc, json.loads(out.getvalue())
+
+    def next_read(self):
+        with patch.object(self.client, "_get", self.get):
+            return [r["text"] for r in self.client.poll()]
+
+
+def test_xk_crp_game_change_during_full_read_does_not_carry_old_held_story(tmp_path):
+    old = _crp_frame("old-run", 1, [_crp_row(12, "OLD deferred story")])
+    new = _crp_frame("new-run", 1, [_crp_row(1, "NEW opening story")])
+    f = _crp_Cli(tmp_path, [_crp_row(12, "OLD deferred story")], [old, new])
+    rc, shown = f.poll_all()
+    assert rc == 0 and [r["text"] for r in shown["events"]] == ["NEW opening story"]
+    # The new game's stream starts with its own opening; the old game's held
+    # row is dropped exactly as a connected client drops it on a new game.
+    assert f.next_read() == ["NEW opening story"]
+    assert f.state.data[f.key]["instance_id"] == "new-run"
+
+
+def test_xk_crp_game_replaced_between_full_read_and_poll_shows_the_new_game(tmp_path):
+    old = _crp_frame("old-run", 1, [_crp_row(12, "old game")])
+    new = _crp_frame("new-run", 1, [_crp_row(1, "new opening")])
+    # Binding probe and full read see the old game; the poll sees its replacement.
+    f = _crp_Cli(tmp_path, [], [old, old, new])
+    rc, shown = f.poll_all()
+    texts = [r["text"] for r in shown["events"]]
+    assert rc == 0 and "old game" not in texts
+    assert "game restarted" in texts[0] and texts[1:] == ["new opening"]
+    # JSON readers can tell the notice from story; text output still shows it.
+    assert shown["events"][0]["type"] == "game_restarted"
+    assert shown["events"][1]["type"] == "narration"
+    assert "game restarted" in format_events(shown["events"], colour=False)
+    assert f.client.instance_id == "new-run" and f.state.get_cursor(f.key) == 1
+    assert f.next_read() == ["new opening"]
+
+
+def test_xk_crp_full_read_and_poll_of_one_game_merge(tmp_path):
+    old = _crp_frame("old-run", 1, [_crp_row(12, "old game")])
+    later = _crp_frame("old-run", 1, [_crp_row(12, "old game"), _crp_row(13, "new line")])
+    f = _crp_Cli(tmp_path, [], [old, old, later])
+    rc, shown = f.poll_all()
+    assert (rc, [r["text"] for r in shown["events"]]) == (0, ["old game", "new line"])
+    assert f.state.get_cursor(f.key) == 13
+
+
+def test_xk_crp_failed_full_read_keeps_the_read_position(tmp_path):
+    old = _crp_frame("old-run", 1, [_crp_row(11, "already read"), _crp_row(12, "also already read")])
+    f = _crp_Cli(tmp_path, [], [old, (503, {"error": "temporarily unavailable"}), old])
+    rc, shown = f.poll_all()
+    assert rc == 1 and shown["http_status"] == 503
+    assert f.state.get_cursor(f.key) == 12
+    assert f.next_read() == []
+
+
+def test_xk_crp_external_load_keeps_an_unread_ending_for_the_cli_as_for_a_connected_client(tmp_path):
+    ending = _crp_row(12, "unread ending", ENDING_ROW_TYPE)
+    loaded = _crp_frame("old-run", 2, [ending, _crp_row(13, "abandoned"), _crp_row(21, "restored")],
+                    timeline_boundary=dict(instance_id="old-run", reset_generation=2, boundary_seq=20))
+    f = _crp_Cli(tmp_path, [ending], [loaded])
+    with f.bound():
+        cli._make_session(f.args, f.state)
+        cli_first = [r["text"] for r in f.client.poll()]
+
+    connected = BridgeClient()
+    connected.instance_id, connected._instance_reset_generation = "old-run", 1
+    connected.cursor, connected._prefetched_events = 12, [ending]
+    with patch.object(connected, "_get", return_value=loaded):
+        connected.state()
+        reference = [r["text"] for r in connected.poll()]
+    assert cli_first == reference == ["unread ending"]
+
+
+def _crp_back_receipt_state(tmp_path, later_label):
+    state = GameState(storage_dir=str(tmp_path))
+
+    def frame(label):
+        control = dict(type="button", label=label, id=label, index=1, screen="map")
+        return dict(screen_content=dict(screens=["map"], texts=[label], buttons=[dict(control)]),
+                    game_state=dict(interactions=[control], screen_buttons=[control]))
+
+    assert state.submit_command(dict(name="back", nonce="earlier"))[0]
+    cmd = state.consume_command()
+    state.push_event(dict(type="command_result", command="back", nonce=cmd["nonce"],
+                          success=True, presentation_ready=True, context=dict(context="in_game"),
+                          reset_generation=cmd["reset_generation"], instance_id=cmd["instance_id"],
+                          pending_request=None, **frame("Enter tavern")))
+    if later_label:
+        for kind, data in frame(later_label).items():
+            state.push_event(dict(type=kind, **data))
+    client = BridgeClient()
+
+    def get(path, params=None, timeout=3):
+        if path == "/status":
+            return 200, {"shim_protocol_version": SHIM_PROTOCOL_VERSION}
+        if path == "/transcript":
+            return 200, {"transcript": state.get_transcript()}
+        return 200, state.get_state(int((params or {}).get("since", 0)))
+
+    def post(path, body, timeout=3):
+        ok, message, data = state.observe_command_result(body)
+        assert ok, message
+        return 200, data
+
+    client._get, client._post = get, post
+    return state, client
+
+
+def test_xk_crp_recovered_back_does_not_present_controls_of_an_earlier_request_free_screen(tmp_path):
+    state, client = _crp_back_receipt_state(tmp_path, "Leave port")
+    try:
+        result = handle_tool(HandlerContext(client, output_format="text"), "back", {"command_nonce": "earlier"})
+        assert result.get("success") is True
+        assert not result.get("presentation_ready")
+        assert "Enter tavern" not in json.dumps(result.get("screen_content") or {})
+    finally:
+        state._close_log()
+
+
+def test_xk_crp_recovered_back_still_presents_its_frame_while_it_is_live(tmp_path):
+    state, client = _crp_back_receipt_state(tmp_path, None)
+    try:
+        result = handle_tool(HandlerContext(client, output_format="text"), "back", {"command_nonce": "earlier"})
+        assert result.get("presentation_ready") is True
+        assert result["screen_content"]["texts"] == ["Enter tavern"]
+    finally:
+        state._close_log()
+
+
+def test_xk_crp_full_read_with_wait_shows_the_first_row_that_arrives_after_an_empty_history(tmp_path):
+    empty = _crp_frame("old-run", 1, [])
+    later = _crp_frame("old-run", 1, [_crp_row(1, "arrived during poll")])
+    f = _crp_Cli(tmp_path, [], [empty, empty, later])
+    f.state.set_cursor(f.key, 0)
+    f.args.wait_timeout = 1
+    with patch.object(cli, "_bridge_is_up", return_value=True):
+        rc, shown = f.poll_all()
+    assert rc == 0 and [e["text"] for e in shown["events"]] == ["arrived during poll"]
+
+
+def test_xk_crp_full_read_shows_rows_that_arrived_after_its_history_once(tmp_path):
+    history = _crp_frame("old-run", 1, [_crp_row(11, "read before"), _crp_row(12, "read before too")])
+    later = _crp_frame("old-run", 1, [_crp_row(11, "read before"), _crp_row(12, "read before too"), _crp_row(13, "new row")])
+    f = _crp_Cli(tmp_path, [], [history, history, later])
+    rc, shown = f.poll_all()
+    assert rc == 0
+    assert [e["text"] for e in shown["events"]] == ["read before", "read before too", "new row"]
+    assert f.state.get_cursor(f.key) == 13
+
+
+def test_xk_crp_archive_recovery_continues_the_read_position_without_a_false_gap(tmp_path):
+    client = BridgeClient()
+    key = cli._cli_state_key(client)
+    state = ClientState(str(tmp_path))
+    state.set_cursor(key, 12)
+    state.set_continuation_metadata(key, {"instance_id": "live", "instance_reset_generation": 0})
+    state.save()
+    closure = {"type": "reservation_ended", "_seq": 13, "process": "gone"}
+    archive = dict(instance_id="recovered", reset_generation=0, status="ended",
+                   reservation_ended=True, transcript_floor=13, event_counter=13,
+                   transcript_floor_reason="archive_recovery", transcript=[closure])
+    client._get = lambda path, **kwargs: (200, archive)
+    connected = BridgeClient()
+    connected._get = client._get
+    connected.instance_id, connected._instance_reset_generation, connected.cursor = "live", 0, 12
+    connected.state()
+    args = SimpleNamespace(json=True, all=False, wait_timeout=0)
+    out = io.StringIO()
+    with patch.object(cli, "_select_cli_session", return_value=client), contextlib.redirect_stdout(out):
+        assert cli.cmd_poll(args, ClientState(str(tmp_path))) == 0
+    assert json.loads(out.getvalue())["events"] == connected.poll() == [closure]
+
+
+def test_xk_crp_history_last_follows_story_order_after_a_late_delivery(tmp_path):
+    from vnflight.handlers import handle_transcript
+
+    def narration(seq, arrival, text, **extra):
+        return dict(type="narration", text=text, _source_id="shim", _source_seq=seq, _seq=arrival, **extra)
+    # The bridge accepted line 51 before a recovered backlog of earlier lines.
+    rows = [narration(51, 1, "Final line.")] + [
+        narration(i, i + 1, "Earlier line %d." % i, late_delivery="connection") for i in range(1, 51)]
+    client = BridgeClient()
+
+    def get(path, params=None, **kwargs):
+        if path == "/state":
+            return 200, dict(instance_id="live", reset_generation=0, status="connected")
+        last = int(params["last"])
+        return 200, {"transcript": rows[-last:] if last else rows}
+    client._get = get
+    args = SimpleNamespace(json=True, all=False, first=None, last=1)
+    out = io.StringIO()
+    with patch.object(cli, "_select_cli_session", return_value=client), contextlib.redirect_stdout(out):
+        assert cli.cmd_history(args, ClientState(str(tmp_path))) == 0
+    assert json.loads(out.getvalue())["events"][0]["text"] == "Final line."
+    assert handle_transcript(HandlerContext(client), {"last": 1})["text"].strip() == "Final line."
+
+
+from types import SimpleNamespace as NS
+
+import pytest
+
+from vnflight import cli, handlers, visual_history
+from vnflight.adapter_provenance import source_note
+from vnflight.bridge import GameState
+from vnflight.client import BridgeClient
+from vnflight.drag_history import DragHistory
+from vnflight.durability import DurabilityTicket, Busy
+from vnflight.render_text import render_speaker
+from vnflight.tool_text import _fraction
+from vnflight.visual_settings import byte_limit
+
+
+def test_xk_rce_replayed_automatic_menu_does_not_disarm_story_idle(monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(handlers, "time", NS(monotonic=lambda: clock[0]))
+    reader = handlers._WaitStoryHandback(None, seconds=237, armed=True, since=0, idle_seconds=20)
+    clock[0] = 1
+    reader([dict(type="choice_request", id="only"), dict(type="choice_resolved", request_id="only"),
+            dict(type="narration", text="New passage.")])
+    clock[0] = 22
+    assert reader([]) and reader.fired
+
+
+@pytest.mark.parametrize("source", [0, 50])
+def test_xk_rce_command_receipt_ownership_survives_restart(source):
+    def read(client, position=source):
+        def get(path, **kw):
+            assert path == "/transaction"
+            event = dict(type="command_result", command="act", action_id=2, nonce="n",
+                         success=True, navigation_entered=True)
+            if position is not None:
+                event["_source_seq"] = position
+            return 200, dict(transaction=dict(action_id=2, action_nonce="n", transaction_state="settled",
+                                               reset_generation=1, delivery_end=51, events=[event]))
+        client._get = get
+        return client._wait_action_transaction("n", timeout=1, on_events=bool).events
+    stored = {}
+    state = NS(set_delivered_action_events=stored.__setitem__, get_delivered_action_events=stored.__getitem__)
+    first = BridgeClient()
+    assert read(first)
+    cli._persist_delivered_ledger(first, state, "slot")
+    resumed = BridgeClient()
+    cli._restore_delivered_ledger(resumed, state, "slot")
+    assert not read(resumed)
+    # A later correction is distinct even when the first source index was zero.
+    assert read(resumed, source + 1)
+    assert not read(resumed, source + 1)
+    # Without a position, a receipt cannot claim another correction.
+    assert read(resumed, None)
+    assert read(resumed, None)
+    assert (2, 0) not in resumed._delivered_action_events
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_xk_rce_presend_checkpoint_retracted_only_if_definitely_not_sent(tmp_path, lost):
+    c = BridgeClient()
+    game = GameState(storage_dir=str(tmp_path))
+    game.configure_identity(1, "probe")
+    game.push_event(dict(type="context", context="in_game"))
+    game.push_event(dict(type="game_state", interactions=[dict(id="go", type="other",
+        source="button", index=1, screen="hub", display_label="Go", label="Go")]))
+    game.push_event(dict(type="screen_content", screens=["hub"], buttons=[dict(label="Go", screen="hub")]))
+    saved, requests = [], []
+    c._continuation_writer = lambda: saved.append(list(c._uncertain_act_commands))
+
+    def get(path, params=None, **kw):
+        assert path == "/state"
+        return 200, game.get_state(since=int((params or {}).get("since", 0)))
+
+    def post(path, body, **kw):
+        requests.append(body["nonce"])
+        if lost and len(requests) == 1:
+            assert game.submit_command_with_ack(body)[0]
+            return 0, {}
+        return 0, dict(request_not_sent=True, reason="request_timeout")
+
+    c._get, c._post = get, post
+    try:
+        c.poll()
+        c.act("Go")
+        assert requests and saved[0] == requests[:1]
+        assert saved[-1] == (requests[:1] if lost else [])
+        if lost:
+            assert game.consume_command()["nonce"] == requests[0]
+    finally:
+        game._durability.close()
+
+
+def test_xk_rce_start_receipt_in_last_lookup_survives_its_own_reset(monkeypatch):
+    from vnflight import client
+    c = BridgeClient()
+    c._observe_instance(dict(instance_id="same", reset_generation=0))
+    clock = [0.]
+    monkeypatch.setattr(client, "time", NS(monotonic=lambda: clock[0], sleep=lambda t: clock.__setitem__(0, clock[0]+t)))
+    def poll(**kw):
+        clock[0] += 3
+        return []
+    receipt = dict(type="command_result", command="start", nonce="fresh", success=True)
+    c.poll = poll
+    c._get = lambda *a, **k: (200, dict(instance_id="same", reset_generation=1, transcript=[receipt]))
+    assert c._wait_command_result("start", timeout=6, match=lambda row: row.get("nonce") == "fresh") == receipt
+    assert c._instance_reset_generation == 1
+
+
+def test_xk_rce_restored_frames_fence_older_samples():
+    gs = GameState()
+    def event(kind, seq, **data):
+        gs.push_event(dict(type=kind, _source_id="shim", _source_seq=seq, **data))
+    event("game_resumed", 5, reason="load", restore_id="r")
+    event("load_ready", 6, restore_id="r", pending_request=None,
+          screen_content=dict(texts=["New"]), game_state=dict(interactions=[]))
+    event("context", 1, context="main_menu")
+    event("screen_content", 2, texts=["Old"])
+    event("game_state", 3, interactions=[dict(id="old", type="choice", index=1)])
+    assert gs.current_context["context"] == "in_game"
+    assert gs.current_screen["texts"] == ["New"]
+    assert not gs.current_game_state["interactions"]
+
+
+def test_xk_rce_read_only_drag_receipts_and_predecessor(tmp_path):
+    import sqlite3
+    path = tmp_path / "drag #1.sqlite"
+    history = DragHistory(path)
+    assert history.get("x") is None and not path.exists()
+    history.claim("x", dict(args={"id": 1}))
+    assert history.get("x")["args"] == {"id": 1}
+    with history._database() as db, pytest.raises(sqlite3.OperationalError):
+        db.execute("CREATE TABLE probe (x TEXT)")
+    ticket = DurabilityTicket()
+    ticket.done.set()
+    ticket.predecessor = DurabilityTicket()
+    with pytest.raises(Busy):
+        ticket.wait(0)
+    ticket.predecessor.done.set()
+    ticket.wait(0)
+
+
+def test_xk_rce_marker_boundaries_and_extreme_settings(monkeypatch):
+    monkeypatch.setenv("VNFLIGHT_GAME_TEXT_GUARD", "1")
+    assert render_speaker("Username") == "Username"
+    assert render_speaker("user").startswith("| ")
+    assert _fraction("150%") == 1 and _fraction("0.5%") == .005
+    assert _fraction(10**600) == 1
+    monkeypatch.setenv("LIMIT", "9" * 800)
+    with pytest.raises(ValueError):
+        byte_limit("LIMIT", 16)
+    with pytest.raises(ValueError):
+        source_note("https://:@example.org/mod", "a" * 64)
+
+
+def test_xk_rce_deferred_image_does_not_leave_its_generated_label():
+    frames = [dict(seq=i, capture_sequence=i, image={"data": "image"}) for i in [1, 2]]
+    pieces = visual_history.visual_content_items(dict(visual_frames=frames), debug=True)
+    parts = []
+    for kind, value in pieces:
+        if kind == "text":
+            parts.append(NS(type=kind, text=value, meta={"vnflight/motion-caption": getattr(value, "sequence", None)}))
+        else:
+            parts.append(NS(type=kind, data="image", mimeType="image/png",
+                            meta={"vnflight/visual-sequence": 1 + sum(p.type == "image" for p in parts)}))
+    result = visual_history._bound_image_reply(parts, 1)
+    text = " ".join(p.text for p in result if p.type == "text")
+    assert "Captured frame 1" in text and "Captured frame 2" not in text
+
+
+def test_xk_rce_unpositioned_receipt_does_not_extend_one_drain_on_every_poll(monkeypatch):
+    from vnflight import client
+
+    clock = [0.]
+    monkeypatch.setattr(client, "time", NS(monotonic=lambda: clock[0],
+                                           sleep=lambda t: clock.__setitem__(0, clock[0] + t)))
+    reader = BridgeClient()
+    receipt = dict(type="command_result", command="act", action_id=2, nonce="n", success=True)
+
+    def get(path, **kw):
+        if "ack" in kw["params"]:
+            return 200, {}
+        rows = [receipt]
+        if clock[0] >= .2:
+            rows.append(dict(receipt, success=False))
+        return 200, dict(transaction=dict(action_id=2, action_nonce="n", transaction_state="settled",
+                                           delivery_cursor=0, delivery_end=len(rows), events=rows))
+
+    reader._get = get
+    result = reader._wait_action_transaction("n", timeout=3, min_wait=.5)
+    assert [row["success"] for row in result.events] == [True, False]
+    assert clock[0] < 3
+    assert not reader._delivered_action_events

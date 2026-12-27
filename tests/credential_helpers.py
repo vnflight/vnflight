@@ -41,6 +41,16 @@ def post_shim_row(peer, url, wire):
         delay = min(1.0, delay * 2)
 
 
+def poll_shim_command(peer, url):
+    """Read the next command, retrying a busy reservation as the shim does."""
+    deadline = time.monotonic() + 15
+    while True:
+        code, reply = shim_request(peer, 'GET', url)
+        if code != 503 or reply.get('error_reason') != 'reservation_busy' or time.monotonic() >= deadline:
+            return code, reply
+        time.sleep(.1)
+
+
 def publish_shim_event(peer, event):
     """Wait for one acknowledgement, retaining the source position across retries."""
     peer.fixture_source_sequence += 1

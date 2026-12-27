@@ -2146,3 +2146,420 @@ def test_sos_save_listing_sanitizes_control_sequences_while_keeping_structured_n
     assert result["saves"][0]["name"] == raw_name
     assert "text" not in reply
 
+
+import os
+from pathlib import Path
+import stat
+from types import SimpleNamespace
+
+import pytest
+
+from vnflight import cli
+
+
+def test_sos_itc_failed_publish_discards_readonly_backup(tmp_path, monkeypatch):
+    source, target = tmp_path / 'source.rpy', tmp_path / 'installed.rpy'
+    source.write_bytes(b'new script')
+    target.write_bytes(b'previous script')
+    target.chmod(stat.S_IREAD)
+    original_replace = cli.os.replace
+    failure = PermissionError('installed file is read-only')
+
+    def replace(source, destination):
+        if Path(destination) == target:
+            raise failure
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(cli.os, 'replace', replace)
+    try:
+        with pytest.raises(PermissionError) as caught:
+            cli._install_script_set([(source, target, False)], [])
+        assert caught.value is failure
+        assert target.read_bytes() == b'previous script'
+        assert not target.stat().st_mode & stat.S_IWUSR
+        assert source.read_bytes() == b'new script'
+        assert not list(tmp_path.glob('.vnflight-install-*'))
+    finally:
+        # Only make this test's files removable by the fixture runner.
+        for path in [target] + list(tmp_path.glob('.vnflight-install-*')):
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
+
+
+def test_sos_itc_failed_preparation_discards_readonly_staged_source(tmp_path, monkeypatch):
+    source, target = tmp_path / 'source.rpy', tmp_path / 'installed.rpy'
+    source.write_bytes(b'read-only source')
+    source.chmod(stat.S_IREAD)
+    target.write_bytes(b'previous script')
+    original_chmod = cli.os.chmod
+    failure = PermissionError('temporary attribute write failed')
+    failures = []
+
+    def chmod(path, mode, **kwargs):
+        # copystat first applies the source's read-only mode. Fail the later
+        # attempt to make that staged file writable, as a transient lock can.
+        if (Path(path).name.startswith('.vnflight-install-')
+                and mode & stat.S_IWUSR and not failures):
+            failures.append(path)
+            raise failure
+        return original_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr(cli.os, 'chmod', chmod)
+    try:
+        with pytest.raises(PermissionError) as caught:
+            cli._replace_installed_script(source, target)
+        assert caught.value is failure and len(failures) == 1
+        assert target.read_bytes() == b'previous script'
+        assert not source.stat().st_mode & stat.S_IWUSR
+        assert not list(tmp_path.glob('.vnflight-install-*'))
+    finally:
+        for path in [source] + list(tmp_path.glob('.vnflight-install-*')):
+            original_chmod(path, path.stat().st_mode | stat.S_IWUSR)
+
+
+def test_sos_itc_discard_never_changes_a_hardlink_target(tmp_path, monkeypatch):
+    original = tmp_path / 'another-install.rpy'
+    original.write_bytes(b'another installation')
+    staged = tmp_path / '.vnflight-install-linked'
+    os.link(original, staged)
+    original.chmod(stat.S_IREAD)
+    mode = original.stat().st_mode
+    unlink = Path.unlink
+    failure = PermissionError('read-only linked file')
+
+    def locked(path, *args, **kwargs):
+        if path == staged:
+            raise failure
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', locked)
+    try:
+        with pytest.raises(PermissionError) as caught:
+            cli._discard_install_temporary(staged)
+        assert caught.value is failure
+        assert original.stat().st_mode == mode
+        assert original.read_bytes() == b'another installation'
+        assert staged.exists()
+    finally:
+        original.chmod(mode | stat.S_IWUSR)
+
+
+def test_sos_itc_discard_never_recurses_into_a_directory(tmp_path, monkeypatch):
+    staged = tmp_path / '.vnflight-install-directory'
+    staged.mkdir()
+    (staged / 'keep').write_bytes(b'untouched')
+    before = staged.stat().st_mode
+    failure = PermissionError('directory cannot be unlinked')
+    monkeypatch.setattr(Path, 'unlink', lambda *args, **kw: (_ for _ in ()).throw(failure))
+    with pytest.raises(PermissionError) as caught:
+        cli._discard_install_temporary(staged)
+    assert caught.value is failure
+    assert staged.stat().st_mode == before
+    assert (staged / 'keep').read_bytes() == b'untouched'
+
+
+@pytest.mark.parametrize('attributes', [0, stat.FILE_ATTRIBUTE_READONLY | stat.FILE_ATTRIBUTE_REPARSE_POINT])
+def test_sos_itc_discard_does_not_clear_attributes_for_locks_or_reparse_points(tmp_path, monkeypatch, attributes):
+    staged = tmp_path / '.vnflight-install-guarded'
+    staged.write_bytes(b'unchanged')
+    failure = PermissionError('cannot unlink')
+    info = SimpleNamespace(st_mode=stat.S_IFREG | stat.S_IREAD, st_nlink=1,
+                           st_file_attributes=attributes)
+    calls = []
+
+    def unlink(path):
+        calls.append(path)
+        raise failure
+
+    def chmod(*args, **kwargs):
+        pytest.fail('cleanup must not change these attributes')
+
+    monkeypatch.setattr(Path, 'unlink', unlink)
+    monkeypatch.setattr(Path, 'lstat', lambda path: info)
+    monkeypatch.setattr(Path, 'chmod', chmod)
+    with pytest.raises(PermissionError) as caught:
+        cli._discard_install_temporary(staged)
+    assert caught.value is failure and calls == [staged]
+    assert staged.read_bytes() == b'unchanged'
+
+
+def test_sos_itc_failed_rollback_keeps_readonly_recovery_copy(tmp_path, monkeypatch):
+    source, target, adapter = [tmp_path / name for name in ('source', 'shim', 'adapter')]
+    source.write_bytes(b'new script')
+    target.write_bytes(b'old shim')
+    adapter.write_bytes(b'old adapter')
+    copy, replace = cli.shutil.copy2, cli.os.replace
+    published = []
+
+    def readonly_backup(source, destination, *args, **kwargs):
+        result = copy(source, destination, *args, **kwargs)
+        if Path(source) == target:
+            Path(destination).chmod(stat.S_IREAD)
+        return result
+
+    def locked(source, destination):
+        if destination == adapter or (destination == target and published):
+            raise PermissionError('target locked')
+        if destination == target:
+            published.append(target)
+        return replace(source, destination)
+
+    monkeypatch.setattr(cli.shutil, 'copy2', readonly_backup)
+    monkeypatch.setattr(cli.os, 'replace', locked)
+    try:
+        with pytest.raises(OSError, match='rollback incomplete') as caught:
+            cli._install_script_set([(source, target, False), (source, adapter, False)], [])
+        retained = list(tmp_path.glob('.vnflight-install-*'))
+        assert len(retained) == 1
+        assert retained[0].read_bytes() == b'old shim'
+        assert not retained[0].stat().st_mode & stat.S_IWUSR
+        assert str(retained[0]) in str(caught.value)
+        assert target.read_bytes() == b'new script' and adapter.read_bytes() == b'old adapter'
+    finally:
+        for path in tmp_path.glob('.vnflight-install-*'):
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
+
+
+import time
+from types import SimpleNamespace as NS
+
+import pytest
+
+from vnflight.client import BridgeClient
+from vnflight.handlers import HandlerContext, handle_command, handle_save
+from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+
+
+@pytest.mark.parametrize('generic', [False, True])
+@pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.parametrize('status', [{}, {'shim_protocol_version': 9},
+    {'shim_protocol_version': '10'}, {'shim_protocol_version': True},
+    {'shim_protocol_version': SHIM_PROTOCOL_VERSION + 1}, None])
+def test_sos_spb_old_unknown_or_unreachable_bridge_never_receives_save(monkeypatch, generic, overwrite, status):
+    client = BridgeClient('http://127.0.0.1:1')
+    reads = []
+    def get(path, **kwargs):
+        reads.append(path)
+        if path == '/state':
+            return 200, {'transcript': [], 'instance_id': 'owned', 'reset_generation': 0, 'command_replay_epoch': 0}
+        assert path == '/status' and 0 < kwargs['timeout'] <= 2
+        return (200, status) if status is not None else (0, None)
+    monkeypatch.setattr(client, '_get', get)
+    monkeypatch.setattr(client, '_post', lambda *a, **kw: pytest.fail('Unsafe save POST'))
+    ctx = HandlerContext(client=client)
+    args = {'slot': '1-1', 'overwrite': overwrite}
+    result = handle_command(ctx, {'name': 'save', 'args': args}) if generic else handle_save(ctx, args)
+    assert result['success'] is False
+    assert result['reason'] == 'save_protocol_unverified'
+    assert result['accepted'] is False and result['mutation_may_have_applied'] is False
+    assert reads == ['/state', '/status']
+
+
+@pytest.mark.parametrize('generic', [False, True])
+def test_sos_spb_current_protocol_submits_and_confirms_save(monkeypatch, generic):
+    client = BridgeClient('http://127.0.0.1:1')
+    posts = []
+    monkeypatch.setattr(client, '_get', lambda path, **kw: (200,
+        {'shim_protocol_version': SHIM_PROTOCOL_VERSION} if path == '/status' else {
+            'transcript': [], 'instance_id': 'owned', 'reset_generation': 0, 'command_replay_epoch': 0}))
+    def post(path, body, **kwargs):
+        posts.append((path, body))
+        return 200, {'command_result': {'type': 'command_result', 'command': 'save',
+            'nonce': body['nonce'], 'success': True, 'overwritten': False}}
+    monkeypatch.setattr(client, '_post', post)
+    ctx = HandlerContext(client=client)
+    result = handle_command(ctx, {'name': 'save', 'args': {'slot': '1-1'}}) if generic else handle_save(ctx, {'slot': '1-1'})
+    assert result['success'] and result['overwritten'] is False
+    assert len(posts) == 1 and posts[0][0] == '/command'
+
+
+def test_sos_spb_confirmed_nonce_retry_reads_old_receipt_without_save_post(monkeypatch):
+    client = BridgeClient('http://127.0.0.1:1')
+    receipt = {'type': 'command_result', 'command': 'save', 'nonce': 'confirmed', 'success': True}
+    def get(path, **kw):
+        assert path == '/state'
+        return 200, {'transcript': [receipt]}
+    monkeypatch.setattr(client, '_get', get)
+    monkeypatch.setattr(client, '_post', lambda *a, **kw: pytest.fail('Save retry POST'))
+    result = handle_command(HandlerContext(client=client), {'name': 'save', 'command_nonce': 'confirmed'})
+    assert result == receipt
+
+
+@pytest.mark.parametrize("generic", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_sos_spb_withdrawing_shared_permission_cannot_resend_a_lost_save(monkeypatch, generic, shared):
+    client = BridgeClient("http://127.0.0.1:1")
+    ctx = HandlerContext(client=client)
+    posts = []
+    monkeypatch.setattr(client, "_get", lambda path, **kw: (200,
+        {"shim_protocol_version": SHIM_PROTOCOL_VERSION} if path == "/status" else {
+            "transcript": [], "instance_id": "owned", "reset_generation": 0, "command_replay_epoch": 0}))
+
+    def post(path, body, **kwargs):
+        posts.append((path, body))
+        if len(posts) == 1:
+            return 0, {"error": "Lost before admission"}
+        if path == "/command-result":
+            return 409, dict(reason="command_not_received", accepted=False,
+                             retry_safe=True, mutation_may_have_applied=False)
+        return 200, dict(command_result=dict(command="save", nonce=body["nonce"], success=True))
+
+    def save(**args):
+        if generic:
+            return handle_command(ctx, dict(name="save", args=args))
+        return handle_save(ctx, args)
+
+    monkeypatch.setattr(client, "_post", post)
+    first = save(slot="1-1", other=shared, overwrite=True)
+    assert first["acceptance_unknown"]
+    nonce = first["command_nonce"]
+    assert save(command_nonce=nonce, overwrite=None)["reason"] == "invalid_save_arguments"
+    assert len(posts) == 1
+    result = save(command_nonce=nonce, other=False)
+    if shared:
+        assert result["reason"] == "command_retry_payload_mismatch" and len(posts) == 1, result
+        result = save(command_nonce=nonce)
+    assert result["success"], result
+    assert [path for path, _ in posts] == ["/command", "/command-result", "/command"]
+    assert posts[0] == posts[-1]
+
+
+def test_sos_spb_save_receipt_miss_cannot_resubmit_without_a_protocol_check(monkeypatch):
+    client = BridgeClient("http://127.0.0.1:1")
+    posts = []
+    def get(path, **kw):
+        if path == "/status":
+            if posts:
+                return 503, {"error": "busy"}
+            return 200, {"shim_protocol_version": SHIM_PROTOCOL_VERSION}
+        return 200, {"instance_id": "owned", "reset_generation": 0, "command_replay_epoch": 0}
+
+    def post(path, body, **kw):
+        posts.append(path)
+        if path == "/command-result":
+            return 409, dict(reason="command_not_received", accepted=False,
+                             retry_safe=True, mutation_may_have_applied=False)
+        return 0, {"error": "Lost before admission"}
+
+    monkeypatch.setattr(client, "_get", get)
+    monkeypatch.setattr(client, "_post", post)
+    ctx = HandlerContext(client=client)
+    first = handle_save(ctx, {"slot": "1-1", "overwrite": True})
+    observed = handle_save(ctx, {"command_nonce": first["command_nonce"]})
+    assert observed["reason"] == "command_not_received"
+    assert posts == ["/command", "/command-result"]
+
+
+@pytest.mark.parametrize('prior_attempt_here', [False, True])
+def test_sos_spb_unverified_save_continuation_does_not_deny_prior_effect(monkeypatch, prior_attempt_here):
+    client = BridgeClient('http://127.0.0.1:1')
+    posts = []
+    compatible = [True]
+    def get(path, **kw):
+        if path == '/status':
+            return 200, {'shim_protocol_version': SHIM_PROTOCOL_VERSION} if compatible[0] else {}
+        # The original receipt may be lost/compacted, even after a real write.
+        assert path == '/state'
+        return 200, {'transcript': [], 'instance_id': 'owned', 'reset_generation': 0, 'command_replay_epoch': 0}
+    def post(path, body, **kw):
+        posts.append(body)
+        return 0, {'error': 'response lost after acceptance'}
+    monkeypatch.setattr(client, '_get', get)
+    monkeypatch.setattr(client, '_post', post)
+    nonce = 'caller-provided-history-unknown'
+    if prior_attempt_here:
+        first = client.command('save', slot='1-1')
+        assert first['acceptance_unknown'] and first['mutation_may_have_applied']
+        nonce = first['command_nonce']
+    compatible[0] = False
+    result = handle_command(HandlerContext(client=client), {
+        'name': 'save', 'args': {'slot': '1-1'}, 'command_nonce': nonce})
+    assert result['reason'] == 'save_protocol_unverified'
+    assert result['submission_attempted'] is False
+    assert result['acceptance_unknown'] and result['mutation_may_have_applied']
+    assert 'accepted' not in result  # No evidence about any original acceptance.
+    assert result['command_nonce'] == nonce and result['retry_safe'] is False
+    assert len(posts) == int(prior_attempt_here)
+
+
+def test_sos_spb_protocol_probe_spends_submission_budget(monkeypatch):
+    client = BridgeClient('http://127.0.0.1:1')
+    clock = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    def status(path, **kw):
+        assert path == '/status'
+        assert kw['timeout'] == 0.25
+        clock[0] += 0.3
+        return 200, {'shim_protocol_version': SHIM_PROTOCOL_VERSION}
+    monkeypatch.setattr(client, '_get', status)
+    monkeypatch.setattr(client, '_post', lambda *a, **kw: pytest.fail('Save after deadline'))
+    result = client._send_command('save', timeout=0.25)
+    assert not result.ok and result.response['reason'] == 'transport_timeout_before_submission'
+
+
+@pytest.mark.parametrize('entry', ['client', 'public_generic', 'public_named'])
+@pytest.mark.parametrize('stage', ['initial', 'state', 'status'])
+@pytest.mark.parametrize('resume', [False, True])
+def test_sos_spb_save_deadline_exits_distinguish_current_attempt_from_prior_effect(monkeypatch, entry, stage, resume):
+    client = BridgeClient('http://127.0.0.1:1')
+    clock = [100.0]
+    reads, posts = [], []
+    exhaust = [False]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    def get(path, **kwargs):
+        reads.append(path)
+        if exhaust[0] and path == '/' + stage:
+            clock[0] = 100.3  # The read uses up a 100.25 submission deadline.
+        if path == '/status':
+            return 200, {'shim_protocol_version': SHIM_PROTOCOL_VERSION}
+        assert path == '/state'
+        return 200, {'transcript': [], 'instance_id': 'owned', 'reset_generation': 0, 'command_replay_epoch': 0}
+    def post(path, body, **kwargs):
+        posts.append(body)
+        return 0, {'error': 'response lost after acceptance'}
+    monkeypatch.setattr(client, '_get', get)
+    monkeypatch.setattr(client, '_post', post)
+    nonce = None
+    if resume:
+        first = handle_command(HandlerContext(client=client), {'name': 'save', 'args': {'slot': '1-1'}})
+        assert first['acceptance_unknown'] and first['mutation_may_have_applied']
+        nonce = first['command_nonce']
+    prior_posts = len(posts)
+    reads.clear()
+    exhaust[0] = True
+    deadline = 100.0 if stage == 'initial' else 100.25
+    if entry == 'client':
+        result = client.command('save', slot='1-1', _nonce=nonce, _deadline=deadline)
+    elif entry == 'public_named':
+        result = handle_save(HandlerContext(client=client), {
+            'slot': '1-1', **({'command_nonce': nonce} if resume else {}), '_transport_deadline': deadline})
+    else:
+        result = handle_command(HandlerContext(client=client), {
+            'name': 'save', 'args': {'slot': '1-1'},
+            **({'command_nonce': nonce} if resume else {}), '_transport_deadline': deadline})
+    assert len(posts) == prior_posts  # The refused attempt never POSTs.
+    assert reads == {'initial': [], 'state': ['/state'], 'status': ['/state', '/status']}[stage]
+    assert result['reason'] == 'transport_timeout_before_submission'
+    assert result['submission_attempted'] is False
+    assert result['acceptance_unknown'] is resume
+    assert result['mutation_may_have_applied'] is resume
+    if resume:
+        assert 'accepted' not in result and result['command_nonce'] == nonce
+        assert result['transaction_state'] == 'acceptance_unknown'
+        assert 'budget' in result['error'] and 'compatibility' not in result['error']
+    else:
+        assert result['accepted'] is False
+
+
+def test_sos_spb_cli_save_refusal_uses_flag_and_leaves_tool_guidance(monkeypatch, capsys):
+    from vnflight import cli
+    original = {'success': False, 'reason': 'save_exists', 'slot': '1-1',
+                'error': 'Choose another slot or explicitly pass overwrite=true.'}
+    monkeypatch.setattr(cli, '_make_session', lambda *a: object())
+    monkeypatch.setattr(cli, '_cli_context', lambda *a: object())
+    monkeypatch.setattr(cli, 'handle_tool', lambda *a: original)
+    monkeypatch.setattr(cli, '_save_session', lambda *a: None)
+    args = NS(slot='1-1', name='Checkpoint', json=False, quiet=False)
+    assert cli.cmd_save(args, object()) == 1
+    output = capsys.readouterr().out
+    assert '--overwrite' in output and 'overwrite=true' not in output
+    assert 'overwrite=true' in original['error']
