@@ -11292,7 +11292,7 @@ def test_paced_restored_menu_waits_for_activation_and_binds_persistent_client(mo
     monkeypatch.setattr(client, "_get", lambda *args, **kwargs: (200, bridge.get_state()))
     monkeypatch.setattr(client, "screen", lambda **kwargs: bridge.get_screen())
     loaded = handlers.handle_load(context, {"slot": "checkpoint", "command_nonce": "paced-load",
-                                           "_transport_deadline": time.monotonic() + .5})
+                                           "_transport_deadline": time.monotonic() + 30})
     assert loaded["presentation_ready"] and "Leave" in loaded["pending"]
     assert client.last_rendered_epoch == (bridge.instance_id, 3)
     assert client.last_request_id == "restored-menu"

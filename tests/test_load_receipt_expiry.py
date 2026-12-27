@@ -1,12 +1,20 @@
 """Expired outcomes release the load observer. Native transfers still own it."""
+import sys
 import time
 
 import pytest
 
+from scripted_game import install_virtual_host_clock
 from test_load_readiness import _bridge_reader
 from vnflight.bridge import GameState
 from vnflight.client import BridgeClient
 from vnflight.handlers import HandlerContext, handle_tool
+
+
+@pytest.fixture(autouse=True)
+def virtual_time(monkeypatch):
+    """A slow machine must not spend a load's budget before it is submitted."""
+    monkeypatch.setattr(sys.modules[__name__], "time", install_virtual_host_clock(monkeypatch))
 
 
 def load(client, **args):
