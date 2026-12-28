@@ -778,6 +778,37 @@ def test_write_launch_file_proceeds_once_claim_lands(tmp_path):
         "http://127.0.0.1:9612")
 
 
+@pytest.mark.parametrize("released", [True, False])
+def test_launch_file_write_waits_briefly_for_a_reader(tmp_path, monkeypatch, released):
+    from types import SimpleNamespace
+    from vnflight import jsonl_store, lib
+
+    install_root = _make_install_root(tmp_path)
+    target = install_root / "game" / lib.LAUNCH_FILE_NAME
+    target.write_text("{}", encoding="utf-8")
+    replace, now, attempts = os.replace, [0.0], []
+
+    def held(source, destination):
+        attempts.append(now[0])
+        if not released or len(attempts) < 3:
+            error = PermissionError(13, "Access is denied")
+            error.winerror = 5
+            raise error
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", held)
+    monkeypatch.setattr(jsonl_store, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay)))
+    path, warning = lib._write_launch_file(install_root, "http://127.0.0.1:9701", claim_wait=0)
+    if released:
+        assert path == str(target) and len(attempts) == 3
+        assert json.loads(target.read_text(encoding="utf-8"))["bridge_url"] == "http://127.0.0.1:9701"
+    else:
+        assert path is None and "Access is denied" in warning
+        assert 0.5 < now[0] < 2 and target.read_text(encoding="utf-8") == "{}"
+    assert not list(target.parent.glob("*.tmp-*"))
+
+
 def test_write_launch_file_serializes_concurrent_writers(tmp_path):
     """A concurrent-writer repro, made deterministic.
 

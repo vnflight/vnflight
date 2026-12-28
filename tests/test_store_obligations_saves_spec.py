@@ -966,12 +966,20 @@ def test_ss2_bounded_save_scan_concurrency_prefixes_errors_and_timeouts(tmp_path
         assert release.wait(3.0)
         return orig_scan(path, **kw)
 
+    ticks = iter((0.0, 1.0))
+
+    def clock() -> float:
+        # The budget runs out only after the worker has reached the first file.
+        now = next(ticks)
+        if now:
+            assert entered.wait(10.0)
+        return now
+
     ctx = HandlerContext(object())  # type: ignore[arg-type]
     with monkeypatch.context() as mp:
         mp.setattr(save_scan, "scan_save_file", gated_scan)
         try:
-            timed_out = bounded_save_scan(scan_dir, timeout=0.01)
-            assert entered.wait(1.0)
+            timed_out = bounded_save_scan(scan_dir, timeout=0.01, clock=clock)
             assert timed_out["error"] == "save_scan_timed_out" and timed_out["incomplete"] is True
             assert "results" not in timed_out
             for _ in range(4):
@@ -2564,3 +2572,335 @@ def test_sos_spb_cli_save_refusal_uses_flag_and_leaves_tool_guidance(monkeypatch
     output = capsys.readouterr().out
     assert '--overwrite' in output and 'overwrite=true' not in output
     assert 'overwrite=true' in original['error']
+
+
+def test_display_cache_eviction_preserves_cursors_uncertainty_and_deferred_events(tmp_path: Path) -> None:
+    from vnflight.lib import ClientState
+
+    state = ClientState(str(tmp_path))
+    count = 1000
+    for slot in range(count):
+        key = "http://127.0.0.1:8385/" + str(slot)
+        state.set_cursor(key, slot + 1)
+        state.set_continuation_metadata(key, {
+            "presented_decision": {"caption": "owned " * 1000},
+            "last_choices": ["Old choice"],
+            "last_request_id": "menu-" + str(slot),
+            "uncertain_act_commands": {"lost": {"name": "act", "nonce": "lost"}},
+            "retired_actions": {"older": "timeline_reset"},
+            "deferred_events": [{"type": "narration", "text": "Not shown yet"}],
+        })
+    state.save()
+    restored = ClientState(str(tmp_path))
+    cached = [row for row in restored.data.values() if isinstance(row, dict) and row.get("presented_decision")]
+    assert len(cached) == state._DISPLAY_CACHE_LIMIT
+    assert Path(state.path).stat().st_size < 2_000_000
+    for slot in range(count):
+        row = restored.data["http://127.0.0.1:8385/" + str(slot)]
+        assert row["cursor"] == slot + 1
+        assert row["uncertain_act_commands"]["lost"]["nonce"] == "lost"
+        assert row["retired_actions"] == {"older": "timeline_reset"}
+        assert row["deferred_events"][0]["text"] == "Not shown yet"
+        if slot < count - state._DISPLAY_CACHE_LIMIT:
+            assert not any(field in row for field in state._DISPLAY_CACHE_FIELDS)
+
+
+def _so_cleanup_row(store, slot_id: int, **extra):
+    path = "C:/Games/" + "/".join(["冒険" * 22] * 4) + "/game.exe"
+    return dict(
+        pending=True,
+        bridge_launch_id=store.bridge_id,
+        slot_id=slot_id,
+        pid=slot_id,
+        observation=dict(pid=slot_id, executable=path, created_at=103404.25),
+        lifetime=dict(pid=slot_id, platform="windows", birth=1034042500000),
+        **extra,
+    )
+
+
+def _so_fill_cleanup_store(store, limit: int, **extra):
+    rows = {}
+    total = len(json.dumps(dict(version=1, records={})))
+    for slot_id in range(1, 4096):
+        identity = f"{slot_id:048x}"
+        row = _so_cleanup_row(store, slot_id, **json.loads(json.dumps(extra)))
+        size = len(json.dumps({identity: row})) - 2 + (2 if rows else 0)
+        if total + size > limit:
+            return rows
+        total += size
+        rows[identity] = row
+    raise AssertionError("fixture did not reach the byte bound")
+
+
+def test_old_audits_yield_bytes_to_new_obligation_by_oldest_timestamp(tmp_path: Path) -> None:
+    import time as py_time
+    from vnflight import cleanup_obligations
+    from vnflight.cleanup_obligations import CleanupObligations
+
+    store = CleanupObligations(tmp_path)
+    store.bridge_id = "bridge"
+    now = py_time.time()
+    rows = _so_fill_cleanup_store(
+        store,
+        cleanup_obligations._MAX_STORE_BYTES,
+        abandoned=dict(at=now, last_observation=None, reason="operator"),
+    )
+    for index, row in enumerate(rows.values()):
+        row.update(pending=False)
+        row["abandoned"]["at"] = now - index
+    store._save(rows)
+    oldest = list(rows)[-1]
+    record = store.retain("f" * 48, "bridge", 9999, 9999, _so_cleanup_row(store, 9999)["observation"])
+    assert record["pending"] and store.path.stat().st_size <= cleanup_obligations._MAX_STORE_BYTES
+    reopened = CleanupObligations(tmp_path)
+    assert reopened.get("f" * 48) == record and oldest not in reopened.records
+    kept = [key for key in rows if key in reopened.records]
+    assert kept == list(rows)[: len(kept)]
+
+
+def test_verified_exit_stays_distinguishable_after_unrelated_retain(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    from vnflight.cleanup_obligations import CleanupObligations
+
+    store = CleanupObligations(tmp_path)
+    store.retain("A", "bridge", 1, 999999)
+    store.records["A"]["pid"] = None
+    with patch.object(CleanupObligations, "state", staticmethod(lambda _record: "dead")):
+        verified = store.finish("A")
+    assert verified["pending"] is False and not verified.get("abandoned")
+    store.retain("B", "bridge", 2, 999998)
+    again = CleanupObligations(tmp_path).finish("A")
+    assert again is not None and again["pending"] is False and not again.get("abandoned")
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o755, 0o777])
+def test_registration_and_first_write_do_not_require_private_note_directory(tmp_path: Path, mode: int) -> None:
+    from vnflight.bridge import GameState
+
+    tmp_path.chmod(mode)
+    game = GameState(storage_dir=str(tmp_path))
+    try:
+        game.configure_identity(1, "owned-fixture", os.getpid())
+        journal_path = Path(game._transaction_log_path)
+        marker = Path(str(journal_path) + ".owner")
+        assert not marker.exists()
+        assert game._persist_transaction_meta()
+        assert journal_path.exists() and marker.exists()
+        assert not Path(str(marker) + ".lock").exists()
+        if os.name != "nt":
+            assert marker.stat().st_mode & 0o077 == 0
+            assert tmp_path.stat().st_mode & 0o777 == mode
+    finally:
+        game._durability.close()
+        game._close_log()
+
+
+def test_unavailable_platform_census_is_only_missing_cleanup_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight import archive_retention as retention
+
+    target = tmp_path / "transactions_fixture.jsonl"
+    target.write_text("{}\n", encoding="utf-8")
+
+    def unavailable(_pid):
+        raise RuntimeError("platform census unavailable")
+
+    monkeypatch.setattr(retention, "_journal_writer_identity", unavailable)
+    assert retention.note_journal_owner(target) is False
+    assert target.read_text(encoding="utf-8") == "{}\n"
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_archives_load_on_first_read_and_reject_stripped_journal_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: bool
+) -> None:
+    from vnflight.bridge import GameState, SlotManager
+
+    manager = SlotManager(storage_dir=str(tmp_path), load_archives=False)
+    slot = manager.assign("archived")
+    game = manager.get(slot)
+    game.push_event(dict(type="context", context="in_game"))
+    game.set_pending_request(dict(type="choice_request", id="menu", choices=["Left", "Right"]))
+    assert game.submit_command_with_ack(dict(name="act", args={"index": 1}, nonce="owned", reset_generation=0))[0]
+    assert manager.free(slot)
+    path = Path(game._transaction_log_path)
+    if corrupt:
+        rows = [json.loads(row) for row in path.read_text(encoding="utf-8").splitlines()]
+        rows = [row for row in rows if row.get("journal_type") != "act_transaction_seal"]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    original = GameState._load_transaction_journal
+    calls: list[str] = []
+
+    def load(state):
+        calls.append(state._transaction_log_path)
+        return original(state)
+
+    monkeypatch.setattr(GameState, "_load_transaction_journal", load)
+    restored = SlotManager(storage_dir=str(tmp_path))
+    assert not calls
+    archive = restored.get_transaction_archive(slot)
+    assert len(calls) == 1
+    assert (archive is None) is corrupt
+    assert restored.get_transaction_archive(slot) is archive
+    assert len(calls) == 1
+    if not corrupt:
+        assert archive.get_action_transaction("owned")["transaction_state"] == "failed"
+    assert path.exists()
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+def test_stalled_archive_read_does_not_hold_manager_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pruning: bool
+) -> None:
+    import threading
+    from vnflight.bridge import GameState, SlotManager
+    from vnflight.reservations import Busy
+
+    manager = SlotManager(storage_dir=str(tmp_path), load_archives=False)
+    slot = manager.assign("archived")
+    manager.get(slot).submit_command_with_ack(dict(name="act", args={"index": 1}, nonce="live", reset_generation=0))
+    assert manager.free(slot)
+    restored = SlotManager(storage_dir=str(tmp_path))
+    entered, release = threading.Event(), threading.Event()
+    original = GameState._load_transaction_journal
+
+    def blocked(state):
+        entered.set()
+        assert release.wait(5)
+        return original(state)
+
+    monkeypatch.setattr(GameState, "_load_transaction_journal", blocked)
+    try:
+        if pruning:
+            restored._MAX_TRANSACTION_ARCHIVES = 0
+            restored._prune_transaction_archives()
+            assert slot in restored.transaction_archives
+        else:
+            with pytest.raises(Busy):
+                restored.get_transaction_archive(slot)
+        assert entered.wait(2)
+        assert restored._lock.acquire(timeout=0.5)
+        restored._lock.release()
+        assert restored._archive_loads[slot]["started"]
+    finally:
+        release.set()
+        assert restored._archive_loads[slot]["ready"].wait(5)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_pruning_verifies_restarted_archive_before_deleting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    from vnflight.bridge import SlotManager
+    from vnflight.jsonl_store import JsonlStore
+
+    manager = SlotManager(storage_dir=str(tmp_path), load_archives=False)
+    slot = manager.assign("old")
+    game = manager.get(slot)
+    game.submit_command_with_ack(dict(name="act", args={"index": 1}, nonce="old", reset_generation=0))
+    with monkeypatch.context() as fault:
+        if not committed:
+            def interrupted(*_args, **_kwargs):
+                raise PermissionError("Seal publication failed after index write")
+
+            fault.setattr(JsonlStore, "publish", interrupted)
+        assert manager.free(slot) is committed
+    path = Path(game._transaction_log_path)
+    before = path.read_bytes()
+    restored = SlotManager(storage_dir=str(tmp_path))
+    restored._MAX_TRANSACTION_ARCHIVES = 1
+    new = restored.assign("new")
+    restored.get(new).submit_command_with_ack(dict(name="act", args={"index": 1}, nonce="new", reset_generation=0))
+    assert restored.free(new)
+    restored.get_transaction_archive(slot)
+    restored._prune_transaction_archives()
+    assert path.exists() is not committed
+    if not committed:
+        assert path.read_bytes() == before
+
+
+def test_metadata_stall_is_inside_budget_and_cancellation_precedes_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from vnflight import save_scan
+
+    capacity = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(save_scan, "_scan_capacity", capacity)
+    monkeypatch.setattr(save_scan, "MCP_SAVE_SCAN_TIMEOUT", 0.05)
+    release, enumerated = threading.Event(), threading.Event()
+
+    class SlowRoot:
+        def __str__(self):
+            return "owned fixture"
+
+        def exists(self):
+            assert release.wait(3)
+            return True
+
+        def is_file(self):
+            enumerated.set()
+            return False
+
+    try:
+        result = save_scan.bounded_save_scan(SlowRoot())
+        assert result["error"] == "save_scan_timed_out"
+    finally:
+        release.set()
+        assert capacity.acquire(timeout=3)
+        capacity.release()
+    assert not enumerated.is_set(), "a cancelled scan started enumerating"
+
+
+@pytest.mark.parametrize("limit,value", [("SAVE_SCAN_ARCHIVE_LIMIT", 8), ("SAVE_SCAN_MEMBER_LIMIT", 2)])
+def test_archive_scan_never_opens_member_beyond_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, value: int
+) -> None:
+    import zipfile
+    from vnflight import save_scan
+
+    monkeypatch.setattr(save_scan, limit, value)
+    path = tmp_path / "test.save"
+    opened: list[str] = []
+    original = zipfile.ZipFile.open
+
+    def track(archive, member, *args, **kwargs):
+        opened.append(member.filename)
+        return original(archive, member, *args, **kwargs)
+
+    for count in (2, 3):
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for index in range(count):
+                archive.writestr(str(index), b"abcd")
+        opened.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(zipfile.ZipFile, "open", track)
+            row = save_scan.scan_save_file(path)
+        assert opened == ["0", "1"]
+        assert row["complete"] is (count == 2)
+        assert row["risk"] == ("none" if count == 2 else "incomplete")
+
+
+def test_partial_scan_keeps_prior_matches_and_counts_zero_length_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+    from vnflight import save_scan
+
+    monkeypatch.setattr(save_scan, "SAVE_SCAN_MEMBER_LIMIT", 2)
+    path = tmp_path / "test.save"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a", b"vnflight")
+        archive.writestr("b", b"")
+        archive.writestr("c", b"vnflight")
+    row = save_scan.scan_save_file(path)
+    assert not row["complete"] and row["warnings"]
+    assert {match["entry"] for match in row["matches"]} == {"a"}
+
+
+def test_jsonl_store_sync_failure_propagates_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight.jsonl_store import JsonlStore
+
+    path = tmp_path / "journal.jsonl"
+    monkeypatch.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("disk sync failed")))
+    with pytest.raises(OSError, match="sync failed"):
+        with JsonlStore(path).append() as stream:
+            stream.write("{}\n")
+            JsonlStore.sync(stream)

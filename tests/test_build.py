@@ -854,3 +854,46 @@ class TestShimBuild:
         assert bv.build_shim(out) is True
         assert out.read_bytes() == raw
         assert bv.check_artifacts(shim_output=out) == []
+
+
+class TestModuleGroupLists:
+    """Guard against newly split *_handlers.py or *_format.py modules missing from shared scan lists."""
+
+    def test_module_family_lists_cover_all_split_modules(self):
+        import build_vnflight as bv
+        import clock_helpers
+        from module_groups import (
+            BRIDGE_FILENAMES,
+            CLI_FILENAMES,
+            FORMAT_FILENAMES,
+            HANDLER_FILENAMES,
+            LIB_FILENAMES,
+            import_modules,
+        )
+
+        src_dir = os.path.join(_root, "src", "vnflight")
+        all_py = {name for name in os.listdir(src_dir) if name.endswith(".py")}
+
+        expected_handlers = {name for name in all_py if name == "handlers.py" or name.endswith("_handlers.py")}
+        expected_formats = {name for name in all_py if name == "format.py" or name.endswith("_format.py") or name.startswith("format_")}
+        assert set(HANDLER_FILENAMES) == expected_handlers, (
+            f"HANDLER_FILENAMES out of sync: missing={expected_handlers - set(HANDLER_FILENAMES)}, "
+            f"extra={set(HANDLER_FILENAMES) - expected_handlers}"
+        )
+        assert set(FORMAT_FILENAMES) == expected_formats, (
+            f"FORMAT_FILENAMES out of sync: missing={expected_formats - set(FORMAT_FILENAMES)}, "
+            f"extra={set(FORMAT_FILENAMES) - expected_formats}"
+        )
+
+        module_order = set(bv.MODULE_ORDER)
+        for group in (HANDLER_FILENAMES, FORMAT_FILENAMES, LIB_FILENAMES, CLI_FILENAMES, BRIDGE_FILENAMES):
+            assert len(group) == len(set(group))
+            for fname in group:
+                assert fname in all_py, f"Missing module file {fname}"
+                assert fname in module_order, f"{fname} missing from build_vnflight.MODULE_ORDER"
+
+        assert set(clock_helpers.HANDLER_CLOCK_MODULES) == set(import_modules(HANDLER_FILENAMES))
+        assert set(clock_helpers.FORMAT_CLOCK_MODULES) == set(import_modules(FORMAT_FILENAMES))
+        assert set(clock_helpers.LIB_CLOCK_MODULES) == set(import_modules(LIB_FILENAMES))
+        assert set(clock_helpers.CLI_CLOCK_MODULES) == set(import_modules(CLI_FILENAMES))
+        assert set(clock_helpers.BRIDGE_CLOCK_MODULES) == set(import_modules(BRIDGE_FILENAMES))

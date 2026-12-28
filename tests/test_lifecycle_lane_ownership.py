@@ -1,5 +1,5 @@
 """Lifecycle exclusion survives cancellation and a bypassed observation lane."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 import threading
 
 import pytest
@@ -240,7 +240,7 @@ def test_recovery_preempts_real_act_observation_helpers(phase, monkeypatch):
         assert release.wait(3)
         return {}
     monkeypatch.setattr(ctx.client, 'action_transaction', observe, raising=False)
-    monkeypatch.setattr(_act_handlers, 'handle_state', observe)
+    monkeypatch.setattr(_act_settle_handlers, 'handle_state', observe)
     def act():
         result = {'action_nonce': 'pending-owned-act', 'transaction_state': 'accepted'}
         if phase == 'apply': return handlers._probe_act_resolution(ctx, result, timeout=2)
@@ -278,7 +278,7 @@ def test_forced_takeover_unwinds_before_old_handler_can_mutate_replacement(phase
         if read_error: raise OSError('old connection failed after takeover')
         return dict(failure) if phase in ('submit', 'admission') else {'ok': True}
     monkeypatch.setattr(ctx.client, 'action_transaction', observe, raising=False)
-    monkeypatch.setattr(_act_handlers, 'handle_state', observe)
+    monkeypatch.setattr(_act_settle_handlers, 'handle_state', observe)
     def command(name, *args, **kwargs):
         mutations.append((name, ctx.client.slot_prefix, ctx._lifecycle_call_lock.locked()))
         return False, 'must not send'

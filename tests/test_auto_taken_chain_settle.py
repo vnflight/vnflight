@@ -5,7 +5,7 @@ marked _auto_advancing, inside a chain of auto-taken options; the caller's
 wait then took 11.3 s more. The settle observer now reads such a pending as
 settle_proven does: not a decision, keep reading what follows the take.
 """
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 import time
 from unittest.mock import patch
 
@@ -40,7 +40,7 @@ def _act(waits):
         return queue.pop(0) if len(queue) > 1 else dict(queue[0])
 
     from vnflight import wait_handlers as _wait_handlers
-    with patch.object(_act_handlers, 'handle_wait', wait), patch.object(_wait_handlers, 'handle_wait', wait):
+    with patch.object(_act_settle_handlers, 'handle_wait', wait), patch.object(_wait_handlers, 'handle_wait', wait):
         h._settle_wait_after_action(
             h.HandlerContext(client), result,
             dict(timeout=8, action_nonce='owned', _result_deadline=time.monotonic() + 8),

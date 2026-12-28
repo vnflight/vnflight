@@ -7,7 +7,7 @@ Covers:
 - ``src/vnflight/tool_text.py`` (Contracts TT1-TT3: verdict fallbacks, resume guidance, all 18 tool renderers, navigation & launch/stop host receipts)
 """
 from __future__ import annotations
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_binding_handlers as _act_binding_handlers, act_handlers as _act_handlers
 from format_helpers import patch_text_interface
 from vnflight import lifecycle_handlers
 from vnflight import navigation_handlers
@@ -1147,25 +1147,15 @@ def test_fp11_static_source_toolref_and_delivery_not_sent_audits(monkeypatch: py
                     found_mcp_calls.append(f"{py_path.name}:{n.lineno}: {n.value[:80]!r}")
         assert not found_mcp_calls
         assert not hasattr(cli, "_CLI_TOOL_CALL") and not hasattr(cli, "_cli_tool_calls")
-        cli_src = "\n".join((src_dir / fn).read_text(encoding="utf-8") for fn in ("cli.py", "cli_install.py", "cli_parser.py"))
+        from module_groups import CLI_FILENAMES, FORMAT_FILENAMES, HANDLER_FILENAMES
+        cli_src = "\n".join((src_dir / fn).read_text(encoding="utf-8") for fn in CLI_FILENAMES)
         assert 'recover_transport", "the CLI' not in cli_src and "bridge_connect(start" not in cli_src
 
         tool_names = sorted({t["name"] for t in mcp._TOOLS} | {"cmd"}, key=len, reverse=True)
         alt_tools = "|".join(re.escape(nm) for nm in tool_names)
         bare_tool_re = re.compile(r"\b(?:[Uu]se|[Cc]all|[Rr]un|or|with|then)\s+(?:the\s+)?(" + alt_tools + r")\b(?![(`])")
         mixed_iface_re = re.compile(r"\bIn (?:the CLI|MCP)\b")
-        fmt_src = "\n".join(
-            (src_dir / fn).read_text(encoding="utf-8")
-            for fn in (
-                "format_primitives.py",
-                "interaction_format.py",
-                "surface_format.py",
-                "wait_format.py",
-                "state_format.py",
-                "event_format.py",
-                "format.py",
-            )
-        )
+        fmt_src = "\n".join((src_dir / fn).read_text(encoding="utf-8") for fn in FORMAT_FILENAMES)
         assert "f'  act \"" not in fmt_src and 'act \\"' not in fmt_src
         fmt_tr = ast.parse(fmt_src)
         fmt_skip = {id(n) for n in _doc_nodes(fmt_tr)}
@@ -1178,7 +1168,7 @@ def test_fp11_static_source_toolref_and_delivery_not_sent_audits(monkeypatch: py
             and (bare_tool_re.search(n.value) or mixed_iface_re.search(n.value))
         ]
 
-        for mod_fname in ("handlers.py", "read_handlers.py", "wait_handlers.py", "act_handlers.py", "navigation_handlers.py", "lifecycle_handlers.py", "wait_reconcile.py", "act_resolution.py", "client.py", "client_decisions.py"):
+        for mod_fname in (*HANDLER_FILENAMES, "wait_reconcile.py", "act_resolution.py", "client.py", "client_decisions.py"):
             m_lines = (src_dir / mod_fname).read_text(encoding="utf-8").splitlines()
             for ln_no, ln_txt in enumerate(m_lines, 1):
                 if "Did not act" in ln_txt and "def " not in ln_txt and 'return "Did not act' not in ln_txt and "# " not in ln_txt.split("Did not act")[0]:
@@ -2160,12 +2150,12 @@ def test_fp12_handlercontext_replace_stale_pending(monkeypatch: pytest.MonkeyPat
         # _drain_trailing_story_before_decision L9315
         ctx_dr = HandlerContext(NS())
         res_dr1: dict[str, Any] = {"unread_story": True, "wait": {"unread_story": True, "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "settled"}}}
-        mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line"})
+        mp.setattr(_act_binding_handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line"})
         handlers._drain_trailing_story_before_decision(ctx_dr, res_dr1, {"_result_deadline": 110.0})
         assert res_dr1["wait"]["transaction"]["action_nonce"] == "n1"
 
         res_dr2: dict[str, Any] = {"unread_story": True, "wait": {"unread_story": True, "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "applied"}}}
-        mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line", "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "settled", "fresher": True}})
+        mp.setattr(_act_binding_handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line", "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "settled", "fresher": True}})
         handlers._drain_trailing_story_before_decision(ctx_dr, res_dr2, {"_result_deadline": 110.0})
         assert res_dr2["wait"]["transaction"].get("fresher") is True
 
@@ -2395,7 +2385,7 @@ def test_fp13_sparse_menu_index_alpha_beta(tmp_path: Path) -> None:
     set_text_interface("mcp")
     try:
         # Sparse menu (index=9 Alpha, index=21 Beta) verified presented number including replay
-        for fmt_sm in ("text", "json"):
+        for fmt_sm in ("text", "quiet", "json"):
             for tgt in ("2", "Beta"):
                 mgr_sm, cl_sm, shim_sm, _, _, _ = _inmem_bridge_client(tmp_path, f"sparse-{fmt_sm}-{tgt}")
                 gs_sm = mgr_sm.get(cl_sm.credential.binding.slot_id)
@@ -4949,3 +4939,158 @@ def test_fp_at_a_flattened_result_keeps_a_different_successor_row():
         section.pop('auto_taken_label', None)
     handlers._drop_auto_taken_from_act_result(ctx, result)
     assert 'will be taken automatically: ' + _at_TAKEN in _at_rendered(result)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("external", ["return", "open"])
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_live_operator_policy_survives_non_verbose_and_verbose_state_projection(
+    strict: bool, external: str, fmt: str, verbose: bool
+) -> None:
+    from vnflight.shim_schema import shim_payload_error
+
+    policy = {"strict_action_bindings": strict, "external_links": external}
+    event = {"type": "game_state", "operator_policy": policy, "interactions": []}
+    assert shim_payload_error(event) is None
+    result = format_state_text(build_state_data({"status": "running", "game_state": event}), verbose=verbose, fmt=fmt)
+    assert result["operator_policy"] == policy
+    text = render_tool_result_text(result)
+    assert ("strict (unverified bindings refuse)" in text) is strict
+    assert "default (unverified bindings may execute)" not in text
+    assert ("opening enabled by the operator" in text) is (external == "open")
+    assert "URLs returned without opening" not in text
+
+
+def test_rendered_stat_values_never_use_exponent_notation() -> None:
+    data = build_wait_data([{"type": "stats_update", "changed": {"gold": 1e16, "rich": True}, "previous": {"gold": 0.0}}])
+    status = format_wait_text(data)["status"]
+    assert "gold: 10000000000000000 (+10000000000000000)" in status, status
+    assert "rich: True" in status, status
+
+
+@pytest.mark.parametrize(
+    "status,hint",
+    [
+        ({"auto_advance_requested": False, "mode": "off", "native_afm_enabled": False, "pause_reason": None, "line_awaits_click": True}, True),
+        ({"auto_advance_requested": False, "mode": "off", "native_afm_enabled": False, "pause_reason": None, "line_awaits_click": False}, False),
+        ({"auto_advance_requested": True, "mode": "afm", "native_afm_enabled": True, "pause_reason": None, "line_awaits_click": False}, False),
+    ],
+)
+def test_state_on_held_line_names_advance_only_outside_footer(
+    status: dict[str, Any], hint: bool
+) -> None:
+    prev = fmt_mod._TEXT_INTERFACE[0]
+    set_text_interface("mcp")
+    try:
+        data = {"playback_status": dict(status), "text": "A line."}
+        result = format_state_text(data)
+        assert ("advance()" in str(result.get("pacing_guidance") or "")) is hint, result
+        footer = format_state_text(data, footer_only=True)
+        assert not footer.get("pacing_guidance")
+    finally:
+        set_text_interface(prev)
+
+
+def test_unconfirmed_rewind_shows_command_nonce_to_recover_with() -> None:
+    result = {
+        "type": "command_result",
+        "command": "rewind",
+        "success": False,
+        "error": (
+            "The command outcome could not be observed: timeout. "
+            "Check the same command_nonce; do not submit a fresh retry."
+        ),
+        "outcome_unknown": True,
+        "transaction_state": "acceptance_unknown",
+        "nonce": "c-42",
+        "command_nonce": "c-42",
+        "nonce_kind": "command",
+        "nonce_guidance": "This command nonce can only recover the same rewind call.",
+    }
+    shown = mcp._mcp_result_text("rewind", {}, result, "text")
+    assert 'command_nonce="c-42"' in shown
+    assert "only recover the same rewind call" in shown
+
+
+def test_pending_command_shows_command_nonce() -> None:
+    result = {
+        "type": "command_result",
+        "command": "rewind",
+        "success": True,
+        "transaction_state": "accepted",
+        "command_nonce": "c-7",
+        "nonce_kind": "command",
+    }
+    assert 'command_nonce="c-7"' in render_tool_result_text(result)
+
+
+@pytest.mark.parametrize("name", ["rewind", "replay", "advance"])
+def test_successful_story_navigation_names_state_or_wait(name: str) -> None:
+    prev = fmt_mod._TEXT_INTERFACE[0]
+    set_text_interface("mcp")
+    try:
+        result = {"type": "command_result", "command": name, "success": True, "message": "Rolled back one checkpoint."}
+        shown = mcp._mcp_result_text(name, {}, result, "text")
+        assert "(no new events)" not in shown
+        assert "Rolled back one checkpoint." in shown and ("state()" if name == "rewind" else "wait()") in shown
+    finally:
+        set_text_interface(prev)
+
+
+def test_state_without_summary_omits_plain_stats_in_text_and_json() -> None:
+    from host_spec_helpers import MockClient
+
+    outputs = {}
+    for fmt in ("text", "json"):
+        client = MockClient()
+        client._game_state = {"stats": {"owned_hp": 3, "owned_gold": 5}}
+        client._state = {"status": "waiting_for_input", "screen": {"buttons": [{"label": "Owned map", "screen": "hud"}]}}
+        ctx = HandlerContext(client=client)
+        outputs[fmt] = mcp._mcp_result_text("state", {"format": fmt}, handlers.handle_state(ctx, {"format": fmt}), "text")
+    assert "owned_hp" not in outputs["text"]
+    assert "status" not in json.loads(outputs["json"])
+
+
+def test_observed_and_applied_actions_hide_internal_evidence() -> None:
+    observed = {
+        "action_nonce": "n1",
+        "action_id": 7,
+        "transaction_state": "settled",
+        "click_executed": True,
+        "delivery": "sent",
+        "retry_safe": False,
+        "ok": True,
+        "success": True,
+        "story": [],
+    }
+    public = json.loads(mcp._mcp_result_text("wait", {"format": "json"}, observed, "text"))
+    assert not (set(public) & {"action_id", "transaction_state", "click_executed", "delivery", "retry_safe"})
+    assert public["action_outcome"] == "applied"
+    applied = {
+        "ok": True,
+        "success": True,
+        "transaction_state": "settled",
+        "retry_safe": True,
+        "index": 4,
+        "transaction": {"transaction_state": "settled", "retry_safe": True},
+    }
+    public_act = json.loads(mcp._mcp_result_text("act", {"format": "json"}, applied, "text"))
+    assert "retry_safe" not in public_act and "index" not in public_act
+
+
+def test_set_format_names_story_window_unit_and_wait_metadata() -> None:
+    import inspect
+    from vnflight.tool_text import render_tool_text
+
+    assert render_tool_text("set_format", {"ok": True, "story_window_seconds": 285.0}) == "Story window: 285 s."
+    description = next(tool for tool in mcp._TOOLS if tool["name"] == "set_format")["description"]
+    assert "the wait tool's wait: {ended_by, timed_out}" in description
+    assert "story_window_seconds=effective" in inspect.getsource(mcp)
+
+
+def test_plain_wait_hides_action_evidence() -> None:
+    plain = {"ok": True, "success": True, "screen": "say", "index": 3, "story": []}
+    public = json.loads(mcp._mcp_result_text("wait", {"format": "json"}, plain, "text"))
+    assert not (set(public) & {"ok", "success", "screen", "index"})
+    assert public["story"] == [] and "action_outcome" not in public

@@ -933,3 +933,130 @@ def test_store_census_status_gap(running_bridge, tmp_path, monkeypatch, code):
         stop_reservation(runtime, identity, quit_wait=0)
         assert len(checks) == 2
         assert runtime.selected(identity)[1]["status"] == "ended"
+
+
+def test_public_cli_cannot_stop_another_envelope(running_bridge, tmp_path):
+    import sys
+
+    client_a = provision(running_bridge, "a")
+    client_b = provision(running_bridge, "b")
+    env_a = agent_environment(client_a, tmp_path / "agent-a", {})
+    env_b = agent_environment(client_b, tmp_path / "agent-b", {})
+    rt_b = open_session(environment=env_b)
+    child_env = dict(os.environ, **env_a)
+    child_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    result = subprocess.run(
+        [sys.executable, "-m", "vnflight.cli", "--session-file", str(rt_b.path), "--json", "stop", "b"],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert result.returncode != 0 and "provisioned envelope" in result.stdout + result.stderr
+    identity, _ = rt_b.selected()
+    code, status = rt_b.reservation_status(identity)
+    assert code == 200 and status["state"] == "claimed"
+
+
+def _wire_shim_http(server, method, path, body=None, *, role=None, token=None):
+    import http.client
+    import json
+    from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    headers = {"Content-Type": "application/json", "X-VNFlight-Shim-Protocol": str(SHIM_PROTOCOL_VERSION)}
+    if role:
+        headers[{
+            "slot": "X-Slot-Token",
+            "shim": "X-VNFlight-Shim-Token",
+            "admin": "X-VNFlight-Admin-Token",
+            "launcher": "X-VNFlight-Launcher-Token",
+        }[role]] = token
+    try:
+        connection.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def _setup_shim_peers(running_bridge):
+    import hashlib
+    from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+
+    code, launcher = _wire_shim_http(running_bridge, "POST", "/launchers", {}, role="admin", token=running_bridge.slots.admin_token)
+    assert code == 201
+    code, reservation = _wire_shim_http(
+        running_bridge,
+        "POST",
+        "/reservations",
+        {
+            "game_id": "rw",
+            "game_launch_id": "launch",
+            "slot_token": "agent-secret",
+            "shim_token_hash": hashlib.sha256(b"shim-secret").hexdigest(),
+        },
+        role="launcher",
+        token=launcher["launcher_token"],
+    )
+    assert code == 201
+    claim = {
+        "game_id": "rw",
+        "game_pid": os.getpid(),
+        "launch_id": "launch",
+        "shim_instance": "original",
+        "shim_protocol_version": SHIM_PROTOCOL_VERSION,
+    }
+    assert _wire_shim_http(running_bridge, "POST", "/slots/assign", claim, role="shim", token="shim-secret")[0] == 200
+    return running_bridge, reservation["slot_id"], claim
+
+
+@pytest.mark.parametrize("route", ["state", "status", "transcript", "transaction", "input-result"])
+def test_shim_token_denied_on_agent_read_routes_and_allowed_on_pending(running_bridge, route):
+    server, slot, _ = _setup_shim_peers(running_bridge)
+    assert _wire_shim_http(server, "GET", f"/{slot}/{route}", role="shim", token="shim-secret")[0] == 403
+    assert _wire_shim_http(server, "GET", f"/{slot}/pending", role="shim", token="shim-secret")[0] == 200
+
+
+def test_shim_reload_retains_agent_credential_hash_and_denies_slot_free(running_bridge):
+    import hashlib
+
+    server, slot, claim = _setup_shim_peers(running_bridge)
+    assert _wire_shim_http(
+        server, "POST", "/slots/assign", dict(claim, shim_instance="replacement", replaces=["original"]), role="shim", token="shim-secret"
+    )[0] == 200
+    game = server.slots.get(slot)
+    assert game.credential_hash == hashlib.sha256(b"agent-secret").hexdigest()
+    assert _wire_shim_http(server, "GET", f"/{slot}/state", role="slot", token="agent-secret")[0] == 200
+    assert _wire_shim_http(server, "POST", f"/slots/free/{slot}", {}, role="shim", token="shim-secret")[0] == 403
+
+
+def test_forged_slot_assign_and_event_leave_shim_instance_and_transcript_untouched(running_bridge):
+    server, slot, claim = _setup_shim_peers(running_bridge)
+    forged = dict(claim, shim_instance="forged", replaces=["original"])
+    assert _wire_shim_http(server, "POST", "/slots/assign", forged, role="slot", token="agent-secret")[0] == 403
+    game = server.slots.get(slot)
+    assert game._shim_transport.instance == "original"
+    for kind in ("narration", "game_ended"):
+        event = {"type": kind, "text": "forged", "_shim_instance": "original", "_source_lane": "story", "_source_seq": 1}
+        assert _wire_shim_http(server, "POST", f"/{slot}/event", event, role="slot", token="agent-secret")[0] == 403
+    assert server.slots.get(slot) is game and not game.transcript
+
+
+def test_shim_secret_absent_from_operator_session_file_after_reserve(running_bridge, tmp_path):
+    import hashlib
+    import json
+    from vnflight.credentials import CredentialBinding
+    from vnflight.session_runtime import persist_operator_bridge
+
+    url = f"http://127.0.0.1:{running_bridge.server_port}"
+    persist_operator_bridge(tmp_path, CredentialBinding(url, running_bridge.bridge_launch_id), running_bridge.slots.admin_token)
+    runtime = open_session(bridge_url=url, environment={"VNFLIGHT_DATA_DIR": str(tmp_path)})
+    identity, agent_secret, _client = runtime.reserve_game("configured-alias")
+    environment = runtime.shim_environment(identity)
+    shim_secret = environment["VNFLIGHT_SHIM_TOKEN"]
+    assert shim_secret != agent_secret and "VNFLIGHT_SLOT_TOKEN" not in environment
+    assert json.loads(environment["VNFLIGHT_GAME_ID"]) == "configured-alias"
+    assert shim_secret not in runtime.path.read_text(encoding="utf-8")
+    assert runtime.document["reservations"][identity]["shim_token_hash"] == hashlib.sha256(shim_secret.encode()).hexdigest()

@@ -1,5 +1,5 @@
 """A story clock follows the public call through its nested reads."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_binding_handlers as _act_binding_handlers, act_settle_handlers as _act_settle_handlers
 from types import SimpleNamespace
 
 import pytest
@@ -149,7 +149,8 @@ def test_growing_terminal_extends_the_read_until_the_menu(game, monkeypatch, pas
     import threading
     from vnflight import settle as settle_mod
     monkeypatch.setattr(handlers, "WAIT_IDLE_SECONDS", 2.0)
-    monkeypatch.setattr(_act_handlers, "WAIT_IDLE_SECONDS", 2.0)
+    monkeypatch.setattr(_act_binding_handlers, "WAIT_IDLE_SECONDS", 2.0)
+    monkeypatch.setattr(_act_settle_handlers, "WAIT_IDLE_SECONDS", 2.0)
     monkeypatch.setattr(settle_mod, "WAIT_IDLE_SECONDS", 2.0)
     g = game("growing-terminal")
     g.frame()

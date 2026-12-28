@@ -4640,3 +4640,119 @@ def test_snc_quick_save_rotation_failure_reports_unconfirmed_or_refused_by_slot_
         assert "dropped_slot" not in empty_res
     finally:
         fmt_mod.set_text_interface(prev)
+
+
+@pytest.mark.parametrize("engine", ["6.99", "7.5", "8.5"])
+def test_back_refusal_at_choice_names_rewind_and_differs_from_overlays_only(engine: str) -> None:
+    from shim_spec_helpers import guard_matrix_scr, run_interaction_guard_scenario
+
+    choice_scenario = dict(screens=[("choice", guard_matrix_scr(True))], itype="menu", request="choice", menu=True)
+    back = run_interaction_guard_scenario("choice_request", choice_scenario, engine)["back"]
+    assert back == (
+        "refused: Did not go back: a choice is on screen, and going back here would "
+        "answer it rather than undo anything. Answer it with act(), or use rewind() "
+        "to return to earlier story."
+    )
+    back_all = run_interaction_guard_scenario(
+        "choice_request",
+        choice_scenario,
+        engine,
+        back_args={"nonce": "b1", "overlays_only": True},
+    )["back"]
+    assert "back" not in back_all.lower()
+    assert back_all.startswith("refused: Stopped: a choice is on screen, and closing it here would answer it")
+
+
+def _snc_cancel_native_actions(pending=None, click=None, back=None):
+    published, backs = [], []
+    runtime = NS(
+        _vnf_native_action_queue=object(),
+        click_render_pending=None,
+        target_hover_claim=None,
+        suspended_target_hovers=[],
+        _vnf_native_menu_entries=[],
+        _vnf_pending_click=click,
+        _vnf_pending_click_action=None,
+        native_command_pending=pending,
+        _vnf_back_pending=back,
+        action_binding_counts={},
+        timeline_serial=1,
+    )
+    stubs = dict(
+        _VNF_NATIVE_DICT_TYPE=dict,
+        _VNF_NATIVE_LIST_TYPE=list,
+        _vnf_runtime=runtime,
+        _vnf_client=NS(push_event=None),
+        renpy=NS(config=NS(skipping=None)),
+        _vnf_publish_command_result=lambda nonce, event, deliver=None: published.append(event),
+        _vnf_publish_back_result=lambda success, error=None, **kw: backs.append(dict(kw, error=error)),
+        _vnf_command_causal_boundaries={},
+    )
+    ns = load_shim_functions(
+        "_vnf_cancel_unexecuted_native_actions",
+        "_vnf_finish_native_command",
+        "_vnf_receipt",
+        "_vnf_refusal",
+        namespace=dict(stubs),
+    )
+    ns.update(stubs)
+    ns["_vnf_cancel_unexecuted_native_actions"]("a rollback")
+    return published, backs
+
+
+@pytest.mark.parametrize("hovered", [False, True])
+def test_cancelled_adapter_step_names_reason_and_hover(hovered: bool) -> None:
+    steps = []
+    completion = NS(_finish_step=lambda pending, success, error, fields: steps.append(fields))
+    pending = dict(name="adapter", nonce="n1", kind="adapter", phase="queued", action=object(), adapter_completion=completion)
+    click = dict(nonce=None, label="x", screen="s", _target_activation=dict(hover_owned=True)) if hovered else None
+    _snc_cancel_native_actions(pending, click=click)
+    assert steps == [dict(reason="timeline_superseded", target_hovered=hovered, execution_applied=hovered)]
+
+
+def test_cancelled_queued_act_without_hover_is_refusal() -> None:
+    from vnflight.action_outcome import action_verdict
+
+    (receipt,), _ = _snc_cancel_native_actions(click=dict(nonce="a1", label="x", screen="s"))
+    assert receipt["execution_applied"] is False
+    assert action_verdict(dict(receipt, delivery="sent", transaction_state="failed")).kind == "refused"
+
+
+def test_replaced_queued_act_is_published_refusal() -> None:
+    import ast as py_ast
+
+    node = next(
+        n for n in py_ast.walk(parse_shim_python())
+        if isinstance(n, py_ast.FunctionDef) and n.name == "_vnf_execute_native_action_once"
+    )
+    text = py_ast.unparse(node)
+    assert "_vnf_refusal(reason='replaced_before_execution', error=error)" in text
+    assert "_vnf_refusal(reason='replaced_before_execution', error='Queued command was replaced" in text
+
+
+@pytest.mark.parametrize(
+    "function,reason",
+    [
+        ("_vnf_cmd_load", "save_slot_not_found"),
+        ("_vnf_cmd_load", "load_error"),
+        ("_vnf_cmd_save", "existing_saves_unverifiable"),
+        ("_vnf_save_backend_refusal", "save_backend_unverifiable"),
+        ("_vnf_quick_save_backend_refusal", "save_backend_unverifiable"),
+    ],
+)
+def test_load_and_save_refusals_use_refusal_constructor(function: str, reason: str) -> None:
+    import ast as py_ast
+    from vnflight.shim_schema import reason_category
+
+    node = next(
+        n for n in py_ast.walk(parse_shim_python())
+        if isinstance(n, py_ast.FunctionDef) and n.name == function
+    )
+    built = {
+        kw.value.value
+        for call in py_ast.walk(node)
+        if isinstance(call, py_ast.Call) and isinstance(call.func, py_ast.Name) and call.func.id == "_vnf_refusal"
+        for kw in call.keywords
+        if kw.arg == "reason" and isinstance(kw.value, py_ast.Constant)
+    }
+    assert reason in built and reason_category(reason) == "refused"

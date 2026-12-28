@@ -7,7 +7,6 @@ from typing import Any, Callable
 from contextvars import ContextVar
 import inspect
 import re
-import sys
 import time
 from types import SimpleNamespace
 
@@ -1134,9 +1133,7 @@ class _ActSettleObserver:
             return float(override)
         if self._pre_gameplay_wait_seconds is not None:
             return self._pre_gameplay_wait_seconds
-        handlers_mod = sys.modules.get("vnflight.handlers")
-        val = getattr(handlers_mod, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", _ACT_PRE_GAMEPLAY_WAIT_SECONDS)
-        return float(val) if isinstance(val, (int, float)) else _ACT_PRE_GAMEPLAY_WAIT_SECONDS
+        return float(_ACT_PRE_GAMEPLAY_WAIT_SECONDS)
 
     def _pre_gameplay(self, now: float, *, gameplay_seen: bool | None=None, pre_gameplay_wait_seconds: float | None=None) -> bool:
         seen = gameplay_seen if isinstance(gameplay_seen, bool) else self._gameplay_seen

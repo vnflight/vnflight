@@ -77,7 +77,7 @@ from .wait_handlers import (
     _timeout_argument_error,
     handle_wait,
 )
-from .act_handlers import (
+from .act_binding_handlers import (
     _consumed_delivery,
     _unconfirmed_submission_warning,
 )

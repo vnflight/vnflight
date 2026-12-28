@@ -69,3 +69,51 @@ def _wait_kwargs(client) -> dict:
         for key, value in _last_wait_call(client).items()
         if key != "on_events"
     }
+
+
+_MODAL_HUB_CHOICES = ["Check the generator", "Call Marcus", "Head outside"]
+
+_MODAL_PANEL_ROWS = [
+    "EVIDENCE LOG",
+    "1. Cracked antenna mount",
+    "2. Marcus's last transmission",
+]
+
+
+def _modal_hub_pending():
+    return {
+        "type": "choice_request",
+        "id": "hub-7",
+        "choices": list(_MODAL_HUB_CHOICES),
+    }
+
+
+def _modal_panel_game_state():
+    return {
+        "screen_buttons": [
+            {"label": "CLOSE", "screen": "evidence_screen",
+             "actions": ["Hide"], "index": 1},
+        ],
+        "modal_overlay_screens": ["evidence_screen"],
+    }
+
+
+def _modal_panel_screen():
+    return {
+        "type": "screen_content",
+        "overlay_active": True,
+        "modal_screens": ["evidence_screen"],
+        "modal_overlay_screens": ["evidence_screen"],
+        "overlay_screens": ["echo_terminal_live", "evidence_screen"],
+        "overlay_texts_by_screen": {
+            "echo_terminal_live": ["> QUERY ARIA"],
+            "evidence_screen": list(_MODAL_PANEL_ROWS),
+        },
+        "screen_names": {"evidence_screen": "LOG"},
+        "texts": [
+            "Select station section",
+            "STATION STATUS",
+            "> QUERY ARIA",
+        ] + _MODAL_PANEL_ROWS,
+        "buttons": [{"label": "CLOSE", "screen": "evidence_screen"}],
+    }

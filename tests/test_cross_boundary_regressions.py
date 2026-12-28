@@ -1,5 +1,5 @@
 """Cross-boundary regressions, pinned end to end."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 import os
 import json
 import threading
@@ -181,8 +181,8 @@ def test_json_wait_timeout_keeps_story(capsys):
 def test_numeric_retry_refuses_changed_menu(monkeypatch):
     client = SimpleNamespace(pending=lambda: None)
     ctx = handlers.HandlerContext(client)
-    monkeypatch.setattr(_act_handlers, "_run_resync_for_act_retry", lambda *a, **k: {"ok": True})
-    monkeypatch.setattr(_act_handlers, "handle_state", lambda *a, **k: {"pending": "1. Different choice"})
+    monkeypatch.setattr(_act_settle_handlers, "_run_resync_for_act_retry", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(_act_settle_handlers, "handle_state", lambda *a, **k: {"pending": "1. Different choice"})
     result = handlers._retry_failed_act_after_resync(
         ctx, {"ok": False, "error": "No active choice request"},
         target=1, act_target=1, pre_rendered={"pending": "1. Original choice"})

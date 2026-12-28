@@ -9,7 +9,7 @@ seconds); the shim marks the game_state with the hold while the interaction
 shows no text, and act/wait read on until the text (or any new story row)
 arrives, for at most the hold. Undeclared surfaces are unchanged.
 """
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 import re
 import threading
 import time
@@ -345,8 +345,8 @@ def test_screen_button_waits_for_the_declared_question(monkeypatch, simulated_ho
     marked = {"buttons": "Garden", "_data": {"_text_follows": marker}}
     arrived = {"buttons": "Garden", "text": "Where will you go?", "_data": {}}
     frames = iter([marked, marked, arrived])
-    monkeypatch.setattr(_act_handlers, "handle_state", lambda *args: next(frames, arrived))
-    monkeypatch.setattr(_act_handlers, "_act_interrupt_requested", lambda ctx: False)
+    monkeypatch.setattr(_act_settle_handlers, "handle_state", lambda *args: next(frames, arrived))
+    monkeypatch.setattr(_act_settle_handlers, "_act_interrupt_requested", lambda ctx: False)
     out = handlers._wait_for_rendered_state_change(ctx, (), {}, timeout=3, settle_delay=0)
     assert out == arrived
 

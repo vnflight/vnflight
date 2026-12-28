@@ -8,68 +8,32 @@ from __future__ import annotations
 from types import ModuleType
 from typing import Any, Iterable
 
+from module_groups import (
+    BRIDGE_FILENAMES,
+    CLI_FILENAMES,
+    FORMAT_FILENAMES,
+    HANDLER_FILENAMES,
+    LIB_FILENAMES,
+    import_modules,
+)
 from vnflight import (
-    act_handlers,
     act_settle,
     bridge,
-    bridge_http,
     cli,
-    cli_install,
-    cli_parser,
     client,
-    client_state,
-    event_format,
     format as format_mod,
-    format_primitives,
     handlers,
-    interaction_format,
-    launch_lock,
     lib,
-    lifecycle_handlers,
-    navigation_handlers,
     presentation_lane,
-    read_handlers,
     settle,
-    slot_manager,
     slot_transactions,
-    state_format,
-    surface_format,
-    wait_format,
-    wait_handlers,
 )
 
-BRIDGE_CLOCK_MODULES: tuple[ModuleType, ...] = (
-    bridge,
-    slot_manager,
-    bridge_http,
-)
-HANDLER_CLOCK_MODULES: tuple[ModuleType, ...] = (
-    handlers,
-    read_handlers,
-    wait_handlers,
-    act_handlers,
-    navigation_handlers,
-    lifecycle_handlers,
-)
-CLI_CLOCK_MODULES: tuple[ModuleType, ...] = (
-    cli,
-    cli_install,
-    cli_parser,
-)
-FORMAT_CLOCK_MODULES: tuple[ModuleType, ...] = (
-    format_mod,
-    format_primitives,
-    interaction_format,
-    surface_format,
-    wait_format,
-    state_format,
-    event_format,
-)
-LIB_CLOCK_MODULES: tuple[ModuleType, ...] = (
-    lib,
-    launch_lock,
-    client_state,
-)
+BRIDGE_CLOCK_MODULES: tuple[ModuleType, ...] = import_modules(BRIDGE_FILENAMES)
+HANDLER_CLOCK_MODULES: tuple[ModuleType, ...] = import_modules(HANDLER_FILENAMES)
+CLI_CLOCK_MODULES: tuple[ModuleType, ...] = import_modules(CLI_FILENAMES)
+FORMAT_CLOCK_MODULES: tuple[ModuleType, ...] = import_modules(FORMAT_FILENAMES)
+LIB_CLOCK_MODULES: tuple[ModuleType, ...] = import_modules(LIB_FILENAMES)
 STORY_CLOCK_MODULES: tuple[ModuleType, ...] = (
     *HANDLER_CLOCK_MODULES,
     act_settle,

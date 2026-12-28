@@ -3096,14 +3096,8 @@ def test_tx_non_resolve_path_read_text() -> None:
     host_srcs = {p.name: p.read_text(encoding="utf-8") for p in sorted(src_dir.glob("*.py"))}
     cmp_re = re.compile(r"""(?:\.get\(\s*["']reason["'][^()]*\)|\[["']reason["']\]|\breason\b)\s*(?:==|!=|not\s+in|in)\s*(\{[^{}]*\}|\([^()]*\)|\[[^\[\]]*\]|["'][a-z0-9_]+["'])""")
     compared: dict[str, list[str]] = {}
-    for nm in (
-        "action_outcome.py",
-        "handlers.py", "read_handlers.py", "wait_handlers.py", "act_handlers.py",
-        "navigation_handlers.py", "lifecycle_handlers.py",
-        "cli.py", "cli_install.py", "cli_parser.py", "mcp.py",
-        "format_primitives.py", "interaction_format.py", "surface_format.py",
-        "wait_format.py", "state_format.py", "event_format.py", "format.py",
-    ):
+    from module_groups import CLI_FILENAMES, FORMAT_FILENAMES, HANDLER_FILENAMES
+    for nm in ("action_outcome.py", *HANDLER_FILENAMES, *CLI_FILENAMES, "mcp.py", *FORMAT_FILENAMES):
         for m in cmp_re.finditer(host_srcs[nm]):
             for r in re.findall(r"""["']([a-z][a-z0-9_]*)["']""", m.group(1)):
                 compared.setdefault(r, []).append(f"{nm}:{host_srcs[nm].count(chr(10), 0, m.start()) + 1}")
@@ -3134,10 +3128,7 @@ def test_tx_non_resolve_path_read_text() -> None:
     assert seen_keys and len(seen_keys) == len(set(seen_keys))
     assert set(ACTION_REASON_CATEGORIES.values()) == {"not_dispatched", "refused", "failed", "unconfirmed", "diagnostic"}
     assert reason_category("stale_surface") == "not_dispatched" and reason_category(None) is None
-    h_body = "\n".join(host_srcs[k] for k in (
-        "read_handlers.py", "wait_handlers.py", "act_handlers.py",
-        "lifecycle_handlers.py", "navigation_handlers.py", "handlers.py",
-    ))
+    h_body = "\n".join(host_srcs[k] for k in HANDLER_FILENAMES)
     h_body = h_body.replace(h_body[h_body.index("_ACT_TARGET_MISSING_PROSE = {") : h_body.index("def _act_failure_reason_is(")], "")
     for prose in ('No interaction matching" in', 'No active choice request" in', 'unknown command" in'):
         assert prose not in h_body
@@ -3671,3 +3662,434 @@ def test_tx_failed_ack_is_retried_before_success(
         if restored is not None:
             restored._durability.close()
             restored._close_log()
+
+
+def test_live_receipt_ignored_by_settled_rule_is_not_recorded() -> None:
+    gs = GameState()
+    try:
+        gs.submit_command_with_ack({"name": "act", "args": {"index": 1}, "nonce": "once", "reset_generation": 0})
+        gs.consume_command()
+        source = {"_shim_instance": "shim", "_source_id": "shim", "_source_lane": "story"}
+        gs.push_event(
+            dict(source, _source_seq=4, type="command_result", command="act", nonce="once", success=True, execution_pending=False, resolved_as="button")
+        )
+        with gs._lock:
+            gs._settle_transaction_locked(gs._act_transactions["once"])
+        late = dict(
+            source,
+            _source_seq=5,
+            type="command_result",
+            command="act",
+            nonce="once",
+            success=False,
+            execution_pending=False,
+            observation_unconfirmed=True,
+            reason="click_render_unconfirmed",
+        )
+        gs.push_event(late)
+        record = gs.get_action_transaction("once")
+        assert record["transaction_state"] == "settled"
+        with gs._lock:
+            rows = [row for row in gs._act_transactions["once"].get("events", ()) if row.get("type") == "command_result"]
+        assert len(rows) == 1, rows
+    finally:
+        gs._durability.close()
+        gs._close_log()
+
+
+@pytest.mark.parametrize("jump", [-3600, 3600])
+@pytest.mark.parametrize("kind", ["storage", "snapshot"])
+def test_journal_degradation_tracks_elapsed_failure_age_for_storage_and_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jump: int, kind: str
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+    from vnflight.jsonl_store import JsonlStore
+
+    clock = Clock(0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(storage_dir=str(tmp_path))
+    state.configure_identity(1, "owned-health", 1234)
+    sync = JsonlStore.sync
+
+    def failed_sync(_stream):
+        raise OSError("owned storage outage")
+
+    try:
+        monkeypatch.setattr(JsonlStore, "sync", failed_sync)
+        if kind == "snapshot":
+            assert not state._persist_transaction_snapshot({"action_nonce": "one", "revision": 1})
+        else:
+            assert not state._persist_transaction_meta()
+        original = state.transport_status()["journal"]["failure_since"]
+        clock.epoch += jump
+        assert state.transport_status()["state"] == "retrying"
+        clock.advance(10.1)
+        result = state.transport_status()
+        assert result["state"] == "degraded"
+        assert result["journal"]["failure_since"] == original == 1700000000.0
+        assert not any(key.startswith("_") for key in result["journal"])
+        monkeypatch.setattr(JsonlStore, "sync", sync)
+        assert state._flush_transaction_snapshots()
+        assert state._persist_transaction_meta()
+        assert state.transport_status()["state"] == "healthy"
+    finally:
+        monkeypatch.setattr(JsonlStore, "sync", sync)
+        state._durability.close()
+        state._close_log()
+
+
+def test_registration_recording_order_survives_backward_wall_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+    from vnflight.bridge import SlotManager
+
+    clock = Clock(0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    manager = SlotManager(storage_dir=str(tmp_path))
+    manager.record_registration_rejection(
+        "fixture-token",
+        reason="reservation_conflict",
+        message="owned retry",
+        game_id="owned",
+        launch_id="first",
+        transient=True,
+        retry_mode="launch",
+        retry_until=clock.epoch + 10,
+    )
+    clock.advance(1)
+    clock.epoch -= 3600
+    manager.record_registration_rejection(
+        "fixture-token",
+        reason="reservation_conflict",
+        message="owned retry",
+        game_id="owned",
+        launch_id="second",
+        transient=True,
+        retry_mode="launch",
+        retry_until=clock.epoch + 10,
+    )
+    assert [r["launch_id"] for r in manager.registration_rejections("fixture-token")] == ["second", "first"]
+
+
+@pytest.mark.parametrize("jump", [-3600, 3600])
+@pytest.mark.parametrize("elapsed", [2, 11])
+def test_admitted_decision_expires_in_bridge_clock_across_wall_jumps(
+    monkeypatch: pytest.MonkeyPatch, jump: int, elapsed: int
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState()
+    try:
+        command = {
+            "name": "act",
+            "nonce": "one",
+            "reset_generation": state.reset_generation,
+            "args": {"index": 1},
+            "decision_expires_at": clock.epoch + 10,
+        }
+        assert state.submit_command_with_ack(command)[0]
+        clock.epoch += jump
+        clock.advance(elapsed)
+        dispatched = state.consume_command()
+        if elapsed < 10:
+            assert dispatched and dispatched["nonce"] == "one"
+            assert dispatched["decision_expires_at"] == command["decision_expires_at"]
+        else:
+            assert dispatched is None
+            assert state.get_action_transaction("one")["transaction_state"] == "failed"
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+def test_acceptance_io_cannot_restart_decision_expiry_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(storage_dir=str(tmp_path))
+    try:
+        state.configure_identity(1, "owned-expiry", 1234)
+        persist = state._persist_transaction
+
+        def slow_write(record):
+            result = persist(record)
+            clock.advance(11)
+            clock.epoch -= 3600
+            return result
+
+        monkeypatch.setattr(state, "_persist_transaction", slow_write)
+        command = {
+            "name": "act",
+            "nonce": "one",
+            "reset_generation": state.reset_generation,
+            "args": {"index": 1},
+            "decision_expires_at": clock.epoch + 10,
+        }
+        accepted, _, outcome = state.submit_command_with_ack(command)
+        assert not accepted and outcome["transaction_state"] == "failed"
+        assert state.consume_command() is None
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+def test_retry_cannot_extend_admitted_deadline_or_persist_decision_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(storage_dir=str(tmp_path))
+    try:
+        state.configure_identity(1, "owned-expiry", 1234)
+        command = {
+            "name": "act",
+            "nonce": "one",
+            "reset_generation": state.reset_generation,
+            "args": {"index": 1},
+            "decision_expires_at": clock.epoch + 10,
+        }
+        accepted, _, original = state.submit_command_with_ack(command)
+        assert accepted and "decision_deadline" not in original
+        clock.advance(11)
+        clock.epoch -= 3600
+        retry = dict(command, decision_expires_at=clock.epoch + 9999)
+        accepted, _, repeated = state.submit_command_with_ack(retry)
+        assert accepted and repeated["deduplicated"]
+        assert repeated["action_id"] == original["action_id"]
+        assert state.consume_command() is None
+        assert state.get_action_transaction("one")["transaction_state"] == "failed"
+        rows = [json.loads(line) for line in Path(state._transaction_log_path).read_text(encoding="utf-8").splitlines()]
+        records = [row["record"] for row in rows if row["journal_type"] == "act_transaction"]
+        assert records and all("decision_deadline" not in record for record in records)
+        assert records[0]["command"]["decision_expires_at"] == command["decision_expires_at"]
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+@pytest.mark.parametrize("jump", [-3600, 3600])
+def test_recovered_deadline_from_disk_cannot_authorize_old_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jump: int
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(2000000)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(storage_dir=str(tmp_path))
+    state.configure_identity(1, "owned-expiry", 1234)
+    command = {
+        "name": "act",
+        "nonce": "one",
+        "reset_generation": state.reset_generation,
+        "args": {"index": 1},
+        "decision_expires_at": clock.epoch + 10,
+    }
+    assert state.submit_command_with_ack(command)[0]
+    state._durability.close()
+    state._close_log()
+    clock.elapsed, clock.epoch = 0, clock.epoch + jump
+    restored = GameState(storage_dir=str(tmp_path))
+    try:
+        restored.configure_identity(1, "owned-expiry", 1234)
+        assert restored.consume_command() is None
+        assert restored.get_action_transaction("one")["transaction_state"] == "failed"
+    finally:
+        restored._durability.close()
+        restored._close_log()
+
+
+def test_successful_snapshot_in_flight_does_not_report_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from vnflight.jsonl_store import JsonlStore
+
+    game = GameState()
+    game._transaction_log_path = str(tmp_path / "journal.jsonl")
+    entered, release = threading.Event(), threading.Event()
+    sync = JsonlStore.sync
+    results: list[bool] = []
+
+    def held_sync(stream):
+        entered.set()
+        assert release.wait(5)
+        return sync(stream)
+
+    monkeypatch.setattr(JsonlStore, "sync", held_sync)
+    writer = threading.Thread(
+        target=lambda: results.append(
+            game._persist_transaction_snapshot({"action_nonce": "owned", "revision": 1, "transaction_state": "accepted"})
+        )
+    )
+    writer.start()
+    try:
+        assert entered.wait(5)
+        status = game.transport_status()
+        assert status["journal"]["snapshot_backlog"] == 1
+        assert status["state"] == "healthy"
+    finally:
+        release.set()
+        writer.join(5)
+        game._durability.close()
+        game._close_log()
+    assert not writer.is_alive() and results == [True]
+    assert game.transport_status()["state"] == "healthy"
+
+
+@pytest.mark.parametrize("reset_while_down", [False, True])
+def test_reset_retains_unwritten_evicted_tombstone_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_while_down: bool
+) -> None:
+    from vnflight.jsonl_store import JsonlStore
+
+    game = GameState()
+    path = tmp_path / "journal.jsonl"
+    game._transaction_log_path = str(path)
+    sync = JsonlStore.sync
+    try:
+        monkeypatch.setattr(JsonlStore, "sync", lambda _s: (_ for _ in ()).throw(OSError("owned outage")))
+        snapshot = {"action_nonce": "evicted", "revision": 3, "transaction_state": "settled", "compacted": True}
+        assert not game._persist_transaction_snapshot(snapshot)
+        if reset_while_down:
+            assert not game.reset()
+            assert "evicted" in game._transaction_snapshot_backlog
+        monkeypatch.setattr(JsonlStore, "sync", sync)
+        assert game.reset()
+        game.retry_journal()
+        assert game.transport_status()["state"] == "healthy"
+        assert not game._transaction_snapshot_backlog
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert any(row.get("record") == snapshot for row in records)
+    finally:
+        monkeypatch.setattr(JsonlStore, "sync", sync)
+        game._durability.close()
+        game._close_log()
+
+
+def test_unrelated_meta_success_preserves_oldest_failed_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+    from vnflight.jsonl_store import JsonlStore
+
+    clock = Clock(100.0)
+    clock.epoch = 100.0
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    game = GameState()
+    game._transaction_log_path = str(tmp_path / "journal.jsonl")
+    sync = JsonlStore.sync
+    try:
+        monkeypatch.setattr(JsonlStore, "sync", lambda _s: (_ for _ in ()).throw(OSError("owned write failure")))
+        assert not game._persist_transaction_snapshot({"action_nonce": "owned", "revision": 1})
+        assert game.transport_status()["journal"]["failure_since"] == 100.0
+        clock.advance(12.0)
+        monkeypatch.setattr(JsonlStore, "sync", sync)
+        assert game._persist_transaction_meta()
+        status = game.transport_status()
+        assert status["state"] == "degraded"
+        assert status["journal"]["failure_since"] == 100.0
+        assert game._flush_transaction_snapshots()
+        assert game.transport_status()["state"] == "healthy"
+    finally:
+        monkeypatch.setattr(JsonlStore, "sync", sync)
+        game._durability.close()
+        game._close_log()
+
+
+def test_full_disk_names_cause_in_message_json_and_log_and_clears_on_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    from vnflight.shim_schema import transport_health
+
+    messages: list[str] = []
+    monkeypatch.setattr("vnflight.bridge.diagnostic", lambda *args, **kw: messages.append(str(args)))
+    state = GameState()
+    try:
+        state._transaction_log_path = str(tmp_path / "transactions.jsonl")
+        state._append_journal_batch_locked = lambda *_a, **_kw: (_ for _ in ()).throw(
+            OSError(errno.ENOSPC, "No space left on device")
+        )
+        assert state._persist_transaction_meta(reset_generation=3, next_action_id=9) is False
+        state._journal_attempt["_failure_started"] -= 11
+        report = state.transport_status()
+        assert report["state"] == "degraded" and report["reason"] == "event_journal_unavailable"
+        assert report["journal"]["error"].startswith("disk full: ")
+        message = transport_health(report)["message"]
+        assert "disk full" in message and "No space left on device" in message
+        assert "Saves, screenshots and progress also wait" in message
+        assert any("Journal unavailable (disk full" in row for row in messages)
+        state._append_journal_batch_locked = lambda *_a, **_kw: None
+        state._note_journal_attempt(True, flushed_events=True)
+        recovered = state.transport_status()
+        assert "error" not in recovered["journal"]
+        assert "disk full" not in transport_health(recovered)["message"]
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+def test_mcp_screenshot_bridge_down_and_client_screenshot_command_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace as NS
+    from vnflight.client import BridgeClient
+    from vnflight.handlers import handle_screenshot
+
+    down_client = NS(
+        screenshot=lambda: None,
+        last_screenshot_failure={"reason": "bridge_unavailable", "error": "Nothing was done: the bridge did not answer."},
+    )
+    res = handle_screenshot(NS(client=down_client, hooks=NS(format_screenshot=None)), {})
+    assert res["reason"] == "bridge_unavailable"
+
+    real_client = BridgeClient("http://127.0.0.1:9")
+    monkeypatch.setattr(
+        real_client,
+        "command",
+        lambda *_a, **_k: {"success": False, "reason": "reservation_busy", "error": "Reservation is busy.", "delivery": "not_sent"},
+    )
+    assert real_client.screenshot(timeout=1.0) is None
+    assert real_client.last_screenshot_failure == {
+        "reason": "reservation_busy",
+        "error": "Reservation is busy.",
+        "sent": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "report,reason",
+    [
+        ({"state": "healthy"}, "transport_retry_not_needed"),
+        ({"state": "degraded", "reason": "event_journal_unavailable", "retryable": True}, "transport_retry_not_needed"),
+        ({"state": "suspended", "reason": "generation_transition_failed", "retryable": False, "suspension_id": "g"}, "transport_requires_restart"),
+        ({"state": "suspended", "retryable": False, "suspension_id": "s"}, "transport_requires_restart"),
+    ],
+)
+def test_recover_transport_retry_never_claims_unperformed_retry(report: dict[str, Any], reason: str) -> None:
+    from types import SimpleNamespace as NS
+    from vnflight.action_outcome import action_outcome
+    from vnflight.handlers import handle_recover_transport
+    from vnflight.shim_schema import transport_health
+    from vnflight.tool_text import render_tool_text
+
+    posted: list[Any] = []
+    client = NS(_get=lambda *_a, **_k: (200, report), _post=lambda *a, **_k: posted.append(a))
+    result = handle_recover_transport(NS(client=client), {"retry": True})
+    assert not posted
+    assert result["reason"] == reason and action_outcome(result) == "refused"
+    assert result["message"] == transport_health(report)["message"]
+    assert "retried" in render_tool_text("recover_transport", result) or report["state"] == "healthy"

@@ -6,7 +6,7 @@ still said "No choice yet; call wait() to continue." The hand-back hint now
 follows the same rule as the act's: a game control in the reply is a
 decision, so the reply carries no invitation to wait for one.
 """
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_binding_handlers as _act_binding_handlers, act_handlers as _act_handlers, act_settle_handlers as _act_settle_handlers
 from format_helpers import patch_text_interface
 import threading
 import time
@@ -20,7 +20,7 @@ from scripted_game import _travel_rows, call, game, running_bridge, virtual_cloc
 @pytest.mark.parametrize("controls", [True, False])
 def test_the_story_window_hint_is_left_out_when_controls_are_shown(game, monkeypatch, controls):  # noqa: F811
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
-    monkeypatch.setattr(_act_handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
+    monkeypatch.setattr(_act_settle_handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     monkeypatch.setattr(wait_handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     monkeypatch.setattr(settle, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     g = game("handback-%s" % controls)
@@ -65,7 +65,7 @@ def test_only_a_selectable_game_control_suppresses_the_hand_back(game, monkeypat
     category is answered by label (absent from the numbered controls) and
     is a decision."""
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
-    monkeypatch.setattr(_act_handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
+    monkeypatch.setattr(_act_settle_handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     monkeypatch.setattr(wait_handlers, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     monkeypatch.setattr(settle, "story_handback_seconds", lambda *args, **kwargs: 1.0)
     g = game("handback-%s" % case)
@@ -103,7 +103,7 @@ def test_the_answered_menu_in_the_act_prefix_does_not_disarm_the_story_window(ga
     # Make the window due at the first line. Keep that frame stable:
     # another line during the final read would correctly hide its controls.
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
-    monkeypatch.setattr(_act_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_act_settle_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
     monkeypatch.setattr(wait_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
     monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("answer-prefix")
@@ -153,7 +153,7 @@ def test_the_answered_menu_in_the_act_prefix_does_not_disarm_the_story_window(ga
 def test_story_window_at_a_new_button_reads_its_late_caption(virtual_game, monkeypatch, redraw, ordinary):
     if not ordinary:
         monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
-        monkeypatch.setattr(_act_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+        monkeypatch.setattr(_act_settle_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
         monkeypatch.setattr(wait_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
         monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = virtual_game("caption-tail")
@@ -193,7 +193,7 @@ def test_story_window_at_a_new_button_reads_its_late_caption(virtual_game, monke
         original(ctx, result, params)
         observed.append(g.clock.monotonic())
 
-    monkeypatch.setattr(_act_handlers, "_read_caption_at_story_window", on_surface)
+    monkeypatch.setattr(_act_settle_handlers, "_read_caption_at_story_window", on_surface)
 
     def passage(g, command):
         g.ack_choice(command, "Begin")
@@ -223,7 +223,7 @@ def test_a_settling_action_with_only_navigation_never_promises_choices(game, mon
     from test_button_passage import panel, AFM
     if route == "act":
         monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
-        monkeypatch.setattr(_act_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+        monkeypatch.setattr(_act_settle_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
         monkeypatch.setattr(wait_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
         monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("navigation-during-story")
@@ -274,7 +274,7 @@ def test_settling_note_names_only_real_choices_if_an_older_action_is_active(game
 
 def test_plain_wait_on_an_applied_action_gives_one_continuation_after_story(game, monkeypatch):
     monkeypatch.setattr(handlers, "story_handback_seconds", lambda *a, **k: 0.0)
-    monkeypatch.setattr(_act_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_act_settle_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
     monkeypatch.setattr(wait_handlers, "story_handback_seconds", lambda *a, **k: 0.0)
     monkeypatch.setattr(settle, "story_handback_seconds", lambda *a, **k: 0.0)
     g = game("plain-continuation")
@@ -374,7 +374,7 @@ def _probe_after_long_passage(monkeypatch):
         probing.set()
         real(ctx, result, params)
 
-    monkeypatch.setattr(_act_handlers, "_read_caption_at_story_window", long_passage)
+    monkeypatch.setattr(_act_settle_handlers, "_read_caption_at_story_window", long_passage)
     return probing
 
 
@@ -443,7 +443,7 @@ def test_provisional_caption_does_not_bind_the_lone_button(
         ))
         real_caption_read(ctx, result, params)
 
-    monkeypatch.setattr(_act_handlers, "_read_caption_at_story_window", on_caption_window)
+    monkeypatch.setattr(_act_settle_handlers, "_read_caption_at_story_window", on_caption_window)
 
     def passage(g, command):
         def emit_initial():
@@ -487,7 +487,7 @@ def test_caption_probe_requires_this_actions_confirmed_choice(
                   resolved_as=promoted, _carries_script_story=True,
                   controls=[dict(source="button", number=1)],
                   transaction=dict(action_nonce=nonce, transaction_state=state, resolved_as=kind))
-    monkeypatch.setattr(_act_handlers, "handle_wait", lambda *args: pytest.fail("unexpected caption read"))
+    monkeypatch.setattr(_act_binding_handlers, "handle_wait", lambda *args: pytest.fail("unexpected caption read"))
     handlers._read_caption_at_story_window(g.ctx, result, {})
 
 
@@ -509,7 +509,8 @@ def test_ordinary_lone_button_does_not_pay_the_idle_caption_grace(game, monkeypa
         rows, buttons = _travel_rows("castle")
         g.frame(rows[:1], buttons[:1], new=True, awaited_screens=["travel"])
 
-    monkeypatch.setattr(_act_handlers, "handle_wait", track)
+    for _m in (_act_binding_handlers, _act_settle_handlers, _act_handlers):
+        monkeypatch.setattr(_m, "handle_wait", track)
     g.script["act"] = passage
     _, text, _ = call(g.ctx, "act", {"target": "1", "result_timeout": 12})
     assert "Lake" in text and text.count("The sun sets.") == 1
@@ -524,7 +525,8 @@ def test_automatic_menu_preview_does_not_repeat_its_later_caption(game, monkeypa
     # only reaches the bridge as the game takes the automatic option.
     from vnflight import settle as settle_mod
     monkeypatch.setattr(handlers, "WAIT_IDLE_SECONDS", 1.0)
-    monkeypatch.setattr(_act_handlers, "WAIT_IDLE_SECONDS", 1.0)
+    monkeypatch.setattr(_act_binding_handlers, "WAIT_IDLE_SECONDS", 1.0)
+    monkeypatch.setattr(_act_settle_handlers, "WAIT_IDLE_SECONDS", 1.0)
     monkeypatch.setattr(settle_mod, "WAIT_IDLE_SECONDS", 1.0)
     g = game("automatic-caption")
     caption = "The first bend.\n\nBeyond the path.\n\nComing home."

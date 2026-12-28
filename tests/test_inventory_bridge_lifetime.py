@@ -138,7 +138,9 @@ import json, sys, time
 from pathlib import Path
 from vnflight.session_runtime import create_private_runtime
 runtime, owner, process, record = create_private_runtime(int(sys.argv[1]))
-Path(sys.argv[2]).write_text(json.dumps(record), encoding='utf-8')
+staged = Path(sys.argv[2] + '.tmp')
+staged.write_text(json.dumps(record), encoding='utf-8')
+staged.replace(sys.argv[2])
 time.sleep(90)
 """
     with socket.socket() as candidate:

@@ -173,3 +173,73 @@ def test_toolhelp_snapshot_cutoff_rejects_pid_reused_during_walk(monkeypatch, ta
     root = dict(pid=100, created_at=epoch + 90.0, executable=r'C:\test\launcher.exe')
     found = capture(root, handle_held=True)
     assert [row['pid'] for row in found] == ([101] if born == 95.0 else [])
+
+
+@pytest.mark.parametrize('failure', ['identity_query', 'terminate'])
+@pytest.mark.parametrize('exit_signal', ['exited', 'timeout', 'failed'])
+def test_stop_waits_for_exact_exit_after_query_or_signal_refusal(monkeypatch, failure, exit_signal):
+    from contextlib import contextmanager
+    import sys
+
+    child = subprocess.Popen(
+        [sys.executable, '-c', 'import sys; sys.stdin.buffer.readline()'],
+        stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        record = ownership.read_owned_process(child.pid)
+        original = ownership._owned_windows_handle
+        waits = []
+        signal_calls = []
+        opened = []
+
+        class ExitInterval:
+            def __init__(self, kernel):
+                self.kernel = kernel
+
+                def query(*args):
+                    return False
+
+                def terminate(*args):
+                    signal_calls.append(args)
+                    assert failure == 'terminate', 'Uncertain identity must never receive a signal'
+                    return False
+
+                def wait(held, timeout):
+                    if timeout:
+                        waits.append(timeout)
+                        assert 0 < timeout <= ownership._STOP_EXIT_WAIT_MS
+                        if exit_signal == 'timeout':
+                            return 258
+                        if exit_signal == 'failed':
+                            return 0xFFFFFFFF
+                        child.stdin.write(b'\n')
+                        child.stdin.flush()
+                    return kernel.WaitForSingleObject(held, timeout)
+
+                if failure == 'identity_query':
+                    self.QueryFullProcessImageNameW = query
+                self.TerminateProcess = terminate
+                self.WaitForSingleObject = wait
+
+            def __getattr__(self, name):
+                return getattr(self.kernel, name)
+
+        @contextmanager
+        def handle(pid, terminate=False):
+            opened.append(pid)
+            with original(pid, terminate=terminate) as (kernel, held):
+                yield ExitInterval(kernel), held
+
+        monkeypatch.setattr(ownership, '_owned_windows_handle', handle)
+        assert ownership.terminate_owned_process(record) is (exit_signal == 'exited')
+        assert len(waits) == 1 and opened == [child.pid]
+        assert len(signal_calls) == (1 if failure == 'terminate' else 0)
+        if exit_signal == 'exited':
+            assert child.wait(timeout=5) == 0
+        else:
+            assert child.poll() is None
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        child.stdin.close()

@@ -1,5 +1,5 @@
 """Wait, story-pause, settle, handback, and pacing handler contract tests."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 from format_helpers import patch_text_interface
 
 from credential_helpers import bound_act_command, scripted_credential
@@ -2688,7 +2688,7 @@ def test_screen_settle_recognizes_identical_navigation_after_execution(monkeypat
                     settled_by="navigation_completed", resolved_as="button",
                     interaction_type="nav", **annotations)
     monkeypatch.setattr(client, "action_transaction", receipt)
-    monkeypatch.setattr(_act_handlers, "handle_state", lambda *a: page)
+    monkeypatch.setattr(_act_settle_handlers, "handle_state", lambda *a: page)
     started = time.monotonic()
     result = handlers._wait_for_rendered_state_change(ctx,
         handlers._state_signature(page), {}, timeout=2, settle_delay=0.1,
@@ -2938,7 +2938,8 @@ def test_start_does_not_finish_in_the_boot_lull(monkeypatch, simulated_host_time
 
     # And the block is bounded: a run that never publishes gameplay must not
     # hold the act open past the pre-gameplay window.
-    monkeypatch.setattr(handlers, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", 0.0)
+    from vnflight import settle as settle_mod
+    monkeypatch.setattr(settle_mod, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", 0.0)
     client._last_gameplay_seen = False
     settle._pre_gameplay_since = None
     assert settle.evidence(in_game).pre_gameplay is False

@@ -3783,3 +3783,34 @@ def test_sor_visual_room_hold_nvl_terminal_readiness_and_scene_screen_modes() ->
     now_m[0] = 0.5
     visual_capture_draw(ns_m)
     assert [c["triggers"] for c in cap_m] == [["selected_view"]]
+
+
+def test_duplicate_text_removal_keeps_parallel_metadata_arrays_aligned() -> None:
+    from shim_spec_helpers import Container, Text, scrape, shim
+
+    ns = load_shim_functions("_vnf_transform_drop_duplicate_texts", namespace=shim())
+    shared = Text("Shared")
+    tree = Container(
+        Container(Text("STR"), Text("DEX")),
+        shared,
+        Container(shared),
+        Container(Text("5"), Text("5")),
+    )
+    data = scrape(ns, tree)
+    data["_tag"] = "stats"
+    data["_text_sections"] = [f"sec-{idx}" for idx in range(len(data["texts"]))]
+    orig_texts = list(data["texts"])
+    orig_paths = list(data["_text_paths"])
+    orig_sections = list(data["_text_sections"])
+    orig_ids = list(data["_text_ids"])
+    assert orig_texts == ["STR", "DEX", "Shared", "Shared", "5", "5"]
+
+    screen, = ns["_vnf_transform_drop_duplicate_texts"]([data])
+    kept = [0, 1, 2, 4, 5]
+    assert screen["texts"] == [orig_texts[i] for i in kept]
+    assert screen["_text_paths"] == [orig_paths[i] for i in kept]
+    assert screen["_text_sections"] == [orig_sections[i] for i in kept]
+    assert screen["_text_ids"] == [orig_ids[i] for i in kept]
+    reshaped = dict(texts=["A", "A", "B"], _text_ids=[1, 2], _text_paths=[(0,), (1,), (2,)])
+    screen_reshaped, = ns["_vnf_transform_drop_duplicate_texts"]([reshaped])
+    assert screen_reshaped["texts"] == ["A", "B"] and screen_reshaped["_text_paths"] == [(0,), (2,)]

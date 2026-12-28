@@ -1,5 +1,5 @@
 """An ordinary click can begin a passage while the preferences shortcut stays up."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_binding_handlers as _act_binding_handlers, act_handlers as _act_handlers, act_settle_handlers as _act_settle_handlers
 import pytest
 
 from scripted_game import call, game, running_bridge, virtual_clock, virtual_game  # noqa: F401
@@ -226,7 +226,8 @@ def test_first_line_probe_requires_an_image_and_no_decision(virtual_game, monkey
         waits.append(params)
         return real_wait(ctx, params)
 
-    monkeypatch.setattr(_act_handlers, "handle_wait", track)
+    for _m in (_act_binding_handlers, _act_settle_handlers, _act_handlers):
+        monkeypatch.setattr(_m, "handle_wait", track)
     g.script["act"] = click
     result, text, _ = call(g.ctx, "act", {"target": 1, "timeout": 12})
     assert result["transaction_state"] == "settled" and "Clicked 1" in text, text

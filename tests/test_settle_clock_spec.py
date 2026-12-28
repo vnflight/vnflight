@@ -25,7 +25,7 @@ with virtual monotonic clocks (zero ``time.sleep``, zero HTTP servers):
   ``StoryWindow`` / ``WaitStoryHandback``.
 """
 from __future__ import annotations
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 
 import time
 from types import SimpleNamespace
@@ -2057,7 +2057,7 @@ def test_sc_successor_receipt_waits_for_rendered_controls_and_ignores_unselectab
         from unittest.mock import MagicMock
         from vnflight import wait_handlers as _wait_handlers
         mocked_wait = MagicMock(side_effect=reads)
-        with patch.object(_act_handlers, "handle_wait", mocked_wait), patch.object(_wait_handlers, "handle_wait", mocked_wait):
+        with patch.object(_act_settle_handlers, "handle_wait", mocked_wait), patch.object(_wait_handlers, "handle_wait", mocked_wait):
             h._settle_wait_after_action(
                 h.HandlerContext(cl), res, {"timeout": 2, "action_nonce": "owned", "_result_deadline": time.monotonic() + 2},
                 button_context=False, pre_state_sig=None, pre_rendered=None, pre_visible_sig=None,
@@ -2139,7 +2139,7 @@ def test_sc_native_afm_playback_and_unnumbered_hud_controls_do_not_terminate_set
         from unittest.mock import MagicMock
         from vnflight import wait_handlers as _wait_handlers
         mocked_wait = MagicMock(side_effect=reads)
-        with patch.object(_act_handlers, "handle_wait", mocked_wait), patch.object(_wait_handlers, "handle_wait", mocked_wait):
+        with patch.object(_act_settle_handlers, "handle_wait", mocked_wait), patch.object(_wait_handlers, "handle_wait", mocked_wait):
             h._settle_wait_after_action(
                 h.HandlerContext(cl), res, {"timeout": 2, "action_nonce": "owned", "_result_deadline": time.monotonic() + 2},
                 button_context=False, pre_state_sig=None, pre_rendered=None, pre_visible_sig=None,
@@ -2200,7 +2200,7 @@ def test_sc_standalone_observer_zero_clock_runtime_wait_cap_and_deadline_clampin
     assert obs_z.note_game_state_sample({"_seq": 5}, now=0.75) is False
     assert obs_z.needs_post_action_sample(0.9) is False
 
-    monkeypatch.setattr(h, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(sm, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", 0.0)
     assert obs_z.evidence(tf_ren, now=0.3, sampled_game_state={"_seq": 6}).pre_gameplay is False
 
     seen_timeouts: list[float] = []

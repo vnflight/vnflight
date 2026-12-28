@@ -4243,3 +4243,66 @@ def test_ct_uncertain_submission_survives_404s_and_cli_checkpoint(
         assert not restored._uncertain_act_commands
     finally:
         transport.close()
+
+
+_MALFORMED_COMMAND_NONCES = ("", None, 123, 0, True, 1.5, " \t", [], {})
+
+
+@pytest.mark.parametrize("entry", ["submit_command", "submit_command_with_ack"])
+def test_malformed_nonces_do_not_pollute_bridge_nonce_cache_or_queue(entry: str) -> None:
+    from vnflight.bridge import GameState
+
+    state = GameState()
+    try:
+        submit = getattr(state, entry)
+        for nonce in _MALFORMED_COMMAND_NONCES:
+            result = submit(dict(name="save", nonce=nonce))
+            assert result[0] is False and "nonempty string" in result[1]
+            assert not state.pending_commands and not state._recent_command_nonces
+        assert submit(dict(name="save"))[0] is True
+        command = state.consume_command()
+        assert isinstance(command["nonce"], str) and command["nonce"]
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+@pytest.mark.parametrize("family", ["act", "save", "load"])
+def test_http_malformed_nonce_rejection_allows_fresh_string_123_and_replays_failed_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    transport = InMemoryBridgeTransport(tmp_path / f"nonce-{family}").install(monkeypatch)
+    try:
+        client, shim_peer, gs = transport.provision_slot(f"nonce-{family}")
+        assert gs is not None
+        assert shim_peer.push_request({"type": "choice_request", "id": "menu", "choices": ["Continue"]})[0] == 200
+        state = client.state()
+        assert state is not None
+        body: dict[str, Any] = {
+            "name": family,
+            "instance_id": state["instance_id"],
+            "reset_generation": state["reset_generation"],
+            "args": {"index": 1, "decision": state["decision"]} if family == "act" else {"slot": "1-owned"},
+        }
+        for nonce in _MALFORMED_COMMAND_NONCES:
+            code, result = client._post("/command", dict(body, nonce=nonce))
+            assert code == 400 and "action_id" not in result, (nonce, code, result)
+            assert not gs.pending_commands and not gs._recent_command_nonces
+            assert not gs._act_transactions and gs._active_action_nonce is None
+            assert shim_peer.poll_command() is None
+
+        valid = dict(body, nonce="123")
+        code, admitted = client._post("/command", valid)
+        assert code == 200, admitted
+        delivered = shim_peer.poll_command()
+        assert delivered is not None and delivered["name"] == family and delivered["nonce"] == "123"
+        assert shim_peer.push_event(
+            {"type": "command_result", "command": family, "nonce": "123", "success": False, "error": "Owned control completion"}
+        )[0] == 200
+        code, replay = client._post("/command", valid)
+        assert code == (400 if family == "act" else 200)
+        if family == "act":
+            assert replay["action_id"] == admitted["action_id"] and replay["transaction_state"] == "failed"
+        assert shim_peer.poll_command() is None
+    finally:
+        transport.close()

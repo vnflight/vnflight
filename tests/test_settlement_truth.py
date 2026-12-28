@@ -1,5 +1,5 @@
 """Receipt recovery and presentation must agree with the native outcome."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 from format_helpers import patch_text_interface
 import pytest
 
@@ -138,8 +138,8 @@ def test_unexecuted_choice_does_not_send_recovery_advances(monkeypatch):
     client = BridgeClient("http://localhost:1")
     receipt = {"action_nonce": "one", "transaction_state": "accepted", "execution_pending": True}
     monkeypatch.setattr(client, "action_transaction", lambda *a, **k: receipt)
-    monkeypatch.setattr(_act_handlers, "handle_wait", lambda *a, **k: {"transaction": receipt})
-    monkeypatch.setattr(_act_handlers, "_drain_story_entry_wait_after_action",
+    monkeypatch.setattr(_act_settle_handlers, "handle_wait", lambda *a, **k: {"transaction": receipt})
+    monkeypatch.setattr(_act_settle_handlers, "_drain_story_entry_wait_after_action",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("Recovery before execution")))
     result = {"ok": True, "action_nonce": "one"}
     handlers._settle_wait_after_action(

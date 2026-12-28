@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .jsonl_store import JsonlStore
+
 
 # Launch-file handshake: written into the game's game/ directory at launch
 # so launcher-mediated games (steam://, goggalaxy://) — which do NOT inherit
@@ -502,7 +504,8 @@ def _write_launch_payload(
             json.dump(payload, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(str(tmp), str(target))
+        # On Windows, a game or scanner reading the old file briefly blocks this.
+        JsonlStore.publish(str(tmp), str(target))
         replaced = True
     except OSError as exc:
         return None, f"could not write {target}: {exc}"

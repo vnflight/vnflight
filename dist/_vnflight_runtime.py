@@ -27972,6 +27972,7 @@ SETTING_TYPES = {'action_timeout': 'float',
 
 
 
+
 # Launch-file handshake: written into the game's game/ directory at launch
 # so launcher-mediated games (steam://, goggalaxy://) — which do NOT inherit
 # the vnflight launcher's environment — still learn the bridge URL, slot
@@ -28460,7 +28461,8 @@ def _write_launch_payload(
             json.dump(payload, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(str(tmp), str(target))
+        # On Windows, a game or scanner reading the old file briefly blocks this.
+        JsonlStore.publish(str(tmp), str(target))
         replaced = True
     except OSError as exc:
         return None, f"could not write {target}: {exc}"
@@ -30448,7 +30450,6 @@ def default_state_dir() -> str:
     return str(data_dir)
 
 
-
 # ---------------------------------------------------------------------------
 # File utilities
 # ---------------------------------------------------------------------------
@@ -30463,7 +30464,6 @@ def _get_file_hash(path: Path) -> str:
         for chunk in iter(lambda: f.read(4096), b""):
             h.update(chunk)
     return h.hexdigest()
-
 
 
 #: The one line ``install-shim --always-on`` rewrites in the INSTALLED copy.
@@ -30788,7 +30788,6 @@ def stale_shim_error(game_id: str, games_dir: Optional[str] = None) -> Optional[
 def shim_warning(game_id: str, games_dir: Optional[str] = None) -> Optional[str]:
     """Convenience wrapper: just the warning. See ``shim_report``."""
     return shim_report(game_id, games_dir)[1]
-
 
 
 # ---------------------------------------------------------------------------
@@ -40837,9 +40836,7 @@ class _ActSettleObserver:
             return float(override)
         if self._pre_gameplay_wait_seconds is not None:
             return self._pre_gameplay_wait_seconds
-        handlers_mod = sys.modules.get("vnflight.handlers")
-        val = getattr(handlers_mod, "_ACT_PRE_GAMEPLAY_WAIT_SECONDS", _ACT_PRE_GAMEPLAY_WAIT_SECONDS)
-        return float(val) if isinstance(val, (int, float)) else _ACT_PRE_GAMEPLAY_WAIT_SECONDS
+        return float(_ACT_PRE_GAMEPLAY_WAIT_SECONDS)
 
     def _pre_gameplay(self, now: float, *, gameplay_seen: bool | None=None, pre_gameplay_wait_seconds: float | None=None) -> bool:
         seen = gameplay_seen if isinstance(gameplay_seen, bool) else self._gameplay_seen
@@ -51266,7 +51263,7 @@ def _with_act_receipt_number(result: dict, target, operation: str, by: str = "au
     return result
 
 # ======================================================================
-# Module: act_handlers.py
+# Module: act_binding_handlers.py
 # ======================================================================
 
 
@@ -51274,77 +51271,11 @@ def _with_act_receipt_number(result: dict, target, operation: str, by: str = "au
 
 
 
-_TRANSIENT_ACT_RECOVERY_WAIT_CAP = 10
-
-
 # How long act(wait=True) peeks for the shim's resolution of an accepted
 # transaction before falling back to a client-side prediction.  Short on
 # purpose: the shim answers on its next command poll in the normal case, and
 # the whole point of the transaction is that a slow apply must not block.
 _ACT_APPLY_PROBE_SECONDS = 2.0
-
-
-_ACT_APPLY_PROBE_POLL_SECONDS = 0.1
-
-
-# Fields the bridge owns on a transaction record.  Everything else on a
-# settled/applied record is the shim's resolution metadata, which the act
-# result carries at the top level exactly as the legacy command_result did.
-_TRANSACTION_BOOKKEEPING_KEYS = frozenset({
-    "action_nonce", "action_id", "slot_id", "reset_generation",
-    "current_reset_generation", "submitted_target", "request_fingerprint", "transaction_state",
-    "initial_request_id", "accepted_at", "applied_at", "accepted_event_seq", "settled_by",
-    "pending", "ok", "success", "deduplicated", "ended", "reason",
-    "blocking_action_id", "events", "settled_pending", "settled_screen",
-    "delivery_cursor", "delivery_end", "drain_index", "revision",
-    "compacted", "event_count", "events_truncated", "events_offloaded",
-    "events_journalled", "events_reloaded", "offloaded", "last_event_at",
-    "dispatched", "dispatched_at", "reserved_at",
-    "_source_id", "_source_seq",
-    # Admission signalling: "admission_open"/"released_by" are the documented
-    # contract fields and belong on the transaction, not promoted into the act
-    # result as if the shim had reported them.  The raw gate_* names are
-    # bridge internals that the view already strips; they are listed too so a
-    # mixed-version bridge can never leak them into an act result either.
-    "admission_open", "released_by",
-    "gate_released", "gate_released_by", "gate_released_at",
-})
-
-
-def _act_advances_rewind(result: dict) -> bool:
-    """An intercepted link or an unrelated HUD edit leaves the landing held."""
-    receipt = result.get("transaction") or result
-    if any(row.get("click_executed") is False or row.get("execution_applied") is False
-           for row in (receipt, result)):
-        return False
-    if (receipt.get("resolved_as", result.get("resolved_as")) != "button"
-            or receipt.get("interaction_type", result.get("interaction_type")) in ("choice", "topic")
-            or receipt.get("story_entry") or result.get("story_entry")):
-        return True
-    # The final state read can replace _data while keeping the ordered
-    # story sections. Compare only positions in the same shim stream.
-    source = receipt.get("_applied_source_id") or result.get("_applied_source_id")
-    boundary = receipt.get("_applied_source_seq") or result.get("_applied_source_seq")
-    if not source or type(boundary) is not int:
-        return False
-    prefix = f"source:{source}:"
-    def later(keys):
-        for key in keys:
-            if isinstance(key, str) and key.startswith(prefix):
-                seq = key[len(prefix):].split(":", 1)[0]
-                if seq.isdecimal() and int(seq) > boundary:
-                    return True
-        return False
-
-    for shown in (result, result.get("wait") or {}):
-        # Structured replies carry the delivered rows without a text render plan.
-        for row in shown.get("_story_rows") or ():
-            if is_story_progress(row) and later(row.get("_occurrence_ids") or (row.get("_occurrence_id"),)):
-                return True
-        for section in _story_render_sections(shown):
-            if section.get("_story_progress") and later(section.get("occurrence_ids") or ()):
-                return True
-    return False
 
 
 def _drop_unreachable_controls(result):
@@ -51385,342 +51316,9 @@ def _finish_stream_reply(ctx, result):
         _drop_unreachable_controls(result)
 
 
-def _reservation_ended_refusal(ctx: HandlerContext) -> dict:
-    """An ended reservation has no live controls; say what is known about
-    the process the same way wait did."""
-    # (intra-package import stripped by build)
-    pass
-    return reservation_ended_refusal(getattr(ctx.client, "_stream_process", None))
-
-
-def _adopt_settle_render(result: dict, newer: dict, *, stale_scrape_risk: bool) -> None:
-    """Adopt a settle pass's newer screen (one rule for every post-act pass)."""
-    keep_story, previous_is_script_story = decide_settle_render_story_retention(
-        result, newer, stale_scrape_risk=stale_scrape_risk
-    )
-    result["wait"] = newer
-    _merge_newer_render(result, newer, keep_story=keep_story)
-    result[_SCRIPT_STORY_MARKER] = bool(
-        _rendered_has_script_story(newer)
-        or (keep_story and previous_is_script_story)
-    )
-
-
 def _act_interrupt_requested(ctx: HandlerContext) -> bool:
     return bool(cancellation_requested() or ctx._presentation_lane_preempt.is_set()
                 or (ctx.hooks.on_event and ctx.hooks.on_event([])))
-
-
-def _stop_bridge_unreachable_act(ctx: HandlerContext, result: dict) -> bool:
-    if getattr(ctx.client, "_bridge_up", True) is not False:
-        return False
-    transaction = result.get("transaction") or {}
-    state = transaction.get("transaction_state", result.get("transaction_state"))
-    # (intra-package import stripped by build)
-    pass
-    if action_delivery(result) == DELIVERY_NOT_SENT:
-        # Never sent: the refusal's own "Did not act" is the
-        # whole answer; there is no receipt to read back after a reconnect.
-        return True
-    # A pre-outage menu cannot authorize a fresh act. Keep story and
-    # the receipt, never publish numbers from the disconnected screen.
-    _drop_unreachable_controls(result)
-    if state in {"applied", "settled", "failed", "rejected"}:
-        result["observation_error"] = "bridge_unreachable"
-        result["warning"] = (
-            "The action receipt is known, but the bridge is unreachable. "
-            "Call {} after it reconnects to read the game's next state; do not repeat the action."
-        ).format(tool_ref("wait"))
-        return True
-    result["outcome_confirmed"] = False
-    result["_bridge_unreachable"] = True
-    result["warning"] = (
-        "The bridge is unreachable; the action outcome is unconfirmed. "
-        "Call {} after the bridge reconnects before acting again."
-    ).format(tool_ref("wait"))
-    return True
-
-
-def _stop_failed_or_preempted_act(ctx: HandlerContext, result: dict) -> bool:
-    if result.get("transaction_state") in {"failed", "rejected"}:
-        return True
-    if result.get("_interrupted") or _act_interrupt_requested(ctx):
-        result["_interrupted"] = True
-        return True
-    if _stop_bridge_unreachable_act(ctx, result):
-        return True
-    nonce = result.get("action_nonce")
-    probe = getattr(ctx.client, "action_transaction", None)
-    if nonce and callable(probe):
-        receipt = probe(nonce, timeout=1.0)
-        if isinstance(receipt, dict) and receipt.get("transaction_state") in {"failed", "rejected"}:
-            _merge_probed_transaction(result, receipt)
-            result["ok"] = False
-            result["error"] = receipt.get("error") or receipt.get("reason") or "Action failed"
-            return True
-    return _stop_bridge_unreachable_act(ctx, result)
-
-
-def _settle_act_until_verdict(
-    ctx: HandlerContext,
-    result: dict,
-    params: dict,
-    wait_result: dict,
-    settle: _ActSettleObserver,
-) -> dict:
-    """Poll until the one settle policy says the act is done.
-
-    This replaces the post-action min-wait timer and the story-entry drain's
-    ad-hoc exits: nothing here decides on its own that an act has landed, it
-    only feeds fresh renders to the verdict until one of the DONE rules holds,
-    the story is handed back, or the caller's deadline expires.
-    """
-    current = wait_result
-    if current.get("_interrupted"):
-        result["_interrupted"] = True
-        return current
-    if _judge_act_settle(ctx, settle, current, params) != _ACT_SETTLE_CONTINUE:
-        return current
-    deadline = _act_settle_deadline(params)
-    # The same quiet exit a caller's wait() has: the deadline is now the full
-    # call budget, so silence must end the loop, not the budget.
-    last_output = time.monotonic()
-    while time.monotonic() < deadline:
-        if _stop_failed_or_preempted_act(ctx, result):
-            return current
-        window = _STORY_READ.get()
-        handback = window.deadline if window else last_output + WAIT_IDLE_SECONDS
-        if time.monotonic() >= handback:
-            break
-        chunk = min(
-            (
-                _ACT_SETTLE_HANDBACK_POLL_CHUNK_SECONDS
-                if settle.handback_clock_running
-                else _ACT_SETTLE_POLL_CHUNK_SECONDS
-            ),
-            max(0.1, min(deadline, handback) - time.monotonic()),
-        )
-        if getattr(settle, "quiet_poll", False):
-            # As in the drains: one quiet window decides, not a 5 s poll.
-            chunk = min(chunk, _ACT_SETTLE_QUIET_SECONDS)
-        handback_at = settle.story_handback_at
-        if handback_at is not None:
-            # Do not let a five-second poll overshoot the handback: the point
-            # of the handback is a predictable return, not a rounded one.
-            chunk = min(chunk, max(0.1, handback_at - time.monotonic()))
-        followup_params = {
-            "timeout": chunk,
-            "_min_wait": 1,
-        }
-        if isinstance(params.get("_result_deadline"), (int, float)):
-            followup_params["_result_deadline"] = deadline
-        if "format" in params:
-            followup_params["format"] = params["format"]
-        if params.get("_ordinary_only"):
-            followup_params["_ordinary_only"] = True
-            if params.get("_ordinary_action_id") is not None:
-                followup_params["_ordinary_action_id"] = params[
-                    "_ordinary_action_id"]
-        followup_result = handle_wait(ctx, followup_params)
-        if followup_result.get("_interrupted"):
-            _merge_newer_render(result, followup_result, keep_story=True)
-            result["_interrupted"] = True
-            return followup_result
-        settle.note_transaction(
-            _transaction_view(
-                ((followup_result.get("_data") or {}).get("transaction"))
-                or followup_result.get("transaction")
-            )
-        )
-        meaningful = _meaningful_rendered_output(followup_result)
-        settle.note_empty_probe(meaningful)
-        adopted = meaningful and (
-            _visible_output_signature(followup_result)
-            != _visible_output_signature(current)
-        )
-        _merge_newer_render(result, followup_result, keep_story=True, adopt_state=adopted)
-        if adopted:
-            current = followup_result
-        # Like wait(), only story is activity: a countdown or status row that
-        # keeps changing must not hold the act to its budget, while a wait that
-        # delivered narration counts even when it repeats the last line (a
-        # same-signature result is absorbed, not promoted).
-        story = followup_result.get("story")
-        text = str(followup_result.get("text") or "").strip()
-        if story or (text and text != "(no new events)"):
-            last_output = time.monotonic()
-        if _judge_act_settle(ctx, settle, current, params) != _ACT_SETTLE_CONTINUE:
-            break
-        # handle_wait can answer instantly on a quiet bridge; keep the loop
-        # off a hot spin without extending the caller's budget.
-        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-    return current
-
-
-def _drain_story_entry_wait_after_action(
-    ctx: HandlerContext,
-    result: dict,
-    params: dict,
-    wait_result: dict,
-    settle: "_ActSettleObserver | None" = None,
-) -> dict:
-    """Keep story-entry button acts waiting across transition-only batches.
-
-    Subordinate to the settle policy: when *settle* is supplied this loop stops
-    the moment the verdict leaves CONTINUE, so its own idle/hard caps are a
-    floor on how long it may run, never a reason to keep running.
-    """
-    if (
-        not _button_action_is_story_entry(result)
-        or wait_result.get("_interrupted")
-        or not _rendered_has_story_text(wait_result)
-        or wait_result.get("pending")
-        or rendered_ended(wait_result)
-    ):
-        return wait_result
-
-    deadline = _story_transition_drain_deadline(params, now=time.monotonic())
-    idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
-    current = wait_result
-    current_sig = _visible_output_signature(current)
-    while time.monotonic() < deadline and time.monotonic() < idle_deadline:
-        followup_params = _story_transition_wait_params(
-            params,
-            deadline,
-            idle_deadline,
-            now=time.monotonic(),
-        )
-        _clamp_chunk_to_handback(followup_params, settle, now=time.monotonic())
-        followup_result = handle_wait(ctx, followup_params)
-        if followup_result.get("_interrupted"):
-            _merge_newer_render(result, followup_result, keep_story=True)
-            result["_interrupted"] = True
-            return followup_result
-        followup_meaningful = _meaningful_rendered_output(followup_result)
-        followup_actionable = bool(
-            followup_result.get("pending")
-            or followup_result.get("buttons")
-            or rendered_ended(followup_result)
-        )
-        if followup_meaningful:
-            followup_sig = _visible_output_signature(followup_result)
-            adopted = followup_sig != current_sig
-            _merge_newer_render(result, followup_result, keep_story=True, adopt_state=adopted)
-            if adopted:
-                current = followup_result
-                current_sig = followup_sig
-            if adopted or _STORY_READ.get() is not None:
-                idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
-            if followup_actionable and not _rendered_has_story_text(followup_result):
-                break
-        if followup_actionable and not _rendered_has_story_text(followup_result):
-            break
-        if settle is not None:
-            _judge_act_settle(ctx, settle, current, params)
-            if settle.preempts:
-                break
-    return current
-
-
-def _renpy_exception_anomaly(data: Any) -> dict | None:
-    """Return a bridge anomaly when it looks like a Ren'Py exception."""
-    if not isinstance(data, dict):
-        return None
-    anomaly = data.get("anomaly")
-    if not isinstance(anomaly, dict) or anomaly.get("_resolved_at") is not None:
-        return None
-    kind = str(anomaly.get("kind") or anomaly.get("type") or "").lower()
-    details = anomaly.get("details")
-    details = details if isinstance(details, dict) else {}
-    message = str(details.get("message") or anomaly.get("message") or anomaly.get("summary") or "").lower()
-    if (
-        kind == "renpy_exception"
-        or "ren'py exception" in message
-        or "renpy exception" in message
-    ):
-        return anomaly
-    return None
-
-
-def _append_renpy_exception_hint_on_failed_act(
-    ctx: HandlerContext,
-    result: dict,
-    *,
-    deadline: float | None = None,
-) -> dict:
-    """Annotate a failed act when the bridge reports a Ren'Py exception."""
-    if _result_succeeded(result):
-        return result
-
-    anomaly = None
-    for method_name in ("state", "status"):
-        remaining = deadline - time.monotonic() if deadline is not None else 3.0
-        if remaining <= 0:
-            break
-        method = getattr(ctx.client, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            anomaly = _renpy_exception_anomaly(
-                _call_with_timeout(method, min(3.0, remaining)) or {})
-        except Exception:
-            anomaly = None
-        if anomaly:
-            break
-    if not anomaly:
-        return result
-
-    current_error = str(result.get("error") or "act failed")
-    lowered = current_error.lower()
-    if "ren'py exception" not in lowered and "renpy exception" not in lowered:
-        message = str(
-            anomaly.get("message")
-            or anomaly.get("summary")
-            or "Ren'Py exception reported by the bridge"
-        ).strip()
-        result["error"] = (
-            f"{current_error} (Ren'Py exception detected: {message}. "
-            "The game may be on the exception screen; inspect state/anomaly "
-            "or reload/restart before retrying.)"
-        )
-    result["_renpy_exception_anomaly"] = anomaly
-    return result
-
-
-def _button_action_uses_wait_path(result: dict) -> bool:
-    """Return True when a button is expected to enter story/script flow."""
-    resolved_as = result.get("resolved_as", "choice")
-    if resolved_as != "button":
-        return True
-    if result.get("wait_after_action"):
-        return True
-    if _button_action_is_screen_only(result):
-        return False
-    interaction_type = result.get("interaction_type", "")
-    if interaction_type == "shop":
-        return False
-    if interaction_type not in ("nav", "info"):
-        return True
-    label = str(result.get("label") or result.get("matched") or "").strip().lower()
-    # Main-menu entry points look like navigation, but they execute script and
-    # should return the first story/choice instead of a transient screen state.
-    return _button_action_is_story_entry(result)
-
-
-def _button_action_is_screen_only(result: dict) -> bool:
-    """Return True for buttons that only hide a screen/modal."""
-    label = str(result.get("label") or result.get("matched") or "").strip().lower()
-    screen = str(result.get("screen") or "").strip().lower()
-    if screen == "map_display" and "close map" in label:
-        return True
-    action_names = result.get("action_names") or []
-    action_strs = result.get("action_strs") or []
-    if "Hide" in action_names:
-        return True
-    return any(str(action).startswith("Hide screen=") for action in action_strs)
-
-
-_STORY_ENTRY_ACTIONS = frozenset({"Start", "FileLoad"})
 
 
 # Shim refusals for a target that is not on the screen when the act runs.
@@ -51778,355 +51376,6 @@ def _call_transactional_act(
     if expected_epoch is not None:
         kwargs["expected_epoch"] = expected_epoch
     return method(target, **kwargs)
-
-
-def _act_invocation_from_params(
-    params: dict, attempt_kind: str = "initial",
-) -> dict | None:
-    """Return bounded diagnostic provenance supplied by an MCP server."""
-    server_id = params.get("_mcp_server_instance_id")
-    call_id = params.get("_mcp_call_id")
-    if not isinstance(server_id, str) or not isinstance(call_id, str):
-        return None
-    server_id = server_id[:128]
-    call_id = call_id[:128]
-    if not server_id or not call_id:
-        return None
-    original_target = params.get(
-        "_mcp_original_target", params.get("target"))
-    if not isinstance(original_target, (str, int, float, bool, type(None))):
-        original_target = repr(original_target)
-    if isinstance(original_target, str):
-        original_target = original_target[:512]
-    return {
-        "server_instance_id": server_id,
-        "call_id": call_id,
-        "original_target": original_target,
-        "attempt_kind": attempt_kind,
-    }
-
-
-def _fail_act_with_no_pending(result: dict, target: object) -> dict:
-    """Rewrite a failed act into an explicit did-not-act error."""
-    failed = dict(result)
-    failed["success"] = False
-    failed["ok"] = False
-    failed["_no_pending_at_act"] = True
-    failed["_original_error"] = str(result.get("error", ""))
-    # Dispatched: the shim ran the command and found nothing, so this stays
-    # a failure rather than a pre-submission refusal (delivery stays "sent").
-    failed["error"] = (
-        "Did not act (target {!r}): no actionable choice or button was current "
-        "when the command ran. Read state or call {} before choosing "
-        "a current interaction.".format(target, tool_ref("wait"))
-    )
-    return failed
-
-
-def _recover_failed_act_after_advance(
-    ctx: HandlerContext,
-    result: dict,
-    pre_rendered: dict | None,
-    pre_state_sig: tuple | None,
-    params: dict,
-) -> dict:
-    """Return current output when a numbered act raced a scene advance.
-
-    Only the numeric auto-advance race reaches here, with a refusal that was
-    never sent (_recover_numeric_act_during_autoadvance). A shim failure is
-    a failed transaction and stays the act's outcome.
-    """
-    if pre_state_sig is None or not result.get("_numeric_autoadvance_race"):
-        return result
-    error = str(result.get("error", ""))
-
-    pre_visible_sig = _visible_output_signature(pre_rendered)
-    state_result = None
-    try:
-        state_result = _wait_for_rendered_state_change(
-            ctx,
-            pre_state_sig,
-            params,
-            timeout=_remaining_act_result_timeout(params, 1.5),
-            prefer_actionable=True,
-            settle_delay=0.3,
-        )
-    except Exception:
-        state_result = None
-
-    # The state render can re-offer the ACTED request while it sits in the
-    # bridge's auto-clear grace: one live run got its resolved 3-option
-    # menu back with a pre-spend footer, retried "1", and the retry landed
-    # on a different screen by index (2026-08-19). A recovered output whose
-    # pending is the request this very act resolved is a stale echo, not a
-    # decision — fall through to the wait branch, which verifies against
-    # the bridge's active request and drains the real aftermath.
-    acted_id = _pending_request_id(pre_rendered)
-    if (
-        state_result is not None
-        and acted_id
-        and _pending_id_from_data(state_result.get("_data")) == acted_id
-    ):
-        state_result = None
-
-    state_changed = (
-        state_result is not None
-        and _visible_output_signature(state_result) != pre_visible_sig
-    )
-    state_recovery_available = (
-        state_result is not None
-        and state_changed
-        and _meaningful_rendered_output(state_result)
-    )
-
-    try:
-        timeout = int(params.get("timeout", 60))
-    except Exception:
-        timeout = 60
-    wait_params = {
-        # A changed state already proves the scene advanced. Spend only a
-        # short pass draining its queued output; the state snapshot remains a
-        # valid fallback. Returning it without this pass strands those events
-        # in the ordinary stream, where the next act can inherit and replay
-        # them (Echoes' terminal document duplication, 2026-08-22).
-        "timeout": (
-            1 if state_recovery_available
-            else max(1, min(timeout, _TRANSIENT_ACT_RECOVERY_WAIT_CAP))
-        ),
-        "_min_wait": 0,
-    }
-    wait_params["timeout"] = _remaining_act_result_timeout(
-        params, wait_params["timeout"])
-    if wait_params["timeout"] <= 0:
-        return result
-    if "format" in params:
-        wait_params["format"] = params["format"]
-    # A failed act owns no story. Its scoped transaction can only replay the
-    # failure envelope, while the scene output that raced it lives in the
-    # ordinary stream (or under the preceding successful action).
-    try:
-        wait_result = handle_wait(ctx, wait_params)
-    except Exception:
-        wait_result = None
-
-    wait_changed = (
-        wait_result is not None
-        and _visible_output_signature(wait_result) != pre_visible_sig
-    )
-    if (
-        wait_result is not None
-        and _meaningful_rendered_output(wait_result)
-        and (wait_changed or _rendered_has_story_text(wait_result))
-    ):
-        recovered = dict(result)
-        recovered["success"] = False
-        recovered["ok"] = False
-        recovered["error"] = str(error) + " The scene moved on; the current story or controls are attached. Read them before choosing again."
-        recovered["_original_error"] = error
-        recovered["_recovered_after_advance"] = True
-        recovered["_recovery_source"] = "next_wait"
-        recovered["wait"] = wait_result
-        _merge_newer_render(recovered, wait_result, keep_story=False)
-        return recovered
-
-    # The wait consumed its events even when its render is not kept: a late
-    # correction, gap, notice or ending row must still reach the agent.
-    consumed_wait = wait_result if _consumed_delivery(wait_result, snapshots=False) else None
-    if state_recovery_available:
-        recovered = dict(result)
-        recovered["success"] = False
-        recovered["ok"] = False
-        recovered["error"] = str(error) + " The scene moved on; the current story or controls are attached. Read them before choosing again."
-        recovered["_original_error"] = error
-        recovered["_recovered_after_advance"] = True
-        recovered["_recovery_source"] = "current_state"
-        recovered["wait"] = state_result
-        _merge_newer_render(recovered, state_result, keep_story=False)
-        if consumed_wait is not None:
-            _merge_newer_render(recovered, consumed_wait, keep_story=True, adopt_state=False)
-        return recovered
-
-    if consumed_wait is not None:
-        result = dict(result)
-        _merge_newer_render(result, consumed_wait, keep_story=True, adopt_state=False)
-    return result
-
-
-def _retry_failed_act_after_resync(
-    ctx: HandlerContext,
-    result: dict,
-    *,
-    target: object,
-    act_target: object,
-    pre_rendered: dict | None,
-    invocation: dict | None = None,
-    deadline: float | None = None,
-    expected_snapshot: dict | None = None,
-    expected_interaction: dict | None = None,
-    expected_decision: dict | None = None,
-    expected_epoch: tuple | None = None,
-) -> dict:
-    """Retry a visible target once after resyncing a lost active choice menu."""
-    if _result_succeeded(result):
-        return result
-    error = str(result.get("error", ""))
-    original_nonce = result.get("action_nonce")
-    if not _act_failure_reason_is(result, "no_active_choice_request"):
-        return result
-    if not _target_was_visible_before_act(target, pre_rendered):
-        return result
-    if deadline is not None and time.monotonic() >= deadline:
-        return result
-
-    resync_result = _run_resync_for_act_retry(ctx, deadline=deadline)
-    if not _result_succeeded(resync_result):
-        recovered = dict(result)
-        recovered["_resync_failed"] = (
-            resync_result.get("error")
-            or resync_result.get("message")
-            or "resync failed"
-        )
-        return recovered
-
-    pending = getattr(ctx.client, "pending", None)
-    if callable(pending):
-        remaining = deadline - time.monotonic() if deadline is not None else 3.0
-        if remaining <= 0:
-            return result
-        try:
-            _call_with_timeout(pending, min(3.0, remaining))
-        except Exception:
-            pass
-
-    if str(target).strip().isdigit():
-        # A number can be retried only when the rendered controls still have
-        # the same order and labels after resync.
-        if deadline is not None and time.monotonic() >= deadline:
-            return {**result, "_resync_failed": "result timeout expired"}
-        with private_read(ctx.client):
-            fresh = handle_state(ctx, {"_result_deadline": deadline, "_private_read": True,
-                                       "brief": False, "_suppress_details": True})
-
-        def controls(rendered):
-            # Compare the same allocator's rows in every output format.
-            # A resync may rotate the request id but never the visible numbers.
-            # (intra-package import stripped by build)
-            pass
-            data = (rendered or {}).get("_data") or {}
-            return PresentedSurface(data).rows
-
-        before = controls(pre_rendered)
-        if not before or before != controls(fresh):
-            return {**result, "_resync_failed": "Action surface changed; inspect state before retrying"}
-
-    try:
-        remaining = (
-            deadline - time.monotonic() if deadline is not None else 15.0
-        )
-        if remaining <= 0:
-            recovered = dict(result)
-            recovered["_resync_failed"] = "result timeout expired"
-            return recovered
-        retry = _call_transactional_act(
-            ctx.client.act_transaction,
-            act_target,
-            expected_snapshot=expected_snapshot,
-            expected_interaction=expected_interaction,
-            expected_decision=expected_decision,
-            expected_epoch=expected_epoch,
-            accept_timeout=remaining,
-            deadline=deadline,
-            invocation={
-                **(invocation or {}),
-                "attempt_kind": "resync_retry",
-            } if invocation else None,
-        )
-    except Exception as exc:
-        recovered = dict(result)
-        recovered["_resync_failed"] = str(exc)
-        return recovered
-    if _result_succeeded(retry):
-        retry["_resynced_before_act"] = True
-        retry.setdefault("_original_error", error)
-        retry_nonce = retry.get("action_nonce")
-        if original_nonce and retry_nonce and original_nonce != retry_nonce:
-            retire_nonce = getattr(
-                ctx.client, "_retire_auto_action_nonce", None)
-            if callable(retire_nonce):
-                retire_nonce(original_nonce, "resync_retry_replaced")
-            retry["_recovered_from_action_nonce"] = original_nonce
-    else:
-        retry["_resync_retry_failed"] = True
-    return retry
-
-
-def _run_resync_for_act_retry(
-    ctx: HandlerContext,
-    *,
-    deadline: float | None = None,
-) -> dict:
-    """Queue resync and require its post-boundary command_result before retrying."""
-    after_seq = _client_event_counter(ctx.client, deadline=deadline)
-    if deadline is not None and time.monotonic() >= deadline:
-        return {"ok": False, "error": "result timeout expired"}
-    nonce = "act-resync-" + uuid.uuid4().hex
-    remaining = deadline - time.monotonic() if deadline is not None else 15.0
-    if remaining <= 0:
-        return {"ok": False, "error": "result timeout expired"}
-    try:
-        success, msg = ctx.client._send_command(
-            "resync", None, nonce=nonce, timeout=min(15.0, remaining),
-        )
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    if not success:
-        return {"ok": False, "error": msg}
-    try:
-        timeout = (
-            max(0.0, min(3.0, deadline - time.monotonic()))
-            if deadline is not None else 3.0
-        )
-        if timeout <= 0:
-            return {"ok": False, "error": "result timeout expired"}
-        resync_result = ctx.client._wait_command_result(
-            "resync",
-            timeout=timeout,
-            after_seq=after_seq,
-            match=lambda ev: ev.get("nonce") == nonce,
-        )
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    if not isinstance(resync_result, dict):
-        return {"ok": False, "error": "Timed out waiting for resync result"}
-    return resync_result
-
-
-def _client_event_counter(
-    client: Any, *, deadline: float | None = None,
-) -> int | None:
-    """Return the bridge event counter used to reject stale command results."""
-    get = getattr(client, "_get", None)
-    if callable(get):
-        remaining = deadline - time.monotonic() if deadline is not None else 2.0
-        if remaining <= 0:
-            return None
-        try:
-            code, state = get("/state", params={"transcript": "none"}, timeout=min(2.0, remaining))
-            if code == 200 and isinstance(state, dict):
-                return int(state.get("event_counter", 0) or 0)
-        except Exception:
-            pass
-    state_fn = getattr(client, "state", None)
-    if callable(state_fn):
-        remaining = deadline - time.monotonic() if deadline is not None else 3.0
-        if remaining <= 0:
-            return None
-        try:
-            state = _call_with_timeout(state_fn, min(3.0, remaining)) or {}
-            return int(state.get("event_counter", 0) or 0)
-        except Exception:
-            pass
-    return None
 
 
 def _state_signature(rendered: dict) -> tuple:
@@ -52698,6 +51947,1211 @@ def finalize_act_presentation(
 def _unconfirmed_submission_warning(nonce) -> str:
     return ("The action was submitted, but execution is not confirmed. "
             "Call {} before acting again.".format(_wait_ref(nonce)))
+
+
+def _act_result_timeout(params: dict) -> float:
+    """The caller's own act budget, matching _settle_wait_after_action."""
+    try:
+        return max(
+            0.0, float(params.get("result_timeout", params.get("timeout", 60)))
+        )
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _remaining_act_result_timeout(
+    params: dict,
+    requested: float | int | None = None,
+) -> float:
+    """Return time still available inside the act's single wall-clock budget."""
+    if requested is None:
+        requested = params.get(
+            "result_timeout", params.get("timeout", 60))
+    try:
+        limit = max(0.0, float(requested))
+    except (TypeError, ValueError):
+        limit = 60.0
+    deadline = params.get("_result_deadline")
+    if not isinstance(deadline, (int, float)):
+        return limit
+    return max(0.0, min(limit, float(deadline) - time.monotonic()))
+
+
+def _returned_decision_is_actionable(
+    ctx: HandlerContext,
+    result: dict,
+    acted_request_id: str | None,
+) -> bool:
+    """Whether the decision rendered at timeout is safely bound for act()."""
+    labels = _formatted_pending_labels(result)
+    data = result.get("_data") or {}
+    has_buttons = bool(data.get("buttons") or result.get("buttons"))
+    if not labels and not has_buttons:
+        return False
+    snapshot = (
+        presentation_snapshot(data)
+        or presentation_snapshot(result)
+    )
+    cached = getattr(ctx.client, "last_actionable_snapshot", None)
+    if not isinstance(snapshot, dict) or not isinstance(cached, dict):
+        return False
+    if not actionable_snapshots_equivalent(snapshot, cached):
+        return False
+    request_id = _pending_request_id(result)
+    if request_id and acted_request_id and request_id == acted_request_id:
+        return False
+    if request_id and getattr(ctx.client, "last_request_id", None) != request_id:
+        return False
+    return True
+
+
+def _mark_act_result_timeout(
+    result: dict,
+    *,
+    actionable_decision: bool = False,
+) -> None:
+    """Describe an accepted action whose observation budget expired.
+
+    Expiry is not an action failure. Keep the acknowledgement successful and
+    expose the unfinished lifecycle consistently instead of synthesizing an
+    error or mixing ``transaction_state=failed`` with optimistic success
+    booleans. Recovery guidance deliberately uses a plain wait: it follows the
+    transaction while it remains live and still works if the bridge retires
+    the receipt before the caller's next round trip.
+    """
+    transaction = result.get("transaction")
+    if not isinstance(transaction, dict):
+        transaction = _transaction_from_result(result)
+        if transaction:
+            result["transaction"] = transaction
+    state = (transaction or result).get("transaction_state")
+    data = result.get("_data") or {}
+    has_rendered_decision = bool(
+        result.get("pending")
+        or result.get("buttons")
+        or data.get("pending")
+        or data.get("buttons")
+    )
+    if state in {"failed", "rejected"} or (
+        state == "settled"
+        and (actionable_decision or has_rendered_decision)
+    ):
+        result.pop("result_timeout_reached", None)
+        return
+    presentation_only_timeout = state == "settled"
+    result["result_timeout_reached"] = True
+    if transaction and not presentation_only_timeout:
+        transaction["admission_pending"] = True
+    if actionable_decision:
+        # Keep the verified shortcuts in the reply without claiming that
+        # a menu has arrived. Unverified controls still fall through below.
+        if not _successor_shown(result):
+            nonce = (transaction or {}).get("action_nonce") or result.get("action_nonce")
+            if state == "applied" and _rendered_has_story_text(result):
+                result.setdefault("warning", _applied_settling_warning(nonce, False))
+            return
+        if transaction:
+            transaction["successor_actionable"] = True
+        result.setdefault(
+            "warning",
+            "The successor menu is visible, but the prior action is still "
+            "settling. "
+            "Call {} before acting again.".format(tool_ref("wait")),
+        )
+    else:
+        # A settling warning and a numbered menu make contradictory promises:
+        # the warning says observe again, while the menu invites an immediate
+        # numeric act. If provenance could not prove the decision actionable,
+        # preserve story but remove the unverified surface. A fresh wait will
+        # return the real successor.
+        result.pop("pending", None)
+        result.pop("buttons", None)
+        result.pop("_pending_raw", None)
+        clear_presentation(result)
+        data = result.get("_data")
+        if isinstance(data, dict):
+            data.pop("pending", None)
+            data.pop("buttons", None)
+            data.pop("_pending_raw", None)
+            clear_presentation(data)
+        result["_stale_pending_suppressed"] = True
+        window = _STORY_READ.get()
+        if _rendered_has_story_text(result) and not presentation_only_timeout:
+            known = ("The action ran." if state == "applied" else "Execution is not confirmed.")
+            result.setdefault("warning", (
+                "Available output is shown. {} Do not repeat the action. "
+                "Call {} to check its result and continue the story.".format(known, tool_ref("wait"))))
+        elif window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
+            result.setdefault("warning", "Available output is shown. Call {} to continue the story.".format(
+                tool_ref("wait")))
+        elif presentation_only_timeout and _rendered_has_story_text(result):
+            result.setdefault(
+                "warning",
+                "Available output is shown, but observation reached the "
+                "result timeout before any successor decision was confirmed. "
+                "Call {} to continue; that wait may contain no additional "
+                "story.".format(tool_ref("wait")),
+            )
+        elif presentation_only_timeout:
+            result.setdefault(
+                "warning",
+                "The action settled, but observation reached the result "
+                "timeout before any successor decision was confirmed. Call "
+                "{} to continue.".format(tool_ref("wait")),
+            )
+        else:
+            result.setdefault(
+                "warning",
+                "The action was accepted, but its result is still settling. "
+                "Call {} to continue this transaction.".format(tool_ref("wait")),
+            )
+
+
+def _act_preflight_timeout_result(params: dict) -> dict | None:
+    """Fail before submission once the act's shared observation budget ends."""
+    if _remaining_act_result_timeout(params) > 0:
+        return None
+    transport_deadline = params.get("_transport_deadline")
+    if (
+        isinstance(transport_deadline, (int, float))
+        and time.monotonic() >= float(transport_deadline)
+    ):
+        return refusal("transport_timeout_before_submission",
+                       "Did not act - the response time budget expired before "
+                       "submission.",
+                       transaction_state="rejected")
+    return refusal("result_timeout_before_submission",
+                   "Did not act - the result timeout expired during preflight.",
+                   transaction_state="rejected")
+
+
+def _merge_probed_transaction(result: dict, probed: dict) -> None:
+    """Fold a fresher /transaction peek into the act result.
+
+    Merged, not replaced: the settle drain's view carries the shim's
+    resolution fields, and a later peek must refresh the lifecycle without
+    dropping them.
+    """
+    view = _transaction_view(probed) or {}
+    existing = result.get("transaction")
+    if isinstance(existing, dict):
+        existing.update(view)
+        view = existing
+    _apply_transaction_to_output(result, view)
+
+
+def _remaining_story_pause(params):
+    """First-line reads share the passage's remaining idle allowance."""
+    window = _STORY_READ.get()
+    idle = window.idle_remaining(time.monotonic()) if window else WAIT_IDLE_SECONDS
+    return _remaining_act_result_timeout(params, idle)
+
+
+def _read_caption_at_story_window(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """A lone new button can beat its question to the act hand-back.
+
+    Give this action one last scoped read before the next click. This saves an
+    extra round trip without ever admitting a click past unread output.
+    """
+    window = _STORY_READ.get()
+    # Settling can replace the last story frame with a screen-only sample.
+    # The call's clock still knows whether the passage actually began.
+    # When the initial peek timed out, settlement already has the receipt
+    # but its resolution is promoted to the act reply only after this read.
+    resolved_as = result.get("resolved_as")
+    receipt = result.get("transaction")
+    if (resolved_as is None and isinstance(receipt, dict)
+            and receipt.get("action_nonce") == result.get("action_nonce")
+            and receipt.get("transaction_state") in ("applied", "settled")):
+        resolved_as = receipt.get("resolved_as")
+    after_choice = (result.get("initial_request_id") and resolved_as == "choice"
+                    and (_result_carries_script_story(result)
+                         or (window is not None and window.last_story is not None)))
+    if ((result.get("_ended_by") != "story_window" and not after_choice) or result.get("story_continues")
+            or result.get("pending") or result.get("error") or result.get("_interrupted")
+            or result.get("_title_boundary") or rendered_ended(result)
+            or not result.get("action_nonce") or result.get("transaction_state") not in ("applied", "settled")):
+        return
+    buttons = [row for row in result.get("controls") or ()
+               if isinstance(row, dict) and row.get("number") is not None]
+    if len(buttons) != 1 or buttons[0].get("source") != "button":
+        return
+    # (intra-package import stripped by build)
+    pass
+    # It is the arrival of the button that starts this short hold, even
+    # at the story idle edge. It never extends the call or the read cap.
+    # A late line restarts the silence timer, but does not make a long
+    # passage a quick transition. Keep the caption allowance in that case.
+    long_passage = (window is not None and window.started is not None
+                    and window.idle_seconds is not None
+                    and time.monotonic() - window.started >= window.idle_seconds - TEXT_FOLLOWS_MAX_SECONDS)
+    full_grace = long_passage or result.get("_ended_by") == "story_window"
+    grace = _remaining_act_result_timeout(params, TEXT_FOLLOWS_MAX_SECONDS if full_grace else 1.0)
+    if grace < 0.2:
+        return
+    if _act_interrupt_requested(ctx):
+        result["_interrupted"] = True
+        return
+    # Once settled the caption may be ordinary story, outside the
+    # receipt. Read only this action and its ordinary continuation.
+    lane = ({"_ordinary_only": True, "_ordinary_action_id": result["action_id"]}
+            if result.get("transaction_state") == "settled" and result.get("action_id")
+            else {"action_nonce": result["action_nonce"]})
+    tail = handle_wait(ctx, {
+        "_min_wait": grace,
+        "_caption_probe": "follow" if long_passage else "first",
+        "_answered_requests": (result.get("initial_request_id"),),
+        **lane, "timeout": grace,
+        "_result_deadline": params.get("_result_deadline"),
+        "_return_on_admission": True, "_pre_action_drain": True,
+        "format": params.get("format", ctx.output_format),
+    })
+    _merge_newer_render(result, tail, keep_story=True, adopt_state=not tail.get("error"))
+    if tail.get("_interrupted"):
+        result["_interrupted"] = True
+
+
+def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """An act reply shows a decision only after its lead-up, as wait's does.
+
+    The act's settle can end on a screen of controls while a line the game
+    says with it is still unread (Long Live the Queen's weekend question,
+    recorded after the screen's options). A decision whose position the
+    stream has read up to needs no check. Otherwise one private read checks
+    it as state() would. When unread story precedes it, or the check cannot
+    be made (no budget left, the read times out or fails), the reply keeps
+    the click's outcome and withholds the decision, pointing to wait(); the
+    trailing-story read below then reads on to deliver the story and the
+    decision in order when the budget allows. Fail closed, never open.
+    """
+    if result.get("unread_story") or result.get("error"):
+        return
+    if not (result.get("pending") or _reply_offers_controls(result)):
+        return
+    pending_raw = result.get("_pending_raw") or (result.get("_data") or {}).get("_pending_raw")
+    read_through = getattr(ctx.client, "_decision_read_through", None)
+    if (isinstance(pending_raw, dict) and type(pending_raw.get("_seq")) is int and callable(read_through)
+            and read_through(pending_raw)
+            and _decision_prefix_delivered(ctx, {"pending_request": pending_raw})):
+        return  # The stream read everything before this decision.
+    deadline = params.get("_result_deadline")
+    remaining = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 2.0
+    raw = None
+    if remaining > 0.05:
+        try:
+            with private_read(ctx.client):
+                raw = _call_with_timeout(ctx.client.state, min(2.0, max(0.05, remaining / 2.0)))
+        except Exception:
+            raw = None
+    checked = isinstance(raw, dict) and bool(raw)
+    if checked and _decision_prefix_delivered(ctx, raw):
+        return
+    # (intra-package import stripped by build)
+    pass
+    shortcut_only = _only_menu_shortcut(result) or (
+        not result.get("pending") and _rendered_has_script_story(result)
+        and _only_menu_shortcut(result, toolbar=True))
+    _drop_nested_screen(result)
+    for view in (result, result.get("_data") if isinstance(result.get("_data"), dict) else {}):
+        for key in _WITHHELD_DECISION_FIELDS + BUTTON_BLOCK_FIELDS:
+            view.pop(key, None)
+        clear_presentation(view)
+    result["_data"] = dict(result.get("_data") or {}, unread_story=True)
+    result["controls"] = []
+    result.update(_attach_playback_status({}, {"unread_story": True}))
+    if shortcut_only:
+        # Withhold the toolbar just as conservatively, without promising
+        # a menu on the next read.
+        result["pacing_guidance"] = act_story_handback_hint()
+    elif not checked:
+        result["pacing_guidance"] = (
+            "There may be unread story. It could not be checked, so no decision is shown yet. "
+            "Call {} to read it and receive the controls in order.".format(tool_ref("wait")))
+
+
+def _reply_offers_controls(result: dict) -> bool:
+    """Does the reply show something the agent can act on: a decision, a
+    button row, or an enabled control?"""
+    if result.get("pending") or (isinstance(result.get("buttons"), str) and result["buttons"].strip()):
+        return True
+    return any(isinstance(control, dict) and not control.get("disabled")
+               for control in result.get("controls") or ())
+
+
+def _note_story_left_open(result: dict) -> None:
+    """A settled act whose reply shows nothing to act on says what comes
+    next: wait() (as a story hand-back does), or advance() for a line held
+    for a click. The game's own load prompt ("Yes") answered only "Clicked
+    Yes".
+
+    A reply that shows controls (a title, a week menu, a HUD) is a screen
+    the agent acts on: no note. An act still running or unconfirmed gets
+    its own guidance later; an end, an error or a note that already names
+    wait or advance is left alone.
+    """
+    transaction = result.get("transaction") if isinstance(result.get("transaction"), dict) else {}
+    if transaction.get("transaction_state", result.get("transaction_state")) != "settled":
+        return
+    if (result.get("story_continues") or result.get("error") or result.get("pending")
+            or result.get("stream_closed") or result.get("_title_boundary")
+            or rendered_ended(result) or result.get("_interrupted") or _delivered_rollback_hold(result)):
+        return
+    warning = result.get("warning") if isinstance(result.get("warning"), str) else ""
+    if names_tool(warning, "wait") or names_tool(warning, "advance"):
+        return
+    # A state-only refresh can also pick up the shortcut after the
+    # scoped read. Do not let it invite an advance past unread lines.
+    if _completed_image_click(transaction or result, result) and _before_first_line(result):
+        _mark_act_story_continues(result)
+        return
+    if _reply_offers_controls(result) or _has_actionable_rendered_state(result):
+        return
+    if _line_awaits_click(result):
+        result["warning"] = "{} {}".format(warning, _advance_hint()).strip()
+        return
+    _mark_act_story_continues(result)
+
+
+def _drain_trailing_story_before_decision(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """Deliver a short story tail in the act response instead of a bare unread_story.
+
+    After a shop purchase or topic, a notification or panel line can land just
+    after the settle read; the response then withheld the next decision as
+    "unread story" and cost the agent a wait() that showed almost nothing
+    (Roadwarden testing: 13 of 468 results). One short ordinary read delivers that
+    tail and the decision together, in story order.
+    """
+    nested = result.get("wait") if isinstance(result.get("wait"), dict) else {}
+    # At the story window the next wait owns the unread tail. Spending
+    # another grace period here could print a menu below "No choice yet".
+    if result.get("story_continues") or result.get("_ended_by") == "story_window":
+        return
+    if not (result.get("unread_story") or nested.get("unread_story")):
+        return
+    deadline = params.get("_result_deadline")
+    remaining = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 3.0
+    if remaining <= 1.0:
+        return
+    prior = nested or {}
+    prior_transaction = ((prior.get("_data") or {}).get("transaction")
+                         or prior.get("transaction"))
+    # Ordinary lane only, bound to this action: the tail must never select or
+    # absorb another active action. Half the remaining budget at most, so the
+    # act's own deadline keeps room for rendering.
+    # A completed navigation has already returned from its non-story
+    # action. Give the panel one second to redraw. A late tail still has
+    # to pass the same unread-story check or the agent needs one wait.
+    grace = 1.0 if navigation_receipt_completed(prior_transaction or result.get("transaction")) else 3.0
+    tail_params = {"timeout": min(grace, remaining / 2.0),
+                   "_result_deadline": deadline,
+                   "_ordinary_only": True,
+                   "format": params.get("format", ctx.output_format)}
+    if isinstance(prior_transaction, dict) and prior_transaction.get("action_id") is not None:
+        tail_params["_ordinary_action_id"] = prior_transaction["action_id"]
+    tail = handle_wait(ctx, tail_params)
+    if not isinstance(tail, dict):
+        return
+    # An error or unread-story tail is not the screen, but the read consumed
+    # the stream: its script story stays on the act result (the lost-NVL-lines case above).
+    adopted = not (tail.get("error") or tail.get("unread_story"))
+    _merge_newer_render(result, tail, keep_story=True, adopt_state=adopted)
+    if not adopted:
+        return
+    if isinstance(prior_transaction, dict) and not (
+            (tail.get("_data") or {}).get("transaction") or tail.get("transaction")):
+        # handle_act reads the act's final transaction from result["wait"];
+        # the drain's plain read must not replace it with none.
+        result["wait"] = dict(result["wait"], transaction=prior_transaction)
+    result.pop("unread_story", None)
+    if isinstance(result.get("pacing_guidance"), str) and "unread story" in result["pacing_guidance"]:
+        result.pop("pacing_guidance", None)
+    status = result.get("status")
+    if isinstance(status, str) and "unread_story" in status:
+        # Status may combine lines ("unread_story\nHP 5/6"); drop only ours.
+        kept = [line for line in status.split("\n") if line.strip() != "unread_story"]
+        tail_status = tail.get("status")
+        if not kept and isinstance(tail_status, str) and "unread_story" not in tail_status:
+            kept = [tail_status]
+        if kept:
+            result["status"] = "\n".join(kept)
+        else:
+            result.pop("status", None)
+
+
+def _refresh_missing_screen_text_from_state(
+    ctx: HandlerContext,
+    result: dict,
+    params: dict,
+    *,
+    pre_screen_presentation: tuple | None = None,
+) -> dict | None:
+    """Patch a bare choice shell, or return its passive overlay snapshot."""
+    if params.get("format", ctx.output_format) not in ("text", "quiet"):
+        return
+    if not result.get("pending"):
+        return
+    if result.get("text") or result.get("screen_text"):
+        return
+    deadline = params.get("_result_deadline")
+    remaining = deadline - time.monotonic() if isinstance(
+        deadline, (int, float)) else 2.0
+    if remaining <= 0:
+        return
+    result_labels = _rendered_choice_labels(result)
+    try:
+        screen = _get_screen(ctx, timeout=min(2.0, remaining))
+    except Exception:
+        screen = None
+    if screen:
+        screen_labels = [
+            _normalize_label(str(button.get("label") or "").strip())
+            for button in screen.get("buttons") or []
+            if str(button.get("label") or "").strip()
+        ]
+        if (
+            result_labels
+            and screen_labels
+            and not (set(result_labels) & set(screen_labels))
+            and _screen_has_choice_buttons(screen)
+        ):
+            return
+        # Registered passive overlays have their own occurrence ledger. Their
+        # cumulative rows are also flattened into screen["texts"], so neither
+        # field is a safe bare-choice fallback: copying either here replays the
+        # whole panel before _merge_passive_overlay_text can deliver only the
+        # new occurrences. Blocking overlays remain owned by this fallback.
+        passive_overlay = bool(
+            not screen.get("overlay_active")
+            and (
+                _passive_overlay_rows(screen)
+                or _passive_overlay_rows_by_screen(screen)
+            )
+        )
+        if passive_overlay:
+            return screen
+        # A timed NVL preview is not a bare decision. The shim publishes
+        # the menu caption as narration when the automatic option finishes.
+        # Leave it to that stream rather than copying the provisional screen
+        # and trying to deduplicate legitimate identical lines afterwards.
+        if (_pending_auto_advancing(result) and not screen.get("overlay_active")
+                and not screen.get("modal_screens") and any(
+                    isinstance(row, dict) and row.get("screen") in ("nvl", "nvl_choice", "choice")
+                    and row.get("type") == "choice"
+                    for row in screen.get("interactions") or ())):
+            return
+        current_screen_presentation = _ordinary_screen_presentation_signature(
+            screen)
+        if (
+            pre_screen_presentation is not None
+            and current_screen_presentation == pre_screen_presentation
+            and not screen.get("overlay_active")
+        ):
+            # An ordinary say/menu screen may keep persistent HUD chrome while
+            # replacing only its actionable choices.  The bare-choice rescue
+            # exists to recover newly visible presentation, not to replay an
+            # unchanged screen snapshot after every submenu and Back action.
+            # Registered blocking overlays remain snapshot-owned and are
+            # deliberately exempt above.
+            return
+        pending_data = (result.get("_data") or {}).get("pending")
+        # Pending is only needed here to filter exact input-prompt echoes.
+        # Passing choice shells into format_wait_text() can render incomplete
+        # fallback pending data that was never meant for agent output.
+        if not (
+            isinstance(pending_data, dict)
+            and pending_data.get("type") == "input"
+        ):
+            pending_data = None
+        screen_text = format_wait_text({
+            "pending": pending_data,
+            "_screen_texts": (
+                screen.get("overlay_texts") or screen.get("texts") or []
+            )
+        }).get("screen_text")
+        if screen_text:
+            result["screen_text"] = screen_text
+            _record_ordinary_screen_presentation(ctx, result, screen)
+            _claim_prefetched_screen_text_snapshot(ctx, screen, screen_text)
+            return
+    if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
+        return
+    state_params = {"brief": False}
+    if isinstance(deadline, (int, float)):
+        state_params["_result_deadline"] = deadline
+    try:
+        state_result = handle_state(ctx, state_params)
+    except Exception:
+        return
+    screen_text = state_result.get("screen_text") or state_result.get("text")
+    if not screen_text or not state_result.get("pending"):
+        return
+    result_id = _pending_request_id(result)
+    state_id = _pending_request_id(state_result)
+    if result_id and state_id and result_id != state_id:
+        return
+    state_labels = _rendered_choice_labels(state_result)
+    if result_labels and state_labels and result_labels != state_labels:
+        return
+    result["screen_text"] = screen_text
+
+
+# Result fields that carry consumed events; an automatic retry would discard them.
+_ACT_CONSUMED_DELIVERY_KEYS = (
+    "text", "screen_text", "story", "unread_story", "overlay_note", "command_results",
+    "command_result_note", "delivery_gaps", "delivery_note", "control_notice", "closure_note",
+)
+
+
+def _agent_facing_lifecycle(rows: object) -> bool:
+    """Any delivered lifecycle row other than a known one the renderer gives
+    no line (fails closed: an unknown shape counts as unread)."""
+    # (intra-package import stripped by build)
+    pass
+    return any(not (isinstance(row, dict) and row.get("type") in LIFECYCLE_ROW_TYPES
+                    and _timeline_boundary_text(row) is None)
+               for row in rows or ())
+
+
+def _consumed_delivery(result: object, *, snapshots: bool = True) -> bool:
+    """Whether a result already carries events the stream will not serve again.
+
+    One rule for every place that could replace or discard a result: the
+    act retry, the pre-action drain and result promotion. Story, screen text,
+    stat/inventory deltas, ending and lifecycle rows, once-only overlay
+    rows, late command corrections, delivery gaps and control notices. A
+    lifecycle row with no line for the agent (gameplay_confirmed, a
+    consumer signal; format._timeline_boundary_text) is not unread output:
+    gate y on ca873de refused act("No, keep playing") over one. A
+    top-level "status" may be a transaction state string; only a dict of
+    deltas counts. snapshots=False leaves out the rendered text keys (a
+    panel's screen text is the current surface, not an occurrence); story
+    there still counts through _delivered_output.
+    """
+    if not isinstance(result, dict):
+        return False
+    keys = _ACT_CONSUMED_DELIVERY_KEYS if snapshots else tuple(
+        key for key in _ACT_CONSUMED_DELIVERY_KEYS
+        if key not in ("text", "screen_text", "story", "unread_story", "overlay_note"))
+    data = result.get("_data") if isinstance(result.get("_data"), dict) else {}
+    nested = result.get("wait") if isinstance(result.get("wait"), dict) else {}
+    def delivered(source, key):
+        value = source.get(key)
+        # "(no new events)" is the empty-result placeholder, not story
+        # (counting it blocked every frame-deadline retry).
+        return bool(value) and not (isinstance(value, str) and value.strip() == "(no new events)")
+    for source in (result, data, nested):
+        if (source.get("_delivered_output") or source.get(_OVERLAY_DELIVERIES_KEY)
+                or source.get("endings") or _agent_facing_lifecycle(source.get("lifecycle"))
+                or source.get("control_notices")
+                or (isinstance(source.get("status"), dict) and source.get("status"))):
+            return True
+        if any(delivered(source, key) for key in keys):
+            return True
+    return False
+
+# ======================================================================
+# Module: act_settle_handlers.py
+# ======================================================================
+
+
+
+
+
+
+_TRANSIENT_ACT_RECOVERY_WAIT_CAP = 10
+
+
+_ACT_APPLY_PROBE_POLL_SECONDS = 0.1
+
+
+# Fields the bridge owns on a transaction record.  Everything else on a
+# settled/applied record is the shim's resolution metadata, which the act
+# result carries at the top level exactly as the legacy command_result did.
+_TRANSACTION_BOOKKEEPING_KEYS = frozenset({
+    "action_nonce", "action_id", "slot_id", "reset_generation",
+    "current_reset_generation", "submitted_target", "request_fingerprint", "transaction_state",
+    "initial_request_id", "accepted_at", "applied_at", "accepted_event_seq", "settled_by",
+    "pending", "ok", "success", "deduplicated", "ended", "reason",
+    "blocking_action_id", "events", "settled_pending", "settled_screen",
+    "delivery_cursor", "delivery_end", "drain_index", "revision",
+    "compacted", "event_count", "events_truncated", "events_offloaded",
+    "events_journalled", "events_reloaded", "offloaded", "last_event_at",
+    "dispatched", "dispatched_at", "reserved_at",
+    "_source_id", "_source_seq",
+    # Admission signalling: "admission_open"/"released_by" are the documented
+    # contract fields and belong on the transaction, not promoted into the act
+    # result as if the shim had reported them.  The raw gate_* names are
+    # bridge internals that the view already strips; they are listed too so a
+    # mixed-version bridge can never leak them into an act result either.
+    "admission_open", "released_by",
+    "gate_released", "gate_released_by", "gate_released_at",
+})
+
+
+def _adopt_settle_render(result: dict, newer: dict, *, stale_scrape_risk: bool) -> None:
+    """Adopt a settle pass's newer screen (one rule for every post-act pass)."""
+    keep_story, previous_is_script_story = decide_settle_render_story_retention(
+        result, newer, stale_scrape_risk=stale_scrape_risk
+    )
+    result["wait"] = newer
+    _merge_newer_render(result, newer, keep_story=keep_story)
+    result[_SCRIPT_STORY_MARKER] = bool(
+        _rendered_has_script_story(newer)
+        or (keep_story and previous_is_script_story)
+    )
+
+
+def _stop_bridge_unreachable_act(ctx: HandlerContext, result: dict) -> bool:
+    if getattr(ctx.client, "_bridge_up", True) is not False:
+        return False
+    transaction = result.get("transaction") or {}
+    state = transaction.get("transaction_state", result.get("transaction_state"))
+    # (intra-package import stripped by build)
+    pass
+    if action_delivery(result) == DELIVERY_NOT_SENT:
+        # Never sent: the refusal's own "Did not act" is the
+        # whole answer; there is no receipt to read back after a reconnect.
+        return True
+    # A pre-outage menu cannot authorize a fresh act. Keep story and
+    # the receipt, never publish numbers from the disconnected screen.
+    _drop_unreachable_controls(result)
+    if state in {"applied", "settled", "failed", "rejected"}:
+        result["observation_error"] = "bridge_unreachable"
+        result["warning"] = (
+            "The action receipt is known, but the bridge is unreachable. "
+            "Call {} after it reconnects to read the game's next state; do not repeat the action."
+        ).format(tool_ref("wait"))
+        return True
+    result["outcome_confirmed"] = False
+    result["_bridge_unreachable"] = True
+    result["warning"] = (
+        "The bridge is unreachable; the action outcome is unconfirmed. "
+        "Call {} after the bridge reconnects before acting again."
+    ).format(tool_ref("wait"))
+    return True
+
+
+def _stop_failed_or_preempted_act(ctx: HandlerContext, result: dict) -> bool:
+    if result.get("transaction_state") in {"failed", "rejected"}:
+        return True
+    if result.get("_interrupted") or _act_interrupt_requested(ctx):
+        result["_interrupted"] = True
+        return True
+    if _stop_bridge_unreachable_act(ctx, result):
+        return True
+    nonce = result.get("action_nonce")
+    probe = getattr(ctx.client, "action_transaction", None)
+    if nonce and callable(probe):
+        receipt = probe(nonce, timeout=1.0)
+        if isinstance(receipt, dict) and receipt.get("transaction_state") in {"failed", "rejected"}:
+            _merge_probed_transaction(result, receipt)
+            result["ok"] = False
+            result["error"] = receipt.get("error") or receipt.get("reason") or "Action failed"
+            return True
+    return _stop_bridge_unreachable_act(ctx, result)
+
+
+def _settle_act_until_verdict(
+    ctx: HandlerContext,
+    result: dict,
+    params: dict,
+    wait_result: dict,
+    settle: _ActSettleObserver,
+) -> dict:
+    """Poll until the one settle policy says the act is done.
+
+    This replaces the post-action min-wait timer and the story-entry drain's
+    ad-hoc exits: nothing here decides on its own that an act has landed, it
+    only feeds fresh renders to the verdict until one of the DONE rules holds,
+    the story is handed back, or the caller's deadline expires.
+    """
+    current = wait_result
+    if current.get("_interrupted"):
+        result["_interrupted"] = True
+        return current
+    if _judge_act_settle(ctx, settle, current, params) != _ACT_SETTLE_CONTINUE:
+        return current
+    deadline = _act_settle_deadline(params)
+    # The same quiet exit a caller's wait() has: the deadline is now the full
+    # call budget, so silence must end the loop, not the budget.
+    last_output = time.monotonic()
+    while time.monotonic() < deadline:
+        if _stop_failed_or_preempted_act(ctx, result):
+            return current
+        window = _STORY_READ.get()
+        handback = window.deadline if window else last_output + WAIT_IDLE_SECONDS
+        if time.monotonic() >= handback:
+            break
+        chunk = min(
+            (
+                _ACT_SETTLE_HANDBACK_POLL_CHUNK_SECONDS
+                if settle.handback_clock_running
+                else _ACT_SETTLE_POLL_CHUNK_SECONDS
+            ),
+            max(0.1, min(deadline, handback) - time.monotonic()),
+        )
+        if getattr(settle, "quiet_poll", False):
+            # As in the drains: one quiet window decides, not a 5 s poll.
+            chunk = min(chunk, _ACT_SETTLE_QUIET_SECONDS)
+        handback_at = settle.story_handback_at
+        if handback_at is not None:
+            # Do not let a five-second poll overshoot the handback: the point
+            # of the handback is a predictable return, not a rounded one.
+            chunk = min(chunk, max(0.1, handback_at - time.monotonic()))
+        followup_params = {
+            "timeout": chunk,
+            "_min_wait": 1,
+        }
+        if isinstance(params.get("_result_deadline"), (int, float)):
+            followup_params["_result_deadline"] = deadline
+        if "format" in params:
+            followup_params["format"] = params["format"]
+        if params.get("_ordinary_only"):
+            followup_params["_ordinary_only"] = True
+            if params.get("_ordinary_action_id") is not None:
+                followup_params["_ordinary_action_id"] = params[
+                    "_ordinary_action_id"]
+        followup_result = handle_wait(ctx, followup_params)
+        if followup_result.get("_interrupted"):
+            _merge_newer_render(result, followup_result, keep_story=True)
+            result["_interrupted"] = True
+            return followup_result
+        settle.note_transaction(
+            _transaction_view(
+                ((followup_result.get("_data") or {}).get("transaction"))
+                or followup_result.get("transaction")
+            )
+        )
+        meaningful = _meaningful_rendered_output(followup_result)
+        settle.note_empty_probe(meaningful)
+        adopted = meaningful and (
+            _visible_output_signature(followup_result)
+            != _visible_output_signature(current)
+        )
+        _merge_newer_render(result, followup_result, keep_story=True, adopt_state=adopted)
+        if adopted:
+            current = followup_result
+        # Like wait(), only story is activity: a countdown or status row that
+        # keeps changing must not hold the act to its budget, while a wait that
+        # delivered narration counts even when it repeats the last line (a
+        # same-signature result is absorbed, not promoted).
+        story = followup_result.get("story")
+        text = str(followup_result.get("text") or "").strip()
+        if story or (text and text != "(no new events)"):
+            last_output = time.monotonic()
+        if _judge_act_settle(ctx, settle, current, params) != _ACT_SETTLE_CONTINUE:
+            break
+        # handle_wait can answer instantly on a quiet bridge; keep the loop
+        # off a hot spin without extending the caller's budget.
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    return current
+
+
+def _drain_story_entry_wait_after_action(
+    ctx: HandlerContext,
+    result: dict,
+    params: dict,
+    wait_result: dict,
+    settle: "_ActSettleObserver | None" = None,
+) -> dict:
+    """Keep story-entry button acts waiting across transition-only batches.
+
+    Subordinate to the settle policy: when *settle* is supplied this loop stops
+    the moment the verdict leaves CONTINUE, so its own idle/hard caps are a
+    floor on how long it may run, never a reason to keep running.
+    """
+    if (
+        not _button_action_is_story_entry(result)
+        or wait_result.get("_interrupted")
+        or not _rendered_has_story_text(wait_result)
+        or wait_result.get("pending")
+        or rendered_ended(wait_result)
+    ):
+        return wait_result
+
+    deadline = _story_transition_drain_deadline(params, now=time.monotonic())
+    idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
+    current = wait_result
+    current_sig = _visible_output_signature(current)
+    while time.monotonic() < deadline and time.monotonic() < idle_deadline:
+        followup_params = _story_transition_wait_params(
+            params,
+            deadline,
+            idle_deadline,
+            now=time.monotonic(),
+        )
+        _clamp_chunk_to_handback(followup_params, settle, now=time.monotonic())
+        followup_result = handle_wait(ctx, followup_params)
+        if followup_result.get("_interrupted"):
+            _merge_newer_render(result, followup_result, keep_story=True)
+            result["_interrupted"] = True
+            return followup_result
+        followup_meaningful = _meaningful_rendered_output(followup_result)
+        followup_actionable = bool(
+            followup_result.get("pending")
+            or followup_result.get("buttons")
+            or rendered_ended(followup_result)
+        )
+        if followup_meaningful:
+            followup_sig = _visible_output_signature(followup_result)
+            adopted = followup_sig != current_sig
+            _merge_newer_render(result, followup_result, keep_story=True, adopt_state=adopted)
+            if adopted:
+                current = followup_result
+                current_sig = followup_sig
+            if adopted or _STORY_READ.get() is not None:
+                idle_deadline = _story_transition_idle_deadline(params, deadline, now=time.monotonic())
+            if followup_actionable and not _rendered_has_story_text(followup_result):
+                break
+        if followup_actionable and not _rendered_has_story_text(followup_result):
+            break
+        if settle is not None:
+            _judge_act_settle(ctx, settle, current, params)
+            if settle.preempts:
+                break
+    return current
+
+
+def _button_action_uses_wait_path(result: dict) -> bool:
+    """Return True when a button is expected to enter story/script flow."""
+    resolved_as = result.get("resolved_as", "choice")
+    if resolved_as != "button":
+        return True
+    if result.get("wait_after_action"):
+        return True
+    if _button_action_is_screen_only(result):
+        return False
+    interaction_type = result.get("interaction_type", "")
+    if interaction_type == "shop":
+        return False
+    if interaction_type not in ("nav", "info"):
+        return True
+    label = str(result.get("label") or result.get("matched") or "").strip().lower()
+    # Main-menu entry points look like navigation, but they execute script and
+    # should return the first story/choice instead of a transient screen state.
+    return _button_action_is_story_entry(result)
+
+
+def _button_action_is_screen_only(result: dict) -> bool:
+    """Return True for buttons that only hide a screen/modal."""
+    label = str(result.get("label") or result.get("matched") or "").strip().lower()
+    screen = str(result.get("screen") or "").strip().lower()
+    if screen == "map_display" and "close map" in label:
+        return True
+    action_names = result.get("action_names") or []
+    action_strs = result.get("action_strs") or []
+    if "Hide" in action_names:
+        return True
+    return any(str(action).startswith("Hide screen=") for action in action_strs)
+
+
+_STORY_ENTRY_ACTIONS = frozenset({"Start", "FileLoad"})
+
+
+def _recover_failed_act_after_advance(
+    ctx: HandlerContext,
+    result: dict,
+    pre_rendered: dict | None,
+    pre_state_sig: tuple | None,
+    params: dict,
+) -> dict:
+    """Return current output when a numbered act raced a scene advance.
+
+    Only the numeric auto-advance race reaches here, with a refusal that was
+    never sent (_recover_numeric_act_during_autoadvance). A shim failure is
+    a failed transaction and stays the act's outcome.
+    """
+    if pre_state_sig is None or not result.get("_numeric_autoadvance_race"):
+        return result
+    error = str(result.get("error", ""))
+
+    pre_visible_sig = _visible_output_signature(pre_rendered)
+    state_result = None
+    try:
+        state_result = _wait_for_rendered_state_change(
+            ctx,
+            pre_state_sig,
+            params,
+            timeout=_remaining_act_result_timeout(params, 1.5),
+            prefer_actionable=True,
+            settle_delay=0.3,
+        )
+    except Exception:
+        state_result = None
+
+    # The state render can re-offer the ACTED request while it sits in the
+    # bridge's auto-clear grace: one live run got its resolved 3-option
+    # menu back with a pre-spend footer, retried "1", and the retry landed
+    # on a different screen by index (2026-08-19). A recovered output whose
+    # pending is the request this very act resolved is a stale echo, not a
+    # decision — fall through to the wait branch, which verifies against
+    # the bridge's active request and drains the real aftermath.
+    acted_id = _pending_request_id(pre_rendered)
+    if (
+        state_result is not None
+        and acted_id
+        and _pending_id_from_data(state_result.get("_data")) == acted_id
+    ):
+        state_result = None
+
+    state_changed = (
+        state_result is not None
+        and _visible_output_signature(state_result) != pre_visible_sig
+    )
+    state_recovery_available = (
+        state_result is not None
+        and state_changed
+        and _meaningful_rendered_output(state_result)
+    )
+
+    try:
+        timeout = int(params.get("timeout", 60))
+    except Exception:
+        timeout = 60
+    wait_params = {
+        # A changed state already proves the scene advanced. Spend only a
+        # short pass draining its queued output; the state snapshot remains a
+        # valid fallback. Returning it without this pass strands those events
+        # in the ordinary stream, where the next act can inherit and replay
+        # them (Echoes' terminal document duplication, 2026-08-22).
+        "timeout": (
+            1 if state_recovery_available
+            else max(1, min(timeout, _TRANSIENT_ACT_RECOVERY_WAIT_CAP))
+        ),
+        "_min_wait": 0,
+    }
+    wait_params["timeout"] = _remaining_act_result_timeout(
+        params, wait_params["timeout"])
+    if wait_params["timeout"] <= 0:
+        return result
+    if "format" in params:
+        wait_params["format"] = params["format"]
+    # A failed act owns no story. Its scoped transaction can only replay the
+    # failure envelope, while the scene output that raced it lives in the
+    # ordinary stream (or under the preceding successful action).
+    try:
+        wait_result = handle_wait(ctx, wait_params)
+    except Exception:
+        wait_result = None
+
+    wait_changed = (
+        wait_result is not None
+        and _visible_output_signature(wait_result) != pre_visible_sig
+    )
+    if (
+        wait_result is not None
+        and _meaningful_rendered_output(wait_result)
+        and (wait_changed or _rendered_has_story_text(wait_result))
+    ):
+        recovered = dict(result)
+        recovered["success"] = False
+        recovered["ok"] = False
+        recovered["error"] = str(error) + " The scene moved on; the current story or controls are attached. Read them before choosing again."
+        recovered["_original_error"] = error
+        recovered["_recovered_after_advance"] = True
+        recovered["_recovery_source"] = "next_wait"
+        recovered["wait"] = wait_result
+        _merge_newer_render(recovered, wait_result, keep_story=False)
+        return recovered
+
+    # The wait consumed its events even when its render is not kept: a late
+    # correction, gap, notice or ending row must still reach the agent.
+    consumed_wait = wait_result if _consumed_delivery(wait_result, snapshots=False) else None
+    if state_recovery_available:
+        recovered = dict(result)
+        recovered["success"] = False
+        recovered["ok"] = False
+        recovered["error"] = str(error) + " The scene moved on; the current story or controls are attached. Read them before choosing again."
+        recovered["_original_error"] = error
+        recovered["_recovered_after_advance"] = True
+        recovered["_recovery_source"] = "current_state"
+        recovered["wait"] = state_result
+        _merge_newer_render(recovered, state_result, keep_story=False)
+        if consumed_wait is not None:
+            _merge_newer_render(recovered, consumed_wait, keep_story=True, adopt_state=False)
+        return recovered
+
+    if consumed_wait is not None:
+        result = dict(result)
+        _merge_newer_render(result, consumed_wait, keep_story=True, adopt_state=False)
+    return result
+
+
+def _retry_failed_act_after_resync(
+    ctx: HandlerContext,
+    result: dict,
+    *,
+    target: object,
+    act_target: object,
+    pre_rendered: dict | None,
+    invocation: dict | None = None,
+    deadline: float | None = None,
+    expected_snapshot: dict | None = None,
+    expected_interaction: dict | None = None,
+    expected_decision: dict | None = None,
+    expected_epoch: tuple | None = None,
+) -> dict:
+    """Retry a visible target once after resyncing a lost active choice menu."""
+    if _result_succeeded(result):
+        return result
+    error = str(result.get("error", ""))
+    original_nonce = result.get("action_nonce")
+    if not _act_failure_reason_is(result, "no_active_choice_request"):
+        return result
+    if not _target_was_visible_before_act(target, pre_rendered):
+        return result
+    if deadline is not None and time.monotonic() >= deadline:
+        return result
+
+    resync_result = _run_resync_for_act_retry(ctx, deadline=deadline)
+    if not _result_succeeded(resync_result):
+        recovered = dict(result)
+        recovered["_resync_failed"] = (
+            resync_result.get("error")
+            or resync_result.get("message")
+            or "resync failed"
+        )
+        return recovered
+
+    pending = getattr(ctx.client, "pending", None)
+    if callable(pending):
+        remaining = deadline - time.monotonic() if deadline is not None else 3.0
+        if remaining <= 0:
+            return result
+        try:
+            _call_with_timeout(pending, min(3.0, remaining))
+        except Exception:
+            pass
+
+    if str(target).strip().isdigit():
+        # A number can be retried only when the rendered controls still have
+        # the same order and labels after resync.
+        if deadline is not None and time.monotonic() >= deadline:
+            return {**result, "_resync_failed": "result timeout expired"}
+        with private_read(ctx.client):
+            fresh = handle_state(ctx, {"_result_deadline": deadline, "_private_read": True,
+                                       "brief": False, "_suppress_details": True})
+
+        def controls(rendered):
+            # Compare the same allocator's rows in every output format.
+            # A resync may rotate the request id but never the visible numbers.
+            # (intra-package import stripped by build)
+            pass
+            data = (rendered or {}).get("_data") or {}
+            return PresentedSurface(data).rows
+
+        before = controls(pre_rendered)
+        if not before or before != controls(fresh):
+            return {**result, "_resync_failed": "Action surface changed; inspect state before retrying"}
+
+    try:
+        remaining = (
+            deadline - time.monotonic() if deadline is not None else 15.0
+        )
+        if remaining <= 0:
+            recovered = dict(result)
+            recovered["_resync_failed"] = "result timeout expired"
+            return recovered
+        retry = _call_transactional_act(
+            ctx.client.act_transaction,
+            act_target,
+            expected_snapshot=expected_snapshot,
+            expected_interaction=expected_interaction,
+            expected_decision=expected_decision,
+            expected_epoch=expected_epoch,
+            accept_timeout=remaining,
+            deadline=deadline,
+            invocation={
+                **(invocation or {}),
+                "attempt_kind": "resync_retry",
+            } if invocation else None,
+        )
+    except Exception as exc:
+        recovered = dict(result)
+        recovered["_resync_failed"] = str(exc)
+        return recovered
+    if _result_succeeded(retry):
+        retry["_resynced_before_act"] = True
+        retry.setdefault("_original_error", error)
+        retry_nonce = retry.get("action_nonce")
+        if original_nonce and retry_nonce and original_nonce != retry_nonce:
+            retire_nonce = getattr(
+                ctx.client, "_retire_auto_action_nonce", None)
+            if callable(retire_nonce):
+                retire_nonce(original_nonce, "resync_retry_replaced")
+            retry["_recovered_from_action_nonce"] = original_nonce
+    else:
+        retry["_resync_retry_failed"] = True
+    return retry
+
+
+def _run_resync_for_act_retry(
+    ctx: HandlerContext,
+    *,
+    deadline: float | None = None,
+) -> dict:
+    """Queue resync and require its post-boundary command_result before retrying."""
+    after_seq = _client_event_counter(ctx.client, deadline=deadline)
+    if deadline is not None and time.monotonic() >= deadline:
+        return {"ok": False, "error": "result timeout expired"}
+    nonce = "act-resync-" + uuid.uuid4().hex
+    remaining = deadline - time.monotonic() if deadline is not None else 15.0
+    if remaining <= 0:
+        return {"ok": False, "error": "result timeout expired"}
+    try:
+        success, msg = ctx.client._send_command(
+            "resync", None, nonce=nonce, timeout=min(15.0, remaining),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not success:
+        return {"ok": False, "error": msg}
+    try:
+        timeout = (
+            max(0.0, min(3.0, deadline - time.monotonic()))
+            if deadline is not None else 3.0
+        )
+        if timeout <= 0:
+            return {"ok": False, "error": "result timeout expired"}
+        resync_result = ctx.client._wait_command_result(
+            "resync",
+            timeout=timeout,
+            after_seq=after_seq,
+            match=lambda ev: ev.get("nonce") == nonce,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not isinstance(resync_result, dict):
+        return {"ok": False, "error": "Timed out waiting for resync result"}
+    return resync_result
+
+
+def _client_event_counter(
+    client: Any, *, deadline: float | None = None,
+) -> int | None:
+    """Return the bridge event counter used to reject stale command results."""
+    get = getattr(client, "_get", None)
+    if callable(get):
+        remaining = deadline - time.monotonic() if deadline is not None else 2.0
+        if remaining <= 0:
+            return None
+        try:
+            code, state = get("/state", params={"transcript": "none"}, timeout=min(2.0, remaining))
+            if code == 200 and isinstance(state, dict):
+                return int(state.get("event_counter", 0) or 0)
+        except Exception:
+            pass
+    state_fn = getattr(client, "state", None)
+    if callable(state_fn):
+        remaining = deadline - time.monotonic() if deadline is not None else 3.0
+        if remaining <= 0:
+            return None
+        try:
+            state = _call_with_timeout(state_fn, min(3.0, remaining)) or {}
+            return int(state.get("event_counter", 0) or 0)
+        except Exception:
+            pass
+    return None
 
 
 def _drain_stale_pending_followup(
@@ -53654,197 +54108,6 @@ _ADMISSION_WAIT_CAP_SECONDS = 3.0
 _ADMISSION_POLL_INTERVAL_SECONDS = 0.25
 
 
-def _act_result_timeout(params: dict) -> float:
-    """The caller's own act budget, matching _settle_wait_after_action."""
-    try:
-        return max(
-            0.0, float(params.get("result_timeout", params.get("timeout", 60)))
-        )
-    except (TypeError, ValueError):
-        return 60.0
-
-
-def _remaining_act_result_timeout(
-    params: dict,
-    requested: float | int | None = None,
-) -> float:
-    """Return time still available inside the act's single wall-clock budget."""
-    if requested is None:
-        requested = params.get(
-            "result_timeout", params.get("timeout", 60))
-    try:
-        limit = max(0.0, float(requested))
-    except (TypeError, ValueError):
-        limit = 60.0
-    deadline = params.get("_result_deadline")
-    if not isinstance(deadline, (int, float)):
-        return limit
-    return max(0.0, min(limit, float(deadline) - time.monotonic()))
-
-
-def _returned_decision_is_actionable(
-    ctx: HandlerContext,
-    result: dict,
-    acted_request_id: str | None,
-) -> bool:
-    """Whether the decision rendered at timeout is safely bound for act()."""
-    labels = _formatted_pending_labels(result)
-    data = result.get("_data") or {}
-    has_buttons = bool(data.get("buttons") or result.get("buttons"))
-    if not labels and not has_buttons:
-        return False
-    snapshot = (
-        presentation_snapshot(data)
-        or presentation_snapshot(result)
-    )
-    cached = getattr(ctx.client, "last_actionable_snapshot", None)
-    if not isinstance(snapshot, dict) or not isinstance(cached, dict):
-        return False
-    if not actionable_snapshots_equivalent(snapshot, cached):
-        return False
-    request_id = _pending_request_id(result)
-    if request_id and acted_request_id and request_id == acted_request_id:
-        return False
-    if request_id and getattr(ctx.client, "last_request_id", None) != request_id:
-        return False
-    return True
-
-
-def _mark_act_result_timeout(
-    result: dict,
-    *,
-    actionable_decision: bool = False,
-) -> None:
-    """Describe an accepted action whose observation budget expired.
-
-    Expiry is not an action failure. Keep the acknowledgement successful and
-    expose the unfinished lifecycle consistently instead of synthesizing an
-    error or mixing ``transaction_state=failed`` with optimistic success
-    booleans. Recovery guidance deliberately uses a plain wait: it follows the
-    transaction while it remains live and still works if the bridge retires
-    the receipt before the caller's next round trip.
-    """
-    transaction = result.get("transaction")
-    if not isinstance(transaction, dict):
-        transaction = _transaction_from_result(result)
-        if transaction:
-            result["transaction"] = transaction
-    state = (transaction or result).get("transaction_state")
-    data = result.get("_data") or {}
-    has_rendered_decision = bool(
-        result.get("pending")
-        or result.get("buttons")
-        or data.get("pending")
-        or data.get("buttons")
-    )
-    if state in {"failed", "rejected"} or (
-        state == "settled"
-        and (actionable_decision or has_rendered_decision)
-    ):
-        result.pop("result_timeout_reached", None)
-        return
-    presentation_only_timeout = state == "settled"
-    result["result_timeout_reached"] = True
-    if transaction and not presentation_only_timeout:
-        transaction["admission_pending"] = True
-    if actionable_decision:
-        # Keep the verified shortcuts in the reply without claiming that
-        # a menu has arrived. Unverified controls still fall through below.
-        if not _successor_shown(result):
-            nonce = (transaction or {}).get("action_nonce") or result.get("action_nonce")
-            if state == "applied" and _rendered_has_story_text(result):
-                result.setdefault("warning", _applied_settling_warning(nonce, False))
-            return
-        if transaction:
-            transaction["successor_actionable"] = True
-        result.setdefault(
-            "warning",
-            "The successor menu is visible, but the prior action is still "
-            "settling. "
-            "Call {} before acting again.".format(tool_ref("wait")),
-        )
-    else:
-        # A settling warning and a numbered menu make contradictory promises:
-        # the warning says observe again, while the menu invites an immediate
-        # numeric act. If provenance could not prove the decision actionable,
-        # preserve story but remove the unverified surface. A fresh wait will
-        # return the real successor.
-        result.pop("pending", None)
-        result.pop("buttons", None)
-        result.pop("_pending_raw", None)
-        clear_presentation(result)
-        data = result.get("_data")
-        if isinstance(data, dict):
-            data.pop("pending", None)
-            data.pop("buttons", None)
-            data.pop("_pending_raw", None)
-            clear_presentation(data)
-        result["_stale_pending_suppressed"] = True
-        window = _STORY_READ.get()
-        if _rendered_has_story_text(result) and not presentation_only_timeout:
-            known = ("The action ran." if state == "applied" else "Execution is not confirmed.")
-            result.setdefault("warning", (
-                "Available output is shown. {} Do not repeat the action. "
-                "Call {} to check its result and continue the story.".format(known, tool_ref("wait"))))
-        elif window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
-            result.setdefault("warning", "Available output is shown. Call {} to continue the story.".format(
-                tool_ref("wait")))
-        elif presentation_only_timeout and _rendered_has_story_text(result):
-            result.setdefault(
-                "warning",
-                "Available output is shown, but observation reached the "
-                "result timeout before any successor decision was confirmed. "
-                "Call {} to continue; that wait may contain no additional "
-                "story.".format(tool_ref("wait")),
-            )
-        elif presentation_only_timeout:
-            result.setdefault(
-                "warning",
-                "The action settled, but observation reached the result "
-                "timeout before any successor decision was confirmed. Call "
-                "{} to continue.".format(tool_ref("wait")),
-            )
-        else:
-            result.setdefault(
-                "warning",
-                "The action was accepted, but its result is still settling. "
-                "Call {} to continue this transaction.".format(tool_ref("wait")),
-            )
-
-
-def _act_preflight_timeout_result(params: dict) -> dict | None:
-    """Fail before submission once the act's shared observation budget ends."""
-    if _remaining_act_result_timeout(params) > 0:
-        return None
-    transport_deadline = params.get("_transport_deadline")
-    if (
-        isinstance(transport_deadline, (int, float))
-        and time.monotonic() >= float(transport_deadline)
-    ):
-        return refusal("transport_timeout_before_submission",
-                       "Did not act - the response time budget expired before "
-                       "submission.",
-                       transaction_state="rejected")
-    return refusal("result_timeout_before_submission",
-                   "Did not act - the result timeout expired during preflight.",
-                   transaction_state="rejected")
-
-
-def _merge_probed_transaction(result: dict, probed: dict) -> None:
-    """Fold a fresher /transaction peek into the act result.
-
-    Merged, not replaced: the settle drain's view carries the shim's
-    resolution fields, and a later peek must refresh the lifecycle without
-    dropping them.
-    """
-    view = _transaction_view(probed) or {}
-    existing = result.get("transaction")
-    if isinstance(existing, dict):
-        existing.update(view)
-        view = existing
-    _apply_transaction_to_output(result, view)
-
-
 @presentation_wait
 def _await_act_admission(
     ctx: HandlerContext, result: dict, *, deadline: float,
@@ -54017,360 +54280,165 @@ def _settle_after_successful_act(
     _drop_auto_taken_from_act_result(ctx, result)
     _note_story_left_open(result)
 
-
-def _remaining_story_pause(params):
-    """First-line reads share the passage's remaining idle allowance."""
-    window = _STORY_READ.get()
-    idle = window.idle_remaining(time.monotonic()) if window else WAIT_IDLE_SECONDS
-    return _remaining_act_result_timeout(params, idle)
+# ======================================================================
+# Module: act_handlers.py
+# ======================================================================
 
 
-def _read_caption_at_story_window(ctx: HandlerContext, result: dict, params: dict) -> None:
-    """A lone new button can beat its question to the act hand-back.
-
-    Give this action one last scoped read before the next click. This saves an
-    extra round trip without ever admitting a click past unread output.
-    """
-    window = _STORY_READ.get()
-    # Settling can replace the last story frame with a screen-only sample.
-    # The call's clock still knows whether the passage actually began.
-    # When the initial peek timed out, settlement already has the receipt
-    # but its resolution is promoted to the act reply only after this read.
-    resolved_as = result.get("resolved_as")
-    receipt = result.get("transaction")
-    if (resolved_as is None and isinstance(receipt, dict)
-            and receipt.get("action_nonce") == result.get("action_nonce")
-            and receipt.get("transaction_state") in ("applied", "settled")):
-        resolved_as = receipt.get("resolved_as")
-    after_choice = (result.get("initial_request_id") and resolved_as == "choice"
-                    and (_result_carries_script_story(result)
-                         or (window is not None and window.last_story is not None)))
-    if ((result.get("_ended_by") != "story_window" and not after_choice) or result.get("story_continues")
-            or result.get("pending") or result.get("error") or result.get("_interrupted")
-            or result.get("_title_boundary") or rendered_ended(result)
-            or not result.get("action_nonce") or result.get("transaction_state") not in ("applied", "settled")):
-        return
-    buttons = [row for row in result.get("controls") or ()
-               if isinstance(row, dict) and row.get("number") is not None]
-    if len(buttons) != 1 or buttons[0].get("source") != "button":
-        return
-    # (intra-package import stripped by build)
-    pass
-    # It is the arrival of the button that starts this short hold, even
-    # at the story idle edge. It never extends the call or the read cap.
-    # A late line restarts the silence timer, but does not make a long
-    # passage a quick transition. Keep the caption allowance in that case.
-    long_passage = (window is not None and window.started is not None
-                    and window.idle_seconds is not None
-                    and time.monotonic() - window.started >= window.idle_seconds - TEXT_FOLLOWS_MAX_SECONDS)
-    full_grace = long_passage or result.get("_ended_by") == "story_window"
-    grace = _remaining_act_result_timeout(params, TEXT_FOLLOWS_MAX_SECONDS if full_grace else 1.0)
-    if grace < 0.2:
-        return
-    if _act_interrupt_requested(ctx):
-        result["_interrupted"] = True
-        return
-    # Once settled the caption may be ordinary story, outside the
-    # receipt. Read only this action and its ordinary continuation.
-    lane = ({"_ordinary_only": True, "_ordinary_action_id": result["action_id"]}
-            if result.get("transaction_state") == "settled" and result.get("action_id")
-            else {"action_nonce": result["action_nonce"]})
-    tail = handle_wait(ctx, {
-        "_min_wait": grace,
-        "_caption_probe": "follow" if long_passage else "first",
-        "_answered_requests": (result.get("initial_request_id"),),
-        **lane, "timeout": grace,
-        "_result_deadline": params.get("_result_deadline"),
-        "_return_on_admission": True, "_pre_action_drain": True,
-        "format": params.get("format", ctx.output_format),
-    })
-    _merge_newer_render(result, tail, keep_story=True, adopt_state=not tail.get("error"))
-    if tail.get("_interrupted"):
-        result["_interrupted"] = True
 
 
-def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict, params: dict) -> None:
-    """An act reply shows a decision only after its lead-up, as wait's does.
-
-    The act's settle can end on a screen of controls while a line the game
-    says with it is still unread (Long Live the Queen's weekend question,
-    recorded after the screen's options). A decision whose position the
-    stream has read up to needs no check. Otherwise one private read checks
-    it as state() would. When unread story precedes it, or the check cannot
-    be made (no budget left, the read times out or fails), the reply keeps
-    the click's outcome and withholds the decision, pointing to wait(); the
-    trailing-story read below then reads on to deliver the story and the
-    decision in order when the budget allows. Fail closed, never open.
-    """
-    if result.get("unread_story") or result.get("error"):
-        return
-    if not (result.get("pending") or _reply_offers_controls(result)):
-        return
-    pending_raw = result.get("_pending_raw") or (result.get("_data") or {}).get("_pending_raw")
-    read_through = getattr(ctx.client, "_decision_read_through", None)
-    if (isinstance(pending_raw, dict) and type(pending_raw.get("_seq")) is int and callable(read_through)
-            and read_through(pending_raw)
-            and _decision_prefix_delivered(ctx, {"pending_request": pending_raw})):
-        return  # The stream read everything before this decision.
-    deadline = params.get("_result_deadline")
-    remaining = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 2.0
-    raw = None
-    if remaining > 0.05:
-        try:
-            with private_read(ctx.client):
-                raw = _call_with_timeout(ctx.client.state, min(2.0, max(0.05, remaining / 2.0)))
-        except Exception:
-            raw = None
-    checked = isinstance(raw, dict) and bool(raw)
-    if checked and _decision_prefix_delivered(ctx, raw):
-        return
-    # (intra-package import stripped by build)
-    pass
-    shortcut_only = _only_menu_shortcut(result) or (
-        not result.get("pending") and _rendered_has_script_story(result)
-        and _only_menu_shortcut(result, toolbar=True))
-    _drop_nested_screen(result)
-    for view in (result, result.get("_data") if isinstance(result.get("_data"), dict) else {}):
-        for key in _WITHHELD_DECISION_FIELDS + BUTTON_BLOCK_FIELDS:
-            view.pop(key, None)
-        clear_presentation(view)
-    result["_data"] = dict(result.get("_data") or {}, unread_story=True)
-    result["controls"] = []
-    result.update(_attach_playback_status({}, {"unread_story": True}))
-    if shortcut_only:
-        # Withhold the toolbar just as conservatively, without promising
-        # a menu on the next read.
-        result["pacing_guidance"] = act_story_handback_hint()
-    elif not checked:
-        result["pacing_guidance"] = (
-            "There may be unread story. It could not be checked, so no decision is shown yet. "
-            "Call {} to read it and receive the controls in order.".format(tool_ref("wait")))
 
 
-def _reply_offers_controls(result: dict) -> bool:
-    """Does the reply show something the agent can act on: a decision, a
-    button row, or an enabled control?"""
-    if result.get("pending") or (isinstance(result.get("buttons"), str) and result["buttons"].strip()):
+def _act_advances_rewind(result: dict) -> bool:
+    """An intercepted link or an unrelated HUD edit leaves the landing held."""
+    receipt = result.get("transaction") or result
+    if any(row.get("click_executed") is False or row.get("execution_applied") is False
+           for row in (receipt, result)):
+        return False
+    if (receipt.get("resolved_as", result.get("resolved_as")) != "button"
+            or receipt.get("interaction_type", result.get("interaction_type")) in ("choice", "topic")
+            or receipt.get("story_entry") or result.get("story_entry")):
         return True
-    return any(isinstance(control, dict) and not control.get("disabled")
-               for control in result.get("controls") or ())
+    # The final state read can replace _data while keeping the ordered
+    # story sections. Compare only positions in the same shim stream.
+    source = receipt.get("_applied_source_id") or result.get("_applied_source_id")
+    boundary = receipt.get("_applied_source_seq") or result.get("_applied_source_seq")
+    if not source or type(boundary) is not int:
+        return False
+    prefix = f"source:{source}:"
+    def later(keys):
+        for key in keys:
+            if isinstance(key, str) and key.startswith(prefix):
+                seq = key[len(prefix):].split(":", 1)[0]
+                if seq.isdecimal() and int(seq) > boundary:
+                    return True
+        return False
+
+    for shown in (result, result.get("wait") or {}):
+        # Structured replies carry the delivered rows without a text render plan.
+        for row in shown.get("_story_rows") or ():
+            if is_story_progress(row) and later(row.get("_occurrence_ids") or (row.get("_occurrence_id"),)):
+                return True
+        for section in _story_render_sections(shown):
+            if section.get("_story_progress") and later(section.get("occurrence_ids") or ()):
+                return True
+    return False
 
 
-def _note_story_left_open(result: dict) -> None:
-    """A settled act whose reply shows nothing to act on says what comes
-    next: wait() (as a story hand-back does), or advance() for a line held
-    for a click. The game's own load prompt ("Yes") answered only "Clicked
-    Yes".
-
-    A reply that shows controls (a title, a week menu, a HUD) is a screen
-    the agent acts on: no note. An act still running or unconfirmed gets
-    its own guidance later; an end, an error or a note that already names
-    wait or advance is left alone.
-    """
-    transaction = result.get("transaction") if isinstance(result.get("transaction"), dict) else {}
-    if transaction.get("transaction_state", result.get("transaction_state")) != "settled":
-        return
-    if (result.get("story_continues") or result.get("error") or result.get("pending")
-            or result.get("stream_closed") or result.get("_title_boundary")
-            or rendered_ended(result) or result.get("_interrupted") or _delivered_rollback_hold(result)):
-        return
-    warning = result.get("warning") if isinstance(result.get("warning"), str) else ""
-    if names_tool(warning, "wait") or names_tool(warning, "advance"):
-        return
-    # A state-only refresh can also pick up the shortcut after the
-    # scoped read. Do not let it invite an advance past unread lines.
-    if _completed_image_click(transaction or result, result) and _before_first_line(result):
-        _mark_act_story_continues(result)
-        return
-    if _reply_offers_controls(result) or _has_actionable_rendered_state(result):
-        return
-    if _line_awaits_click(result):
-        result["warning"] = "{} {}".format(warning, _advance_hint()).strip()
-        return
-    _mark_act_story_continues(result)
+def _reservation_ended_refusal(ctx: HandlerContext) -> dict:
+    """An ended reservation has no live controls; say what is known about
+    the process the same way wait did."""
+    # (intra-package import stripped by build)
+    pass
+    return reservation_ended_refusal(getattr(ctx.client, "_stream_process", None))
 
 
-def _drain_trailing_story_before_decision(ctx: HandlerContext, result: dict, params: dict) -> None:
-    """Deliver a short story tail in the act response instead of a bare unread_story.
-
-    After a shop purchase or topic, a notification or panel line can land just
-    after the settle read; the response then withheld the next decision as
-    "unread story" and cost the agent a wait() that showed almost nothing
-    (Roadwarden testing: 13 of 468 results). One short ordinary read delivers that
-    tail and the decision together, in story order.
-    """
-    nested = result.get("wait") if isinstance(result.get("wait"), dict) else {}
-    # At the story window the next wait owns the unread tail. Spending
-    # another grace period here could print a menu below "No choice yet".
-    if result.get("story_continues") or result.get("_ended_by") == "story_window":
-        return
-    if not (result.get("unread_story") or nested.get("unread_story")):
-        return
-    deadline = params.get("_result_deadline")
-    remaining = (deadline - time.monotonic()) if isinstance(deadline, (int, float)) else 3.0
-    if remaining <= 1.0:
-        return
-    prior = nested or {}
-    prior_transaction = ((prior.get("_data") or {}).get("transaction")
-                         or prior.get("transaction"))
-    # Ordinary lane only, bound to this action: the tail must never select or
-    # absorb another active action. Half the remaining budget at most, so the
-    # act's own deadline keeps room for rendering.
-    # A completed navigation has already returned from its non-story
-    # action. Give the panel one second to redraw. A late tail still has
-    # to pass the same unread-story check or the agent needs one wait.
-    grace = 1.0 if navigation_receipt_completed(prior_transaction or result.get("transaction")) else 3.0
-    tail_params = {"timeout": min(grace, remaining / 2.0),
-                   "_result_deadline": deadline,
-                   "_ordinary_only": True,
-                   "format": params.get("format", ctx.output_format)}
-    if isinstance(prior_transaction, dict) and prior_transaction.get("action_id") is not None:
-        tail_params["_ordinary_action_id"] = prior_transaction["action_id"]
-    tail = handle_wait(ctx, tail_params)
-    if not isinstance(tail, dict):
-        return
-    # An error or unread-story tail is not the screen, but the read consumed
-    # the stream: its script story stays on the act result (the lost-NVL-lines case above).
-    adopted = not (tail.get("error") or tail.get("unread_story"))
-    _merge_newer_render(result, tail, keep_story=True, adopt_state=adopted)
-    if not adopted:
-        return
-    if isinstance(prior_transaction, dict) and not (
-            (tail.get("_data") or {}).get("transaction") or tail.get("transaction")):
-        # handle_act reads the act's final transaction from result["wait"];
-        # the drain's plain read must not replace it with none.
-        result["wait"] = dict(result["wait"], transaction=prior_transaction)
-    result.pop("unread_story", None)
-    if isinstance(result.get("pacing_guidance"), str) and "unread story" in result["pacing_guidance"]:
-        result.pop("pacing_guidance", None)
-    status = result.get("status")
-    if isinstance(status, str) and "unread_story" in status:
-        # Status may combine lines ("unread_story\nHP 5/6"); drop only ours.
-        kept = [line for line in status.split("\n") if line.strip() != "unread_story"]
-        tail_status = tail.get("status")
-        if not kept and isinstance(tail_status, str) and "unread_story" not in tail_status:
-            kept = [tail_status]
-        if kept:
-            result["status"] = "\n".join(kept)
-        else:
-            result.pop("status", None)
+def _renpy_exception_anomaly(data: Any) -> dict | None:
+    """Return a bridge anomaly when it looks like a Ren'Py exception."""
+    if not isinstance(data, dict):
+        return None
+    anomaly = data.get("anomaly")
+    if not isinstance(anomaly, dict) or anomaly.get("_resolved_at") is not None:
+        return None
+    kind = str(anomaly.get("kind") or anomaly.get("type") or "").lower()
+    details = anomaly.get("details")
+    details = details if isinstance(details, dict) else {}
+    message = str(details.get("message") or anomaly.get("message") or anomaly.get("summary") or "").lower()
+    if (
+        kind == "renpy_exception"
+        or "ren'py exception" in message
+        or "renpy exception" in message
+    ):
+        return anomaly
+    return None
 
 
-def _refresh_missing_screen_text_from_state(
+def _append_renpy_exception_hint_on_failed_act(
     ctx: HandlerContext,
     result: dict,
-    params: dict,
     *,
-    pre_screen_presentation: tuple | None = None,
-) -> dict | None:
-    """Patch a bare choice shell, or return its passive overlay snapshot."""
-    if params.get("format", ctx.output_format) not in ("text", "quiet"):
-        return
-    if not result.get("pending"):
-        return
-    if result.get("text") or result.get("screen_text"):
-        return
-    deadline = params.get("_result_deadline")
-    remaining = deadline - time.monotonic() if isinstance(
-        deadline, (int, float)) else 2.0
-    if remaining <= 0:
-        return
-    result_labels = _rendered_choice_labels(result)
-    try:
-        screen = _get_screen(ctx, timeout=min(2.0, remaining))
-    except Exception:
-        screen = None
-    if screen:
-        screen_labels = [
-            _normalize_label(str(button.get("label") or "").strip())
-            for button in screen.get("buttons") or []
-            if str(button.get("label") or "").strip()
-        ]
-        if (
-            result_labels
-            and screen_labels
-            and not (set(result_labels) & set(screen_labels))
-            and _screen_has_choice_buttons(screen)
-        ):
-            return
-        # Registered passive overlays have their own occurrence ledger. Their
-        # cumulative rows are also flattened into screen["texts"], so neither
-        # field is a safe bare-choice fallback: copying either here replays the
-        # whole panel before _merge_passive_overlay_text can deliver only the
-        # new occurrences. Blocking overlays remain owned by this fallback.
-        passive_overlay = bool(
-            not screen.get("overlay_active")
-            and (
-                _passive_overlay_rows(screen)
-                or _passive_overlay_rows_by_screen(screen)
-            )
+    deadline: float | None = None,
+) -> dict:
+    """Annotate a failed act when the bridge reports a Ren'Py exception."""
+    if _result_succeeded(result):
+        return result
+
+    anomaly = None
+    for method_name in ("state", "status"):
+        remaining = deadline - time.monotonic() if deadline is not None else 3.0
+        if remaining <= 0:
+            break
+        method = getattr(ctx.client, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            anomaly = _renpy_exception_anomaly(
+                _call_with_timeout(method, min(3.0, remaining)) or {})
+        except Exception:
+            anomaly = None
+        if anomaly:
+            break
+    if not anomaly:
+        return result
+
+    current_error = str(result.get("error") or "act failed")
+    lowered = current_error.lower()
+    if "ren'py exception" not in lowered and "renpy exception" not in lowered:
+        message = str(
+            anomaly.get("message")
+            or anomaly.get("summary")
+            or "Ren'Py exception reported by the bridge"
+        ).strip()
+        result["error"] = (
+            f"{current_error} (Ren'Py exception detected: {message}. "
+            "The game may be on the exception screen; inspect state/anomaly "
+            "or reload/restart before retrying.)"
         )
-        if passive_overlay:
-            return screen
-        # A timed NVL preview is not a bare decision. The shim publishes
-        # the menu caption as narration when the automatic option finishes.
-        # Leave it to that stream rather than copying the provisional screen
-        # and trying to deduplicate legitimate identical lines afterwards.
-        if (_pending_auto_advancing(result) and not screen.get("overlay_active")
-                and not screen.get("modal_screens") and any(
-                    isinstance(row, dict) and row.get("screen") in ("nvl", "nvl_choice", "choice")
-                    and row.get("type") == "choice"
-                    for row in screen.get("interactions") or ())):
-            return
-        current_screen_presentation = _ordinary_screen_presentation_signature(
-            screen)
-        if (
-            pre_screen_presentation is not None
-            and current_screen_presentation == pre_screen_presentation
-            and not screen.get("overlay_active")
-        ):
-            # An ordinary say/menu screen may keep persistent HUD chrome while
-            # replacing only its actionable choices.  The bare-choice rescue
-            # exists to recover newly visible presentation, not to replay an
-            # unchanged screen snapshot after every submenu and Back action.
-            # Registered blocking overlays remain snapshot-owned and are
-            # deliberately exempt above.
-            return
-        pending_data = (result.get("_data") or {}).get("pending")
-        # Pending is only needed here to filter exact input-prompt echoes.
-        # Passing choice shells into format_wait_text() can render incomplete
-        # fallback pending data that was never meant for agent output.
-        if not (
-            isinstance(pending_data, dict)
-            and pending_data.get("type") == "input"
-        ):
-            pending_data = None
-        screen_text = format_wait_text({
-            "pending": pending_data,
-            "_screen_texts": (
-                screen.get("overlay_texts") or screen.get("texts") or []
-            )
-        }).get("screen_text")
-        if screen_text:
-            result["screen_text"] = screen_text
-            _record_ordinary_screen_presentation(ctx, result, screen)
-            _claim_prefetched_screen_text_snapshot(ctx, screen, screen_text)
-            return
-    if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
-        return
-    state_params = {"brief": False}
-    if isinstance(deadline, (int, float)):
-        state_params["_result_deadline"] = deadline
-    try:
-        state_result = handle_state(ctx, state_params)
-    except Exception:
-        return
-    screen_text = state_result.get("screen_text") or state_result.get("text")
-    if not screen_text or not state_result.get("pending"):
-        return
-    result_id = _pending_request_id(result)
-    state_id = _pending_request_id(state_result)
-    if result_id and state_id and result_id != state_id:
-        return
-    state_labels = _rendered_choice_labels(state_result)
-    if result_labels and state_labels and result_labels != state_labels:
-        return
-    result["screen_text"] = screen_text
+    result["_renpy_exception_anomaly"] = anomaly
+    return result
+
+
+def _act_invocation_from_params(
+    params: dict, attempt_kind: str = "initial",
+) -> dict | None:
+    """Return bounded diagnostic provenance supplied by an MCP server."""
+    server_id = params.get("_mcp_server_instance_id")
+    call_id = params.get("_mcp_call_id")
+    if not isinstance(server_id, str) or not isinstance(call_id, str):
+        return None
+    server_id = server_id[:128]
+    call_id = call_id[:128]
+    if not server_id or not call_id:
+        return None
+    original_target = params.get(
+        "_mcp_original_target", params.get("target"))
+    if not isinstance(original_target, (str, int, float, bool, type(None))):
+        original_target = repr(original_target)
+    if isinstance(original_target, str):
+        original_target = original_target[:512]
+    return {
+        "server_instance_id": server_id,
+        "call_id": call_id,
+        "original_target": original_target,
+        "attempt_kind": attempt_kind,
+    }
+
+
+def _fail_act_with_no_pending(result: dict, target: object) -> dict:
+    """Rewrite a failed act into an explicit did-not-act error."""
+    failed = dict(result)
+    failed["success"] = False
+    failed["ok"] = False
+    failed["_no_pending_at_act"] = True
+    failed["_original_error"] = str(result.get("error", ""))
+    # Dispatched: the shim ran the command and found nothing, so this stays
+    # a failure rather than a pre-submission refusal (delivery stays "sent").
+    failed["error"] = (
+        "Did not act (target {!r}): no actionable choice or button was current "
+        "when the command ran. Read state or call {} before choosing "
+        "a current interaction.".format(target, tool_ref("wait"))
+    )
+    return failed
 
 
 @dataclass
@@ -55269,61 +55337,6 @@ def _act_retry_setting(ctx: HandlerContext, name: str, default):
         return type(default)(raw)
     except (TypeError, ValueError):
         return default
-
-
-# Result fields that carry consumed events; an automatic retry would discard them.
-_ACT_CONSUMED_DELIVERY_KEYS = (
-    "text", "screen_text", "story", "unread_story", "overlay_note", "command_results",
-    "command_result_note", "delivery_gaps", "delivery_note", "control_notice", "closure_note",
-)
-
-
-def _agent_facing_lifecycle(rows: object) -> bool:
-    """Any delivered lifecycle row other than a known one the renderer gives
-    no line (fails closed: an unknown shape counts as unread)."""
-    # (intra-package import stripped by build)
-    pass
-    return any(not (isinstance(row, dict) and row.get("type") in LIFECYCLE_ROW_TYPES
-                    and _timeline_boundary_text(row) is None)
-               for row in rows or ())
-
-
-def _consumed_delivery(result: object, *, snapshots: bool = True) -> bool:
-    """Whether a result already carries events the stream will not serve again.
-
-    One rule for every place that could replace or discard a result: the
-    act retry, the pre-action drain and result promotion. Story, screen text,
-    stat/inventory deltas, ending and lifecycle rows, once-only overlay
-    rows, late command corrections, delivery gaps and control notices. A
-    lifecycle row with no line for the agent (gameplay_confirmed, a
-    consumer signal; format._timeline_boundary_text) is not unread output:
-    gate y on ca873de refused act("No, keep playing") over one. A
-    top-level "status" may be a transaction state string; only a dict of
-    deltas counts. snapshots=False leaves out the rendered text keys (a
-    panel's screen text is the current surface, not an occurrence); story
-    there still counts through _delivered_output.
-    """
-    if not isinstance(result, dict):
-        return False
-    keys = _ACT_CONSUMED_DELIVERY_KEYS if snapshots else tuple(
-        key for key in _ACT_CONSUMED_DELIVERY_KEYS
-        if key not in ("text", "screen_text", "story", "unread_story", "overlay_note"))
-    data = result.get("_data") if isinstance(result.get("_data"), dict) else {}
-    nested = result.get("wait") if isinstance(result.get("wait"), dict) else {}
-    def delivered(source, key):
-        value = source.get(key)
-        # "(no new events)" is the empty-result placeholder, not story
-        # (counting it blocked every frame-deadline retry).
-        return bool(value) and not (isinstance(value, str) and value.strip() == "(no new events)")
-    for source in (result, data, nested):
-        if (source.get("_delivered_output") or source.get(_OVERLAY_DELIVERIES_KEY)
-                or source.get("endings") or _agent_facing_lifecycle(source.get("lifecycle"))
-                or source.get("control_notices")
-                or (isinstance(source.get("status"), dict) and source.get("status"))):
-            return True
-        if any(delivered(source, key) for key in keys):
-            return True
-    return False
 
 
 def _act_retryable_refusal(result: object) -> str | None:

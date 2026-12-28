@@ -29,7 +29,9 @@ if kind == 'wrapper' and '--child' not in sys.argv:
     child = subprocess.Popen([sys.executable, '-B', __file__, sys.argv[1], '--child'],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    (base / 'child.json').write_text(json.dumps({'pid': child.pid}))
+    # The child signals ready on its own; publish its pid only when complete.
+    (base / 'child.tmp').write_text(json.dumps({'pid': child.pid}))
+    (base / 'child.tmp').replace(base / 'child.json')
     marker = 'exit-wrapper'
 else:
     marker = 'stop-child'
@@ -127,6 +129,7 @@ def owned_launch(bridge, tmp_path, monkeypatch):
         execution.execute_plan(launch.plan, launch.runtime, launch.identity, spawn)
         wait_until(lambda: (sdk / 'ready').exists())
         if kind == 'wrapper':
+            wait_until(lambda: (sdk / 'child.json').exists())
             child_pid = json.loads((sdk / 'child.json').read_text())['pid']
             launch.child = ownership.read_owned_process(child_pid)
             fixture_pids.add(child_pid)

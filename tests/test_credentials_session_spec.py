@@ -1624,8 +1624,6 @@ def test_cs_delegated_agent_credential_switch_and_unconfirmed_stop(
         auth._records[ag_id].game_pid = 88881
         with monkeypatch.context() as mp_d:
             mp_d.setattr(sr, "time", simulated_host_time)
-            mp_d.setattr(sr, "_STOP_CONFIRM_WAIT_S", 0.02, raising=False)
-            mp_d.setattr(sr, "_QUIT_EXIT_WAIT_S", 0.02, raising=False)
             mp_d.setattr(process_ownership, "pid_state", lambda _pid: "alive")
             mp_d.setattr(sr, "terminate_owned_process", lambda _: pytest.fail("delegation must never grant kill authority"))
             mp_d.setattr(cli, "_cli_runtime", lambda *_a, **_k: ag_rt)
@@ -1641,24 +1639,72 @@ def test_cs_delegated_agent_credential_switch_and_unconfirmed_stop(
         ag_rt.mutate(lambda d: d["reservations"][ag_id].update(status="claimed", cleanup_pending=False))
         with monkeypatch.context() as mp_m:
             mp_m.setattr(sr, "time", simulated_host_time)
-            mp_m.setattr(sr, "_STOP_CONFIRM_WAIT_S", 0.02, raising=False)
-            mp_m.setattr(sr, "_QUIT_EXIT_WAIT_S", 0.02, raising=False)
             mp_m.setattr(process_ownership, "pid_state", lambda _pid: "alive")
             mp_m.setattr(sr, "terminate_owned_process", lambda _: pytest.fail("delegation must never kill"))
             res_mcp_stop = mcp.stop_owned_games(types.SimpleNamespace(client=types.SimpleNamespace(session_runtime=ag_rt)))
             assert len(res_mcp_stop) == 1 and res_mcp_stop[0]["ok"] is False and res_mcp_stop[0]["reason"] == "stop_cleanup_unconfirmed"
 
 
-def test_cs_cli_slot_lock_recheck_compares():
-    from vnflight import cli, handlers, launch_isolation, lib, mcp, process_ownership, session_runtime as sr
+@pytest.mark.parametrize(
+    "label,after_record,expected_rc",
+    [
+        ("unchanged", {"slot_id": 1, "game_id": "fixture1", "reservation_id": "R1", "launch_id": "L1", "game_pid": 4242, "registered_at": 100.0}, 0),
+        ("exited", {"slot_id": 1, "game_id": "fixture1", "reservation_id": "R1", "launch_id": "L1"}, 0),
+        ("changed_pid", {"slot_id": 1, "game_id": "fixture1", "reservation_id": "R1", "launch_id": "L1", "game_pid": 4343, "registered_at": 100.0}, 1),
+        ("changed_registered_at", {"slot_id": 1, "game_id": "fixture1", "reservation_id": "R1", "launch_id": "L1", "game_pid": 4242, "registered_at": 200.0}, 1),
+        ("reregistered", {"slot_id": 1, "game_id": "fixture1", "reservation_id": "R1", "launch_id": "L1", "game_pid": 4343, "registered_at": 200.0}, 1),
+        ("changed_launch_id", {"slot_id": 1, "game_id": "fixture1", "reservation_id": "R1", "launch_id": "L2", "game_pid": 4242, "registered_at": 100.0}, 1),
+    ],
+)
+def test_cs_cli_slot_lock_recheck_compares_identity_after_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    after_record: dict[str, Any],
+    expected_rc: int,
+) -> None:
+    import contextlib
+    import io
+    import sys
+    from types import SimpleNamespace as NS
+    from vnflight import cli
 
-    # 6. CLI slot-lock recheck compares slot identity only, ignoring game_pid/registered_at exit removal while catching re-registration.
-    if hasattr(cli, "_slot_lock_identity"):
-        base_rec = {"slot_id": 1, "game_id": "fixture1", "launch_id": "L1", "game_pid": 4242, "registered_at": 100.0}
-        exited_rec = {"slot_id": 1, "game_id": "fixture1", "launch_id": "L1"}
-        rereg_rec = {"slot_id": 1, "game_id": "fixture1", "launch_id": "L2", "game_pid": 4343, "registered_at": 200.0}
-        assert cli._slot_lock_identity(base_rec) == cli._slot_lock_identity(exited_rec)
-        assert cli._slot_lock_identity(base_rec) != cli._slot_lock_identity(rereg_rec)
+    before_record = {
+        "slot_id": 1,
+        "game_id": "fixture1",
+        "reservation_id": "R1",
+        "launch_id": "L1",
+        "game_pid": 4242,
+        "registered_at": 100.0,
+    }
+    records = iter([before_record, after_record])
+    seen: list[str] = []
+
+    @contextlib.contextmanager
+    def fake_invocation(*_args: Any, **_kwargs: Any):
+        seen.append("lock")
+        yield
+
+    def fake_resolve(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        seen.append("resolve")
+        return next(records)
+
+    def fake_state_handler(*_args: Any) -> int:
+        seen.append("read")
+        return 0
+
+    session = NS(slot_prefix="/1", resolve_slot_info=fake_resolve)
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "argv", ["vnflight", "state"])
+    monkeypatch.setattr(cli, "_select_cli_session", lambda *_a, **_kw: session)
+    monkeypatch.setattr(cli, "ClientState", lambda *_a, **_kw: NS(invocation=fake_invocation))
+    monkeypatch.setattr(cli, "default_state_dir", lambda: ".")
+    monkeypatch.setitem(cli.COMMAND_MAP, "state", fake_state_handler)
+    with contextlib.redirect_stdout(output):
+        rc = cli.main()
+    assert rc == expected_rc, (label, rc, output.getvalue())
+    expected_events = ["resolve", "lock", "resolve"] + (["read"] if expected_rc == 0 else [])
+    assert seen == expected_events, (label, seen)
+    assert ("Selected slot changed" in output.getvalue()) is (expected_rc != 0)
 
 
 def test_cs_slot_manager_process_verification_and_cleanup_emptiness(tmp_path: Path):
@@ -4323,3 +4369,413 @@ def test_cr_lso_replacement_reports_slot_and_stop_whether_or_not_it_attaches(
         assert 'wait()' not in text
     else:
         assert 'wait()' in text
+
+
+def test_directory_sync_follows_replace_and_failure_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vnflight import credentials as cred_mod
+
+    path = tmp_path / "s.json"
+    binding = CredentialBinding("http://127.0.0.1:8385", "bridge-a")
+    cred_mod.update_session(path, lambda value: None, initial=cred_mod.new_session(binding))
+    calls: list[str] = []
+    real_replace = os.replace
+
+    def recorded_replace(source, target):
+        calls.append("replace")
+        real_replace(source, target)
+
+    def failed_sync(_directory):
+        calls.append("sync")
+        raise PermissionError("directory sync failed")
+
+    monkeypatch.setattr(cred_mod.os, "replace", recorded_replace)
+    monkeypatch.setattr(cred_mod, "_session_sync_directory", failed_sync)
+    with pytest.raises(PermissionError):
+        cred_mod.update_session(path, lambda value: value.update(launcher_token="written"))
+    assert calls == ["replace", "sync"]
+    assert cred_mod.load_session(path)["launcher_token"] == "written"
+
+
+def test_failed_session_mutation_leaves_file_untouched(tmp_path: Path) -> None:
+    from vnflight import credentials as cred_mod
+
+    path = tmp_path / "private" / "session.json"
+    binding = CredentialBinding("http://127.0.0.1:8385", "bridge-a")
+    reservation = {"game_id": "game-a", "slot_id": None, "slot_token": "x", "status": "pending"}
+    cred_mod.update_session(
+        path, lambda value: value["reservations"].update(a=reservation), initial=cred_mod.new_session(binding)
+    )
+    assert "a" in cred_mod.load_session(path)["reservations"]
+    before = path.read_bytes()
+
+    def failed_mutation(value):
+        value["reservations"].clear()
+        raise RuntimeError("interrupted update")
+
+    with pytest.raises(RuntimeError, match="interrupted update"):
+        cred_mod.update_session(path, failed_mutation)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["session", "operator"])
+def test_replacement_credential_file_is_protected_before_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    from vnflight import credentials as cred_mod
+
+    target = tmp_path / f"{kind}.json"
+    binding = CredentialBinding("http://127.0.0.1:8385", "bridge-a")
+    restricted: list[Path] = []
+    original = cred_mod.restrict_private_file
+
+    def restrict(path):
+        assert Path(path).read_bytes() == b""
+        original(path)
+        restricted.append(Path(path))
+
+    monkeypatch.setattr(cred_mod, "restrict_private_file", restrict)
+    for _ in range(2):
+        if kind == "session":
+            cred_mod.update_session(target, lambda value: None, initial=cred_mod.new_session(binding))
+        else:
+            cred_mod.write_private_document(target, {"token": "test-secret"})
+    assert len(restricted) == 2
+    assert target.is_file()
+
+
+@pytest.mark.parametrize("kind", ["session", "operator"])
+def test_privacy_failure_preserves_original_and_leaves_no_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    from vnflight import credentials as cred_mod
+
+    target = tmp_path / f"{kind}.json"
+    binding = CredentialBinding("http://127.0.0.1:8385", "bridge-a")
+
+    def write_once():
+        if kind == "session":
+            cred_mod.update_session(target, lambda value: None, initial=cred_mod.new_session(binding))
+        else:
+            cred_mod.write_private_document(target, {"token": "test-secret"})
+
+    write_once()
+    original = target.read_bytes()
+
+    def refused(path):
+        assert Path(path).read_bytes() == b""
+        raise PermissionError("ACL refused")
+
+    monkeypatch.setattr(cred_mod, "restrict_private_file", refused)
+    with pytest.raises(PermissionError, match="ACL refused"):
+        write_once()
+    assert target.read_bytes() == original
+    assert {p.name for p in tmp_path.iterdir()} == {target.name, target.name + ".lock", ".credential-admission.lock"}
+
+
+def test_retirement_unlinks_only_while_it_owns_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight import credentials as cred_mod
+
+    path = tmp_path / "gone.json"
+    with cred_mod.session_lock(path):
+        pass
+    lock_marker = Path(str(path) + ".lock")
+    native_unlink = Path.unlink
+    observed: list[bool] = []
+
+    def checked_unlink(target, *args, **kwargs):
+        if target == lock_marker:
+            with pytest.raises(cred_mod.SessionLockTimeout):
+                with cred_mod._session_file_lock(tmp_path / ".credential-admission", 0):
+                    pytest.fail("retirement does not own admission")
+            observed.append(True)
+        return native_unlink(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", checked_unlink)
+    assert cred_mod.prune_session_lock(path)
+    assert observed == [True]
+
+
+def test_mutation_opens_its_lock_only_under_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight import credentials as cred_mod
+
+    path = tmp_path / "new.json"
+    lock_marker = Path(str(path) + ".lock")
+    native_open = os.open
+    observed: list[bool] = []
+
+    def checked_open(target, *args, **kwargs):
+        if Path(target) == lock_marker:
+            with pytest.raises(cred_mod.SessionLockTimeout):
+                with cred_mod._session_file_lock(tmp_path / ".credential-admission", 0):
+                    pytest.fail("writer opens a disposable inode outside admission")
+            observed.append(True)
+        return native_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    with cred_mod.session_lock(path):
+        pass
+    assert observed == [True]
+
+
+class _LocalClaimSession:
+    def __init__(self, path: Path, identity: str, data_dir: Path, status: str = "pending", principal=None):
+        import copy
+        from vnflight.credentials import Principal
+
+        self.path = path
+        self.data_dir = data_dir
+        self.principal = Principal.OPERATOR if principal is None else principal
+        self._copy = copy.deepcopy
+        self.document = {"reservations": {identity: {"status": status, "game_id": "tq", "slot_id": 3}}}
+
+    def refresh(self):
+        return self._copy(self.document)
+
+    def mutate(self, change):
+        change(self.document)
+
+
+def _setup_earlier_claim_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from vnflight import launch_execution as execution
+    from vnflight.credentials import new_session, write_private_document
+    from vnflight.launch_isolation import plan_launch
+
+    monkeypatch.setattr(execution, "_install_claim_directory", lambda: tmp_path / "claims")
+    exe = tmp_path / "Player Game" / "game.exe"
+    (exe.parent / "game" / "saves").mkdir(parents=True)
+    exe.touch()
+    data = tmp_path / "data"
+    old_path = data / "sessions" / "operator" / "old.json"
+    document = new_session(CredentialBinding("http://127.0.0.1:8385", "old-bridge"))
+    document["reservations"]["old"] = {"game_id": "tq", "slot_id": 3, "slot_token": "synthetic", "status": "claimed"}
+    write_private_document(old_path, document)
+    return execution, lambda: plan_launch('"' + str(exe) + '"', handoff="environment"), data, old_path
+
+
+def test_claim_held_by_earlier_local_session_names_stop_command_and_matches_case_insensitively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, make_plan, data, old_path = _setup_earlier_claim_env(tmp_path, monkeypatch)
+    earlier = _LocalClaimSession(old_path, "old", data, "claimed")
+    execution.execute_plan(make_plan(), earlier, "old", lambda *_: (os.getpid(), ""))
+    current = _LocalClaimSession(data / "sessions" / "operator" / "new.json", "new", data)
+    with pytest.raises(CredentialError) as refused:
+        execution.execute_plan(make_plan(), current, "new", lambda *_: pytest.fail("spawn"))
+    message = str(refused.value)
+    assert "earlier session in this data folder" in message
+    norm_old = os.path.normcase(os.path.realpath(old_path))
+    assert execution.stop_command_for(norm_old, "tq") in message
+    assert execution.local_session_running(current, "TQ") == (norm_old, 3)
+    assert execution.local_session_running(current, "other") is None
+    assert execution.local_session_running(earlier, "tq") is None
+
+
+def test_claim_from_another_data_folder_keeps_operator_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, make_plan, data, old_path = _setup_earlier_claim_env(tmp_path, monkeypatch)
+    earlier = _LocalClaimSession(old_path, "old", data, "claimed")
+    execution.execute_plan(make_plan(), earlier, "old", lambda *_: (os.getpid(), ""))
+    other = _LocalClaimSession(tmp_path / "elsewhere" / "new.json", "new", tmp_path / "elsewhere")
+    with pytest.raises(CredentialError, match="ask the operator") as refused:
+        execution.execute_plan(make_plan(), other, "new", lambda *_: pytest.fail("spawn"))
+    assert str(old_path) not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "before,never_ran",
+    [
+        ({"status": "pending", "game_id": "tq", "slot_id": 3}, True),
+        ({"status": "cancelled", "game_id": "tq", "slot_id": 3}, True),
+        ({"status": "claimed", "game_id": "tq", "slot_id": 3, "process": {"pid": 1}}, False),
+        ({"status": "pending", "game_id": "tq", "slot_id": 3, "process": {"pid": 1}}, False),
+        ({"status": "pending", "game_id": "tq", "slot_id": 3, "launch_file": {"path": "x"}}, False),
+    ],
+)
+def test_cli_stop_reports_no_game_running_across_reservation_states(
+    monkeypatch: pytest.MonkeyPatch, capsys, before: dict[str, Any], never_ran: bool
+) -> None:
+    import argparse
+    from types import SimpleNamespace as NS
+    from vnflight import cli, launch_execution as execution
+
+    runtime = NS(
+        selected=lambda _target: ("x", dict(before)),
+        refresh=lambda: {"reservations": {"x": dict(before)}},
+        binding=NS(bridge_url="http://127.0.0.1:1"),
+    )
+    monkeypatch.setattr(cli, "_cli_runtime", lambda *a, **k: runtime)
+    monkeypatch.setattr(cli, "stop_reservation", lambda *a, **k: 3)
+    monkeypatch.setattr(execution, "local_session_running", lambda _rt, _game: ("C:/data/old.json", 3))
+    args = argparse.Namespace(
+        game="tq", target_slot=None, bridge_only=False, abandon_unverified=False, json=True, quiet=False
+    )
+    state = NS(
+        data={},
+        save=lambda: None,
+        invalidate_continuation=lambda _key: None,
+        set_cursor=lambda *a: None,
+        set_deferred_events=lambda *a: None,
+        set_delivered_action_events=lambda *a: None,
+    )
+    assert cli.cmd_stop(args, state) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt.get("no_game_running", False) is never_ran
+    if never_ran:
+        assert receipt["running_elsewhere"]["session_file"] == "C:/data/old.json"
+
+
+def test_agent_and_private_sessions_never_see_another_session_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import secrets
+    from vnflight.credentials import Principal, agent_session_path, new_session, write_private_document
+
+    execution, make_plan, data, old_path = _setup_earlier_claim_env(tmp_path, monkeypatch)
+    holder = agent_session_path(data, secrets.token_hex(24))
+    document = new_session(CredentialBinding("http://127.0.0.1:8385", "bridge"), Principal.AGENT)
+    document["reservations"]["a"] = {"game_id": "tq", "slot_id": 1, "slot_token": "synthetic", "status": "claimed"}
+    write_private_document(holder, document)
+    agent_a = _LocalClaimSession(holder, "a", data, "claimed", Principal.AGENT)
+    execution.execute_plan(make_plan(), agent_a, "a", lambda *_: (os.getpid(), ""))
+    for caller in (
+        _LocalClaimSession(agent_session_path(data, secrets.token_hex(24)), "b", data, principal=Principal.AGENT),
+        _LocalClaimSession(data / "sessions" / "operator" / "new.json", "b", data),
+    ):
+        with pytest.raises(CredentialError, match="ask the operator") as refused:
+            execution.execute_plan(make_plan(), caller, "b", lambda *_: pytest.fail("spawn"))
+        assert "session-file" not in str(refused.value) and str(holder) not in str(refused.value)
+        assert execution.local_session_running(caller, "tq") is None
+
+
+def test_earlier_local_session_rejects_dotdot_escape_and_accepts_operator_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execution, _make_plan, data, old_path = _setup_earlier_claim_env(tmp_path, monkeypatch)
+    outside = data / "elsewhere" / "op.json"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(old_path.read_bytes())
+    caller = _LocalClaimSession(data / "sessions" / "operator" / "new.json", "new", data)
+    sneaky = str(data / "sessions" / "operator" / ".." / ".." / "elsewhere" / "op.json")
+    assert execution._earlier_local_session(caller, {"session": sneaky}) is None
+    assert execution._earlier_local_session(caller, {"session": str(old_path)}) == os.path.normcase(
+        os.path.realpath(old_path)
+    )
+
+
+def test_explicit_source_install_refuses_new_bytes_pinned_by_unsupported_manifest(tmp_path: Path) -> None:
+    import argparse
+    import hashlib
+    from vnflight import cli
+
+    game = tmp_path / "owned" / "game"
+    game.mkdir(parents=True)
+    (tmp_path / "vnflight.rpy").write_text("init python:\n    _vnf_shim_api = 1\n", encoding="utf-8")
+    source = tmp_path / "item.rpy"
+    source.write_bytes(b"# first release\n")
+    mod = {
+        "file": source.name,
+        "target": "vnf_item.rpy",
+        "requires_shim_api": 1,
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }
+    adapted = {"game_dir": "owned", "launch": "owned.exe", "mods": [{"source": source.name, "target": mod["target"]}]}
+    (tmp_path / "vnflight.json").write_text(
+        json.dumps({"mods_manifest": "manifest.json", "games": {"adapted": adapted}}), encoding="utf-8"
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"manifest_version": 1, "games": {"adapted": {"mods": [mod]}}}), encoding="utf-8")
+    args = argparse.Namespace(game="adapted", games_dir=str(tmp_path), yes=True, json=False)
+    assert cli.cmd_install_shim(args, None) == 0
+    assert (game / mod["target"]).read_bytes() == b"# first release\n"
+    source.write_bytes(b"# second release\n")
+    mod["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps({"manifest_version": 2, "games": {"adapted": {"mods": [mod]}}}), encoding="utf-8")
+    assert cli.cmd_install_shim(args, None) == 1
+    assert (game / mod["target"]).read_bytes() == b"# first release\n"
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_explicit_adapter_reads_contract_only_from_supported_manifest_version(tmp_path: Path, version: int) -> None:
+    import hashlib
+    from vnflight import lib
+
+    (tmp_path / "vnflight.rpy").write_text("init python:\n    _vnf_shim_api = 1\n", encoding="utf-8")
+    source = tmp_path / "item.rpy"
+    source.write_bytes(b"# local test adapter\n")
+    mod = {
+        "file": source.name,
+        "target": "vnf_item.rpy",
+        "requires_shim_api": 1,
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"manifest_version": version, "games": {"sample": {"mods": [mod]}}}), encoding="utf-8"
+    )
+    resolution = lib.resolve_game_mods(
+        {}, "sample", {"mods": [{"source": "item.rpy", "target": "vnf_item.rpy"}]}, tmp_path, shim_path=tmp_path / "vnflight.rpy"
+    )
+    if version == 1:
+        assert resolution.problems == [] and len(resolution.entries) == 1
+    else:
+        assert resolution.entries == [] and len(resolution.problems) == 1
+        assert "Unsupported adapter manifest_version 2" in resolution.problems[0]
+
+
+def test_cli_screenshot_failed_replace_keeps_previous_file_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import base64
+    import errno
+    from argparse import Namespace
+    from types import SimpleNamespace as NS
+    from vnflight import cli
+
+    target = tmp_path / "shot.png"
+    target.write_bytes(b"previous")
+    session = NS(screenshot=lambda: base64.b64encode(b"new frame").decode())
+    monkeypatch.setattr(cli, "_make_session", lambda _args, _state: session)
+    real_replace = os.replace
+
+    def failing_replace(_source, _destination):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cli.os, "replace", failing_replace)
+    args = Namespace(output=str(target), json=True)
+    assert cli.cmd_screenshot(args, None) == 1
+    assert target.read_bytes() == b"previous"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["shot.png"]
+    monkeypatch.setattr(cli.os, "replace", real_replace)
+    capsys.readouterr()
+    assert cli.cmd_screenshot(args, None) == 0
+    assert target.read_bytes() == b"new frame"
+
+
+def test_double_failed_continuation_save_collapses_to_one_note(capsys) -> None:
+    import errno
+    from argparse import Namespace
+    from types import SimpleNamespace as NS
+    from vnflight import cli
+
+    class Broken:
+        def __getattr__(self, _name):
+            def fail(*_args, **_kwargs):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            return fail
+
+    args = Namespace(json=True)
+    session = NS(bridge_url="http://127.0.0.1:1", slot_prefix="/1", cursor=0)
+    cli._save_session(session, args, Broken())
+    cli._save_session(session, args, Broken())
+    assert "No space left on device" in args._continuation_save_error
+    print(json.dumps({"success": True}))
+    assert cli._report_continuation_save_error(args, 0) == 1
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"success": True}
+    assert "The command ran" in err and "No space left on device" in err
+    with pytest.raises(OSError):
+        cli._save_session(session, Namespace(json=True), Broken(), strict=True)
+    assert cli._report_continuation_save_error(Namespace(), 0) == 0

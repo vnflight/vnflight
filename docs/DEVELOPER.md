@@ -80,7 +80,7 @@ instance and timeline binding.
 Modules under `src/vnflight/`:
 
 - `bridge.py` (`slot_manager.py`, `bridge_http.py`, `slot_transactions.py`, `slot_admission.py`, `slot_ingest.py`): the HTTP server, game state, slots, transcript and command journal.
-- `handlers.py` (`read_handlers.py`, `wait_handlers.py`, `act_handlers.py`, `lifecycle_handlers.py`, `navigation_handlers.py`, `wait_reconcile.py`): shared gameplay handlers and tool dispatch facade. CLI wait, state, actions, input, save/load, profiles, and command receipts use these handlers. CLI adapters own argument parsing, process lifetime, output, and durable session checkpoints; discovery, installation, and read-only diagnostics still use library helpers directly.
+- `handlers.py` (`read_handlers.py`, `wait_handlers.py`, `act_binding_handlers.py`, `act_settle_handlers.py`, `act_handlers.py`, `lifecycle_handlers.py`, `navigation_handlers.py`, `wait_reconcile.py`): shared gameplay handlers and tool dispatch facade. CLI wait, state, actions, input, save/load, profiles, and command receipts use these handlers. CLI adapters own argument parsing, process lifetime, output, and durable session checkpoints; discovery, installation, and read-only diagnostics still use library helpers directly.
 - `cli.py` (`cli_install.py`, `cli_parser.py`): argument parsing, installation commands, and text/JSON rendering for every verb.
 - `mcp.py`: the MCP server; a tool table with capabilities that maps onto `handlers.py`.
 - `client.py` (`client_decisions.py`): the Python client for the bridge (cursor, polling, command submission, slot attachment).

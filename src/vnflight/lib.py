@@ -8,7 +8,6 @@ decomposed launch-lock, client-state, and game-discovery modules.
 from __future__ import annotations
 
 from .process_ownership import pid_state
-from .jsonl_store import JsonlStore
 
 import hashlib
 import json
@@ -32,32 +31,20 @@ from typing import Any, Dict, List, Optional, Tuple
 # one (build_vnflight.py now fails on duplicate top-level names).
 from .log_retention import note_owned_log, prune_owned_logs
 from .client import (
-    normalize_bridge_url,
     bridge_urlopen,
 )
 from .launch_lock import (
     LAUNCH_FILE_NAME,
-    LAUNCH_RECEIPT_PREFIX,
-    LAUNCH_CLAIM_WAIT,
-    LAUNCH_CLAIM_POLL,
     LAUNCH_CLAIM_FRESH_HORIZON,
     LAUNCH_LOCK_SUFFIX,
-    LAUNCH_LOCK_POLL,
-    LAUNCH_LOCK_ACQUIRE_WAIT,
-    _launch_tmp_counter,
-    _launch_write_locks,
-    _launch_write_locks_guard,
     _launch_file_game_dir,
     _launch_file_awaiting_claim,
     _launch_receipt_path,
-    _prune_stale_launch_receipts,
     _launch_tmp_path,
-    _launch_write_lock,
     _try_launch_file_lock,
     _acquire_launch_lockfile,
     _release_launch_lockfile,
     _remove_launch_file_if_owned,
-    _await_launch_claim,
     _write_launch_file,
     _write_launch_payload,
     _probe_launch_file_writable,
@@ -70,47 +57,28 @@ from .client_state import (
 from .game_discovery import (
     CONFIG_FILENAME,
     IS_WINDOWS,
-    winreg,
-    _GAME_SCRIPT_SUFFIXES,
-    _CONFIG_NUMBER,
-    _CONFIG_FILE_FIELDS,
-    _CONFIG_GAME_FIELDS,
     MODS_MANIFEST_KEY,
-    MODS_SNAPSHOT_KEY,
-    BRIDGE_CONFIG_KEYS,
     OPERATOR_SETTING_REASONS,
     _find_project_root,
     shim_source_path,
     _config_validation_error,
-    _config_json_pairs,
     _load_config_with_error,
     _load_config,
     pinned_mods_snapshot,
-    ModResolution,
     _resolve_manifest_path,
     _explicit_adapter_metadata,
     resolve_game_mods,
-    describe_game_mods,
-    _briefing_summary,
-    _read_briefing_file,
-    _read_briefing,
     resolve_operator_policy,
     playback_profile_settings,
     _operator_binding_policy,
-    _operator_setting,
     extract_bridge_config,
     discover_games,
-    _build_auto_launch_cmd,
     _discover_sdks,
     _protocol_launch_url,
     split_windows_command_line,
     _parse_launch_cmd,
     _find_steam_game_path,
-    _find_gog_game_path,
     _is_renpy_sdk_dir,
-    _configured_game_dir,
-    _missing_configured_game_dir,
-    _find_game_install_path_any,
     _find_game_install_path,
     install_path_problem,
 )
@@ -364,7 +332,6 @@ def default_state_dir() -> str:
     return str(data_dir)
 
 
-
 # ---------------------------------------------------------------------------
 # File utilities
 # ---------------------------------------------------------------------------
@@ -379,7 +346,6 @@ def _get_file_hash(path: Path) -> str:
         for chunk in iter(lambda: f.read(4096), b""):
             h.update(chunk)
     return h.hexdigest()
-
 
 
 #: The one line ``install-shim --always-on`` rewrites in the INSTALLED copy.
@@ -703,7 +669,6 @@ def stale_shim_error(game_id: str, games_dir: Optional[str] = None) -> Optional[
 def shim_warning(game_id: str, games_dir: Optional[str] = None) -> Optional[str]:
     """Convenience wrapper: just the warning. See ``shim_report``."""
     return shim_report(game_id, games_dir)[1]
-
 
 
 # ---------------------------------------------------------------------------

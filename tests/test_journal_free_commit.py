@@ -409,3 +409,24 @@ def test_reset_plan_does_not_alias_nested_live_data(tmp_path, monkeypatch):
     assert fields['requests_by_id'] == {}
     # A confirmed load is not retroactively reported as an undispatched one.
     assert ('queued_load', 'load') not in fields['_restoration_invalidations']
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows file sharing')
+def test_reader_releases_during_bounded_publication_retry(tmp_path, monkeypatch):
+    from vnflight import jsonl_store
+
+    manager, slot, game = live_slot(tmp_path)
+    reader = open(game._transaction_log_path, 'rb')
+    retries = []
+
+    def release_on_retry(_delay):
+        retries.append(_delay)
+        if not reader.closed:
+            reader.close()
+
+    monkeypatch.setattr(jsonl_store.time, 'sleep', release_on_retry)
+    try:
+        assert manager.free_with_status(slot) == (True, None)
+        assert len(retries) >= 1
+    finally:
+        reader.close()

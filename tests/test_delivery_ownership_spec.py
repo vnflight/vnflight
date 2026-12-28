@@ -2210,3 +2210,75 @@ def test_do_raw_act_preserves_prefetched_and_polled_unread_story(
             mp.setattr(cl2, "poll", lambda *_a, _s=story2, _r=rcp2, **_k: [_s, _r])
             assert cl2.command("act", _fresh_nonce="raw", _deadline=py_time.monotonic() + 1, target=1) is rcp2
         assert cl2._take_held_events() == [story2]
+
+
+def test_carry_story_keeps_rendered_status_rows_and_drops_bookkeeping(tmp_path: Path) -> None:
+    from vnflight.bridge import GameState
+    from vnflight.client import transcript_gap
+
+    rows = [
+        {"type": "choice_request", "id": "r1", "_seq": 1},
+        {"type": "request_resolved", "id": "r1", "value": "Go", "_seq": 2},
+        {"type": "narration", "text": "Line one.", "_seq": 3},
+        {"type": "notification", "text": "Achievement: The End", "_seq": 4},
+        {"type": "stats_update", "changed": {"gold": 9}, "previous": {"gold": 4}, "_seq": 5},
+        {"type": "inventory_update", "added": ["Key"], "_seq": 6},
+        {"type": "command_result", "nonce": "x", "command": "save", "_seq": 7},
+        {"type": "context", "context": "in_game", "_seq": 8},
+        {"type": "text_overlay", "text": "THE END", "_seq": 9},
+        {"type": "ending", "ending_id": "good", "_seq": 10},
+        {"type": "dialogue", "character": "A", "text": "Line two.", "_seq": 11},
+    ]
+    game = GameState(storage_dir=str(tmp_path))
+    game.transcript.extend(rows)
+    game.event_counter = max(row["_seq"] for row in rows)
+    try:
+        assert game.reset(source={"_shim_instance": "old", "carry_story": True})
+        kept = [row["_seq"] for row in game.transcript]
+        assert kept == [2, 3, 4, 5, 6, 9, 10, 11]
+        assert transcript_gap(1, game.transcript_floor, game.transcript_floor_reason) is None
+    finally:
+        game._durability.close(5)
+        game._close_log()
+
+
+@pytest.mark.parametrize(
+    "parked",
+    [
+        {"type": "notification", "text": "You received: Synthetic key"},
+        {"type": "user_choice", "choice": "Synthetic pick", "text": "Synthetic pick"},
+        {"type": "stats_update", "stats": {"gold": 5}},
+    ],
+)
+def test_carried_restart_shows_parked_non_story_rows_once(parked: dict[str, Any]) -> None:
+    import json as py_json
+    from vnflight.bridge import GameState
+    from vnflight.client import BridgeClient, preserve_prefetched_events
+
+    game = GameState()
+    try:
+        client = BridgeClient("http://127.0.0.1:1")
+
+        def get(path, params=None, timeout=3.0, **kw):
+            if path != "/state":
+                return 404, None
+            since = int((params or {}).get("since", 0))
+            return 200, py_json.loads(py_json.dumps(game.get_state(since=since), default=str))
+
+        client._get = get
+        client._refresh_dynamic_slot = lambda: None
+        client.poll(timeout=0.2, one_shot=True)
+        game.push_event({"type": "narration", "text": "Synthetic shown line."})
+        client.poll(timeout=0.2, one_shot=True)
+        game.push_event(dict(parked))
+        game.push_event({"type": "narration", "text": "Synthetic unread line."})
+        rows = game.get_state(since=client.cursor)["transcript"]
+        client.cursor = max(e["_seq"] for e in rows)
+        preserve_prefetched_events(client, rows)
+        assert game.reset(source={"_shim_instance": "old", "carry_story": True})
+        events = client.poll(timeout=0.2, one_shot=True) + client.poll(timeout=0.2, one_shot=True)
+        assert [(e.get("type"), e.get("_seq")) for e in events] == [(parked["type"], 2), ("narration", 3)]
+        assert not any(e.get("event_gap") for e in events)
+    finally:
+        game._durability.close(5)
+        game._close_log()

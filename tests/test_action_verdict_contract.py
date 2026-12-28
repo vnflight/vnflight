@@ -1,5 +1,5 @@
 """One execution verdict survives frontend and transport boundaries."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_handlers as _act_handlers, act_settle_handlers as _act_settle_handlers
 import shlex
 
 import pytest
@@ -97,7 +97,7 @@ def test_resync_retry_reply_loss_reports_latest_submission(agent_sessions, monke
                 raise RuntimeError('lost retry reply after admission')
         return answer
     monkeypatch.setattr(client, '_post', post)
-    monkeypatch.setattr(_act_handlers, '_run_resync_for_act_retry', lambda *a, **kw: dict(ok=True))
+    monkeypatch.setattr(_act_settle_handlers, '_run_resync_for_act_retry', lambda *a, **kw: dict(ok=True))
     # This checks the retry's identity/outcome, not HTTP latency. Allow the
     # threaded bridge to complete both submissions on a loaded test host.
     result = handlers.handle_act(ctx, dict(target='Left', wait=True, timeout=5))

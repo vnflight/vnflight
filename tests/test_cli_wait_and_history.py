@@ -364,3 +364,54 @@ def test_a_restart_during_poll_all_without_its_history_is_reported_incomplete(
     else:
         assert "only the tail" in captured.out and "could not be read" in captured.out
         assert "Retry poll --all" in captured.err
+
+
+from scripted_game import game, running_bridge  # noqa: E402, F401
+
+
+def test_cli_wait_at_title_prints_once_and_exits(game, monkeypatch):
+    import argparse
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    from clock_helpers import CLI_CLOCK_MODULES, HANDLER_CLOCK_MODULES, install_clock
+    from vnflight import client as client_mod, handlers
+
+    clock = SimpleNamespace(now=1000.0)
+    clock.monotonic = lambda: clock.now
+    clock.time = lambda: clock.now
+    clock.sleep = lambda delay: setattr(clock, "now", clock.now + delay)
+    install_clock(monkeypatch, clock, (*CLI_CLOCK_MODULES, *HANDLER_CLOCK_MODULES, client_mod))
+
+    g = game("title-cli-loop")
+    buttons = [
+        {"id": f"main_menu:{label}", "screen": "main_menu", "label": label, "actions": [action], "action_strs": [action], "index": i}
+        for i, (label, action) in enumerate((("Start", "Start"), ("Load", "ShowMenu"), ("Quit", "Quit")), 1)
+    ]
+    g.ev("context", context="main_menu")
+    g.ev("screen_content", texts=["The Question"], buttons=buttons, screens=["main_menu"], main_menu=True, choices_covered=False, modal_screens=[])
+    prev = vf._TEXT_INTERFACE[0]
+    vf.set_text_interface("cli")
+    rounds = []
+    real_handle_tool = cli.handle_tool
+
+    def counted_handle_tool(ctx, name, params):
+        res = real_handle_tool(ctx, name, params)
+        rounds.append(res)
+        return res
+
+    try:
+        monkeypatch.setattr(cli, "handle_tool", counted_handle_tool)
+        monkeypatch.setattr(cli, "_cli_context", lambda _session, _args: g.ctx)
+        monkeypatch.setattr(cli, "_save_session", lambda *_a, **_k: None)
+        args = argparse.Namespace(json=False, quiet=False, verbose=False, format=None, all=False)
+        output = io.StringIO()
+        started = clock.now
+        with contextlib.redirect_stdout(output):
+            assert cli._perform_wait(g.client, args, None, None) == 0
+        assert len(rounds) == 1, rounds
+        assert handlers.wait_reached_stop(rounds[0]), rounds[0]
+        assert clock.now - started < 8.0, clock.now - started
+        assert output.getvalue().count("title screen") == 1, output.getvalue()
+    finally:
+        vf.set_text_interface(prev)

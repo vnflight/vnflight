@@ -1526,3 +1526,316 @@ def test_st_transport_recovery_fields_have_usable_types(fields: dict[str, Any]) 
     finally:
         game._durability.close()
         game._close_log()
+
+
+def test_later_compaction_incident_is_visible_without_flooding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import vnflight.bridge as module
+
+    game = GameState(storage_dir=str(tmp_path))
+    try:
+        game.configure_identity(1, "owned", 1)
+        assert game._persist_transaction_meta()
+        now, messages = [100.0], []
+        monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(module, "diagnostic", lambda message, **kw: messages.append(message))
+        for _ in range(10):
+            game._log_refused_journal_compaction("first incident")
+        assert len(messages) == 1
+        now[0] += 61
+        game._log_refused_journal_compaction("still unreadable")
+        assert len(messages) == 2
+        game._MAX_TRANSACTION_JOURNAL_BYTES = 1
+        game._maybe_rewrite_transaction_journal()
+        game._log_refused_journal_compaction("new incident")
+        assert len(messages) == 3
+    finally:
+        game._durability.close(5)
+        game._close_log()
+
+
+def test_load_retry_while_its_generation_is_pending_is_uncertain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight.bridge import TransactionJournalError
+    from vnflight.reservations import Busy
+
+    game = GameState(storage_dir=str(tmp_path))
+    game.configure_identity(1, "owned", 1)
+    event = {"type": "game_resumed", "reason": "load", "restore_id": "load-once"}
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(game, "_persist_transaction_meta", lambda **kwargs: False)
+            with pytest.raises(TransactionJournalError):
+                game.push_event(event)
+            with pytest.raises(Busy) as replay:
+                game.push_event(event)
+            assert not replay.value.not_applied
+    finally:
+        game.retry_journal()
+        game._durability.barrier(5)
+        game._durability.close(5)
+        game._close_log()
+
+
+def test_direct_load_retry_keeps_cancelled_command_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight.reservations import Busy
+
+    game = GameState(storage_dir=str(tmp_path))
+    try:
+        game.configure_identity(1, "owned", 1)
+        assert game.submit_command({"name": "advance", "nonce": "queued"})[0]
+        with monkeypatch.context() as patch:
+            def busy():
+                raise Busy()
+
+            patch.setattr(game, "_flush_log", busy)
+            with pytest.raises(Busy):
+                game.push_event({"type": "game_resumed", "reason": "load", "restore_id": "owned-load"})
+        assert game.reset_generation == 1
+        game.retry_journal()
+        game._durability.barrier(5)
+        assert game._generation_fence is None
+        receipts = [e for e in game.transcript if e.get("nonce") == "queued" and e.get("type") == "command_result"]
+        assert len(receipts) == 1 and receipts[0]["success"] is False
+    finally:
+        game._durability.close(5)
+        game._close_log()
+
+
+def test_automatic_retry_cannot_publish_a_direct_load_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    game = GameState(storage_dir=str(tmp_path))
+    game.configure_identity(1, "owned", 1)
+    entered, release, duplicate = threading.Event(), threading.Event(), threading.Event()
+    original = game._push_event_serialized
+    errors: list[BaseException] = []
+
+    def held_completion(event, **kwargs):
+        if entered.is_set():
+            duplicate.set()
+        else:
+            entered.set()
+            assert release.wait(5)
+        return original(event, **kwargs)
+
+    monkeypatch.setattr(game, "_push_event_serialized", held_completion)
+
+    def do_load():
+        try:
+            game.push_event({"type": "game_resumed", "reason": "load", "restore_id": "single-load"})
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=do_load)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        game.retry_journal()
+        assert not duplicate.wait(0.2)
+    finally:
+        release.set()
+        thread.join(5)
+        game._durability.barrier(5)
+        game._durability.close(5)
+        game._close_log()
+    assert not thread.is_alive() and not errors
+    assert game.reset_generation == 1 and game._generation_fence is None
+    assert sum(e.get("restore_id") == "single-load" for e in game.transcript) == 1
+
+
+@pytest.mark.parametrize("operation", ["reset", "load", "batched_load"])
+def test_failed_generation_write_fences_load_and_batched_load_then_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from vnflight.bridge import SlotManager, TransactionJournalError
+    from vnflight.jsonl_store import JsonlStore
+    from vnflight.reservations import Busy
+
+    manager = SlotManager(storage_dir=str(tmp_path))
+    game = manager.get(manager.assign("owned_fixture"))
+    assert game.submit_command_with_ack({"name": "act", "args": {"index": 1}, "nonce": "live", "reset_generation": 0})[0]
+    path = Path(game._transaction_log_path)
+    sync = JsonlStore.sync
+    failed: list[dict[str, Any]] = []
+    outage = True
+    event = {"type": "game_resumed", "reason": "load", "restore_id": "restore-1"}
+
+    def fail_after_write(stream):
+        stream.flush()
+        last = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+        if outage and last.get("journal_type") == "act_transaction_meta":
+            failed.append(last)
+            raise OSError("owned fsync failure after a complete generation write")
+        sync(stream)
+
+    def _recovered():
+        rec = GameState()
+        rec._transaction_log_path = str(path)
+        rec._load_transaction_journal()
+        return rec
+
+    monkeypatch.setattr(JsonlStore, "sync", fail_after_write)
+    try:
+        if operation == "reset":
+            assert not game.reset()
+        elif operation == "load":
+            with pytest.raises(TransactionJournalError):
+                game.push_event(event)
+        else:
+            with game._durability.batch():
+                game.push_event(event)
+            with pytest.raises(Busy):
+                game._durability.barrier(0.1)
+        assert failed
+        with pytest.raises(Busy):
+            game.submit_command_with_ack({"name": "act", "args": {"index": 1}, "nonce": "too-early", "reset_generation": game.reset_generation})
+        assert game.consume_command() is None
+        assert not game._maybe_rewrite_transaction_journal()
+        assert game.transport_status()["reason"] == "generation_commit_pending"
+        game._persist_transaction_snapshot(dict(game._act_transactions["live"]))
+        assert game._generation_fence is not None
+        original_record = game._generation_fence.record.copy()
+        outage = False
+        game.retry_journal()
+        game._durability.barrier(5)
+        assert game._generation_fence is None
+        assert game.reset_generation == _recovered().reset_generation == 1
+        rows = [json.loads(row) for row in path.read_text(encoding="utf-8").splitlines()]
+        metas = [row for row in rows if row.get("journal_type") == "act_transaction_meta" and row.get("reset_generation") == 1]
+        assert len(metas) == 2 and metas[0] == metas[1]
+        assert metas[0]["timestamp"] == original_record["timestamp"]
+        if operation != "reset":
+            game.push_event({"type": "load_ready", "restore_id": "restore-1", "command_nonce": None, "pending_request": None, "game_state": {}, "screen_content": {}})
+            count = game.event_counter
+            game.push_event(event)
+            assert game.event_counter == count
+        assert game.submit_command_with_ack({"name": "act", "args": {"index": 1}, "nonce": "next", "reset_generation": 1})[0]
+        game._durability.barrier(5)
+        assert _recovered().get_action_transaction("next")["transaction_state"] == "accepted"
+        monkeypatch.setattr(game, "_MAX_TRANSACTION_JOURNAL_BYTES", 1)
+        assert game._maybe_rewrite_transaction_journal()
+        assert _recovered().get_action_transaction("next")["transaction_state"] == "accepted"
+    finally:
+        outage = False
+        game._durability.close(5)
+        game._close_log()
+
+
+def _st_make_retained_journal(tmp_path: Path):
+    state = GameState(storage_dir=str(tmp_path))
+    state.configure_identity(1, "owned-maint", 1234)
+    path = Path(state._transaction_log_path)
+    event = {"type": "narration", "text": "Unacked story line.", "_seq": 1}
+    assert state._persist_transaction_snapshot(
+        {"action_nonce": "retained", "action_id": 1, "revision": 1, "transaction_state": "settled", "drain_index": 0}
+    )
+    assert state._persist_transaction_event("retained", event)
+    return state, path, event
+
+
+def test_unacknowledged_history_compacts_off_caller_thread_without_losing_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from vnflight.durability import write_behind
+
+    state, path, event = _st_make_retained_journal(tmp_path)
+    state._load_transaction_journal()
+    record = dict(state._act_transactions["retained"])
+    for revision in range(2, 35):
+        record["revision"] = revision
+        assert state._persist_transaction_snapshot(record)
+    before = path.stat().st_size
+    monkeypatch.setattr(state, "_MAX_TRANSACTION_JOURNAL_BYTES", 1024)
+    caller_thread = threading.get_ident()
+    observed_threads: list[int] = []
+    rewrite = state._maybe_rewrite_transaction_journal.__wrapped__
+
+    @write_behind(required=False)
+    def observed(owner):
+        observed_threads.append(threading.get_ident())
+        return rewrite(owner)
+
+    monkeypatch.setattr(state, "_maybe_rewrite_transaction_journal", observed.__get__(state))
+    try:
+        state.retry_journal()
+        state._durability.barrier()
+        assert observed_threads and caller_thread not in observed_threads
+        assert path.stat().st_size < before / 2
+        recovered = GameState()
+        recovered._transaction_log_path = str(path)
+        recovered._load_transaction_journal()
+        result = recovered.get_action_transaction("retained")
+        assert result["events"] == [event]
+        assert recovered._act_transactions["retained"].get("drain_index", 0) == 0
+        assert result["transaction_state"] == "settled"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        snapshots = [row for row in rows if row["journal_type"] == "act_transaction"]
+        assert len(snapshots) == 1 and snapshots[0]["record"]["revision"] == 34
+        for _ in range(20):
+            state.retry_journal()
+        state._durability.barrier()
+        assert len(observed_threads) == 1
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+def test_optional_compaction_failure_does_not_block_later_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vnflight.durability import write_behind
+
+    state, path, _ = _st_make_retained_journal(tmp_path)
+    original = path.read_bytes()
+
+    @write_behind(required=False)
+    def broken(_owner):
+        raise RuntimeError("injected maintenance failure")
+
+    monkeypatch.setattr(state, "_maybe_rewrite_transaction_journal", broken.__get__(state))
+    try:
+        state.retry_journal()
+        state._durability.barrier()
+        assert state._durability.status()["optional_failures"] == 1
+        assert path.read_bytes() == original
+        with state._durability.batch():
+            state._persist_transaction_meta()
+        state._durability.barrier()
+        assert path.read_bytes().startswith(original)
+        assert state._journal_attempt["ok"]
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+def test_reader_refusing_replacement_skips_compaction_without_pausing_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    import vnflight.jsonl_store as jsonl_store
+    from host_spec_helpers import Clock
+
+    state, path, _ = _st_make_retained_journal(tmp_path)
+    clock = Clock()
+    monkeypatch.setattr(jsonl_store, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=clock.advance))
+    original = path.read_bytes()
+    monkeypatch.setattr(state, "_MAX_TRANSACTION_JOURNAL_BYTES", 10)
+    attempts: list[Any] = []
+
+    def held(_source, target):
+        attempts.append(target)
+        error = PermissionError(13, "The process cannot access the file")
+        error.winerror = 32
+        raise error
+
+    monkeypatch.setattr(jsonl_store.os, "replace", held)
+    try:
+        assert state._maybe_rewrite_transaction_journal.__wrapped__(state) is False
+        assert len(attempts) > 1
+        assert path.read_bytes() == original
+        assert state._journal_attempt["ok"]
+        with state._lock:
+            assert state._transport_status_locked()["state"] == "healthy"
+    finally:
+        state._durability.close()
+        state._close_log()

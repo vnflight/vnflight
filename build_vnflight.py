@@ -177,7 +177,9 @@ MODULE_ORDER = [
     "wait_reconcile.py", # Zero-callback wait reconciliation, render composition, input & rewind-landing kernel.
     "read_handlers.py",  # HandlerContext, shared delivery/timeline tracking & read-only handlers.
     "wait_handlers.py",  # Wait, story-handback, transcript-rescue & render-continuity handlers.
-    "act_handlers.py",   # Act, drag & adjust submission, settlement, retry & presentation handlers.
+    "act_binding_handlers.py",  # Action binding, presentation, story-window, timeout & consumed-delivery helpers.
+    "act_settle_handlers.py",   # Post-act settling, admission/verdict waiting, probe & recovery handlers.
+    "act_handlers.py",   # Act, drag & adjust pre-act resolution, submission, auto-retry & pipeline handlers.
     "lifecycle_handlers.py",  # Lifecycle (launch, stop, games, profile) & debug query handlers.
     "navigation_handlers.py", # Navigation, save/load, rewind-landing, input-text & screenshot handlers.
     "handlers.py",  # Shared CLI/MCP gameplay tool semantics.

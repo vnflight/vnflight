@@ -49,11 +49,12 @@ def slots(tmp_path):
             if self.path.startswith('/reservations/'):
                 identity = self.path.rsplit('/', 1)[-1]
                 match = next((row for row in records if row['game_launch_id'] == identity), None)
+                snapshot = dict(match, state='claimed') if match is not None else None
                 slot_reads.append(time.monotonic())
-                if match is None:
+                if snapshot is None:
                     self.reply({'error': 'ended'}, 403)
                 else:
-                    self.reply(dict(match, state='claimed'))
+                    self.reply(snapshot)
                 return
             if self.path.startswith('/slots'):
                 self.reply({'slots': records})
@@ -300,3 +301,52 @@ def test_launch_wait_uses_the_returned_slot(slots, monkeypatch, explicit):
     monkeypatch.setattr(cli, "_perform_wait", wait)
     cli.main()
     assert got == [("profile", "/2"), ("wait", "/2")]
+
+
+@pytest.mark.parametrize("change", ["exited", "reregistered"])
+def test_lock_recheck_compares_identity_only_across_processes(slots, change):
+    slots.records[0].update(game_pid=4242, registered_at=100.0)
+    owner = slots.start(1, "wait", "--timeout", "1")
+    slots.wait_entered(owner)
+    before = len(slots.slot_reads)
+    contender = slots.start("fixture1", "state")
+    deadline = time.monotonic() + 30
+    while len(slots.slot_reads) < before + 1:
+        assert time.monotonic() < deadline
+        assert contender.poll() is None, contender.communicate()
+        time.sleep(.01)
+    if change == "exited":
+        del slots.records[0]["game_pid"], slots.records[0]["registered_at"]
+    else:
+        slots.records[0].update(game_pid=4343, registered_at=200.0)
+    slots.release.set()
+    slots.finish(owner)
+    if change == "exited":
+        assert "Selected slot changed" not in slots.finish(contender)
+    else:
+        assert "Selected slot changed" in slots.finish(contender, expected=1)
+
+
+@pytest.mark.parametrize("seed", ["plain", "session"])
+def test_stop_fences_inflight_wait_with_session_scoped_row(slots, seed):
+    from credential_helpers import cli_state_key_for
+
+    session_file = Path(slots.directory) / "sessions" / "concurrency.json"
+    env = build_child_env(dict(os.environ), kind="agent", data_dir=slots.directory, session_file=session_file)
+    key = (
+        slots.url + "/1"
+        if seed == "plain"
+        else cli_state_key_for(SimpleNamespace(bridge_url=slots.url, slot_prefix="/1"), env)
+    )
+    state = ClientState(str(slots.directory))
+    state.set_cursor(key, 99)
+    state.set_deferred_events(key, [{"type": "narration", "text": "held"}])
+    state.save()
+    owner = slots.start(1, "wait", "--timeout", "10")
+    slots.wait_entered(owner)
+    slots.finish(slots.start(1, "stop", alias=True))
+    slots.release.set()
+    out, err = owner.communicate(timeout=30)
+    assert owner.returncode == 1 and "invalidated by stop" in err and "The command ran" in err
+    json.loads(out)
+    assert ClientState(str(slots.directory)).data[key].get("cursor", 0) == 0

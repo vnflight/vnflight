@@ -1056,3 +1056,97 @@ def test_ra_retention_reclaims_capacity_without_rebinding_old_credentials() -> N
         with pytest.raises(ReservationError) as foreign:
             core.status([("X-Slot-Token", tok)], "unrelated")
         assert foreign.value.status == 403
+
+
+def test_opaque_percent_encoded_reservation_id_and_surrogate_token_rejection() -> None:
+    from urllib.parse import quote
+
+    core = ReservationAuthority("bridge", "admin")
+    launcher = [("X-VNFLIGHT-Launcher-Token", core.mint_launcher([("X-VNFLIGHT-Admin-Token", "admin")])["launcher_token"])]
+    identity = "opaque/id?with#punctuation"
+    code, _ = core.create(
+        launcher,
+        game_id="echoes",
+        game_launch_id=identity,
+        slot_token="slot",
+        shim_token_hash=hashlib.sha256(b"shim-slot").hexdigest(),
+    )
+    assert code == 201
+    target = "/reservations/" + quote(identity, safe="")
+    assert core.authorize("GET", target, [("X-Slot-Token", "slot")]).game_launch_id == identity
+    assert core.authorize("POST", target + "/cancel", launcher).game_launch_id == identity
+    with pytest.raises(ReservationError) as bad:
+        core.create(
+            launcher,
+            game_id="echoes",
+            game_launch_id="bad-secret",
+            slot_token="\ud800",
+            shim_token_hash=hashlib.sha256(b"shim-bad").hexdigest(),
+        )
+    assert bad.value.status == 400
+
+
+def test_historical_archive_token_cannot_be_rebound_or_claim_live_routes() -> None:
+    core = ReservationAuthority("bridge", "admin")
+    launcher = [("X-VNFLIGHT-Launcher-Token", core.mint_launcher([("X-VNFLIGHT-Admin-Token", "admin")])["launcher_token"])]
+    slot_headers = [("X-Slot-Token", "slot")]
+    core.restore_archive_authority(
+        bridge_launch_id="old",
+        game_launch_id="prior",
+        slot_id=1,
+        token_hash=hashlib.sha256(b"slot").hexdigest(),
+    )
+    with pytest.raises(ReservationError) as conflict:
+        core.create(
+            launcher,
+            game_id="echoes",
+            game_launch_id="new",
+            slot_token="slot",
+            shim_token_hash=hashlib.sha256(b"shim-slot").hexdigest(),
+        )
+    assert conflict.value.status == 409
+    assert core.authorize("GET", "/1/transaction?bridge_launch_id=old&game_launch_id=prior&ack=true", slot_headers).historical
+    for method, route in (("GET", "/1/state"), ("GET", "/1/input-result?request_id=name")):
+        with pytest.raises(ReservationError) as err:
+            core.authorize(method, route, slot_headers)
+        assert err.value.status == 403
+    with pytest.raises(ReservationError) as claim_err:
+        core.claim(slot_headers, game_launch_id="prior", game_id="echoes", game_pid=123)
+    assert claim_err.value.status == 403
+
+
+def test_reused_routing_number_returns_410_and_shim_protocol_on_state_returns_400() -> None:
+    core = ReservationAuthority("bridge", "admin")
+    launcher = [("X-VNFLIGHT-Launcher-Token", core.mint_launcher([("X-VNFLIGHT-Admin-Token", "admin")])["launcher_token"])]
+    slot_headers = [("X-Slot-Token", "slot")]
+    shim_headers = [("X-VNFlight-Shim-Token", "shim-slot")]
+    core.create(launcher, game_id="echoes", game_launch_id="game", slot_token="slot", shim_token_hash=hashlib.sha256(b"shim-slot").hexdigest())
+    core.claim(shim_headers, game_launch_id="game", game_id="echoes", game_pid=123)
+    with pytest.raises(ReservationError) as proto_err:
+        core.authorize("GET", "/state", shim_headers + [("X-VNFlight-Shim-Protocol", "5")])
+    assert proto_err.value.status == 400
+    core.end(slot_headers, 1)
+    core.create(launcher, game_id="echoes", game_launch_id="second", slot_token="second-token", shim_token_hash=hashlib.sha256(b"shim-second").hexdigest())
+    core._slot_ids[1] = "second"
+    with pytest.raises(ReservationError) as gone:
+        core.authorize("POST", "/1/command", slot_headers)
+    assert gone.value.status == 410
+
+
+def test_cross_bridge_launcher_token_refused_and_capacity_replay_idempotent() -> None:
+    a = ReservationAuthority("a", "admin-a", capacity=130, max_slots=1)
+    b = ReservationAuthority("b", "admin-b")
+    launcher_a = [("X-VNFLIGHT-Launcher-Token", a.mint_launcher([("X-VNFLIGHT-Admin-Token", "admin-a")])["launcher_token"])]
+    with pytest.raises(ReservationError) as foreign:
+        b.create(launcher_a, game_id="echoes", game_launch_id="game", slot_token="slot", shim_token_hash=hashlib.sha256(b"shim-slot").hexdigest())
+    assert foreign.value.status == 403
+
+    for i in range(130):
+        identity, secret = str(i), f"slot-{i}"
+        _, rec = a.create(launcher_a, game_id="echoes", game_launch_id=identity, slot_token=secret, shim_token_hash=hashlib.sha256(f"shim-{secret}".encode()).hexdigest())
+        a.end([("X-Slot-Token", secret)], rec["slot_id"])
+        a.mark_result_unavailable(identity)
+    with pytest.raises(ReservationError) as cap_err:
+        a.create(launcher_a, game_id="x", game_launch_id="new", slot_token="new", shim_token_hash=hashlib.sha256(b"shim-new").hexdigest())
+    assert cap_err.value.status == 503 and cap_err.value.code == "reservation_capacity_exhausted"
+    assert a.create(launcher_a, game_id="echoes", game_launch_id="0", slot_token="slot-0", shim_token_hash=hashlib.sha256(b"shim-slot-0").hexdigest())[0] == 200

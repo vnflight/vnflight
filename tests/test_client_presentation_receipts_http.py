@@ -2,7 +2,7 @@
 
 The peer supplies protocol events, not native game execution.
 """
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_handlers as _act_handlers, act_settle_handlers as _act_settle_handlers
 from format_helpers import patch_text_interface
 import pytest
 
@@ -104,7 +104,7 @@ def test_public_screen_action_delivers_semantic_text_once(bridge, monkeypatch, p
         monkeypatch.setattr(client, "discard_rendered_action_transaction", prefetch_before_retiring)
     screen_settles = []
     settle_screen = handlers._settle_state_after_screen_action
-    monkeypatch.setattr(_act_handlers, "_settle_state_after_screen_action",
+    monkeypatch.setattr(_act_settle_handlers, "_settle_state_after_screen_action",
                         lambda *a, **k: screen_settles.append(1) or settle_screen(*a, **k))
     acted = act_with_peer(ctx, game, rows, event_type=event_type)
     waited = handlers.handle_tool(ctx, "wait", dict(timeout=.1))
@@ -207,6 +207,7 @@ def test_resync_does_not_replace_failed_act_evidence(bridge, monkeypatch):
 
     monkeypatch.setattr(client, "_post", post)
     monkeypatch.setattr(_act_handlers, "handle_state", state)
+    monkeypatch.setattr(_act_settle_handlers, "handle_state", state)
     result = handlers.handle_tool(ctx, "act", dict(target="1", wait=True, timeout=2))
     assert [command["name"] for command in sent] == ["act", "resync"]
     assert result["action_nonce"] == sent[0]["nonce"]
@@ -259,3 +260,171 @@ def test_unread_preclick_occurrence_precedes_receipt_and_native_result(bridge, e
     text = handlers.render_tool_result_text(result)
     assert text.index('A bell rings in town.') < text.index('Clicked') < text.index('Obtained: Rusty Key')
     assert text.count('A bell rings in town.') == text.count('Obtained: Rusty Key') == 1
+
+
+def test_carried_rows_held_but_unshown_are_shown_after_reset(bridge):
+    from credential_helpers import provision
+
+    client = provision(bridge, "carry-held")
+    game = bridge.slots.get(client.credential.binding.slot_id)
+    game.push_event({"type": "context", "context": "in_game"})
+    game.push_event({"type": "narration", "text": "Shown line."})
+    first = handlers.render_tool_result_text(handlers.handle_tool(handlers.HandlerContext(client), "wait", {"timeout": 1}))
+    assert "Shown line." in first
+    held = game.push_event({"type": "narration", "text": "Held line."})
+    client._hold_events([{"type": "narration", "text": "Held line.", "_seq": held}])
+    client.cursor = held
+    assert game.reset(source={"_shim_instance": "old", "carry_story": True})
+    ctx = handlers.HandlerContext(client)
+    shown = (
+        handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1}))
+        + handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1}))
+    )
+    assert "Shown line." not in shown
+    assert shown.count("Held line.") == 1
+
+
+def test_unread_carried_notification_and_text_overlay_render_once(bridge):
+    from credential_helpers import provision
+
+    client = provision(bridge, "carry-status")
+    game = bridge.slots.get(client.credential.binding.slot_id)
+    game.push_event({"type": "context", "context": "in_game"})
+    game.push_event({"type": "narration", "text": "Shown line."})
+    first = handlers.render_tool_result_text(handlers.handle_tool(handlers.HandlerContext(client), "wait", {"timeout": 1}))
+    assert "Shown line." in first
+    game.push_event({"type": "notification", "text": "Achievement unlocked"})
+    game.push_event({"type": "text_overlay", "text": "THE END"})
+    assert game.reset(source={"_shim_instance": "old", "carry_story": True})
+    ctx = handlers.HandlerContext(client)
+    shown = (
+        handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1}))
+        + handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1}))
+    )
+    assert "Shown line." not in shown
+    assert shown.count("Achievement unlocked") == 1 and shown.count("THE END") == 1
+
+
+def _dead_end_menu(state, option_disabled=True, travel_disabled=False):
+    item = {"label": "Time for us to go.", "is_disabled": option_disabled, "is_caption": False}
+    state.push_event({"type": "narration", "text": "The beast leaps toward the rock face."})
+    state.set_pending_request(
+        {
+            "type": "choice_request",
+            "id": "nest",
+            "full_items": [item],
+            "choices": [] if option_disabled else [item["label"]],
+            "timeline_serial": 1,
+        }
+    )
+    choice = {"id": "1", "index": 1, "choice_index": 1, "source": "choice", "type": "choice", "display_label": item["label"], "disabled": option_disabled}
+    travel = {
+        "id": "quick_menu:Travel",
+        "index": 2,
+        "source": "button",
+        "type": "nav",
+        "screen": "quick_menu",
+        "display_label": "Travel",
+        "action_names": ["Show"],
+        "action_strs": ["Show screen=map"],
+        "disabled": travel_disabled,
+    }
+    travel_btn = {
+        "id": "quick_menu:Travel",
+        "screen": "quick_menu",
+        "label": "Travel",
+        "actions": ["Show"],
+        "action_strs": ["Show screen=map"],
+        "is_disabled": travel_disabled,
+    }
+    state.push_event(
+        {
+            "type": "game_state",
+            "interactions": [choice, travel],
+            "screen_buttons": [travel_btn],
+            "choices": [] if option_disabled else [item["label"]],
+            "full_items": [item],
+        }
+    )
+
+
+def test_plain_wait_keeps_its_note_when_an_option_is_enabled(bridge):
+    from credential_helpers import provision
+
+    client = provision(bridge, "dead-end-enabled-option")
+    _dead_end_menu(bridge.slots.get(client.credential.binding.slot_id), option_disabled=False, travel_disabled=False)
+    ctx = handlers.HandlerContext(client)
+    handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0})
+    again = handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0}))
+    assert "Every listed option is disabled" not in again
+
+
+@pytest.mark.parametrize("interface,act_ref", [("mcp", "act()"), ("cli", "the CLI `act` command")])
+def test_disabled_only_wait_keeps_late_story_prefix_before_hint(bridge, interface, act_ref):
+    from credential_helpers import provision
+    from vnflight import format as vnflight_format
+
+    prev = vnflight_format._TEXT_INTERFACE[0]
+    vnflight_format.set_text_interface(interface)
+    try:
+        client = provision(bridge, f"dead-end-prefix-{interface}")
+        _dead_end_menu(bridge.slots.get(client.credential.binding.slot_id), option_disabled=True, travel_disabled=False)
+        ctx = handlers.HandlerContext(client)
+        first = handlers.render_tool_result_text(handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0}))
+        assert "Time for us to go." in first and "Travel" in first
+        reply = handlers.handle_tool(ctx, "wait", {"timeout": 1, "_min_wait": 0})
+        again = handlers.render_tool_result_text(reply)
+        expected_hint = f"Every listed option is disabled; use {act_ref} on one of the other controls shown."
+        assert expected_hint in again and "Nothing more is coming" not in again and "to continue" not in again
+        combined = handlers.render_tool_result_text(dict(reply, text="A hoofbeat."))
+        assert combined.index("A hoofbeat.") < combined.index(expected_hint), combined
+    finally:
+        vnflight_format.set_text_interface(prev)
+
+
+@pytest.mark.parametrize("output_format", ["text", "quiet", "json"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_advance_refusal_cannot_present_cached_menu_ahead_of_story(output_format, expired):
+    import json
+    import time
+    from test_public_play_properties import play_session
+    from vnflight import format as vnflight_format
+
+    prev = vnflight_format._TEXT_INTERFACE[0]
+    vnflight_format.set_text_interface("mcp")
+    try:
+        with play_session() as (ctx, delivered):
+            ctx.output_format = output_format
+            if expired:
+                ctx.client.state()
+                result = handlers._recover_advance_menu_race(
+                    ctx,
+                    {"success": False, "error": "A choice request is active; use act().", "reason": "choice_active"},
+                    {"_result_deadline": time.monotonic() - 1},
+                    command_name="advance",
+                )
+            else:
+                result = handlers.handle_tool(ctx, "advance", {"timeout": 4})
+            assert result["success"] is False
+            assert not result.get("pending") and not result.get("buttons") and not result.get("controls")
+            assert "wait()" in result["pacing_guidance"]
+            assert delivered.empty()
+
+            story = ""
+            read = {}
+            for _ in range(20):
+                read = handlers.handle_tool(ctx, "wait", {"timeout": 0.2, "_min_wait": 0})
+                story = json.dumps(read.get("story")) if output_format == "json" else read.get("text", "")
+                if "Playing" in story:
+                    break
+                assert read.get("unread_story") is True, read
+                assert not read.get("pending") and not read.get("controls"), read
+                assert delivered.empty()
+            assert story.count("Playing") == 1 and len(read["controls"]) == 2
+            current = handlers.handle_tool(ctx, "state", {})
+            assert len(current["controls"]) == 2 and not current.get("unread_story")
+            acted = handlers.handle_tool(ctx, "act", {"target": "2", "wait": False})
+            assert not acted.get("error") and acted.get("ok") is not False
+            assert delivered.get(timeout=5) == (1, "2")
+    finally:
+        vnflight_format.set_text_interface(prev)

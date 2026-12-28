@@ -1,5 +1,5 @@
 """Echo-window, transcript-window, modal-overlay, and anomaly-visibility handler tests."""
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_handlers as _act_handlers, act_settle_handlers as _act_settle_handlers
 
 from credential_helpers import bound_act_command, scripted_credential
 
@@ -1534,14 +1534,14 @@ class TestActRecoveryStaleEcho:
             "_data": {"_pending_raw": {"id": stale_pending_id}},
         }
         monkeypatch.setattr(
-            _act_handlers, "_wait_for_rendered_state_change",
+            _act_settle_handlers, "_wait_for_rendered_state_change",
             lambda *a, **k: dict(stale_state))
         wait_result = {
             "text": "The scene actually moved on.",
             "_data": {},
         }
         monkeypatch.setattr(
-            _act_handlers, "handle_wait", lambda *a, **k: dict(wait_result))
+            _act_settle_handlers, "handle_wait", lambda *a, **k: dict(wait_result))
         out = handlers._recover_failed_act_after_advance(
             ctx, result, pre, ("sig",), {"target": "1"})
         return out
@@ -1573,7 +1573,7 @@ class TestActRecoveryStaleEcho:
             "_data": {"_pending_raw": {"id": "req-next"}},
         }
         monkeypatch.setattr(
-            _act_handlers,
+            _act_settle_handlers,
             "_wait_for_rendered_state_change",
             lambda *a, **k: dict(state_result),
         )
@@ -1587,7 +1587,7 @@ class TestActRecoveryStaleEcho:
                 "_data": dict(state_result["_data"]),
             }
 
-        monkeypatch.setattr(_act_handlers, "handle_wait", fake_wait)
+        monkeypatch.setattr(_act_settle_handlers, "handle_wait", fake_wait)
         out = handlers._recover_failed_act_after_advance(
             ctx,
             {
@@ -1614,7 +1614,7 @@ class TestActRecoveryStaleEcho:
         ctx = handlers.HandlerContext(client=client)
         captured = {}
         monkeypatch.setattr(
-            _act_handlers,
+            _act_settle_handlers,
             "_wait_for_rendered_state_change",
             lambda *a, **k: None,
         )
@@ -1623,7 +1623,7 @@ class TestActRecoveryStaleEcho:
             captured.update(params)
             return {"text": "The dialogue that raced the failed act.", "_data": {}}
 
-        monkeypatch.setattr(_act_handlers, "handle_wait", fake_wait)
+        monkeypatch.setattr(_act_settle_handlers, "handle_wait", fake_wait)
         out = handlers._recover_failed_act_after_advance(
             ctx,
             {
@@ -1663,16 +1663,16 @@ def test_settle_keeps_scoped_transaction_after_plain_story_promotion(
     }
 
     plain = {"text": "The opening continues.", "_data": {}}
-    monkeypatch.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: dict(scoped))
+    monkeypatch.setattr(_act_settle_handlers, "handle_wait", lambda *_a, **_k: dict(scoped))
 
     def promote_plain(_ctx, result, _params, _wait_result, _settle=None):
         handlers._merge_newer_render(result, dict(plain), keep_story=True)
         return dict(plain)
 
     monkeypatch.setattr(
-        _act_handlers, "_drain_story_entry_wait_after_action", promote_plain)
+        _act_settle_handlers, "_drain_story_entry_wait_after_action", promote_plain)
     monkeypatch.setattr(
-        _act_handlers, "_drain_story_gap_after_choice_action",
+        _act_settle_handlers, "_drain_story_gap_after_choice_action",
         lambda _ctx, _result, _params, wait_result, _settle=None: wait_result,
     )
 
@@ -1723,7 +1723,7 @@ def test_settle_binds_act_presentation_drains_to_scoped_action(monkeypatch):
         }},
     }
     monkeypatch.setattr(
-        _act_handlers, "handle_wait", lambda *_a, **_k: dict(scoped))
+        _act_settle_handlers, "handle_wait", lambda *_a, **_k: dict(scoped))
     drain_params = []
 
     def capture_drain(_ctx, _result, params, wait_result, _settle=None):
@@ -1731,9 +1731,9 @@ def test_settle_binds_act_presentation_drains_to_scoped_action(monkeypatch):
         return wait_result
 
     monkeypatch.setattr(
-        _act_handlers, "_drain_story_entry_wait_after_action", capture_drain)
+        _act_settle_handlers, "_drain_story_entry_wait_after_action", capture_drain)
     monkeypatch.setattr(
-        _act_handlers, "_drain_story_gap_after_choice_action", capture_drain)
+        _act_settle_handlers, "_drain_story_gap_after_choice_action", capture_drain)
     result = {
         "ok": True,
         "success": True,

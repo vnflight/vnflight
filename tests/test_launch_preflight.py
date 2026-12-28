@@ -96,26 +96,44 @@ def test_offline_cleanup_only_discards_an_intent_that_cannot_have_spawned(launch
     runtime.mutate(clear)
 
 
-@pytest.mark.parametrize("failure", ["game", "save_slot", "command", "timeout", "budget"])
-def test_private_mcp_launch_validates_before_stopping_existing_game(monkeypatch, failure):
+@pytest.mark.parametrize("failure,expected_error", [
+    ("game", "Game not found"),
+    ("save_slot", "Invalid save slot"),
+    ("command", "Game has no configured launch command"),
+    ("timeout", "greater than zero"),
+    ("budget", "transport window"),
+])
+def test_private_mcp_launch_validates_before_stopping_existing_game(
+    monkeypatch, tmp_path, failure, expected_error,
+):
+    import sys
+    from types import SimpleNamespace
     from vnflight import handlers
     from test_handlers import MockClient
     client = MockClient()
+    client.bridge_url = "http://127.0.0.1:1"
+    client.is_up = lambda **_kw: True
+    client.session_runtime = SimpleNamespace(data_dir=tmp_path, refresh=lambda: {"reservations": {}})
     ctx = handlers.HandlerContext(client)
     client.slot_prefix = "/old"
     calls = []
     monkeypatch.setattr(lifecycle_handlers, "handle_stop", lambda *a: calls.append("stop") or {"ok": True})
     ctx.hooks.run_cli = lambda *a, **k: calls.append("launch") or {"error": "unexpected"}
     monkeypatch.setattr(lib, "shim_report", lambda *a: (None, None))
-    monkeypatch.setattr(lib, "_find_game_install_path", lambda *a: Path("."))
+    monkeypatch.setattr(lib, "discover_games", lambda *a: [{
+        "id": "known",
+        "launch_cmd": "" if failure == "command" else f'"{sys.executable}"',
+        "handoff": "environment",
+    }])
+    monkeypatch.setattr(lib, "_find_game_install_path", lambda *a: tmp_path)
     params = {"game_id": "missing" if failure == "game" else "known", "_stop_existing": True}
     if failure == "save_slot":
         params["save_slot"] = "bad slot"
     if failure == "timeout":
         params["timeout"] = 0
     if failure == "budget":
-        params.update(timeout=600, _transport_deadline=time.monotonic()+100)
+        params.update(timeout=600, _transport_deadline=time.monotonic() + 100)
     result = handlers.handle_tool(ctx, "launch", params)
-    assert result.get("error")
+    assert expected_error in (result.get("error") or ""), result
     assert calls == []
     assert client.slot_prefix == "/old"

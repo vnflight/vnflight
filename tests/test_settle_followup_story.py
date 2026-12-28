@@ -5,7 +5,7 @@ for the next menu then promoted later narration over it, and the earlier
 lines were missing from the public result. Waits deliver journal
 occurrences, so every follow-up is additive. Story text replaced.
 """
-from vnflight import act_handlers as _act_handlers
+from vnflight import act_settle_handlers as _act_settle_handlers
 import time
 from unittest.mock import patch
 
@@ -38,7 +38,7 @@ def _act(waits):
         return queue.pop(0)
 
     from vnflight import wait_handlers as _wait_handlers
-    with patch.object(_act_handlers, 'handle_wait', wait), patch.object(_wait_handlers, 'handle_wait', wait):
+    with patch.object(_act_settle_handlers, 'handle_wait', wait), patch.object(_wait_handlers, 'handle_wait', wait):
         h._settle_wait_after_action(
             h.HandlerContext(client), result,
             dict(timeout=1, action_nonce='owned', _result_deadline=time.monotonic() + 1),
@@ -82,7 +82,7 @@ def test_a_load_slot_click_reads_on_into_the_loaded_save():
         return queue.pop(0) if queue else _render([], MENU)
 
     from vnflight import wait_handlers as _wait_handlers
-    with patch.object(_act_handlers, 'handle_wait', wait), patch.object(_wait_handlers, 'handle_wait', wait):
+    with patch.object(_act_settle_handlers, 'handle_wait', wait), patch.object(_wait_handlers, 'handle_wait', wait):
         h._settle_wait_after_action(
             h.HandlerContext(client), result,
             dict(timeout=3, action_nonce='owned', _result_deadline=time.monotonic() + 3),

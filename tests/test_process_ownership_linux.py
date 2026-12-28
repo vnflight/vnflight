@@ -133,3 +133,91 @@ def test_linux_launcher_freeze_requires_identity_and_unwinds_on_error(monkeypatc
             raise RuntimeError('census')
     assert operations == [(7, sig) for sig in expected]
     assert closed == [7]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="real Linux exec")
+def test_linux_shell_exec_is_same_owned_process_and_foreign_child_survives():
+    import time
+    from vnflight import process_ownership as po
+
+    child = subprocess.Popen(
+        ["/bin/sh", "-c", 'read go; exec "$1" -c "import time; time.sleep(60)"', "fixture", sys.executable],
+        stdin=subprocess.PIPE,
+    )
+    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        record = po.read_owned_process(child.pid)
+        child.stdin.write(b"go\n")
+        child.stdin.flush()
+        deadline = time.monotonic() + 5
+        while po.read_owned_process(child.pid)["executable"] == record["executable"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        current = po.read_owned_process(child.pid)
+        assert current["linux_start_ticks"] == record["linux_start_ticks"]
+        assert po.owned_process_state(record) == "alive"
+        assert po.terminate_owned_process(record)
+        child.wait(timeout=5)
+        assert foreign.poll() is None
+    finally:
+        for proc in (child, foreign):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux comm truncation")
+def test_linux_identity_tolerates_non_utf8_comm(monkeypatch):
+    from vnflight import process_ownership as po
+
+    original = Path.read_text
+    pid = os.getpid()
+
+    def read(path, *args, **kwargs):
+        if str(path) == "/proc/%s/stat" % pid:
+            assert kwargs.get("errors") == "replace"
+            return original(path, *args, **kwargs).replace("(", "(\ufffd", 1)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    record = po.read_owned_process(pid)
+    assert po.owned_process_state(record) == "alive"
+    assert po.pid_state(pid) == "alive"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real POSIX exec and PATH semantics")
+@pytest.mark.parametrize("mode", ["venv", "path"])
+def test_posix_real_launch_preserves_python_environment(tmp_path, monkeypatch, mode):
+    import venv
+    from vnflight import lib
+
+    venv_root = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(venv_root)
+    python = venv_root / "bin" / "python"
+    assert python.is_symlink()
+    (tmp_path / "python").write_text("not executable", encoding="utf-8")
+    children = []
+    popen = subprocess.Popen
+
+    def tracked(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", tracked)
+    env = dict(os.environ, PATH=str(python.parent) + os.pathsep + os.environ.get("PATH", ""))
+    command = "venv/bin/python" if mode == "venv" else "python"
+    try:
+        pid, error = lib._launch_subprocess(
+            [command, "-c", "import sys; from pathlib import Path; Path('prefix.txt').write_text(sys.prefix)"],
+            cwd=str(tmp_path),
+            environment=env,
+        )
+        assert pid is not None, error
+        assert children[0].wait(timeout=15) == 0
+        assert Path((tmp_path / "prefix.txt").read_text(encoding="utf-8")) == venv_root
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=10)

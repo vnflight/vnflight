@@ -1059,3 +1059,282 @@ class TestVersion:
         assert status == 200 and data["version"] == __version__
         status, data, _ = provisioned_bridge.get(f"/{slot_id}/status")
         assert status == 200 and data["version"] == __version__
+
+
+@pytest.mark.parametrize(
+    "route,body",
+    [
+        ("command", {"name": "advance", "nonce": "after-seal"}),
+        ("event", {"type": "narration", "text": "After seal"}),
+    ],
+)
+def test_reset_seal_contention_is_retryable(provisioned_bridge, monkeypatch, route, body):
+    fx = provisioned_bridge
+    slot = _assign_slot(fx)
+    game = fx.manager.get(slot)
+    entered, release = threading.Event(), threading.Event()
+    original = game._flush_transaction_events
+    results = []
+
+    def stalled():
+        entered.set()
+        assert release.wait(8)
+        return original()
+
+    def do_reset():
+        with fx.manager.authority.operation_lock(slot):
+            results.append(game.reset())
+
+    monkeypatch.setattr(game, "_flush_transaction_events", stalled)
+    thread = threading.Thread(target=do_reset)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        code, reply, _ = fx.post(f"/{slot}/{route}", body)
+        assert code == 503 and reply["error_class"] == "retry", reply
+        assert reply["retryable"] and reply["reason"] == "reservation_busy"
+    finally:
+        release.set()
+        thread.join(8)
+    assert not thread.is_alive() and results == [True]
+    assert fx.post(f"/{slot}/{route}", body)[0] == 200
+
+
+@pytest.mark.parametrize("error", ["target", "publication"])
+def test_global_reset_reports_new_fault_and_continues_other_slots(provisioned_bridge, monkeypatch, error):
+    from vnflight.bridge import GenerationTransitionError
+
+    fx = provisioned_bridge
+    first, second = _assign_slot(fx), _assign_slot(fx)
+    game = fx.manager.get(first)
+
+    def fail():
+        game._generation_fence.publication_failures = 2
+        raise (GenerationTransitionError("target") if error == "target" else RuntimeError("publication"))
+
+    monkeypatch.setattr(game, "_commit_generation_fence", fail)
+    code, body, _ = fx.post("/reset", {}, token=ADMIN_TOKEN)
+    assert code == 409 and body["error_reason"] == "generation_transition_failed", body
+    assert [row["outcome"] for row in body["slots"]] == ["generation_transition_failed", "reset"]
+    assert fx.manager.get(second).reset_generation == 1
+
+
+def test_mixed_global_reset_retains_identity_until_pending_slot_reconciles(provisioned_bridge, monkeypatch):
+    from vnflight.client import BridgeClient
+    from vnflight.credentials import Credential, CredentialBinding
+    from vnflight.reservations import Busy
+
+    fx = provisioned_bridge
+    slots = [_assign_slot(fx) for _ in range(3)]
+    first, busy, changed = [fx.manager.get(slot) for slot in slots]
+    url = "http://127.0.0.1:" + str(fx.port)
+    client = BridgeClient(url, credential=Credential("admin", CredentialBinding(url, fx.server.bridge_launch_id), ADMIN_TOKEN))
+    assert client.prepare_reset()
+    identity = client._pending_reset_id
+    assert changed.reset()
+
+    def blocked(*_args, **_kwargs):
+        raise Busy(not_applied=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(busy, "reset", blocked)
+        assert not client.reset_bridge()
+    assert client._pending_reset_id == identity
+    assert [row["outcome"] for row in client.last_reset_result["slots"]] == ["reset", "busy", "scope_changed"]
+    first.push_event({"type": "narration", "text": "Story after reset"})
+    assert not client.reset_bridge()
+    assert [row["outcome"] for row in client.last_reset_result["slots"]] == ["already_applied", "reset", "scope_changed"]
+    assert client._pending_reset_id is None
+    assert first.reset_generation == busy.reset_generation == changed.reset_generation == 1
+    assert first.transcript[-1]["text"] == "Story after reset"
+
+
+def test_http_load_retries_failed_memory_publication(provisioned_bridge, monkeypatch):
+    fx = provisioned_bridge
+    slot = _assign_slot(fx)
+    game = fx.manager.get(slot)
+    original = game._push_event_serialized
+    attempts = []
+
+    def fail_once(event, **kwargs):
+        if event.get("restore_id") == "memory-fault":
+            attempts.append(event)
+            if len(attempts) == 1:
+                raise RuntimeError("memory publication fault")
+        return original(event, **kwargs)
+
+    monkeypatch.setattr(game, "_push_event_serialized", fail_once)
+    code, reply, _ = fx.post(f"/{slot}/event", {"type": "game_resumed", "reason": "load", "restore_id": "memory-fault"})
+    assert code == 200, reply
+    assert len(attempts) == 2
+    assert game._generation_fence is None and game.reset_generation == 1
+    assert sum(row.get("restore_id") == "memory-fault" for row in game.transcript) == 1
+
+
+@pytest.mark.parametrize("global_reset", [False, True])
+def test_reset_blocked_by_pending_load_is_not_an_automatic_reset(provisioned_bridge, monkeypatch, global_reset):
+    from vnflight.bridge import TransactionJournalError
+
+    fx = provisioned_bridge
+    slot = _assign_slot(fx)
+    game = fx.manager.get(slot)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(game, "_persist_transaction_meta", lambda **kwargs: False)
+            with pytest.raises(TransactionJournalError):
+                game.push_event({"type": "game_resumed", "reason": "load", "restore_id": "pending-load"})
+            assert game._generation_fence.kind == "load"
+            if global_reset:
+                code, reply, _ = fx.post("/reset", {}, token=ADMIN_TOKEN)
+                assert reply["slots"] == [{"slot_id": slot, "outcome": "busy"}]
+            else:
+                code, reply, _ = fx.post(f"/{slot}/reset", {})
+                assert reply.get("pending") is not True
+            assert code == 503 and reply["outcome"] == "not_applied"
+            assert game.reset_generation == 0
+            assert game._generation_fence.kind == "load"
+    finally:
+        game.retry_journal()
+        game._durability.barrier(5)
+
+
+def _http_claim_shim(bridge_fx, slot, instance, replaces=None):
+    from credential_helpers import shim_request
+    from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
+
+    client = bridge_fx.clients[slot]
+    code, _ = shim_request(
+        client,
+        "POST",
+        client.bridge_url + "/slots/assign",
+        {
+            "game_id": client.fixture_game_id,
+            "game_pid": client.fixture_game_pid,
+            "launch_id": client.credential.binding.game_launch_id,
+            "shim_protocol_version": SHIM_PROTOCOL_VERSION,
+            "shim_instance": instance,
+            "replaces": replaces,
+        },
+    )
+    return code
+
+
+def _http_send_shim(bridge_fx, slot, instance, seq, *, route="event", kind="narration", **extra):
+    body = {"type": kind, "text": f"row-{seq}", "_shim_instance": instance, "_source_seq": seq, "_source_lane": "story"}
+    body.update(extra)
+    return bridge_fx.post(f"/{slot}/{route}", body)
+
+
+def _http_dispatched_act(bridge_fx, instance="previous", nonce="open-menu"):
+    slot = _assign_slot(bridge_fx)
+    gs = bridge_fx.manager.get(slot)
+    assert _http_claim_shim(bridge_fx, slot, instance, gs._shim_transport.instance) == 200
+    assert _http_send_shim(bridge_fx, slot, instance, 1, route="reset")[0] == 200
+    gs = bridge_fx.manager.get(slot)
+    ok, detail, _ = gs.submit_command_with_ack(
+        {"name": "act", "args": {"index": 1, "decision": gs.get_state()["decision"]}, "nonce": nonce, "reset_generation": gs.reset_generation}
+    )
+    assert ok, detail
+    assert gs.consume_command()["nonce"] == nonce
+    return slot, gs
+
+
+@pytest.mark.parametrize("receipt_first", [True, False])
+def test_compacted_tombstone_preserves_hover_and_unconfirmed_outcome(provisioned_bridge, receipt_first):
+    from vnflight.action_outcome import action_outcome
+
+    slot, gs = _http_dispatched_act(provisioned_bridge)
+    assert _http_claim_shim(provisioned_bridge, slot, "replacement", "previous") == 200
+
+    def receipt():
+        return _http_send_shim(
+            provisioned_bridge,
+            slot,
+            "previous",
+            2,
+            kind="command_result",
+            command="act",
+            nonce="open-menu",
+            success=False,
+            execution_pending=False,
+            reason="click_failed",
+            error="The click did not complete.",
+            mutation_may_have_applied=True,
+            target_hovered=True,
+            retry_safe=False,
+        )
+
+    def reset():
+        return _http_send_shim(provisioned_bridge, slot, "replacement", 1, route="reset")
+
+    for step in ((receipt, reset) if receipt_first else (reset, receipt)):
+        assert step()[0] == 200
+    record = gs.get_action_transaction("open-menu")
+    assert record["outcome_unconfirmed"] is True and not record.get("late_outcome_confirmed"), record
+    assert action_outcome(record) == "unconfirmed"
+    with gs._lock:
+        live = gs._act_transactions["open-menu"]
+        live["drain_index"] = gs._transaction_event_total(live)
+        assert gs._compact_transaction_locked(live)
+        tombstone = dict(live)
+    assert tombstone["mutation_may_have_applied"] is True and tombstone["target_hovered"] is True
+    assert action_outcome(tombstone) == "unconfirmed"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_receipt_fields_cannot_overwrite_bridge_receipt_bookkeeping(provisioned_bridge, replaced):
+    slot, gs = _http_dispatched_act(provisioned_bridge)
+    if replaced:
+        assert _http_claim_shim(provisioned_bridge, slot, "replacement", "previous") == 200
+    assert (
+        _http_send_shim(
+            provisioned_bridge,
+            slot,
+            "previous",
+            2,
+            kind="command_result",
+            command="act",
+            nonce="open-menu",
+            execution_pending=False,
+            success=True,
+            resolved_as="button",
+            receipt_position=["previous", 99],
+            retired_reason="from the receipt",
+            late_outcome_confirmed=False,
+        )[0]
+        == 200
+    )
+    record = gs.get_action_transaction("open-menu")
+    assert record["receipt_position"] == ["previous", 2]
+    assert record.get("retired_reason") != "from the receipt"
+    assert record.get("late_outcome_confirmed") is (True if replaced else None)
+    assert (
+        _http_send_shim(
+            provisioned_bridge,
+            slot,
+            "previous",
+            3,
+            kind="command_result",
+            command="act",
+            nonce="open-menu",
+            execution_pending=False,
+            success=False,
+            reason="native_exception",
+            error="Failed on return.",
+        )[0]
+        == 200
+    )
+    assert gs.get_action_transaction("open-menu")["transaction_state"] == "failed"
+
+
+def test_http_act_nonce_conflict_returns_409_and_keeps_original_transaction(provisioned_bridge):
+    slot = _assign_slot(provisioned_bridge)
+    client = provisioned_bridge.clients[slot]
+    command = {"name": "act", "args": {"index": 1}, "nonce": "same", "reset_generation": 0}
+    assert client._post("/command", command)[0] == 200
+    code, rejected = client._post("/command", dict(command, args={"index": 2}))
+    assert code == 409
+    assert rejected["reason"] == "act_retry_payload_mismatch"
+    gs = provisioned_bridge.manager.get(slot)
+    assert len(gs.pending_commands) == 1
+    assert gs.get_action_transaction("same")["submitted_target"] == 1

@@ -313,3 +313,319 @@ def test_stopping_owned_operator_bridge_keeps_identity_for_retirement(tmp_path, 
     runtime.stop_session_bridge(selected)
     assert paths[2].exists()
     assert runtime.prune_operator_sessions(tmp_path, CredentialBinding(URL, 'current')) == [binding.bridge_launch_id]
+
+
+def test_dead_checkpoint_stages_reaped_while_live_and_unrelated_files_remain(tmp_path):
+    import sys
+    from vnflight.jsonl_store import JsonlStore
+    from vnflight.lib import ClientState
+
+    state = ClientState(str(tmp_path))
+    script = (
+        "import os,sys; from vnflight.jsonl_store import JsonlStore; "
+        "fd,path=JsonlStore.stage(sys.argv[1]); os.write(fd,b'owned stage'); "
+        "os.close(fd); print(os.getpid()); print(path)"
+    )
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, state.path],
+        capture_output=True, text=True, check=True, env=env, timeout=15,
+    )
+    pid, dead_path = result.stdout.strip().splitlines()
+    dead = Path(dead_path)
+    legacy_dead = Path(state.path + ".tmp-" + pid + "-1")
+    legacy_dead.write_bytes(b"dead legacy checkpoint")
+    live_fd, live_path = JsonlStore.stage(state.path)
+    os.close(live_fd)
+    live = Path(live_path)
+    legacy_live = Path(state.path + ".tmp-" + str(os.getpid()) + "-2")
+    legacy_live.write_bytes(b"live checkpoint")
+    lock = tmp_path / "cli-owned-slot-test.lock"
+    lock.write_bytes(b"lock")
+    unrelated = tmp_path / "keep.tmp"
+    unrelated.write_bytes(b"unrelated")
+    state.set_cursor("owned", 4)
+    state.save()
+    assert not dead.exists() and not legacy_dead.exists()
+    assert live.exists() and legacy_live.read_bytes() == b"live checkpoint"
+    assert lock.read_bytes() == b"lock" and unrelated.read_bytes() == b"unrelated"
+    assert ClientState(str(tmp_path)).get_cursor("owned") == 4
+
+
+def _spawn_cred_child(code, *args):
+    import sys
+
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    return subprocess.Popen(
+        [sys.executable, "-B", "-c", code, *map(str, args)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _finish_cred_child(process):
+    out, err = process.communicate(timeout=20)
+    assert process.returncode == 0, out + err
+    return out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing semantics")
+def test_concurrent_session_readers_do_not_block_atomic_replacement(tmp_path):
+    import time
+    from vnflight import credentials as c
+
+    path = tmp_path / "session.json"
+    c.update_session(path, lambda value: None, initial=c.new_session(CredentialBinding("http://127.0.0.1:8385", "bridge-a")))
+    stop = tmp_path / "stop"
+    code = (
+        "import sys,time\n"
+        "from pathlib import Path\n"
+        "from vnflight.credentials import load_session\n"
+        "path,stop,ready=map(Path,sys.argv[1:])\n"
+        "ready.touch()\n"
+        "reads=0\n"
+        "deadline=time.monotonic()+20\n"
+        "while not stop.exists() and time.monotonic()<deadline:\n"
+        "    doc=load_session(path)\n"
+        "    assert doc['principal']=='operator'\n"
+        "    reads+=1\n"
+        "assert reads>0\n"
+        "print(reads)\n"
+    )
+    children = [_spawn_cred_child(code, path, stop, tmp_path / f"ready-{i}") for i in range(3)]
+    try:
+        deadline = time.monotonic() + 15
+        while not all((tmp_path / f"ready-{i}").exists() for i in range(3)):
+            assert time.monotonic() < deadline, "reader startup timed out"
+            time.sleep(0.01)
+        for i in range(50):
+            c.update_session(path, lambda doc, idx=i: doc.update(launcher_token=f"revision-{idx}"))
+    finally:
+        stop.touch()
+        results = [_finish_cred_child(proc) for proc in children]
+    assert all(int(result.strip()) > 0 for result in results)
+    assert c.load_session(path)["launcher_token"] == "revision-49"
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_concurrent_writers_preserve_each_others_records(tmp_path, initialized):
+    from vnflight import credentials as c
+
+    path = tmp_path / "s.json"
+    initial = c.new_session(CredentialBinding("http://127.0.0.1:8385", "bridge-a"))
+    if initialized:
+        c.update_session(path, lambda value: None, initial=initial)
+    code = (
+        "import sys,time,json\n"
+        "from vnflight.credentials import update_session\n"
+        "def add(value):\n"
+        "    time.sleep(.05)\n"
+        "    value['reservations'][sys.argv[2]] = dict(game_id='g', slot_id=None, slot_token='x', status='pending')\n"
+        "update_session(sys.argv[1], add, initial=json.loads(sys.argv[3]))\n"
+    )
+    processes = [_spawn_cred_child(code, path, str(i), json.dumps(initial)) for i in range(4)]
+    for proc in processes:
+        _finish_cred_child(proc)
+    assert set(c.load_session(path)["reservations"]) == {"0", "1", "2", "3"}
+
+
+def test_private_writer_crash_cleanup_keeps_live_and_foreign_files(tmp_path):
+    import time
+    from vnflight import credentials as c
+
+    path = tmp_path / "operator.json"
+    c.write_private_document(path, {"token": "original"})
+    process = _spawn_cred_child(
+        "import os,sys\n"
+        "from vnflight import credentials as c\n"
+        "c.os.replace = lambda *args: os._exit(41)\n"
+        "c.write_private_document(sys.argv[1], {'token': 'interrupted'})\n",
+        path,
+    )
+    process.communicate(timeout=15)
+    assert process.returncode == 41
+    stale, = tmp_path.glob("operator.json.*.tmp")
+    old = time.time() - 600
+    legacy = tmp_path / "operator.json.tmp-abcdefgh"
+    legacy.write_text("old private document", encoding="utf-8")
+    for candidate in (stale, legacy):
+        os.utime(candidate, (old, old))
+    recent = tmp_path / "operator.json.tmp-12345678"
+    recent.write_text("keep recent", encoding="utf-8")
+    foreign = tmp_path / "other.json.tmp-abcdefgh"
+    foreign.write_text("keep foreign", encoding="utf-8")
+    os.utime(foreign, (old, old))
+    directory = tmp_path / "operator.json.tmp-87654321"
+    directory.mkdir()
+    os.utime(directory, (old, old))
+    c.write_private_document(path, {"token": "replacement"})
+    assert not stale.exists() and not legacy.exists()
+    assert recent.read_text(encoding="utf-8") == "keep recent"
+    assert foreign.read_text(encoding="utf-8") == "keep foreign"
+    assert directory.is_dir()
+    assert json.loads(path.read_text(encoding="utf-8"))["token"] == "replacement"
+
+
+def test_real_lock_deadline_and_independent_session(tmp_path):
+    import sys
+    from vnflight import credentials as c
+
+    path = tmp_path / "s.json"
+    binding = CredentialBinding("http://127.0.0.1:8385", "bridge-a")
+    code = (
+        "import sys\n"
+        "from vnflight.credentials import session_lock\n"
+        "with session_lock(sys.argv[1]):\n"
+        "    print('locked', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", code, str(path)],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        assert process.stdout.readline().strip() == "locked"
+        with pytest.raises(c.SessionLockTimeout):
+            c.update_session(path, lambda value: None, initial=c.new_session(binding), timeout=0.2)
+        assert not path.exists()
+        c.update_session(tmp_path / "other.json", lambda value: None, initial=c.new_session(binding))
+    finally:
+        _finish_cred_child(process)
+    c.update_session(path, lambda value: None, initial=c.new_session(binding))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions run on POSIX hosts")
+def test_posix_session_permissions(tmp_path):
+    from vnflight import credentials as c
+
+    binding = CredentialBinding("http://127.0.0.1:8385", "bridge-a")
+    path = tmp_path / "sessions" / "s.json"
+    root_mode = tmp_path.stat().st_mode
+    c.update_session(path, lambda value: None, initial=c.new_session(binding))
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert tmp_path.stat().st_mode == root_mode
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    os.chmod(shared, 0o755)
+    with pytest.raises(PermissionError):
+        c.update_session(shared / "s.json", lambda value: None, initial=c.new_session(binding))
+    assert shared.stat().st_mode & 0o777 == 0o755
+
+
+def test_lock_only_families_are_reclaimed_after_interrupted_retirement(tmp_path, dead_bridge_identity):
+    _, paths = seed(tmp_path, "interrupted", dead_bridge_identity)
+    for path in paths:
+        path.unlink()
+    assert all(Path(str(path) + ".lock").exists() for path in paths)
+    assert runtime.prune_operator_sessions(tmp_path, CredentialBinding(URL, "current")) == []
+    assert not any(Path(str(path) + ".lock").exists() for path in paths)
+
+
+def test_waiting_process_reopens_after_retirement(tmp_path):
+    import sys
+    import time
+    from vnflight import credentials as c
+
+    path = tmp_path / "session.json"
+    ready = tmp_path / "attempted"
+    release = tmp_path / "retry"
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from vnflight import credentials as c\n"
+        "path, ready, release = map(Path, sys.argv[1:])\n"
+        "native_sleep = c.time.sleep\n"
+        "attempts = 0\n"
+        "def pause(seconds):\n"
+        "    global attempts\n"
+        "    attempts += 1\n"
+        "    ready.write_text(str(attempts))\n"
+        "    deadline = time.monotonic() + 15\n"
+        "    while not release.exists():\n"
+        "        if time.monotonic() > deadline:\n"
+        "            raise RuntimeError('fixture did not release waiting writer')\n"
+        "        native_sleep(.01)\n"
+        "    native_sleep(min(seconds, .01))\n"
+        "c.time.sleep = pause\n"
+        "with c.session_lock(path):\n"
+        "    path.write_text('writer acquired the current inode')\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    process = None
+    try:
+        with c.session_lock(path):
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, str(path), str(ready), str(release)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            deadline = time.monotonic() + 15
+            while not ready.exists():
+                assert process.poll() is None, process.communicate()
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        assert c.prune_session_lock(path)
+        with c.session_lock(path):
+            release.touch()
+            deadline = time.monotonic() + 15
+            while True:
+                assert process.poll() is None, process.communicate()
+                assert time.monotonic() < deadline
+                if ready.read_text(encoding="utf-8").strip() not in ("", "1"):
+                    break
+                time.sleep(0.01)
+            assert not path.exists()
+        output, errors = process.communicate(timeout=15)
+        assert process.returncode == 0, (output, errors)
+        assert path.read_text(encoding="utf-8") == "writer acquired the current inode"
+        assert not c.prune_session_lock(path)
+    finally:
+        release.touch()
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+
+
+def test_junction_root_does_not_authorize_orphan_journal_cleanup(tmp_path, monkeypatch):
+    from vnflight import archive_retention as retention
+
+    monkeypatch.setattr(retention, "owned_process_state", lambda _: "dead")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "transactions_fixture.jsonl"
+    target.write_text('{"story":"keep until retention expires"}\n', encoding="utf-8")
+    marker = Path(str(target) + ".owner")
+    marker.write_text(json.dumps({"version": 1, "journal": target.name, "owner": "dead"}), encoding="utf-8")
+    for p in (target, marker):
+        os.utime(p, (1, 1))
+    link = tmp_path / "link"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+            check=True,
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    try:
+        assert retention.prune_orphan_journals(link, [], now=10000001) == []
+        assert target.exists()
+    finally:
+        if os.name == "nt":
+            os.rmdir(link)
+        else:
+            link.unlink()
