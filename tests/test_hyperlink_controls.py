@@ -1,4 +1,5 @@
 """A text link is its native widget, focus argument, target and style callback."""
+from format_helpers import patch_text_interface
 import uuid
 from types import SimpleNamespace as NS
 
@@ -313,7 +314,7 @@ def test_periodic_dialogue_pacing_leaves_a_live_link_available():
 
 @pytest.mark.parametrize('fmt', ['text', 'json', 'quiet'])
 def test_link_pacing_is_a_decision_with_an_explicit_way_to_continue(fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight.lifecycle import held_for_advance
     from vnflight.format import build_state_data, format_state_text, format_wait_text
     status = dict(pause_reason='dialogue_links', auto_advance_requested=True, mode='external')

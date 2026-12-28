@@ -153,13 +153,20 @@ MODULE_ORDER = [
     "client_decisions.py", # Zero-callback BridgeClient decision, continuation, snapshot & recovery kernel.
     "client.py",    # BridgeClient — HTTP bridge communication.
     "setting_types.py", # Declared setting receipt types, independent of prior values.
-    "lib.py",       # Reusable utilities — game discovery, config, process management.
+    "launch_lock.py",   # Launch-file handshake and lockfile serialization primitives.
+    "client_state.py",  # Persistent client state tracking cursor, slot, and continuation leases.
+    "game_discovery.py", # Project root, configuration, adapter catalog, SDK, and game-path discovery.
+    "lib.py",       # Reusable utilities — shim status, process management, and public re-exports.
     "refusal_log.py", # Core evidence for refused or uncertain actions.
     "input_contract.py", # Public input privacy and completion projections.
     "slot_ingest.py",    # Zero-callback per-slot event-ingest, overlay-delta, restoration & state-projection kernel.
-    "format.py",
+    "format_primitives.py",  # Low-level interface, colour, tool-reference & control-label primitives.
     "interaction_format.py", # Anomaly, button-category, interaction formatting & target matching.
+    "surface_format.py",     # Shared pending-decision, button, surface, modal & inventory formatting.
+    "wait_format.py",        # Wait-result data assembly and text/JSON rendering.
+    "state_format.py",       # State-snapshot data assembly and text/JSON rendering.
     "event_format.py",       # CLI event-stream & UI-inspector text formatting.
+    "format.py",             # Public formatting facade.
     "sections.py", # Collapsible screen sections in act replies.
     "settle.py",   # Zero-callback post-action settle observer, signatures & story handback policy.
     "act_resolution.py", # Zero-callback act target preflight, numeric/label/drag resolution & binding policy.
@@ -168,8 +175,11 @@ MODULE_ORDER = [
     "reader_continuation.py", # MCP narration/delivery position across process restarts.
     "presentation_lane.py", # Serialized presentation ownership for public calls.
     "wait_reconcile.py", # Zero-callback wait reconciliation, render composition, input & rewind-landing kernel.
-    "navigation_handlers.py", # Navigation, save/load, rewind-landing, input-text & screenshot handlers.
+    "read_handlers.py",  # HandlerContext, shared delivery/timeline tracking & read-only handlers.
+    "wait_handlers.py",  # Wait, story-handback, transcript-rescue & render-continuity handlers.
+    "act_handlers.py",   # Act, drag & adjust submission, settlement, retry & presentation handlers.
     "lifecycle_handlers.py",  # Lifecycle (launch, stop, games, profile) & debug query handlers.
+    "navigation_handlers.py", # Navigation, save/load, rewind-landing, input-text & screenshot handlers.
     "handlers.py",  # Shared CLI/MCP gameplay tool semantics.
     "result_json.py", # Friendly JSON per tool result (format="json"); tool_text reads its STORY_KEYS.
     "tool_text.py", # One readable text per tool result, shared by MCP and CLI.

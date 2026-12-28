@@ -1,4 +1,5 @@
 """run_server observers watch tool calls and may interrupt wait, nothing else."""
+from format_helpers import patch_text_interface
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -14,7 +15,7 @@ from test_mcp_capabilities import provisioned_mcp_runtime  # noqa: F401 (autouse
 def _restore_text_interface(monkeypatch):
     # run_server marks the process as MCP; later CLI-wording tests must not see it.
     from vnflight import format as vnflight_format
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', list(vnflight_format._TEXT_INTERFACE))
+    patch_text_interface(monkeypatch, list(vnflight_format._TEXT_INTERFACE))
 
 
 def _fake_sdk(monkeypatch, calls):

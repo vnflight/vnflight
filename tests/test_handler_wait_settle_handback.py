@@ -1,4 +1,6 @@
 """Wait, story-pause, settle, handback, and pacing handler contract tests."""
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 
 from credential_helpers import bound_act_command, scripted_credential
 
@@ -54,7 +56,7 @@ def test_handle_wait_treats_none_timeout_as_default(ctx):
 
 
 def test_handle_wait_forwards_nonce_and_surfaces_transaction(ctx, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight.handlers import handle_wait
 
     ctx.client._wait_result = MockWaitResult(
@@ -172,7 +174,7 @@ def test_empty_settled_nonce_wait_on_disabled_options_names_other_controls(ctx, 
     None,
 ])
 def test_empty_unsettled_nonce_wait_explains_scoped_retry(ctx, transaction, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight.handlers import handle_wait, render_tool_result_text
 
     ctx.client._wait_result = MockWaitResult(transaction=transaction)
@@ -355,7 +357,7 @@ def test_empty_scoped_receipt_drains_to_first_successor_story(ctx):
 
 
 def test_empty_story_tail_stops_after_two_empty_probe_chunks(ctx, monkeypatch):
-    from vnflight import handlers
+    from vnflight import handlers, wait_handlers
 
     calls = []
 
@@ -363,7 +365,7 @@ def test_empty_story_tail_stops_after_two_empty_probe_chunks(ctx, monkeypatch):
         calls.append(dict(params))
         return {"text": "(no new events)", "_data": {}}
 
-    monkeypatch.setattr(handlers, "handle_wait", empty_wait)
+    monkeypatch.setattr(wait_handlers, "handle_wait", empty_wait)
     result = {"text": "(no new events)", "_data": {}}
 
     handlers._drain_story_gap_after_choice_action(
@@ -978,7 +980,7 @@ def test_settled_ending_receipt_drains_card_then_real_end(ctx):
 def test_handle_wait_guides_nonterminal_nonce_without_derived_pending_flag(
     ctx, transaction_state, monkeypatch,
 ):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight.handlers import handle_wait
 
     ctx.client._wait_result = MockWaitResult(transaction={
@@ -2686,7 +2688,7 @@ def test_screen_settle_recognizes_identical_navigation_after_execution(monkeypat
                     settled_by="navigation_completed", resolved_as="button",
                     interaction_type="nav", **annotations)
     monkeypatch.setattr(client, "action_transaction", receipt)
-    monkeypatch.setattr(handlers, "handle_state", lambda *a: page)
+    monkeypatch.setattr(_act_handlers, "handle_state", lambda *a: page)
     started = time.monotonic()
     result = handlers._wait_for_rendered_state_change(ctx,
         handlers._state_signature(page), {}, timeout=2, settle_delay=0.1,
@@ -2746,7 +2748,7 @@ def test_story_entry_hands_the_story_back_and_the_next_wait_continues(
     with ``story_continues`` and the agent-facing hint, and a plain wait then
     continues from the same cursor -- no duplicated line, no gap.
     """
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from scripted_game import install_virtual_host_clock
     from vnflight import act_settle, handlers, settle as settle_mod
 
@@ -2944,7 +2946,7 @@ def test_start_does_not_finish_in_the_boot_lull(monkeypatch, simulated_host_time
 
 @pytest.mark.parametrize("fmt", ["text", "json"])
 def test_stats_only_running_wait_explains_how_to_continue(fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight import handlers
 
     client = MockClient()
@@ -2994,7 +2996,7 @@ def test_a_long_opening_hands_back_instead_of_blocking_the_wait(monkeypatch):
     wait() had no handback of its own, so a
     long opening simply held it to its full budget.
     """
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from scripted_game import install_virtual_host_clock
     from vnflight import act_settle, handlers, settle as settle_mod
 
@@ -3569,7 +3571,7 @@ def test_numeric_choice_into_a_long_burst_hands_back_from_the_scoped_drain(
     far, ``story_continues``, the hint, and NO numbered menu -- the pre-act
     menu is consumed and no successor is claimed.
     """
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from scripted_game import install_virtual_host_clock
     from vnflight import act_settle, handlers, settle as settle_mod
 
@@ -3796,7 +3798,7 @@ _RENDER_BINDING_SUCCESSOR_MENU = {
 def test_act_during_unread_burst_returns_story_before_accepting_new_choice(
     monkeypatch,
 ):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from scripted_game import install_virtual_host_clock
     from vnflight import act_settle, handlers, settle as settle_mod
 
@@ -4005,7 +4007,7 @@ def test_a_numeric_act_recovered_mid_scene_carries_the_handback_hint(monkeypatch
 
 def test_the_finalize_pass_marks_any_story_only_act_return(monkeypatch):
     """One place, one rule: story, nothing to answer, no ending -> the hint."""
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight import act_settle, handlers
 
     result = {
@@ -4417,8 +4419,9 @@ def test_story_gap_drain_extends_idle_window_on_new_story(ctx, monkeypatch):
         now += 10.0
         return wait_results.pop(0)
 
+    from vnflight import wait_handlers as _wait_handlers
     monkeypatch.setattr(handlers.time, "monotonic", fake_time)
-    monkeypatch.setattr(handlers, "handle_wait", fake_handle_wait)
+    monkeypatch.setattr(_wait_handlers, "handle_wait", fake_handle_wait)
 
     result = {
         "text": "[Narrator] You trade attacks.",
@@ -4469,8 +4472,9 @@ def test_story_gap_drain_promotes_structured_json_story_chunks(ctx, monkeypatch)
         },
     ]
 
+    from vnflight import wait_handlers as _wait_handlers
     monkeypatch.setattr(
-        handlers, "handle_wait", lambda *_args, **_kwargs: wait_results.pop(0))
+        _wait_handlers, "handle_wait", lambda *_args, **_kwargs: wait_results.pop(0))
 
     transaction = {
         "action_nonce": "start-json",

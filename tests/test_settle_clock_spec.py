@@ -25,6 +25,7 @@ with virtual monotonic clocks (zero ``time.sleep``, zero HTTP servers):
   ``StoryWindow`` / ``WaitStoryHandback``.
 """
 from __future__ import annotations
+from vnflight import act_handlers as _act_handlers
 
 import time
 from types import SimpleNamespace
@@ -2053,7 +2054,10 @@ def test_sc_successor_receipt_waits_for_rendered_controls_and_ignores_unselectab
         cl.action_transaction = lambda *_a, **_k: rep  # type: ignore[method-assign]
         reads[0]["transaction"] = rep
         res = {"success": True, "action_nonce": "owned", "action_id": 1}
-        with patch.object(h, "handle_wait", side_effect=reads) as mocked_wait:
+        from unittest.mock import MagicMock
+        from vnflight import wait_handlers as _wait_handlers
+        mocked_wait = MagicMock(side_effect=reads)
+        with patch.object(_act_handlers, "handle_wait", mocked_wait), patch.object(_wait_handlers, "handle_wait", mocked_wait):
             h._settle_wait_after_action(
                 h.HandlerContext(cl), res, {"timeout": 2, "action_nonce": "owned", "_result_deadline": time.monotonic() + 2},
                 button_context=False, pre_state_sig=None, pre_rendered=None, pre_visible_sig=None,
@@ -2132,7 +2136,10 @@ def test_sc_native_afm_playback_and_unnumbered_hud_controls_do_not_terminate_set
         cl.action_transaction = lambda *_a, **_k: rep  # type: ignore[method-assign]
         reads[0]["transaction"] = rep
         res = {"success": True, "action_nonce": "owned", "action_id": 1}
-        with patch.object(h, "handle_wait", side_effect=reads) as mocked_wait:
+        from unittest.mock import MagicMock
+        from vnflight import wait_handlers as _wait_handlers
+        mocked_wait = MagicMock(side_effect=reads)
+        with patch.object(_act_handlers, "handle_wait", mocked_wait), patch.object(_wait_handlers, "handle_wait", mocked_wait):
             h._settle_wait_after_action(
                 h.HandlerContext(cl), res, {"timeout": 2, "action_nonce": "owned", "_result_deadline": time.monotonic() + 2},
                 button_context=False, pre_state_sig=None, pre_rendered=None, pre_visible_sig=None,
@@ -2206,7 +2213,8 @@ def test_sc_standalone_observer_zero_clock_runtime_wait_cap_and_deadline_clampin
         issued_at=10.0,
     )
     ctx_b = SimpleNamespace(client=SimpleNamespace(_last_gameplay_seen=True, game_state=lambda: {"_seq": 5}))
-    monkeypatch.setattr(h, "_call_with_timeout", lambda fn, to: (seen_timeouts.append(round(to, 3)), fn())[1])
+    from vnflight import wait_handlers as _wait_handlers
+    monkeypatch.setattr(_wait_handlers, "_call_with_timeout", lambda fn, to: (seen_timeouts.append(round(to, 3)), fn())[1])
     monkeypatch.setattr(h.time, "monotonic", lambda: 20.0)
     h._judge_act_settle(ctx_b, obs_b, {"text": "Line.", "_data": {}}, {"_result_deadline": 19.5})
     h._judge_act_settle(ctx_b, obs_b, {"text": "Line.", "_data": {}}, {"_result_deadline": 20.0})

@@ -22,6 +22,7 @@ child-process identity/launch checks:
 - CR7: ``SessionStorageStateMachine`` Hypothesis stateful verification.
 """
 from __future__ import annotations
+from format_helpers import patch_text_interface
 from vnflight import cli_install
 from vnflight import lifecycle_handlers
 
@@ -1201,8 +1202,9 @@ def test_cs_launch_executable_resolution_windows_junction(tmp_path: Path, monkey
 
     for proto_url in ("steam://run/123?a=1&b=2", "goggalaxy://launchGame/123?x=%PATH%&y=^x|y"):
         launched_runs: list[Any] = []
+        from vnflight import game_discovery
         with monkeypatch.context() as mp:
-            mp.setattr(lib, "IS_WINDOWS", True)
+            mp.setattr(game_discovery, "IS_WINDOWS", True)
             for k_env in ("VNFLIGHT_ADMIN_TOKEN", "VNFLIGHT_SESSION_ENVELOPE", "VNFLIGHT_SLOT_TOKEN", "VNFLIGHT_DEBUG_LOGS"):
                 mp.setenv(k_env, "secret-value")
             mp.setattr(os, "startfile", lambda *_a: pytest.fail("parent environment used"), raising=False)
@@ -1390,9 +1392,10 @@ def test_cs_launch_session_throw_fail(tmp_path: Path, monkeypatch: pytest.Monkey
 
     # Explicit game_dir wins over store URL; non-finite/non-positive connect_timeout refused
     (tmp_path / "mygame" / "game").mkdir(parents=True)
+    from vnflight import game_discovery
     with monkeypatch.context() as mp:
-        mp.setattr(lib, "discover_games", lambda _d: [{"id": "steamy", "launch_cmd": "steam://rungameid/123", "game_dir": "mygame"}])
-        mp.setattr(lib, "_find_steam_game_path", lambda _app: None)
+        mp.setattr(game_discovery, "discover_games", lambda _d: [{"id": "steamy", "launch_cmd": "steam://rungameid/123", "game_dir": "mygame"}])
+        mp.setattr(game_discovery, "_find_steam_game_path", lambda _app: None)
         assert lib._find_game_install_path("steamy", str(tmp_path)) == tmp_path / "mygame"
         mp.setattr(lib, "discover_games", lambda _d: [{"id": "g", "launch_cmd": "game.exe", "game_dir": "."}])
         for bad_to in (float("nan"), float("inf"), 0, -1):
@@ -2723,9 +2726,10 @@ def test_cs_copytree_path_ignore_patterns(tmp_path: Path, monkeypatch: pytest.Mo
     (wrong_d / "vnflight").mkdir(parents=True)
     (wrong_d / "vnflight" / "__init__.py").write_text("raise RuntimeError('WRONG_PACKAGE')", encoding="utf-8")
     with monkeypatch.context() as mp:
+        from vnflight import lifecycle_handlers as _lifecycle_handlers
         mp.setenv("PYTHONPATH", str(wrong_d))
-        mp.setattr(handlers, "__file__", str(pkg_dir / "handlers.py"))
-        mp.setattr(handlers, "_single_file_artifact", lambda: None)
+        mp.setattr(_lifecycle_handlers, "__file__", str(pkg_dir / "lifecycle_handlers.py"))
+        mp.setattr(_lifecycle_handlers, "_single_file_artifact", lambda: None)
         cmd_inv, cwd_inv = handlers._cli_invocation()
         assert cmd_inv[1] == "-c" and "from vnflight.cli import main" in cmd_inv[2] and cwd_inv == str(co_root)
         ctx_pkg = NS(client=NS(session_runtime=NS(data_dir=tmp_path / "d", path=tmp_path / "s.json")), hooks=NS(run_cli=None), games_dir=None)
@@ -3062,8 +3066,9 @@ def test_cs_windows_command_line_splitting_and_shipped_launch_examples(
     from vnflight import lib
 
     root_repo = Path(__file__).resolve().parents[1]
+    from vnflight import game_discovery
     with monkeypatch.context() as mp:
-        mp.setattr(lib, "IS_WINDOWS", True)
+        mp.setattr(game_discovery, "IS_WINDOWS", True)
         for cmd_s, exp_argv in (
             (r'renpy.exe --savedir="C:\a b\saves"', ["renpy.exe", r"--savedir=C:\a b\saves"]),
             (r'"C:\SDK\renpy.exe" "C:\My Games\vn\\"', [r"C:\SDK\renpy.exe", "C:\\My Games\\vn\\"]),
@@ -3737,7 +3742,7 @@ def test_cs_retired_uncertainty_directs_state_read_without_wait_loop(
 
     client = _cs_retired_uncertainty_client(monkeypatch, kind)
     if frontend == "mcp":
-        monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+        patch_text_interface(monkeypatch, ["mcp"])
         result = handle_tool(HandlerContext(client), "wait", dict(action_nonce="old", timeout=0.1))
         warning = result["warning"]
         assert "state()" in warning and "wait(" not in warning
@@ -3762,7 +3767,7 @@ def test_cs_act_presentation_and_cli_guidance_preserve_retired_and_game_exceptio
     from vnflight import cli, format as vnflight_format
     from vnflight.handlers import finalize_act_presentation
 
-    monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     result = dict(
         _bridge_unreachable=unreachable,
         transaction=dict(action_nonce="old", transaction_state="acceptance_unknown", pending=False, reason="outcome_unconfirmed"),
@@ -3783,9 +3788,9 @@ def test_cs_act_presentation_and_cli_guidance_preserve_retired_and_game_exceptio
 def test_cr_discovered_launch_preserves_spaced_paths_and_sorts_numeric_sdk_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
 ) -> None:
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
-    monkeypatch.setattr(lib, "IS_WINDOWS", windows)
+    monkeypatch.setattr(game_discovery, "IS_WINDOWS", windows)
     root = tmp_path / "My Projects"
     sdk = root / "renpy-8.10.0-sdk"
     sdk.mkdir(parents=True)

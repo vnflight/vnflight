@@ -1,4 +1,5 @@
 """Covered parent requests retain ownership without becoming visible controls."""
+from format_helpers import patch_text_interface
 import copy
 
 import pytest
@@ -54,7 +55,7 @@ def test_native_menu_hides_parent_without_mutating_it_and_restores_on_live_choic
 @pytest.mark.parametrize("target", ["Hidden choice", "1", "2"])
 @pytest.mark.parametrize("wait", [False, True])
 def test_native_menu_refuses_covered_label_and_number_without_submission(target, wait, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     ctx = context_for(covered_state())
     handle_state(ctx, {"brief": False})
     result = handle_act(ctx, {"target": target, "wait": wait})

@@ -33,6 +33,11 @@ def boot_identity():
         return None
 
 
+# A process that is just starting or exiting can briefly deny its exe link.
+_CENSUS_REREADS = 5
+_CENSUS_REREAD_S = 0.02
+
+
 def runtime_process_state(roots, project=None, *, creator=None):
     """Conservative liveness census for a handoff that never registered.
 
@@ -95,7 +100,6 @@ def runtime_process_state(roots, project=None, *, creator=None):
                         return 'alive'
             return 'unknown' if unknown else 'dead'
         if Path('/proc').is_dir():
-            unknown = False
             creator_uid = creator.get('linux_uid') if isinstance(creator, dict) else os.getuid()
             # A non-dumpable user service (e.g. systemd --user) can deny exe
             # reads even to its UID. A recorded creator's stable boot/ticks
@@ -106,42 +110,50 @@ def runtime_process_state(roots, project=None, *, creator=None):
                     and creator['linux_start_ticks'] > 0
                     and creator.get('linux_boot_id') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()):
                 creator_ticks = creator['linux_start_ticks']
-            for entry in Path('/proc').iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    # Kernel threads and zombies have no executable workload.
-                    # Their exe link may be denied rather than missing; that
-                    # says nothing about whether our launched game survived.
-                    args = (entry/'cmdline').read_bytes().split(b'\0')
-                    if not any(args):
+            entries = Path('/proc').iterdir()
+            for reread in range(_CENSUS_REREADS + 1):
+                denied = []
+                for entry in entries:
+                    if not entry.name.isdigit():
                         continue
-                    if project:
-                        if not any(os.path.realpath(os.fsdecode(arg)) == os.path.realpath(project) for arg in args if arg):
-                            continue
-                    real = Path(os.path.realpath(os.readlink(entry / 'exe')))
-                    if any(real.is_relative_to(root) for root in roots):
-                        return 'alive'
-                except FileNotFoundError:
-                    continue
-                except OSError:
                     try:
-                        # A child of this unprivileged launcher cannot become
-                        # another user's process. Inaccessible same-user rows
-                        # still prevent a claim from being declared dead.
-                        if (type(creator_uid) is int and creator_uid > 0
-                                and entry.stat().st_uid != creator_uid):
+                        # Kernel threads and zombies have no executable workload.
+                        # Their exe link may be denied rather than missing; that
+                        # says nothing about whether our launched game survived.
+                        args = (entry/'cmdline').read_bytes().split(b'\0')
+                        if not any(args):
                             continue
-                        if creator_ticks is not None:
-                            fields = (entry/'stat').read_text(errors='replace').rsplit(')', 1)[1].split()
-                            if int(fields[19]) < creator_ticks:
+                        if project:
+                            if not any(os.path.realpath(os.fsdecode(arg)) == os.path.realpath(project) for arg in args if arg):
                                 continue
+                        real = Path(os.path.realpath(os.readlink(entry / 'exe')))
+                        if any(real.is_relative_to(root) for root in roots):
+                            return 'alive'
                     except FileNotFoundError:
                         continue
-                    except (OSError, ValueError, IndexError):
-                        pass
-                    unknown = True
-            return 'unknown' if unknown else 'dead'
+                    except OSError:
+                        try:
+                            # A child of this unprivileged launcher cannot become
+                            # another user's process. Inaccessible same-user rows
+                            # still prevent a claim from being declared dead.
+                            if (type(creator_uid) is int and creator_uid > 0
+                                    and entry.stat().st_uid != creator_uid):
+                                continue
+                            if creator_ticks is not None:
+                                fields = (entry/'stat').read_text(errors='replace').rsplit(')', 1)[1].split()
+                                if int(fields[19]) < creator_ticks:
+                                    continue
+                        except FileNotFoundError:
+                            continue
+                        except (OSError, ValueError, IndexError):
+                            pass
+                        denied.append(entry)
+                if not denied:
+                    return 'dead'
+                if reread < _CENSUS_REREADS:
+                    time.sleep(_CENSUS_REREAD_S)
+                entries = denied
+            return 'unknown'
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return 'unknown'

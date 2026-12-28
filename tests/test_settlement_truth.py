@@ -1,4 +1,6 @@
 """Receipt recovery and presentation must agree with the native outcome."""
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 import pytest
 
 from vnflight import handlers
@@ -136,8 +138,8 @@ def test_unexecuted_choice_does_not_send_recovery_advances(monkeypatch):
     client = BridgeClient("http://localhost:1")
     receipt = {"action_nonce": "one", "transaction_state": "accepted", "execution_pending": True}
     monkeypatch.setattr(client, "action_transaction", lambda *a, **k: receipt)
-    monkeypatch.setattr(handlers, "handle_wait", lambda *a, **k: {"transaction": receipt})
-    monkeypatch.setattr(handlers, "_drain_story_entry_wait_after_action",
+    monkeypatch.setattr(_act_handlers, "handle_wait", lambda *a, **k: {"transaction": receipt})
+    monkeypatch.setattr(_act_handlers, "_drain_story_entry_wait_after_action",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("Recovery before execution")))
     result = {"ok": True, "action_nonce": "one"}
     handlers._settle_wait_after_action(
@@ -148,7 +150,7 @@ def test_unexecuted_choice_does_not_send_recovery_advances(monkeypatch):
 
 
 def test_bridge_loss_stops_followups_and_survives_final_presentation(monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     fake_clock(monkeypatch)
     client = BridgeClient("http://localhost:1")
     client._bridge_up = False

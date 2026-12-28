@@ -1,4 +1,5 @@
 """An ordinary click can begin a passage while the preferences shortcut stays up."""
+from vnflight import act_handlers as _act_handlers
 import pytest
 
 from scripted_game import call, game, running_bridge, virtual_clock, virtual_game  # noqa: F401
@@ -225,15 +226,16 @@ def test_first_line_probe_requires_an_image_and_no_decision(virtual_game, monkey
         waits.append(params)
         return real_wait(ctx, params)
 
-    monkeypatch.setattr(handlers, "handle_wait", track)
+    monkeypatch.setattr(_act_handlers, "handle_wait", track)
     g.script["act"] = click
     result, text, _ = call(g.ctx, "act", {"target": 1, "timeout": 12})
     assert result["transaction_state"] == "settled" and "Clicked 1" in text, text
     assert waits and not any(p.get("_ordinary_only") for p in waits), waits
 
 
+@pytest.mark.parametrize("lost_reply", [False, True])
 @pytest.mark.parametrize("restore_cli", [False, True])
-def test_plain_wait_reports_the_submitted_menu_choice_once(virtual_game, restore_cli, tmp_path, monkeypatch):
+def test_plain_wait_reports_the_submitted_menu_choice_once(virtual_game, restore_cli, lost_reply, tmp_path, monkeypatch):
     g = virtual_game("menu-receipt")
     g.menu("fork", ["Left", "Right"])
     assert "2: Right" in call(g.ctx, "wait", {"timeout": 3})[1]
@@ -248,8 +250,18 @@ def test_plain_wait_reports_the_submitted_menu_choice_once(virtual_game, restore
         g.menu("crossing", ["Right", "Stop"])
 
     g.script["act"] = choose
+    if lost_reply:
+        # The bridge took the act but its reply never arrived: the client resends it.
+        post, answers = g.client._post, []
+
+        def lose_first(*args, **kwargs):
+            answers.append(post(*args, **kwargs))
+            return (0, {"error": "timed out"}) if len(answers) == 1 else answers[-1]
+
+        monkeypatch.setattr(g.client, "_post", lose_first)
     pending, text, _ = call(g.ctx, "act", {"target": "2", "wait": False})
     assert pending["transaction_state"] == "accepted" and "Selected" not in text
+    assert pending.get("deduplicated") or not lost_reply
     if restore_cli:
         from vnflight import cli, handlers
         from vnflight.client import BridgeClient
@@ -342,7 +354,7 @@ def test_extra_button_drawn_at_final_menu_read(virtual_game, monkeypatch, replac
                         choices=["Decline"], choice_request_id="offer")
         return bind(ctx, result, **kwargs)
     drawn = []
-    monkeypatch.setattr(handlers, "_bind_returned_pending", draw_before_bind)
+    monkeypatch.setattr(_act_handlers, "_bind_returned_pending", draw_before_bind)
     result, text, _ = call(g.ctx, "act", {"target": "1", "timeout": 7})
     assert drawn and text.count("The offer.") == 1, text
     assert ("2: Take" in text) is not replaced, text

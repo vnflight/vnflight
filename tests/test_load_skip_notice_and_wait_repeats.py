@@ -1,4 +1,5 @@
 """Owned offline fixtures for 68a1411: load-skip notices and repeated waits. Transport is a sequence-filtering fake."""
+from format_helpers import patch_text_interface
 from argparse import Namespace
 from unittest.mock import patch
 
@@ -238,7 +239,7 @@ def test_load_wait_prints_only_the_changed_note_of_a_running_timed_choice(capsys
 def test_own_load_reports_parked_unread_story(running_bridge, monkeypatch):  # noqa: F811
     from vnflight import format as vf, handlers
     from scripted_game import Game
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     g = Game(running_bridge, "own-load-skip", monkeypatch)
     try:
         g.ev("narration", text="Read line.")

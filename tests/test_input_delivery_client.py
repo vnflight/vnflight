@@ -1,4 +1,5 @@
 """Native-confirmed input continuation and lost transport recovery."""
+from format_helpers import patch_text_interface
 from vnflight import navigation_handlers
 import copy
 import pytest
@@ -167,7 +168,7 @@ def test_unknown_evicted_record_is_not_permission_to_mutate(wire):
 
 @pytest.mark.parametrize('explicit', [False, True])
 def test_input_on_current_choice_is_a_refusal_not_unknown_delivery(wire, explicit, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     c, state, result, posts, now = wire
     state['pending_request'] = {'type': 'choice_request', 'id': 'choice', 'choices': ['Continue']}
     c.last_request_id = 'choice'

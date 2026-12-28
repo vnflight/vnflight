@@ -7,6 +7,8 @@ composition, input guidance & confirmation-hook progress, transcript entry
 rendering, and rewind-landing assembly with zero sockets and zero sleeps.
 """
 from __future__ import annotations
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 
 from pathlib import Path
 from typing import Any
@@ -922,7 +924,7 @@ def test_wr15_transcript_cursor_and_rendered_transcript_entries() -> None:
 def test_wr16_rewind_landing_split_status_hold_and_outcome_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     res_split: dict[str, Any] = {"warning": "Tail note."}
     waited_failed = {
         "transaction": {"action_nonce": "act-9", "transaction_state": "failed", "error": "Button disabled"},
@@ -1011,8 +1013,9 @@ def test_wr17_handlers_caller_seams_monkeypatch_and_delegation(
 
         # 3. Monkeypatching handlers._keep_rejected_render_occurrences intercepts handlers._merge_newer_render
         intercepted: list[str] = []
+        from vnflight import wait_handlers as _wait_handlers
         monkeypatch.setattr(
-            handlers,
+            _wait_handlers,
             "_keep_rejected_render_occurrences",
             lambda r, w: intercepted.append("kept"),
         )
@@ -1022,7 +1025,7 @@ def test_wr17_handlers_caller_seams_monkeypatch_and_delegation(
         # 4. Monkeypatching handlers._merge_newer_render intercepts handlers._adopt_settle_render
         merged_calls: list[bool] = []
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_merge_newer_render",
             lambda r, n, *, keep_story, adopt_state=True: merged_calls.append(keep_story),
         )
@@ -1723,7 +1726,7 @@ def test_wr28b_rendered_transcript_entries_aggregate_and_reset_transitions() -> 
 def test_wr29_rewind_landing_cli_and_hold_edges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["cli"])
+    patch_text_interface(monkeypatch, ["cli"])
     assert wr._split_earlier_action({}, {"transaction": {}}) == {"transaction": {}}
     assert wr._split_earlier_action(
         {}, {"transaction": {"action_nonce": "a1", "transaction_state": "settled"}}
@@ -2268,7 +2271,7 @@ def test_wr35_transcript_rendered_entries_c() -> None:
 def test_wr36_rewind_landing_exact_killers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     assert wr._split_earlier_action({}, {"transaction": "bad"}) == {"transaction": "bad"}
     r_fb: dict[str, Any] = {"warning": 99}
     wr._split_earlier_action(
@@ -2423,7 +2426,7 @@ def test_wr37_final_boundary_and_cursor_killers() -> None:
 def test_wr38_final_overlay_and_landing_boolean_killers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     contrib_then_reorder = [
         {
             "_seq": 1,
@@ -2501,7 +2504,7 @@ def test_wr38_final_overlay_and_landing_boolean_killers(
 def test_wr39_final_landing_boolean_killers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     false_ret = {
         "rows": [],
         "status": {"rewind_hold": True, "rewind_returned": False, "pause_reason": "held_for_advance"},
@@ -3357,8 +3360,8 @@ def test_wr48_failed_act_recovery_guards(
     ):
         res_f = {"ok": False, "success": False, "error": "No active choice request", **verdict}
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "handle_wait", lambda *_a, **_k: pytest.fail("Drained unrelated story"))
-            mp.setattr(handlers, "_wait_for_rendered_state_change", lambda *_a, **_k: pytest.fail("Recovered scene"))
+            mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: pytest.fail("Drained unrelated story"))
+            mp.setattr(_act_handlers, "_wait_for_rendered_state_change", lambda *_a, **_k: pytest.fail("Recovered scene"))
             out_f = handlers._recover_failed_act_after_advance(
                 HandlerContext(BridgeClient("http://127.0.0.1:1")), res_f,
                 {"pending": {"choices": ["Old"]}}, ("old",), {"target": "1"},
@@ -3369,11 +3372,11 @@ def test_wr48_failed_act_recovery_guards(
         ctx_rs = HandlerContext(BridgeClient("http://127.0.0.1:1"))
         before_s = {"pending": {"choices": [{"index": 1, "label": "Left"}]}}
         after_s = {"story": [{"type": "narration", "text": "Other branch"}], "pending": {"choices": [{"index": 1, "label": "Continue"}]}}
-        mp.setattr(handlers, "_target_was_visible_before_act", lambda *_a: True)
-        mp.setattr(handlers, "_run_resync_for_act_retry", lambda *_a, **_k: {"ok": True})
+        mp.setattr(_act_handlers, "_target_was_visible_before_act", lambda *_a: True)
+        mp.setattr(_act_handlers, "_run_resync_for_act_retry", lambda *_a, **_k: {"ok": True})
         mp.setattr(ctx_rs.client, "pending", lambda: None)
-        mp.setattr(handlers, "handle_state", lambda *_a, **_k: after_s)
-        mp.setattr(handlers, "handle_wait", lambda *_a, **_k: pytest.fail("Consumed other branch"))
+        mp.setattr(_act_handlers, "handle_state", lambda *_a, **_k: after_s)
+        mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: pytest.fail("Consumed other branch"))
         base_err = {"ok": False, "success": False, "error": "No active choice request"}
         ref_rs = handlers._retry_failed_act_after_resync(ctx_rs, base_err, target="1", act_target="1", pre_rendered=before_s)
         assert "surface changed" in ref_rs["_resync_failed"]

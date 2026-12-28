@@ -1,4 +1,6 @@
 """Tests for vnflight/handlers.py — shared tool handler implementations."""
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 
 from credential_helpers import bound_act_command, scripted_credential
 
@@ -243,12 +245,12 @@ class TestHandleAct:
         than the 409 it replaces, so the wait is capped and the pending
         admission is stated on the transaction view.
         """
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         import vnflight.handlers as handlers_module
         from vnflight.handlers import HandlerContext, handle_act
 
         monkeypatch.setattr(
-            handlers_module, "_ADMISSION_WAIT_CAP_SECONDS", 0.3)
+            _act_handlers, "_ADMISSION_WAIT_CAP_SECONDS", 0.3)
 
         class BlockedClient(MockClient):
             def act_transaction(self, target, *, action_nonce=None,
@@ -325,7 +327,7 @@ class TestHandleAct:
         assert result["pending"] == "--- CHOICE REQUIRED ---"
 
     def test_timeout_with_verified_successor_does_not_demand_another_wait(self, monkeypatch):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import (
             HandlerContext,
             _mark_act_result_timeout,
@@ -486,9 +488,9 @@ class TestHandleAct:
         # turn this into a refusal before the simulated click.
         clock = Mock(wraps=time)
         clock.monotonic.return_value = time.monotonic()
-        monkeypatch.setattr(handlers, "_act_result_timeout", lambda _params: 0.5)
+        monkeypatch.setattr(_act_handlers, "_act_result_timeout", lambda _params: 0.5)
         monkeypatch.setattr(
-            handlers, "_settle_after_successful_act", settle_at_deadline)
+            _act_handlers, "_settle_after_successful_act", settle_at_deadline)
         ctx = HandlerContext(client=BoundaryClient())
 
         from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
@@ -510,7 +512,7 @@ class TestHandleAct:
         assert "pending" not in handle_wait(ctx, {"timeout": 1})
 
     def test_timeout_keeps_warning_for_unverified_or_consumed_decision(self, monkeypatch):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import (
             HandlerContext,
             _mark_act_result_timeout,
@@ -546,7 +548,7 @@ class TestHandleAct:
         assert result["_stale_pending_suppressed"] is True
 
     def test_timeout_warning_uses_plain_wait_across_receipt_retirement(self, monkeypatch):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import _mark_act_result_timeout
 
         result = {
@@ -563,7 +565,7 @@ class TestHandleAct:
         assert "action_nonce" not in result["warning"]
 
     def test_story_timeout_warning_describes_confirmation_and_clears(self, monkeypatch):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import (
             _clear_settling_warning_for_actionable_decision,
             _mark_act_result_timeout,
@@ -824,7 +826,7 @@ class TestHandleAct:
             payload["timeout"] for name, payload in client.calls
             if name == "wait"
         )
-        assert 0 < accept_timeout <= 0.2
+        assert 0 < accept_timeout <= 0.2 + 1e-6
         assert 0 <= settle_timeout < 0.16
         assert result["transaction_state"] == "settled"
 
@@ -858,7 +860,7 @@ class TestHandleAct:
             HandlerContext(client=client), result, deadline=deadline,
         )
 
-        assert 0 < client.timeout <= 0.5
+        assert 0 < client.timeout <= 0.5 + 1e-6
 
     def test_an_open_admission_gate_ends_the_wait_without_a_settle(self):
         """admission_open is the contract; ``settled`` is not required."""
@@ -1549,7 +1551,7 @@ class TestHandleAct:
 
         ctx.client._active_action_nonces = ["failed-opening"]
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_run_resync_for_act_retry",
             lambda *args, **kwargs: {"ok": True},
         )
@@ -1585,7 +1587,7 @@ class TestHandleAct:
 
         ctx.client._active_action_nonces = ["same-opening"]
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_run_resync_for_act_retry",
             lambda *args, **kwargs: {"ok": True},
         )
@@ -1860,8 +1862,8 @@ class TestHandleAct:
         import vnflight.handlers as handlers
         def unexpected(*args, **kwargs):
             pytest.fail("invalid target must not drain an action or read the surface")
-        monkeypatch.setattr(handlers, "_drain_previous_action_before_act", unexpected)
-        monkeypatch.setattr(handlers, "_read_pre_act_surface", unexpected)
+        monkeypatch.setattr(_act_handlers, "_drain_previous_action_before_act", unexpected)
+        monkeypatch.setattr(_act_handlers, "_read_pre_act_surface", unexpected)
         result = handlers.handle_act(ctx, {"target": target})
         assert result["reason"] == "invalid_target"
         assert result["execution_applied"] is False
@@ -2321,7 +2323,7 @@ class TestHandleAct:
     def test_unsettled_post_choice_menu_is_suppressed_after_advance_cap(
         self, ctx, monkeypatch,
     ):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import handle_act
 
         stale_pending = {
@@ -2450,7 +2452,7 @@ class TestHandleAct:
             return fresh_rendered
 
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             fake_wait_for_rendered_state_change,
         )
@@ -2499,7 +2501,7 @@ class TestHandleAct:
             return fresh_rendered
 
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             fake_wait_for_rendered_state_change,
         )
@@ -2507,7 +2509,7 @@ class TestHandleAct:
         handlers.handle_act(ctx, {"target": "1", "wait": True, "timeout": 1})
 
         assert len(timeouts) == 1
-        assert 0.0 <= timeouts[0] <= 1.0
+        assert 0.0 <= timeouts[0] <= 1.0 + 1e-6
 
     def test_choice_wait_uses_caller_timeout_for_stale_same_pending_followup(
         self, ctx
@@ -2744,7 +2746,7 @@ class TestHandleAct:
         self, ctx, monkeypatch
     ):
         """Recorded receipt: delayed dialogue arrived after a stale menu echo."""
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.client import actionable_state_snapshot
         from vnflight.handlers import _bind_returned_pending
 
@@ -3062,9 +3064,9 @@ class TestHandleAct:
             ))
 
         monkeypatch.setattr(
-            handlers, "_settle_after_successful_act", fake_settle)
+            _act_handlers, "_settle_after_successful_act", fake_settle)
         monkeypatch.setattr(
-            handlers, "_await_act_admission", fake_admission)
+            _act_handlers, "_await_act_admission", fake_admission)
 
         result = handlers.handle_act(
             ctx, {"target": "Tell him.", "wait": True})
@@ -3236,7 +3238,7 @@ class TestHandleAct:
         handle_act(ctx, {"target": "1", "wait": True, "timeout": 1})
 
         wait_calls = [call for call in ctx.client.calls if call[0] == "wait"]
-        assert 0.0 <= wait_calls[1][1]["timeout"] <= 1.0
+        assert 0.0 <= wait_calls[1][1]["timeout"] <= 1.0 + 1e-6
 
     def test_choice_wait_drains_repeated_no_story_same_pending(
         self, ctx, monkeypatch
@@ -3294,8 +3296,8 @@ class TestHandleAct:
             drain_calls.append((pending, kwargs))
             return fresh_pending
 
-        monkeypatch.setattr(handlers, "handle_wait", fake_handle_wait)
-        monkeypatch.setattr(handlers, "drain_stale_pending_request", fake_drain)
+        monkeypatch.setattr(_act_handlers, "handle_wait", fake_handle_wait)
+        monkeypatch.setattr(_act_handlers, "drain_stale_pending_request", fake_drain)
 
         result = handlers.handle_act(
             ctx,
@@ -3311,7 +3313,7 @@ class TestHandleAct:
     def test_choice_wait_never_replays_settled_act_on_stale_same_pending(
         self, ctx, monkeypatch
     ):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight import handlers
 
         stale_pending = {
@@ -3347,8 +3349,8 @@ class TestHandleAct:
         def fake_drain(client, pending, **kwargs):
             return pending
 
-        monkeypatch.setattr(handlers, "handle_wait", fake_handle_wait)
-        monkeypatch.setattr(handlers, "drain_stale_pending_request", fake_drain)
+        monkeypatch.setattr(_act_handlers, "handle_wait", fake_handle_wait)
+        monkeypatch.setattr(_act_handlers, "drain_stale_pending_request", fake_drain)
 
         submissions = []
         original_submit = ctx.client.act_transaction
@@ -3358,7 +3360,7 @@ class TestHandleAct:
         monkeypatch.setattr(ctx.client, "act_transaction", record_submission)
         # This fake never renders a successor. Keep the no-replay path while
         # avoiding a real-time wait for a change the fixture cannot produce.
-        monkeypatch.setattr(handlers, "_wait_for_rendered_state_change", lambda *a, **k: None)
+        monkeypatch.setattr(_act_handlers, "_wait_for_rendered_state_change", lambda *a, **k: None)
 
         result = handlers.handle_act(
             ctx,
@@ -3405,7 +3407,7 @@ class TestHandleAct:
             calls.append(params)
             return wait_results.pop(0)
 
-        monkeypatch.setattr(handlers, "handle_wait", fake_handle_wait)
+        monkeypatch.setattr(_act_handlers, "handle_wait", fake_handle_wait)
         result = {"ok": True, "resolved_as": "choice"}
 
         handlers._settle_wait_after_action(
@@ -3449,7 +3451,7 @@ class TestHandleAct:
             calls.append(params)
             return wait_results.pop(0)
 
-        monkeypatch.setattr(handlers, "handle_wait", fake_handle_wait)
+        monkeypatch.setattr(_act_handlers, "handle_wait", fake_handle_wait)
         result = {"ok": True, "resolved_as": "choice"}
 
         handlers._settle_wait_after_action(
@@ -3855,7 +3857,7 @@ class TestHandleAct:
 
         wait_calls = [call for call in ctx.client.calls if call[0] == "wait"]
         assert len(wait_calls) >= 3
-        assert 59.0 < wait_calls[0][1]["timeout"] <= 60.0
+        assert 59.0 < wait_calls[0][1]["timeout"] <= 60.0 + 1e-6
         # The 3/5/8-second post-action timers are gone: "the post-action
         # scrape has landed" is E2 in the settle policy, and only a
         # one-second insurance floor remains.
@@ -4189,7 +4191,7 @@ class TestHandleAct:
 
         ctx.client.state = delayed_state
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "wait_for_stable_change",
             fake_wait_for_stable_change,
         )
@@ -4572,7 +4574,7 @@ class TestHandleAct:
             return handlers.handle_state(ctx, {"brief": False})
 
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             bare_state_change,
         )
@@ -4664,7 +4666,7 @@ class TestHandleAct:
             return handlers.handle_state(ctx, {"brief": False})
 
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             bare_state_change,
         )
@@ -4761,7 +4763,7 @@ class TestHandleAct:
             return handlers.handle_state(ctx, {"brief": False})
 
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             bare_state_change,
         )
@@ -4996,7 +4998,7 @@ class TestHandleAct:
             events=[{"type": "narration", "text": "The loop ends."}],
         )
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             lambda *args, **kwargs: None,
         )
@@ -5997,7 +5999,7 @@ class TestHandleAct:
         ctx.client.wait = delayed_wait
         _script_button_states(ctx.client, *states)
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             stale_rendered_state_change,
         )
@@ -6273,7 +6275,7 @@ class TestHandleAct:
         _script_button_states(ctx.client, dict(stale_state, screen={'buttons': [
             {'label': "Cooper's Mill", 'screen': 'map_display'}]}), *states[1:])
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             stale_rendered_state_change,
         )
@@ -6370,7 +6372,7 @@ class TestHandleAct:
         ctx.client.pending = pending
         ctx.client.state = state
         monkeypatch.setattr(
-            handlers,
+            _act_handlers,
             "_wait_for_rendered_state_change",
             lambda *args, **kwargs: handlers.handle_state(ctx, {"brief": False}),
         )
@@ -7235,7 +7237,7 @@ class TestActLabelPrecedence:
         ctx.client._next_auto_action_nonce = lambda: "panel"
         ctx.client._state = _kit_surface_state()
         ctx.client._act_result = {"ok": True, "success": True, "resolved_as": "button"}
-        with patch("vnflight.handlers.handle_wait", return_value={
+        with patch("vnflight.act_handlers.handle_wait", return_value={
                 'transaction': {'transaction_state': 'settled', 'pending': False}}):
             out = handle_act(ctx, {"target": "KIT", "wait": False})
         assert not out.get("_act_not_submitted")
@@ -7246,7 +7248,7 @@ class TestActLabelPrecedence:
         from vnflight.handlers import handle_act
 
         ctx.client._next_auto_action_nonce = lambda: "panel"
-        with patch("vnflight.handlers.handle_wait", return_value={
+        with patch("vnflight.act_handlers.handle_wait", return_value={
                 "status": "Inventory: +Coupling", "text": "(no new events)"}):
             out = handle_act(ctx, {"target": "KIT", "wait": False})
         assert out["_act_not_submitted"] is True

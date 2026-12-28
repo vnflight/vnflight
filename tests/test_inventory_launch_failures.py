@@ -1,4 +1,5 @@
 """Launch failures retain a cleanup address without sacrificing a running game."""
+from format_helpers import patch_text_interface
 from vnflight import lifecycle_handlers
 import socket
 
@@ -45,7 +46,7 @@ def test_error_before_spawn_is_not_hidden_as_a_partial_launch(launch_fixture, mo
 
 
 def test_private_replacement_preserves_game_when_existing_bridge_is_unreachable(launch_fixture, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     fx = launch_fixture
     assert fx.launch()[0]
     identity, record = fx.runtime.selected()
@@ -68,7 +69,7 @@ def test_private_replacement_preserves_game_when_existing_bridge_is_unreachable(
 @pytest.mark.parametrize("tool", ["state", "recover_transport"])
 def test_dead_bridge_reads_give_cleanup_and_reconnection_guidance(tool, monkeypatch):
     # Own a bound, non-listening socket: no foreign bridge can acquire this port.
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     with socket.socket() as held:
         held.bind(("127.0.0.1", 0))
         url = "http://127.0.0.1:" + str(held.getsockname()[1])

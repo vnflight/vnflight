@@ -1,4 +1,5 @@
 """Tests for vnflight.format — label resolution, state buttons, modals, and anomalies."""
+from format_helpers import patch_text_interface
 
 import pytest
 from vnflight.format import (
@@ -2499,7 +2500,7 @@ def test_state_ignores_a_resolved_anomaly_latch():
 def test_latched_and_streamed_copies_of_one_anomaly_render_once(monkeypatch):
     """A wait carries the streamed event AND the bridge latch (merged from
     the decision snapshot); the agent must read one line, not two."""
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     import time
 
     from vnflight.format import format_wait_text

@@ -1,3 +1,4 @@
+from format_helpers import patch_text_interface
 # A later read cannot revoke execution or reorder unread story.
 import copy
 import pytest
@@ -128,7 +129,7 @@ def wait_past_expiry(ctx, nonce, expected_state, monkeypatch):
 
 
 def test_known_acceptance_does_not_prescribe_wait_after_result_expiry(bridge, monkeypatch, receipt_clock):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     client, game, rows, ctx = make_hub(bridge, 'owned-review-expired-receipt')
     handlers.handle_tool(ctx, 'state', {})
     accepted = handlers.handle_tool(ctx, 'act', dict(target='1', wait=False))
@@ -142,7 +143,7 @@ def test_known_acceptance_does_not_prescribe_wait_after_result_expiry(bridge, mo
 @pytest.mark.parametrize('state, verdict', [('applied', 'applied'), ('settled', 'applied'),
                                          ('failed', 'failed')])
 def test_expired_observation_keeps_definitive_receipt_guidance(bridge, monkeypatch, receipt_clock, state, verdict):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     client, game, rows, ctx = make_hub(bridge, 'owned-known-expiry')
     handlers.handle_tool(ctx, 'state', {})
     accepted = handlers.handle_tool(ctx, 'act', dict(target='1', wait=False))

@@ -1,4 +1,5 @@
 """Load application and coherent frame readiness are separate boundaries."""
+from format_helpers import patch_text_interface
 from argparse import Namespace
 import copy
 
@@ -481,7 +482,7 @@ def test_uncapped_full_read_asks_no_receipt_store(monkeypatch):
 
 @pytest.mark.parametrize("receipt", [True, False])
 def test_a_load_the_game_leaves_at_once_is_reported_applied(tmp_path, monkeypatch, receipt):
-    monkeypatch.setattr(fmt_mod, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     transport = InMemoryBridgeTransport(tmp_path / "bridge_left_at_once").install(monkeypatch)
     try:
         client_obj, shim_peer, gs = transport.provision_slot("load-left-at-once")

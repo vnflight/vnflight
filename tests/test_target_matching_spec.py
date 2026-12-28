@@ -18,6 +18,8 @@ compatibility and handler integration without HTTP servers):
   in-memory ``act`` label/digit/by-mode integration.
 """
 from __future__ import annotations
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 
 import ast
 import builtins
@@ -822,7 +824,7 @@ def test_t5_partial_digit_label_row_numbered_digit(monkeypatch):
 
     # 3. Interface-specific digit refusal wording across CLI/MCP and act/drag/adjust + static call-site audit.
     for iface in ("cli", "mcp"):
-        monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", [iface])
+        patch_text_interface(monkeypatch, [iface])
         for tool in ("act", "drag"):
             err = handlers._digit_target_refusal("3", [{"number": 1, "label": "3", "id": None}, {"number": 3, "label": "Go", "id": "go"}], tool)["error"]
             assert f"Repeat the {tool} with" in err and "CLI" not in err
@@ -831,7 +833,7 @@ def test_t5_partial_digit_label_row_numbered_digit(monkeypatch):
             else:
                 assert "by=" not in err and "--by number" in err and "--by label" in err
 
-    monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     for op in ("act", "adjust"):
         adj_rows = [{"number": 1, "label": "2", "id": "vol"}, {"number": 2, "label": "Speed", "id": "speed"}]
         act_call = handlers._ActCall(
@@ -883,16 +885,16 @@ def test_t5_auto_retry_preserves_original_request_fingerprint_for_dedup():
             receipts["retry-nonce"] = rec
             call_obj.result, call_obj.finished = rec, True
 
-        with patch.object(handlers, "_handle_act_composed", composed), \
+        with patch.object(_act_handlers, "_handle_act_composed", composed), \
                 patch.object(presented_table, "retry_rebind", lambda *_a: shown), \
-                patch.object(handlers, "_act_interrupt_requested", lambda *_a: False), \
-                patch.object(handlers, "_ACT_RETRY_BACKOFF_S", 0), \
-                patch.object(handlers, "_drain_previous_action_before_act", lambda *_a: None), \
-                patch.object(handlers, "_read_pre_act_surface", lambda *_a: None), \
-                patch.object(handlers, "_resolve_act_target", lambda *_a: None), \
-                patch.object(handlers, "_snapshot_pre_act_sequence", lambda *_a: None), \
-                patch.object(handlers, "_bind_numeric_act_target", lambda *_a: None), \
-                patch.object(handlers, "_submit_act", submit):
+                patch.object(_act_handlers, "_act_interrupt_requested", lambda *_a: False), \
+                patch.object(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0), \
+                patch.object(_act_handlers, "_drain_previous_action_before_act", lambda *_a: None), \
+                patch.object(_act_handlers, "_read_pre_act_surface", lambda *_a: None), \
+                patch.object(_act_handlers, "_resolve_act_target", lambda *_a: None), \
+                patch.object(_act_handlers, "_snapshot_pre_act_sequence", lambda *_a: None), \
+                patch.object(_act_handlers, "_bind_numeric_act_target", lambda *_a: None), \
+                patch.object(_act_handlers, "_submit_act", submit):
             res = handlers._act_with_auto_retry(ctx, {"target": target, "wait": False})
             c_ns.action_transaction = lambda nonce, **_kw: receipts[nonce]
             tok = ACTION_SUBMISSION.set(ActionSubmission())
@@ -1016,7 +1018,7 @@ def test_t6_action_inmem_bridge_push_menu(tmp_path: Path, monkeypatch: pytest.Mo
                         client._retire_auto_action_nonce("once", "settled")
                     with monkeypatch.context() as mp:
                         for fn_name in ("_read_pre_act_surface", "_resolve_act_target", "_drain_previous_action_before_act"):
-                            mp.setattr(handlers, fn_name, lambda *_a: pytest.fail("Re-resolved a retained act"))
+                            mp.setattr(_act_handlers, fn_name, lambda *_a: pytest.fail("Re-resolved a retained act"))
                         replay = handle_tool(ctx, "act", {"target": target, "action_nonce": "once", "wait": wait_flag, "result_timeout": 2})
                     assert replay["deduplicated"] is True and replay["transaction_state"] == "settled"
                     assert replay.get("execution_applied", (replay.get("transaction") or {}).get("execution_applied")) is True

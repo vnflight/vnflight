@@ -1,4 +1,5 @@
 """Real cancellation notifications preserve outcomes and release observation lanes."""
+from format_helpers import patch_text_interface
 import json
 import threading
 import time
@@ -438,7 +439,7 @@ def test_cancelled_receipt_preserves_observed_rows_but_not_a_fabricated_empty_su
 
 @pytest.mark.parametrize('fmt', ['text', 'quiet'])
 def test_cancelled_text_keeps_receipt_and_story_without_current_control_guidance(fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     from vnflight.mcp import _cancelled_public_result, _mcp_result_text
     original = dict(transaction_state='settled', success=True, resolved_as='choice',
         label='Go', presented_number=1, text='The gate opens.',

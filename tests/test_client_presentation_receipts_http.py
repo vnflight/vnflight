@@ -2,6 +2,8 @@
 
 The peer supplies protocol events, not native game execution.
 """
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 import pytest
 
 from credential_helpers import provision
@@ -102,7 +104,7 @@ def test_public_screen_action_delivers_semantic_text_once(bridge, monkeypatch, p
         monkeypatch.setattr(client, "discard_rendered_action_transaction", prefetch_before_retiring)
     screen_settles = []
     settle_screen = handlers._settle_state_after_screen_action
-    monkeypatch.setattr(handlers, "_settle_state_after_screen_action",
+    monkeypatch.setattr(_act_handlers, "_settle_state_after_screen_action",
                         lambda *a, **k: screen_settles.append(1) or settle_screen(*a, **k))
     acted = act_with_peer(ctx, game, rows, event_type=event_type)
     waited = handlers.handle_tool(ctx, "wait", dict(timeout=.1))
@@ -114,7 +116,7 @@ def test_public_screen_action_delivers_semantic_text_once(bridge, monkeypatch, p
 
 
 def test_unread_story_before_new_hub_stays_fenced(bridge, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     client = provision(bridge, "owned-unread-hub")
     game = bridge.slots.get(client.credential.binding.slot_id)
     game.push_event(dict(type="context", context="in_game"))
@@ -204,7 +206,7 @@ def test_resync_does_not_replace_failed_act_evidence(bridge, monkeypatch):
         return original_state(*args, **kwargs)
 
     monkeypatch.setattr(client, "_post", post)
-    monkeypatch.setattr(handlers, "handle_state", state)
+    monkeypatch.setattr(_act_handlers, "handle_state", state)
     result = handlers.handle_tool(ctx, "act", dict(target="1", wait=True, timeout=2))
     assert [command["name"] for command in sent] == ["act", "resync"]
     assert result["action_nonce"] == sent[0]["nonce"]
@@ -237,7 +239,7 @@ def test_resync_cannot_replace_bridge_rejected_act_evidence(monkeypatch, resync_
         raise RuntimeError("owned failure before retry act")
 
     monkeypatch.setattr(client, "_post", post)
-    monkeypatch.setattr(handlers, "_handle_act_pipeline", pipeline)
+    monkeypatch.setattr(_act_handlers, "_handle_act_pipeline", pipeline)
     result = handlers._handle_act_composed(handlers.HandlerContext(client), dict(target="1"))
     assert submitted == ["act", "resync"]
     assert result["action_nonce"] == "original-act"

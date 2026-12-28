@@ -7,6 +7,8 @@ Covers:
 - ``src/vnflight/tool_text.py`` (Contracts TT1-TT3: verdict fallbacks, resume guidance, all 18 tool renderers, navigation & launch/stop host receipts)
 """
 from __future__ import annotations
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 from vnflight import lifecycle_handlers
 from vnflight import navigation_handlers
 
@@ -1152,7 +1154,18 @@ def test_fp11_static_source_toolref_and_delivery_not_sent_audits(monkeypatch: py
         alt_tools = "|".join(re.escape(nm) for nm in tool_names)
         bare_tool_re = re.compile(r"\b(?:[Uu]se|[Cc]all|[Rr]un|or|with|then)\s+(?:the\s+)?(" + alt_tools + r")\b(?![(`])")
         mixed_iface_re = re.compile(r"\bIn (?:the CLI|MCP)\b")
-        fmt_src = "\n".join((src_dir / fn).read_text(encoding="utf-8") for fn in ("format.py", "interaction_format.py", "event_format.py"))
+        fmt_src = "\n".join(
+            (src_dir / fn).read_text(encoding="utf-8")
+            for fn in (
+                "format_primitives.py",
+                "interaction_format.py",
+                "surface_format.py",
+                "wait_format.py",
+                "state_format.py",
+                "event_format.py",
+                "format.py",
+            )
+        )
         assert "f'  act \"" not in fmt_src and 'act \\"' not in fmt_src
         fmt_tr = ast.parse(fmt_src)
         fmt_skip = {id(n) for n in _doc_nodes(fmt_tr)}
@@ -1165,7 +1178,7 @@ def test_fp11_static_source_toolref_and_delivery_not_sent_audits(monkeypatch: py
             and (bare_tool_re.search(n.value) or mixed_iface_re.search(n.value))
         ]
 
-        for mod_fname in ("handlers.py", "navigation_handlers.py", "lifecycle_handlers.py", "wait_reconcile.py", "act_resolution.py", "client.py", "client_decisions.py"):
+        for mod_fname in ("handlers.py", "read_handlers.py", "wait_handlers.py", "act_handlers.py", "navigation_handlers.py", "lifecycle_handlers.py", "wait_reconcile.py", "act_resolution.py", "client.py", "client_decisions.py"):
             m_lines = (src_dir / mod_fname).read_text(encoding="utf-8").splitlines()
             for ln_no, ln_txt in enumerate(m_lines, 1):
                 if "Did not act" in ln_txt and "def " not in ln_txt and 'return "Did not act' not in ln_txt and "# " not in ln_txt.split("Did not act")[0]:
@@ -2147,12 +2160,12 @@ def test_fp12_handlercontext_replace_stale_pending(monkeypatch: pytest.MonkeyPat
         # _drain_trailing_story_before_decision L9315
         ctx_dr = HandlerContext(NS())
         res_dr1: dict[str, Any] = {"unread_story": True, "wait": {"unread_story": True, "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "settled"}}}
-        mp.setattr(handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line"})
+        mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line"})
         handlers._drain_trailing_story_before_decision(ctx_dr, res_dr1, {"_result_deadline": 110.0})
         assert res_dr1["wait"]["transaction"]["action_nonce"] == "n1"
 
         res_dr2: dict[str, Any] = {"unread_story": True, "wait": {"unread_story": True, "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "applied"}}}
-        mp.setattr(handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line", "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "settled", "fresher": True}})
+        mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: {"text": "tail line", "transaction": {"action_nonce": "n1", "action_id": 4, "transaction_state": "settled", "fresher": True}})
         handlers._drain_trailing_story_before_decision(ctx_dr, res_dr2, {"_result_deadline": 110.0})
         assert res_dr2["wait"]["transaction"].get("fresher") is True
 
@@ -2175,7 +2188,7 @@ def test_fp12_resolve_act_target(monkeypatch: pytest.MonkeyPatch) -> None:
         return NS(**base)
 
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "_seen_numbered_follow", lambda _c: False)
+        mp.setattr(_act_handlers, "_seen_numbered_follow", lambda _c: False)
         assert handlers._resolve_act_target(ctx_rt, _mk_call(read_actionable_snapshot={"a": 1}, pre_actionable_snapshot={"a": 2}))["reason"] == "stale_numbered_surface"
 
         mp.setattr(fmt_mod, "presented_controls", lambda pd, _ps: list(pd["_controls"]))
@@ -2210,8 +2223,8 @@ def test_fp12_resolve_act_target(monkeypatch: pytest.MonkeyPatch) -> None:
         assert c_rowid.target_str == 'row-only-id'
         assert c_rowid.target_is_interaction_id is True
 
-        mp.setattr(handlers, "_act_sameness", lambda: "seen")
-        mp.setattr(handlers, "_seen_numbered_follow", lambda c: (setattr(c, "seen_number", 1), True)[1])
+        mp.setattr(_act_handlers, "_act_sameness", lambda: "seen")
+        mp.setattr(_act_handlers, "_seen_numbered_follow", lambda c: (setattr(c, "seen_number", 1), True)[1])
         pd_snap_only: dict[str, Any] = {"_controls": [{"number": 1, "label": "Go", "source": "choice", "index": 1}], "_interactions": [{"source": "choice", "type": "choice", "display_label": "Go", "index": 1}], "_actionable_snapshot": {"snap": 7}}
         c_seen_snap = _mk_call(pre_data=pd_snap_only)
         assert handlers._resolve_act_target(ctx_rt, c_seen_snap) is None and c_seen_snap.is_numeric is True
@@ -2619,7 +2632,7 @@ def test_fp13_exact_boundary_contracts(
     dead_stage.write_bytes(b"stale")
     with monkeypatch.context() as mp:
         mp.setattr(JsonlStore, "cleanup_stages", lambda _p: None)
-        mp.setattr("vnflight.lib.pid_state", lambda _pid: "dead")
+        mp.setattr("vnflight.client_state.pid_state", lambda _pid: "dead")
         cs_deep._cleanup_stages(Path(cs_deep.path))
     assert unrelated_f.read_text(encoding="utf-8") == "unrelated" and not dead_stage.exists()
 
@@ -2866,8 +2879,9 @@ def test_fp_friendly_json_status_stop_meta_drag_evidence_and_input_accepted_valu
             mc_rs = MockClient()
             mc_rs._state = {"status": "running", "screen": {"buttons": [{"label": "Map", "screen": "hud"}]}}
             assert "Map" in handlers.handle_state(handlers.HandlerContext(mc_rs), {})["buttons"]
-            orig_b = handlers._build_decision_state_data
-            with patch.object(handlers, "_build_decision_state_data", lambda raw, _r=rdy: dict(orig_b(raw), _restoration={"restore_id": "r1", "ready": _r})):
+            from vnflight import read_handlers as _read_handlers
+            orig_b = _read_handlers._build_decision_state_data
+            with patch.object(_read_handlers, "_build_decision_state_data", lambda raw, _r=rdy: dict(orig_b(raw), _restoration={"restore_id": "r1", "ready": _r})):
                 assert ("restoration" in handlers.handle_state(handlers.HandlerContext(mc_rs), {"format": "json"})) is (not rdy)
     finally:
         F.set_text_interface(prev_iface)
@@ -4453,7 +4467,7 @@ def test_fp_focus_chrome_alternates_text_branch_escaping_and_fixed_rollback_time
             else:
                 assert "\x1b[2J" not in out_c and "\n1:" not in out_c and "Other" in out_c
 
-    monkeypatch.setattr(F, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     pb = F._attach_playback_status({}, {"timed_choice": {"id": "t", "held": True}, "playback_status": {"pause_reason": "fixed_rollback"}})
     assert "replay()" in pb["pacing_guidance"] and pb["timed_choice"]["id"] == "t"
 
@@ -4751,7 +4765,7 @@ def test_fp_at_a_real_menu_with_the_taken_label_stays():
 
 
 def test_fp_at_an_auto_continuing_row_has_no_number(monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     text = format_pending_text({'type': 'choice', 'auto_advancing': True,
                                 'choices': [{'index': 1, 'label': '[Ignore him.]'}]})
     assert '1:' not in text

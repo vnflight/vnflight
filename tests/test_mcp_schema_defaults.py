@@ -40,7 +40,9 @@ def test_schema_defaults_reach_real_handler_without_argument_refusal(monkeypatch
     client.bind_credential = lambda credential: None
     client.session_runtime = SimpleNamespace(refresh=lambda: None,
         client=lambda **kwargs: SimpleNamespace(credential=object()))
-    monkeypatch.setattr(handlers, '_load_config', lambda: {})
+    from vnflight import act_handlers, lifecycle_handlers
+    monkeypatch.setattr(act_handlers, '_load_config', lambda *_a, **_kw: {})
+    monkeypatch.setattr(lifecycle_handlers, '_load_config', lambda *_a, **_kw: {})
     results = []
     def dispatch(ctx, name, arguments):
         ctx.client = client

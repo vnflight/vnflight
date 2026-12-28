@@ -1846,7 +1846,7 @@ def test_so_cli_state_display_cache_and_stage_cleanup(
         stg.parent.mkdir(parents=True, exist_ok=True)
         stg.write_bytes(b"stage")
         with monkeypatch.context() as mp:
-            mp.setattr("vnflight.lib.pid_state", lambda _pid, lv=liveness: lv)
+            mp.setattr("vnflight.client_state.pid_state", lambda _pid, lv=liveness: lv)
             cs_l.set_cursor("owned", 3)
             cs_l.save()
         assert stg.exists() is (liveness != "dead")
@@ -1861,8 +1861,8 @@ def test_so_cli_state_display_cache_and_stage_cleanup(
             return False
     with monkeypatch.context() as mp:
         mp.setattr(JsonlStore, "cleanup_stages", lambda _p: None)
-        mp.setattr("vnflight.lib.os.scandir", lambda _p: [_LinkEntry()])
-        mp.setattr("vnflight.lib.os.unlink", lambda _p: pytest.fail("Unlinked a link"))
+        mp.setattr("vnflight.client_state.os.scandir", lambda _p: [_LinkEntry()])
+        mp.setattr("vnflight.client_state.os.unlink", lambda _p: pytest.fail("Unlinked a link"))
         cs_sym._cleanup_stages(Path(cs_sym.path))
 
     # _owned_windows_handle error == 87 -> ProcessLookupError vs non-87 -> non-lookup OSError

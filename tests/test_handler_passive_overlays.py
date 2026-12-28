@@ -1018,8 +1018,8 @@ class TestPassiveOverlayText:
             "status": "playing", "pending_request": pending,
         })
         monkeypatch.setattr(client, "pending", lambda **_kwargs: pending)
-        from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_a, **_k: None)
+        from vnflight import overlay_presentation, wait_handlers
+        monkeypatch.setattr(wait_handlers, "_get_screen", lambda *_a, **_k: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_a, **_k: None)
 
@@ -1064,8 +1064,8 @@ class TestPassiveOverlayText:
             "status": "playing",
         })
         monkeypatch.setattr(client, "pending", lambda **_kwargs: None)
-        from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_a, **_k: None)
+        from vnflight import overlay_presentation, wait_handlers
+        monkeypatch.setattr(wait_handlers, "_get_screen", lambda *_a, **_k: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_a, **_k: None)
 
@@ -3486,7 +3486,6 @@ class TestPassiveOverlayText:
             }],
         })
         from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_args, **_kwargs: None)
 
@@ -3529,7 +3528,6 @@ class TestPassiveOverlayText:
             }],
         })
         from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_args, **_kwargs: None)
 
@@ -3565,7 +3563,6 @@ class TestPassiveOverlayText:
             }],
         })
         from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_args, **_kwargs: None)
 
@@ -3628,7 +3625,6 @@ class TestPassiveOverlayText:
             }],
         })
         from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_args, **_kwargs: None)
 
@@ -3661,7 +3657,6 @@ class TestPassiveOverlayText:
             }],
         })
         from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_args, **_kwargs: None)
 
@@ -3695,7 +3690,6 @@ class TestPassiveOverlayText:
             }],
         }
         from vnflight import overlay_presentation
-        monkeypatch.setattr(handlers, "_get_screen", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(
             overlay_presentation, "_get_screen", lambda *_args, **_kwargs: None)
         with patch.object(client, "_get", return_value=(200, boundary_state)):

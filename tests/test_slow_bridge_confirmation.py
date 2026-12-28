@@ -32,11 +32,11 @@ def test_nonce_confirmation_uses_the_remaining_caller_budget(bridge, monkeypatch
     if budget is None:
         assert timeout == 45
     else:
-        assert budget - 1 < timeout <= budget
+        assert budget - 1 < timeout <= budget + 1e-6
     if budget is None:
         assert observed[0]["caller_timeout"] is None
     else:
-        assert budget - 1 < observed[0]["caller_timeout"] <= timeout
+        assert budget - 1 < observed[0]["caller_timeout"] <= timeout + 1e-6
 
 
 def test_a_save_receipt_after_six_seconds_is_confirmed_without_repeating(bridge, monkeypatch):

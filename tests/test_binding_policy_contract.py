@@ -46,8 +46,9 @@ def test_remote_set_cannot_change_operator_policy():
 def test_bad_other_game_policy_does_not_break_listing_or_selected_preflight(monkeypatch, tmp_path, bad):
     (tmp_path / 'owned.exe').touch()
     (tmp_path / 'game').mkdir()
-    monkeypatch.setattr(lib,'_find_project_root',lambda:tmp_path)
-    monkeypatch.setattr(lib,'_load_config',lambda *args:{'profiles':{'strict':{'strict_action_bindings':True}},'games':{
+    from vnflight import game_discovery
+    monkeypatch.setattr(game_discovery,'_find_project_root',lambda:tmp_path)
+    monkeypatch.setattr(game_discovery,'_load_config',lambda *args:{'profiles':{'strict':{'strict_action_bindings':True}},'games':{
         'valid':{'launch':'owned.exe','default_profile':'strict'},
         'invalid':{'launch':'owned.exe','strict_action_bindings':bad}}})
     games={g['id']:g for g in lib.discover_games()}

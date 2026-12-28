@@ -1,4 +1,5 @@
 """Navigation, input-text, save/load, screenshot, tool-text, and lifecycle handler tests."""
+from format_helpers import patch_text_interface
 from vnflight import navigation_handlers
 from vnflight import lifecycle_handlers
 
@@ -665,7 +666,7 @@ class TestHandleSaveLoad:
         )
 
     def test_navigation_labels_returned_nonce_as_command_only(self, ctx, monkeypatch):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import handle_advance
 
         ctx.client._command_results["advance"] = {
@@ -768,7 +769,7 @@ class TestHandleBack:
         assert ctx.client.calls[-1] == ("command", ("back", {}))
 
     def test_labels_returned_nonce_as_command_only(self, ctx, monkeypatch):
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import handle_back
 
         ctx.client._command_results["back"] = {
@@ -965,7 +966,7 @@ class TestHandleBackAll:
         ctx.client.state = state
         result = handle_back_all(ctx, {"_result_deadline": time.monotonic() + 2.0})
         assert result["closed"] == 2
-        assert seen["timeout"] <= 2.0
+        assert seen["timeout"] <= 2.0 + 1e-6
 
     def test_hooks_fire_once_for_the_whole_climb(self, ctx, monkeypatch):
         from vnflight.handlers import HandlerContext, Hooks, handle_back_all
@@ -2223,7 +2224,7 @@ class TestHandleWait:
 
     def test_withheld_decision_wait_tells_the_agent_to_wait_again(self, ctx, monkeypatch):
         """A fenced menu must not read as "the game has no decision"."""
-        monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+        patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
         from vnflight.handlers import handle_wait, render_tool_result_text
 
         opening = {
@@ -2481,10 +2482,10 @@ class TestLifecycleHandlers:
     ):
         from types import SimpleNamespace
         import subprocess
-        from vnflight import handlers
+        from vnflight import handlers, lifecycle_handlers
 
         monkeypatch.setattr(
-            handlers, "_cli_invocation", lambda: (["python", "vnflight.py"], None),
+            lifecycle_handlers, "_cli_invocation", lambda: (["python", "vnflight.py"], None),
         )
         monkeypatch.setattr(
             subprocess,
@@ -3729,11 +3730,11 @@ def test_cli_invocation_single_file_mode_reinvokes_artifact(monkeypatch, tmp_pat
     """
     import sys as _sys
 
-    from vnflight import handlers
+    from vnflight import handlers, lifecycle_handlers
 
     artifact = tmp_path / "vnflight.py"
     artifact.write_text("# standalone build", encoding="utf-8")
-    monkeypatch.setattr(handlers, "_single_file_artifact", lambda: artifact)
+    monkeypatch.setattr(lifecycle_handlers, "_single_file_artifact", lambda: artifact)
 
     cmd, cwd = handlers._cli_invocation()
 

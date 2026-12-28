@@ -3096,7 +3096,14 @@ def test_tx_non_resolve_path_read_text() -> None:
     host_srcs = {p.name: p.read_text(encoding="utf-8") for p in sorted(src_dir.glob("*.py"))}
     cmp_re = re.compile(r"""(?:\.get\(\s*["']reason["'][^()]*\)|\[["']reason["']\]|\breason\b)\s*(?:==|!=|not\s+in|in)\s*(\{[^{}]*\}|\([^()]*\)|\[[^\[\]]*\]|["'][a-z0-9_]+["'])""")
     compared: dict[str, list[str]] = {}
-    for nm in ("action_outcome.py", "handlers.py", "navigation_handlers.py", "lifecycle_handlers.py", "cli.py", "cli_install.py", "cli_parser.py", "mcp.py", "format.py", "interaction_format.py", "event_format.py"):
+    for nm in (
+        "action_outcome.py",
+        "handlers.py", "read_handlers.py", "wait_handlers.py", "act_handlers.py",
+        "navigation_handlers.py", "lifecycle_handlers.py",
+        "cli.py", "cli_install.py", "cli_parser.py", "mcp.py",
+        "format_primitives.py", "interaction_format.py", "surface_format.py",
+        "wait_format.py", "state_format.py", "event_format.py", "format.py",
+    ):
         for m in cmp_re.finditer(host_srcs[nm]):
             for r in re.findall(r"""["']([a-z][a-z0-9_]*)["']""", m.group(1)):
                 compared.setdefault(r, []).append(f"{nm}:{host_srcs[nm].count(chr(10), 0, m.start()) + 1}")
@@ -3127,7 +3134,10 @@ def test_tx_non_resolve_path_read_text() -> None:
     assert seen_keys and len(seen_keys) == len(set(seen_keys))
     assert set(ACTION_REASON_CATEGORIES.values()) == {"not_dispatched", "refused", "failed", "unconfirmed", "diagnostic"}
     assert reason_category("stale_surface") == "not_dispatched" and reason_category(None) is None
-    h_body = "\n".join(host_srcs[k] for k in ("handlers.py", "navigation_handlers.py", "lifecycle_handlers.py"))
+    h_body = "\n".join(host_srcs[k] for k in (
+        "read_handlers.py", "wait_handlers.py", "act_handlers.py",
+        "lifecycle_handlers.py", "navigation_handlers.py", "handlers.py",
+    ))
     h_body = h_body.replace(h_body[h_body.index("_ACT_TARGET_MISSING_PROSE = {") : h_body.index("def _act_failure_reason_is(")], "")
     for prose in ('No interaction matching" in', 'No active choice request" in', 'unknown command" in'):
         assert prose not in h_body

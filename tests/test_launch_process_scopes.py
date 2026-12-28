@@ -243,3 +243,41 @@ def test_sdk_exec_registers_the_incarnation_captured_before_handoff(tmp_path):
             child.terminate()
             child.wait(timeout=10)
         reader.join(timeout=1)
+
+
+@pytest.mark.parametrize('denials,then,expected', [
+    (1, 'other', 'dead'), (3, 'gone', 'dead'), (2, 'game', 'alive'), (None, None, 'unknown'),
+])
+def test_linux_census_rereads_a_process_that_briefly_denies_its_exe(monkeypatch, tmp_path, denials, then, expected):
+    """A starting or exiting process denies its exe link for a moment; only a lasting denial is unknown."""
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    from vnflight import process_ownership as p
+    reads, sleeps = [], []
+
+    class Entry:
+        name = '12'
+
+        def __truediv__(self, part):
+            return NS(read_bytes=lambda: b'new-process\0') if part == 'cmdline' else self
+
+        def stat(self):
+            return NS(st_uid=1000)
+
+    def readlink(_value):
+        reads.append(1)
+        if denials is None or len(reads) <= denials:
+            raise PermissionError()
+        if then == 'gone':
+            raise FileNotFoundError()
+        return str((tmp_path if then == 'game' else tmp_path.parent / 'elsewhere') / 'program')
+
+    proc = NS(is_dir=lambda: True, iterdir=lambda: iter([Entry()]))
+    monkeypatch.setattr(p, 'os', NS(name='posix', path=os.path, fsdecode=os.fsdecode,
+                                    readlink=readlink, getuid=lambda: 1000))
+    monkeypatch.setattr(p, 'Path', lambda value: proc if value == '/proc' else Path(value))
+    monkeypatch.setattr(p, 'time', NS(sleep=sleeps.append))
+    assert p.runtime_process_state([tmp_path]) == expected
+    assert len(sleeps) == (denials if denials is not None else p._CENSUS_REREADS)
+    assert sum(sleeps) < 0.2

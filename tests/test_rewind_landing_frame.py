@@ -1,4 +1,5 @@
 """A rewind's reply reads its own landing, also when the landing frame comes late."""
+from format_helpers import patch_text_interface
 import threading
 import time
 
@@ -130,7 +131,7 @@ def test_a_rewind_recovered_after_later_rewinds_names_no_later_landing(running_b
 def test_rewinds_sent_together_each_name_their_own_landing(running_bridge, monkeypatch):  # noqa: F811
     import re
     from vnflight import format as vf
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     # A batch: each call follows the previous reply within ~0.2 s while every
     # landing arrives seconds after its receipt.
     game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=1.5)
@@ -241,7 +242,7 @@ def test_a_public_wait_meanwhile_does_not_change_the_kept_landing(running_bridge
 @pytest.mark.parametrize("move_on", ["wait", "advance", "act"])
 def test_the_same_nonce_always_describes_the_same_landing(running_bridge, monkeypatch, move_on):  # noqa: F811
     from vnflight import format as vf
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     game = rewinding_game(running_bridge, monkeypatch, landing_delay=0.1)
     _install_release(game)
 
@@ -328,7 +329,7 @@ def test_the_landing_read_passes_only_the_remaining_budget(
 def test_three_rewinds_sent_together_holds_11_to_13(running_bridge, monkeypatch):  # noqa: F811
     import re
     from vnflight import format as vf
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     # Three rewinds arrive about 0.1 s apart and run in order.
     # The third returns to its starting point.
     game = virtual_rewinding_game(running_bridge, monkeypatch, landing_delay=0.05, returned_from=13)
@@ -962,7 +963,8 @@ def test_a_read_that_raises_after_reading_rows_leaves_them_for_the_next_wait(
             raise RuntimeError("composition failed")
         return present(*args, **kwargs)
 
-    monkeypatch.setattr(handlers, "_present_read", failing)
+    from vnflight import wait_handlers as _wait_handlers
+    monkeypatch.setattr(_wait_handlers, "_present_read", failing)
     try:
         result, text = _rewind(game)
         assert raised and result.get("success") and "state()" in text, text

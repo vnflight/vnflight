@@ -1,4 +1,5 @@
 """A decision, a continuation or a receipt at short and long reading boundaries."""
+from format_helpers import patch_text_interface
 import pytest
 
 from test_button_passage import AFM, panel
@@ -120,7 +121,7 @@ def test_repeat_wait_confirms_the_panel_shown_by_the_previous_wait_tail(game, mo
 
 def test_navigation_on_the_final_refresh_does_not_hide_the_continuation(monkeypatch):
     from vnflight import format as vf
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     row = dict(screen="_focus_list", source="button", type="nav", action_names=["ShowMenu"])
     result = dict(buttons="Settings", _data=dict(_interactions=[row]), transaction=dict(
         transaction_state="settled", resolved_as="button", click_executed=True,
@@ -170,7 +171,7 @@ def test_confirmed_input_with_empty_short_read_keeps_a_receipt(running_bridge, m
     from test_input_retirement_http import input_peer, resolve, shim
 
     from vnflight import format as vf
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     peer, _, posts = input_peer(running_bridge, monkeypatch)
     shim(peer, "POST", "event", dict(type="game_state", custom_commands=[]))
     ctx = handlers.HandlerContext(peer)
@@ -215,7 +216,7 @@ def test_confirmed_input_with_empty_short_read_keeps_a_receipt(running_bridge, m
 @pytest.mark.parametrize("state", ["applied", "settled"])
 def test_story_cap_invites_reading_on(monkeypatch, state):
     from vnflight import format as vf
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     now = handlers.time.monotonic()
     window = handlers._StoryWindow(now - 240, 237, 20)
     window.observe(now)

@@ -1,4 +1,5 @@
 """An act suggested at the title must select the Start row it describes."""
+from format_helpers import patch_text_interface
 import threading
 
 import pytest
@@ -28,7 +29,7 @@ def show_title(g, labels, *, actions=("Show", "Start", "Quit"), screen="title", 
 def test_title_hint_disambiguates_identical_positions(game, monkeypatch, iface, fmt):
     g = game("title-position")
     g.ctx.output_format = fmt
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", [iface])
+    patch_text_interface(monkeypatch, [iface])
     show_title(g, [POSITION] * 3)
     result, text, _ = call(g.ctx, "wait", {"timeout": 3})
     assert ('act(target="2")' if iface == "mcp" else '`act "2"`') in result["warning"], text
@@ -231,7 +232,7 @@ def _menu_frame(page, opened):
 @pytest.mark.parametrize("page", ["Preferences", "Options"])
 def test_title_hint_leaves_with_settings_and_returns_on_back(game, monkeypatch, page):
     g = game("title-page")
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["cli"])
+    patch_text_interface(monkeypatch, ["cli"])
     title = _menu_frame(page, False)
     g.ev("context", context="main_menu")
     g.ev("screen_content", **title)

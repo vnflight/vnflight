@@ -238,8 +238,9 @@ def test_find_game_install_path_config_wins_over_a_same_named_dir_in_cwd(tmp_pat
     sdk = tmp_path / "sdk"
     sdk.mkdir()
     (sdk / "renpy.exe").write_text("", encoding="utf-8")
+    from vnflight import game_discovery
     monkeypatch.chdir(cwd)
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    monkeypatch.setattr(game_discovery, "discover_games", lambda games_dir=None: [
         {"id": "my_game", "launch_cmd": f"{(sdk / 'renpy.exe').as_posix()} {other.as_posix()}",
          "game_dir": None}])
 
@@ -254,7 +255,7 @@ def test_find_game_install_path_prefers_the_project_dir_over_the_sdk_exe(tmp_pat
     """Absolute SDK launch: "<sdk>/renpy.exe <project>" must resolve to the
     project, not the SDK folder (which has a game/ dir of its own; the shim
     used to be installed there)."""
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
     sdk = tmp_path / "renpy-8.5.2-sdk"
     (sdk / "game").mkdir(parents=True)
@@ -263,20 +264,20 @@ def test_find_game_install_path_prefers_the_project_dir_over_the_sdk_exe(tmp_pat
     project = tmp_path / "my_game"
     (project / "game").mkdir(parents=True)
     launch = f"{exe.as_posix()} {project.as_posix()}"
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    monkeypatch.setattr(game_discovery, "discover_games", lambda games_dir=None: [
         {"id": "my_game", "launch_cmd": launch, "game_dir": None}])
 
     assert lib._find_game_install_path("my_game", None) == project
 
 
 def test_find_game_install_path_packaged_exe_resolves_to_its_folder(tmp_path, monkeypatch):
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
     folder = tmp_path / "OwnedGame"
     (folder / "game").mkdir(parents=True)
     exe = folder / "OwnedGame.exe"
     exe.write_text("", encoding="utf-8")
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    monkeypatch.setattr(game_discovery, "discover_games", lambda games_dir=None: [
         {"id": "rw", "launch_cmd": exe.as_posix(), "game_dir": None}])
 
     assert lib._find_game_install_path("rw", None) == folder
@@ -297,11 +298,11 @@ def _fake_sdk(root, *, launcher=True):
 def test_find_game_install_path_never_resolves_to_the_sdk(tmp_path, monkeypatch, launcher, project):
     """A mistyped or unquoted project path after renpy.exe used to fall
     back to the SDK folder, and install-shim wrote into <sdk>/game/."""
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
     sdk = _fake_sdk(tmp_path / "renpy-8.5.2-sdk", launcher=launcher)
-    monkeypatch.setattr(lib, "_find_project_root", lambda: tmp_path)
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    monkeypatch.setattr(game_discovery, "_find_project_root", lambda: tmp_path)
+    monkeypatch.setattr(game_discovery, "discover_games", lambda games_dir=None: [
         {"id": "my_game", "launch_cmd": f"{(sdk / 'renpy.exe').as_posix()} {project}",
          "game_dir": None}])
 
@@ -341,7 +342,8 @@ def test_install_shim_refuses_the_sdk_folder(tmp_path, monkeypatch, capsys):
     (tmp_path / "vnflight.rpy").write_text("# shim\n", encoding="utf-8")
     (tmp_path / "vnflight.json").write_text(json.dumps({"games": {"spaces": {
         "launch": f"{(sdk / 'renpy.exe').as_posix()} the question"}}}), encoding="utf-8")
-    monkeypatch.setattr(lib, "_find_project_root", lambda: tmp_path)
+    from vnflight import game_discovery
+    monkeypatch.setattr(game_discovery, "_find_project_root", lambda: tmp_path)
     args = argparse.Namespace(game="spaces", games_dir=str(tmp_path), yes=True,
                               always_on=None, no_mods=False, json=False)
     rc = cli.cmd_install_shim(args, None)
@@ -352,22 +354,24 @@ def test_install_shim_refuses_the_sdk_folder(tmp_path, monkeypatch, capsys):
 
 
 def test_session_launch_refuses_the_sdk_folder(tmp_path, monkeypatch):
-    from vnflight import lib
+    from vnflight import game_discovery, lib
     from vnflight.credentials import CredentialError
     from vnflight.session_runtime import prepare_session_launch
 
     sdk = _fake_sdk(tmp_path / "sdk")
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    fake_games = lambda games_dir=None: [
         {"id": "baddir", "launch_cmd": f"{(sdk / 'renpy.exe').as_posix()} nonexistent_dir",
-         "game_dir": None}])
+         "game_dir": None}]
+    monkeypatch.setattr(lib, "discover_games", fake_games)
+    monkeypatch.setattr(game_discovery, "discover_games", fake_games)
     with pytest.raises(CredentialError, match="Ren'Py SDK folder, not a game"):
         prepare_session_launch("baddir", str(tmp_path))
 
 
 def test_parse_launch_cmd_keeps_windows_backslash_paths(monkeypatch):
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
-    monkeypatch.setattr(lib, "IS_WINDOWS", True)
+    monkeypatch.setattr(game_discovery, "IS_WINDOWS", True)
     parts = lib._parse_launch_cmd(r"C:\Games\sdk\renpy.exe C:\Games\my_game")
     assert parts == [r"C:\Games\sdk\renpy.exe", r"C:\Games\my_game"]
     quoted = lib._parse_launch_cmd(r'"C:\Program Files\sdk\renpy.exe" "C:\My Games\vn"')
@@ -375,16 +379,16 @@ def test_parse_launch_cmd_keeps_windows_backslash_paths(monkeypatch):
 
 
 def test_find_game_install_path_prefers_configured_game_dir(tmp_path, monkeypatch):
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
     game_dir = tmp_path / "local_game"
     game_dir.mkdir()
     sdk_dir = tmp_path / "renpy-sdk"
     sdk_dir.mkdir()
 
-    monkeypatch.setattr(lib, "_find_project_root", lambda: tmp_path)
+    monkeypatch.setattr(game_discovery, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(
-        lib,
+        game_discovery,
         "discover_games",
         lambda games_dir=None: [
             {
@@ -401,13 +405,13 @@ def test_find_game_install_path_prefers_configured_game_dir(tmp_path, monkeypatc
 def test_find_project_root_prefers_parent_config_over_source_bridge(
     tmp_path, monkeypatch,
 ):
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
     source_package = tmp_path / "src" / "vnflight"
     source_package.mkdir(parents=True)
     (tmp_path / "src" / "bridge").mkdir()
     (tmp_path / "vnflight.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(lib, "__file__", str(source_package / "lib.py"))
+    monkeypatch.setattr(game_discovery, "__file__", str(source_package / "game_discovery.py"))
 
     assert lib._find_project_root() == tmp_path
 
@@ -507,10 +511,10 @@ def test_extract_bridge_config_only_known_keys():
 
 
 def test_discover_games_carries_bridge_config(monkeypatch, tmp_path):
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
-    monkeypatch.setattr(lib, "_find_project_root", lambda: tmp_path)
-    monkeypatch.setattr(lib, "_load_config", lambda games_dir=None: {
+    monkeypatch.setattr(game_discovery, "_find_project_root", lambda: tmp_path)
+    monkeypatch.setattr(game_discovery, "_load_config", lambda games_dir=None: {
         "games": {
             "owned_game_two": {
                 "name": "Owned Game Two",
@@ -1197,15 +1201,15 @@ def test_launch_write_prunes_stale_registration_receipts(tmp_path):
 
 
 def test_launch_preflight_does_not_wait_for_handoff_writer(monkeypatch, tmp_path):
-    from vnflight import lib
+    from vnflight import launch_lock, lib
 
     install_root = _make_install_root(tmp_path)
     monkeypatch.setattr(
-        lib, "_acquire_launch_lockfile",
+        launch_lock, "_acquire_launch_lockfile",
         lambda *a, **k: pytest.fail("advisory probe waited on launch lock"),
     )
     monkeypatch.setattr(
-        lib, "_launch_write_lock",
+        launch_lock, "_launch_write_lock",
         lambda *a, **k: pytest.fail("advisory probe waited on process lock"),
     )
 
@@ -1215,17 +1219,17 @@ def test_launch_preflight_does_not_wait_for_handoff_writer(monkeypatch, tmp_path
 def test_launch_preflight_does_not_apply_windows_readonly_rule_on_posix(
     monkeypatch, tmp_path,
 ):
-    from vnflight import lib
+    from vnflight import launch_lock, lib
 
     install_root = _make_install_root(tmp_path)
     target = install_root / "game" / lib.LAUNCH_FILE_NAME
     target.write_text("{}", encoding="utf-8")
     target.chmod(stat.S_IRGRP | stat.S_IWGRP)
-    monkeypatch.setattr(lib.os, "name", "posix")
+    monkeypatch.setattr(launch_lock.os, "name", "posix")
     monkeypatch.setattr(
-        lib, "_acquire_launch_lockfile", lambda path, wait: (None, None)
+        launch_lock, "_acquire_launch_lockfile", lambda path, wait: (None, None)
     )
-    monkeypatch.setattr(lib, "_release_launch_lockfile", lambda lock, path: None)
+    monkeypatch.setattr(launch_lock, "_release_launch_lockfile", lambda lock, path: None)
 
     try:
         assert lib._probe_launch_file_writable(install_root) is None
@@ -1883,8 +1887,9 @@ def test_find_game_install_path_resolves_relative_launch_against_the_config_dir(
     sdk = tmp_path / "sdk"
     sdk.mkdir()
     (sdk / "renpy.exe").write_text("", encoding="utf-8")
+    from vnflight import game_discovery
     monkeypatch.chdir(cwd)
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    monkeypatch.setattr(game_discovery, "discover_games", lambda games_dir=None: [
         {"id": "my_game", "launch_cmd": f"{(sdk / 'renpy.exe').as_posix()} ../my_game",
          "game_dir": None}])
 
@@ -1903,8 +1908,9 @@ def test_find_game_install_path_ignores_a_relative_launch_that_only_exists_in_cw
     cwd = tmp_path / "b" / "somewhere"
     cwd.mkdir(parents=True)
     ((tmp_path / "b" / "my_game") / "game").mkdir(parents=True)
+    from vnflight import game_discovery
     monkeypatch.chdir(cwd)
-    monkeypatch.setattr(lib, "discover_games", lambda games_dir=None: [
+    monkeypatch.setattr(game_discovery, "discover_games", lambda games_dir=None: [
         {"id": "my_game", "launch_cmd": "renpy.exe ../my_game", "game_dir": None}])
 
     assert lib._find_game_install_path("my_game", str(config_dir)) is None
@@ -1956,13 +1962,13 @@ def test_always_on_is_the_primary_spelling_and_the_flag_list_still_works():
 def test_project_root_resolves_from_dist_before_a_config_exists(tmp_path, monkeypatch):
     """A fresh clone has dist/vnflight.py, vnflight.rpy and the template but
     no vnflight.json yet; the root is still the folder with the shim."""
-    from vnflight import lib
+    from vnflight import game_discovery, lib
 
     root = tmp_path / "clone"
     (root / "dist").mkdir(parents=True)
     (root / "vnflight.rpy").write_text("# shim\n", encoding="utf-8")
     (root / "vnflight.default.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(lib, "__file__", str(root / "dist" / "vnflight.py"))
+    monkeypatch.setattr(game_discovery, "__file__", str(root / "dist" / "vnflight.py"))
 
     assert lib._find_project_root() == root
     assert lib.shim_source_path(None) == root / "vnflight.rpy"
@@ -1970,7 +1976,7 @@ def test_project_root_resolves_from_dist_before_a_config_exists(tmp_path, monkey
     flat = tmp_path / "flat"
     flat.mkdir()
     (flat / "vnflight.rpy").write_text("# shim\n", encoding="utf-8")
-    monkeypatch.setattr(lib, "__file__", str(flat / "vnflight.py"))
+    monkeypatch.setattr(game_discovery, "__file__", str(flat / "vnflight.py"))
     assert lib._find_project_root() == flat
     assert lib.shim_source_path(None) == flat / "vnflight.rpy"
 

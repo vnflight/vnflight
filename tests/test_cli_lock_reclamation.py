@@ -187,8 +187,9 @@ def test_cleanup_never_removes_a_replacement_lock_file(tmp_path, monkeypatch):
                 path.write_bytes(b'\0')
                 os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
 
+    from vnflight import client_state
     with ClientState(str(tmp_path)).invocation(URL, slot='18'):
-        monkeypatch.setattr(lib, '_release_launch_lockfile', replace_after_close)
+        monkeypatch.setattr(client_state, '_release_launch_lockfile', replace_after_close)
     assert replaced
     assert path.read_bytes() == b'\0'
     assert path.stat().st_ino != (tmp_path / 'original-lock').stat().st_ino
@@ -238,7 +239,8 @@ def test_interrupted_admission_release_never_unlinks_without_a_new_gate(tmp_path
                 os.close(fd)
         return unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(lib, '_release_launch_lockfile', interrupt_after_release)
+    from vnflight import client_state
+    monkeypatch.setattr(client_state, '_release_launch_lockfile', interrupt_after_release)
     monkeypatch.setattr(Path, 'unlink', require_admission)
     with pytest.raises(RuntimeError, match='injected interruption'):
         with ClientState(str(tmp_path)).invocation(URL, slot='18'):

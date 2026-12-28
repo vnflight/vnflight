@@ -23,6 +23,18 @@ from .format import tool_ref
 from .act_resolution import _coerce_bool
 
 
+from .read_handlers import (
+    HandlerContext,
+    _bridge_unavailable_reply,
+    _reconcile_applied_timeline_jump,
+    _run_transport_bounded_command,
+    _transport_timeout_before_submission,
+)
+from .wait_handlers import _result_succeeded
+
+import os
+from .lib import _single_file_artifact
+
 def handle_launch(ctx: HandlerContext, params: dict) -> dict:
     """Launch a visual novel game."""
     game_id = params.get("game_id")
@@ -873,11 +885,140 @@ def handle_save_scan(ctx: HandlerContext, params: dict) -> dict:
     recursive = bool(params.get("recursive", False))
     return bounded_save_scan(root, recursive)
 
-from .handlers import (
-    HandlerContext, _LAUNCHER_DEFAULT_CONNECT_S, _LAUNCH_PARENT_HEADROOM_S,
-    _LAUNCH_SETUP_RESERVE_S, _bridge_unavailable_reply, _launch_startup_reserve,
-    _reconcile_applied_timeline_jump, _result_succeeded, _run_cli,
-)
-from .navigation_handlers import (
-    _run_transport_bounded_command, _transport_timeout_before_submission,
-)
+
+# Child-process time reserved for the game/slot setup phase after the
+# bridge answers, and for bridge readiness plus that phase when the bridge
+# still has to be started (see handle_launch and _launch_startup_reserve).
+_LAUNCH_SETUP_RESERVE_S = 15.0
+
+
+_LAUNCH_STARTUP_RESERVE_S = BRIDGE_READINESS_TIMEOUT_S + _LAUNCH_SETUP_RESERVE_S
+
+
+def _launch_startup_reserve(ctx: HandlerContext) -> float:
+    """Child startup time to reserve ahead of the connect window.
+
+    A bridge that already answers skips readiness entirely, so only the
+    setup phase is reserved; otherwise the full readiness wait is. The
+    probe is bounded and any failure counts as "not up".
+    """
+    is_up = getattr(ctx.client, "is_up", None)
+    if not callable(is_up):
+        return _LAUNCH_STARTUP_RESERVE_S
+    try:
+        up = bool(is_up(timeout=1.0))
+    except Exception:
+        up = False
+    return _LAUNCH_SETUP_RESERVE_S if up else _LAUNCH_STARTUP_RESERVE_S
+
+
+# One bounded profile POST the parent sends after the child's receipt.
+_LAUNCH_PARENT_HEADROOM_S = 10.0
+
+
+# Room for JSON-RPC dispatch and the 1 s readiness probe before handle_launch
+# checks remaining budget, so passing the advertised integer maximum succeeds.
+_LAUNCH_ADVERTISED_HEADROOM_S = 2.0
+
+
+def launch_timeout_limit(budget: float) -> float:
+    """The longest explicit launch timeout a call budget reliably fits, before any pre-stop.
+
+    handle_launch's arithmetic when the bridge must still be started: the
+    child needs the timeout plus the startup reserve, the parent its profile
+    headroom, and the server spends a brief dispatch and readiness-probe
+    slice before measuring remaining budget.
+    """
+    return (
+        budget
+        - _LAUNCH_PARENT_HEADROOM_S
+        - _LAUNCH_STARTUP_RESERVE_S
+        - _LAUNCH_ADVERTISED_HEADROOM_S
+    )
+
+
+# The CLI launcher's own connect window when no --timeout is passed.
+_LAUNCHER_DEFAULT_CONNECT_S = 90.0
+
+
+def _cli_invocation() -> "tuple[list[str], str | None]":
+    """Base command + cwd for re-invoking the vnflight CLI as a subprocess.
+
+    A single-file deployment invokes itself. Package mode invokes its own
+    CLI module, never a neighboring build that may contain older code.
+    """
+    import os
+    import sys
+    artifact = _single_file_artifact()
+    if artifact is not None:
+        return [sys.executable, str(artifact)], str(artifact.parent)
+    package_dir = os.path.dirname(os.path.abspath(__file__))   # src/vnflight
+    source_root = os.path.dirname(package_dir)
+    cwd = os.path.dirname(source_root) if os.path.basename(source_root) == "src" else None
+    # Python 3.10 has no -P. Pin ahead of cwd as well as PYTHONPATH so a
+    # legacy root-level vnflight.py cannot shadow this package.
+    bootstrap = ("import sys; sys.path.insert(0, {!r}); "
+                 "from vnflight.cli import main; raise SystemExit(main())").format(source_root)
+    return [sys.executable, "-c", bootstrap], cwd
+
+
+def _credential_child_environment(ctx):
+    from .credentials import build_child_env, CredentialError
+    import os
+    runtime = getattr(ctx.client, "session_runtime", None)
+    if runtime is None:
+        raise CredentialError("MCP CLI calls require their provisioned session")
+    environment = build_child_env(os.environ, kind="agent", data_dir=runtime.data_dir, session_file=runtime.path)
+    environment["PYTHONIOENCODING"] = "utf-8"
+    if _single_file_artifact() is None:
+        source_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        inherited = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = source_root + (os.pathsep + inherited if inherited else "")
+    return environment
+
+
+def _run_cli(ctx: HandlerContext, *args: str, timeout: float = 90,
+             bridge_authority: bool = False) -> dict:
+    """Run a vnflight CLI command via hook or default subprocess.
+
+    The child receives the agent's explicit session path and data root, never
+    operator credentials or a secret in argv. Launch uses the session's launcher
+    capability; stop uses the selected reservation and its owned process record.
+    """
+    if ctx.games_dir is not None:
+        args = ("--games-dir", ctx.games_dir) + args
+    if ctx.hooks.run_cli:
+        return ctx.hooks.run_cli(*args, timeout=timeout)
+    # Default: run vnflight as a subprocess.
+    import os
+    import subprocess
+    base_cmd, cwd = _cli_invocation()
+    from .format import _TEXT_INTERFACE
+    # The child's errors reach this server's reader: word them for it.
+    cmd = base_cmd + ["--text-interface", _TEXT_INTERFACE[0]] + list(args)
+    try:
+        result = subprocess.run(
+            # The child prints UTF-8 (PYTHONIOENCODING below); decoding
+            # with the console codec turned "✓" into mojibake on Windows.
+            cmd, capture_output=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL,
+            cwd=cwd,
+            env=_credential_child_environment(ctx),
+        )
+        output = result.stdout.strip()
+        if result.returncode == 0:
+            return {"ok": True, "output": output}
+        error = result.stderr.strip() if result.stderr else ""
+        return {
+            "error": error or output or "Command failed",
+            "output": output,
+            "stderr": error,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "error": f"Command timed out after {timeout}s",
+            "reason": "cli_timeout",
+        }
+    except Exception as e:
+        return {"error": str(e)}

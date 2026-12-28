@@ -9,6 +9,7 @@ from types import ModuleType
 from typing import Any, Iterable
 
 from vnflight import (
+    act_handlers,
     act_settle,
     bridge,
     bridge_http,
@@ -16,16 +17,25 @@ from vnflight import (
     cli_install,
     cli_parser,
     client,
+    client_state,
     event_format,
     format as format_mod,
+    format_primitives,
     handlers,
     interaction_format,
+    launch_lock,
+    lib,
     lifecycle_handlers,
     navigation_handlers,
     presentation_lane,
+    read_handlers,
     settle,
     slot_manager,
     slot_transactions,
+    state_format,
+    surface_format,
+    wait_format,
+    wait_handlers,
 )
 
 BRIDGE_CLOCK_MODULES: tuple[ModuleType, ...] = (
@@ -35,6 +45,9 @@ BRIDGE_CLOCK_MODULES: tuple[ModuleType, ...] = (
 )
 HANDLER_CLOCK_MODULES: tuple[ModuleType, ...] = (
     handlers,
+    read_handlers,
+    wait_handlers,
+    act_handlers,
     navigation_handlers,
     lifecycle_handlers,
 )
@@ -45,8 +58,17 @@ CLI_CLOCK_MODULES: tuple[ModuleType, ...] = (
 )
 FORMAT_CLOCK_MODULES: tuple[ModuleType, ...] = (
     format_mod,
-    event_format,
+    format_primitives,
     interaction_format,
+    surface_format,
+    wait_format,
+    state_format,
+    event_format,
+)
+LIB_CLOCK_MODULES: tuple[ModuleType, ...] = (
+    lib,
+    launch_lock,
+    client_state,
 )
 STORY_CLOCK_MODULES: tuple[ModuleType, ...] = (
     *HANDLER_CLOCK_MODULES,
@@ -70,6 +92,7 @@ _MODULE_GROUPS: dict[ModuleType, tuple[ModuleType, ...]] = {
     handlers: HANDLER_CLOCK_MODULES,
     cli: CLI_CLOCK_MODULES,
     format_mod: FORMAT_CLOCK_MODULES,
+    lib: LIB_CLOCK_MODULES,
 }
 
 

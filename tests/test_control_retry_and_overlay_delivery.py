@@ -1,4 +1,6 @@
 """Focused presentation and retry checks with in-memory bridge samples."""
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 from vnflight import navigation_handlers
 
 import time
@@ -77,7 +79,7 @@ def test_numeric_resync_checks_the_same_controls_within_the_result_budget(monkey
         return {"ok": True}
 
     ctx = h.HandlerContext(SimpleNamespace(state=state, act_transaction=submit), output_format=fmt)
-    monkeypatch.setattr(h, "_run_resync_for_act_retry", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(_act_handlers, "_run_resync_for_act_retry", lambda *a, **kw: {"ok": True})
     before = h.handle_state(ctx, {"brief": False, "_suppress_details": True})
     if changed:
         choices.reverse()
@@ -94,7 +96,7 @@ def test_numeric_resync_stops_if_pending_read_used_the_budget(monkeypatch):
 
     now = [0.0]
     install_clock(monkeypatch, SimpleNamespace(monotonic=lambda: now[0]), HANDLER_CLOCK_MODULES)
-    monkeypatch.setattr(h, "_run_resync_for_act_retry", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(_act_handlers, "_run_resync_for_act_retry", lambda *a, **kw: {"ok": True})
     c = SimpleNamespace(pending=lambda timeout: now.__setitem__(0, timeout),
                         state=lambda **kw: pytest.fail("No time left to read state"))
     result = h._retry_failed_act_after_resync(
@@ -181,7 +183,7 @@ def test_timeline_fields_cannot_inject_terminal_instructions_or_new_rows(monkeyp
 @pytest.mark.parametrize("name,command", [
     ("save", "save"), ("auto_skip", "set"), ("set_profile", "set"), ("command", "custom")])
 def test_cli_nonce_check_does_not_claim_to_repeat_a_mutation(monkeypatch, name, command):
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["cli"])
+    patch_text_interface(monkeypatch, ["cli"])
     result = refusal("reservation_busy", "busy", resume_with={"command_nonce": "n-1", "same_call": True})
     line = resume_guidance(name, result, {"name": "custom", "slot": "1-Alice"})
     assert "Check" in line and "original arguments" in line

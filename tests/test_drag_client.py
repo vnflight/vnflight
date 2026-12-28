@@ -1,4 +1,5 @@
 """A drag owns two displayed endpoints and one durable operation occurrence."""
+from vnflight import act_handlers as _act_handlers
 import copy
 import json
 from types import SimpleNamespace
@@ -258,7 +259,7 @@ def test_handler_compact_nonce_retry_looks_up_original_pair(monkeypatch):
     terminal = dict(operation='drag', action_nonce='same', transaction_state='failed',
                     outcome='cancelled', execution_applied=True, release_delivered=False)
     monkeypatch.setattr(client, 'action_transaction', lambda *a, **k: terminal)
-    monkeypatch.setattr(handlers, 'handle_state', lambda *a, **k: pytest.fail('No new surface for compact retry'))
+    monkeypatch.setattr(_act_handlers, 'handle_state', lambda *a, **k: pytest.fail('No new surface for compact retry'))
     result = handle_tool(HandlerContext(client=client), 'drag',
                          dict(source='4', target='5', action_nonce='same', wait=False))
     assert result['outcome'] == 'cancelled' and result['execution_applied'] is True
@@ -270,7 +271,7 @@ def test_handler_uncertain_retry_uses_cached_pair_without_state_reads(monkeypatc
     client.act_transaction('drag:gem', operation='drag', drag_target='drag:socket',
                            drag_selectors=('4', '5'), action_nonce='same')
     ctx = HandlerContext(client=client)
-    monkeypatch.setattr(handlers, 'handle_state', lambda *a, **k: pytest.fail('No retry re-resolution'))
+    monkeypatch.setattr(_act_handlers, 'handle_state', lambda *a, **k: pytest.fail('No retry re-resolution'))
     result = handle_tool(ctx, 'drag', dict(source='4', target='5', action_nonce='same', wait=False))
     assert result['transaction_state'] == 'acceptance_unknown'
     assert len(posts) == 4 and all(body == posts[0] for body in posts)
@@ -320,7 +321,7 @@ def test_terminal_partial_cancel_drains_its_own_output(monkeypatch):
     def wait(context, params):
         seen.append(params['action_nonce'])
         return dict(text='The gem moved partway.', _data={'transaction': partial})
-    monkeypatch.setattr(handlers, 'handle_wait', wait)
+    monkeypatch.setattr(_act_handlers, 'handle_wait', wait)
     call = handlers._ActCall(params={}, target='drag:gem', operation='drag',
                              act_deadline=time.monotonic() + 1, do_wait=True)
     result = handlers._settle_drag_after_submission(ctx, call, dict(partial))

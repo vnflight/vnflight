@@ -54,6 +54,36 @@ from .wait_reconcile import (
 )
 
 
+from .read_handlers import (
+    HandlerContext,
+    _bridge_unavailable_reply,
+    _decision_prefix_delivered,
+    _reconcile_applied_timeline_jump,
+    _remember_delivered_actionable_screen,
+    _story_row_delivered,
+    handle_state,
+    _name_input_hook_rows,
+    _transport_timeout_before_submission,
+    _command_nonce_argument_error,
+    _run_transport_bounded_command,
+    _release_rewind_hold,
+)
+from .wait_handlers import (
+    _TIMEOUT_WARNINGS,
+    _mark_story_only_act_result_continues,
+    _merge_newer_render,
+    _receipt_renderable,
+    _result_succeeded,
+    _timeout_argument_error,
+    handle_wait,
+)
+from .act_handlers import (
+    _consumed_delivery,
+    _unconfirmed_submission_warning,
+)
+
+from .lifecycle_handlers import _run_readonly_command
+
 def render_tool_result_text(result: dict) -> str:
     """Join rendered handler sections into the text agents expect.
 
@@ -544,14 +574,6 @@ def _remember_input_hook_text(ctx: HandlerContext, nonce: str, text: object) -> 
     kept[nonce] = str(text)
     while len(kept) > _INPUT_HOOK_TEXTS_KEPT:
         kept.pop(next(iter(kept)))
-
-
-def _name_input_hook_rows(ctx: HandlerContext, data: dict) -> None:
-    kept = getattr(ctx, "_input_hook_texts", None) or {}
-    for row in data.get("command_results") or ():
-        if (isinstance(row, dict) and row.get("command") == "after_input_text"
-                and row.get("nonce") in kept):
-            row["_input_text"] = kept[row["nonce"]]
 
 
 def _run_after_input_text_hook(
@@ -1065,53 +1087,6 @@ def _handle_story_navigation_command(
 REWIND_LANDING_TIMEOUT = 5.0
 
 
-def _release_rewind_hold(ctx: HandlerContext, deadline: float | None = None, *,
-                         hold: int | None = None) -> bool:
-    """A caller's wait, or an act that ran, after a rewind resumes the game's pacing.
-
-    The landing holds auto-advance, auto-forward and single-choice auto-skip
-    so a rewind reads, and repeats, from where it landed. The rewind's own
-    landing read keeps the hold; the agent's next wait or applied act lets
-    them run again if they were on. Only the hold this call saw is released
-    (a newer rewind's stays), and only before ``deadline``. ``hold`` names
-    the one serial the caller may release (an act's: the hold it was
-    admitted on); another hold is left alone. True once it was released.
-    """
-    def held_serial(until: float):
-        # The bridge's cached state, not a game round trip: a CLI call is a
-        # new process without the last poll's view. A private read: it
-        # delivers nothing to the caller.
-        remaining = until - time.monotonic()
-        if remaining <= 0 or cancellation_requested():
-            return None
-        with private_read(ctx.client):
-            raw = _call_with_timeout(ctx.client.state, remaining)
-        status = ((raw.get("game_state") or {}).get("playback_status")
-                  if isinstance(raw, dict) else None)
-        if not isinstance(status, dict) or status.get("pause_reason") != "held_for_advance":
-            return None
-        return status.get("rewind_hold")
-
-    if deadline is None:
-        deadline = time.monotonic() + 2.0
-    try:
-        serial = held_serial(deadline)
-        if serial is None or (hold is not None and serial != hold):
-            return False  # Not held, a hold without a name, or another rewind's hold.
-        released = _run_transport_bounded_command(
-            ctx, "release_rewind_hold", {"_transport_deadline": deadline}, hold=serial)
-        if not (isinstance(released, dict) and released.get("released")):
-            return False  # Still held: advance() continues, and the reply says so.
-        # The wait must not return on the held sample published before the
-        # release: give the next published state a moment to show it.
-        until = min(deadline, time.monotonic() + 1.5)
-        while held_serial(until) == serial:
-            time.sleep(min(0.05, max(0.0, until - time.monotonic())))
-        return True
-    except Exception:
-        return False
-
-
 def _reply_deadline(params: dict) -> float | None:
     """The earliest of the caller's result and response deadlines, or None."""
     deadlines = [(params or {}).get(key) for key in ("_result_deadline", "_response_deadline")]
@@ -1435,62 +1410,6 @@ def _recover_advance_menu_race(
     return result
 
 
-def _transport_timeout_before_submission() -> dict:
-    from .action_outcome import transport_timeout_before_submission
-    return transport_timeout_before_submission()
-
-
-def _command_nonce_argument_error(params: dict) -> dict | None:
-    if 'command_nonce' in params and (not isinstance(params['command_nonce'], str)
-                                      or not params['command_nonce'].strip()):
-        return refusal('invalid_command_nonce',
-                       'command_nonce must be a nonempty string when supplied; omit it for a new command.',
-                       accepted=False, submission_attempted=False)
-    return None
-
-
-def _run_transport_bounded_command(
-    ctx: HandlerContext, command_name: str, params: dict, **args: Any,
-) -> dict:
-    invalid = _command_nonce_argument_error(params)
-    if invalid is not None:
-        return invalid
-    deadline = params.get("_transport_deadline")
-    command_nonce = params.get("command_nonce")
-    if isinstance(deadline, (int, float)) and time.monotonic() >= deadline:
-        result = _transport_timeout_before_submission()
-        if command_nonce and command_name != 'save':
-            return _command_observation_unavailable(result, command_nonce)
-        return _save_preflight_refusal(result, command_nonce) if command_name == "save" else result
-    command = ctx.client.command
-    try:
-        supports_deadline = any(
-            parameter.name == "_deadline"
-            or parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in inspect.signature(command).parameters.values()
-        )
-    except (TypeError, ValueError):
-        supports_deadline = True
-    command_args = dict(args)
-    if command_nonce:
-        command_args["_nonce"] = command_nonce
-    if supports_deadline and isinstance(deadline, (int, float)):
-        return command(
-            command_name,
-            _deadline=deadline,
-            **command_args,
-        )
-    if isinstance(deadline, (int, float)):
-        result = {
-            **_transport_timeout_before_submission(),
-            "error": "Did not mutate the game - bounded command unsupported.",
-        }
-        if command_nonce and command_name != 'save':
-            return _command_observation_unavailable(result, command_nonce)
-        return _save_preflight_refusal(result, command_nonce) if command_name == "save" else result
-    return command(command_name, **command_args)
-
-
 def handle_advance(ctx: HandlerContext, params: dict) -> dict:
     """Advance one dialogue interaction without enabling auto-forward."""
     return _handle_story_navigation_command(
@@ -1774,13 +1693,68 @@ def handle_auto_skip(ctx: HandlerContext, params: dict) -> dict:
         result["mode"] = mode
     return result
 
-from .handlers import (
-    HandlerContext, _BACK_ALL_MAX_STEPS, _BACK_ALL_SETTLE_S, _BACK_ALL_STOP_LINE,
-    _BACK_ALL_VERDICT, _TIMEOUT_WARNINGS, _bridge_unavailable_reply, _classify_back_all_step,
-    _consumed_delivery, _decision_prefix_delivered, _input_prompt_preflight,
-    _input_resolved_by_agent, _mark_story_only_act_result_continues, _merge_newer_render,
-    _receipt_renderable, _reconcile_applied_timeline_jump,
-    _remember_delivered_actionable_screen, _result_succeeded, _story_row_delivered,
-    _timeout_argument_error, _unconfirmed_submission_warning, handle_state, handle_wait,
-)
-from .lifecycle_handlers import _run_readonly_command
+
+def _input_resolved_by_agent(result: dict) -> bool:
+    """This call's input completed the prompt: natively confirmed and
+    successful, not typed over by the player, and the input screen closed."""
+    return (result.get("confirmed") is True and _result_succeeded(result)
+            and result.get("resolved_by") != "user" and not result.get("screen_open"))
+
+
+def _input_prompt_preflight(ctx: HandlerContext, deadline: Any) -> tuple[bool, str | None]:
+    """(withheld, seen_id) for the live prompt.
+
+    ``withheld``: a prompt is live, but the story leading to it is not
+    delivered yet. ``seen_id``: the text prompt this check passed, so the
+    text goes to that prompt and never to one that replaced it meanwhile.
+    """
+    timeout = 3.0
+    if isinstance(deadline, (int, float)):
+        timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+    try:
+        with private_read(ctx.client):
+            raw = _call_with_timeout(ctx.client.state, timeout)
+    except Exception:
+        return False, None  # The input call reads the prompt itself and reports.
+    if not isinstance(raw, dict) or not isinstance(raw.get("pending_request"), dict):
+        return False, None
+    pending = raw["pending_request"]
+    seen_id = pending.get("id") if pending.get("type") == "input_request" else None
+    return (not _decision_prefix_delivered(ctx, raw),
+            seen_id if isinstance(seen_id, str) and seen_id else None)
+
+
+_BACK_ALL_MAX_STEPS = 8
+
+
+# Let a queued Hide/Return run (screen timer, ~10 ms) before the next
+# back re-checks what is showing; without it the second step sees the
+# same overlay and queues a duplicate.
+_BACK_ALL_SETTLE_S = 0.25
+
+
+# back_all's verdict when a step refused or failed, over (closed anything,
+# that step's verdict). An unconfirmed or pending step keeps its uncertainty.
+_BACK_ALL_VERDICT = {
+    (True, "refused"): "partial", (True, "failed"): "partial",
+    (False, "refused"): "refused", (False, "failed"): "failed",
+}
+
+
+_BACK_ALL_STOP_LINE = {"refused": "Stopped by a refusal", "failed": "Stopped by a failure"}
+
+
+def _classify_back_all_step(result: dict) -> str:
+    """Separate execution uncertainty from a safe navigation boundary."""
+    from .action_outcome import action_verdict
+    verdict = action_verdict(result)
+    if verdict.kind in {"pending", "unconfirmed"}:
+        return "outcome_unconfirmed"
+    if verdict.kind == "applied":
+        return "closed"
+    if result.get("nothing_to_close"):
+        return "nothing_to_close"
+    reason = result.get("reason")
+    if reason in ("nothing_to_close", "choice_active", "custom_called_screen", "custom_modal"):
+        return reason
+    return "refusal" if verdict.kind == "refused" else "failure"

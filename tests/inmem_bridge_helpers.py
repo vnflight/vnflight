@@ -1,5 +1,6 @@
 """Shared zero-socket in-memory SlotManager + BridgeHandler + BridgeClient helper for kernel specs."""
 from __future__ import annotations
+from format_helpers import patch_text_interface
 
 import email.message
 import hashlib
@@ -277,7 +278,7 @@ class _InMemScriptedGame:
         from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
         from vnflight import format as vf, handlers, slot_transactions as slot_tx_mod
 
-        monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+        patch_text_interface(monkeypatch, ["mcp"])
         install_clock(monkeypatch, sim_clock, (*BRIDGE_CLOCK_MODULES, slot_tx_mod))
         mgr, client, _shim_call, _lid, sid, _ = _inmem_bridge_client(tmp_path, name)
         self.mgr = mgr

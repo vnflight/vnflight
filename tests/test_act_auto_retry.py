@@ -3,6 +3,7 @@
 In recorded Roadwarden (RW) and Slay the Princess (StP) runs, every RW "could
 not be confirmed in time" and StP "decision changed" refusal was followed by an identical agent retry that succeeded.
 """
+from vnflight import act_handlers as _act_handlers
 from types import SimpleNamespace
 
 import pytest
@@ -41,12 +42,12 @@ def run(monkeypatch, attempts, params=None, ctx=None, interrupt=False, rebind=Tr
     def composed(ctx_, params_):
         calls.append(dict(params_))
         return sequence.pop(0)
-    monkeypatch.setattr(handlers, "_handle_act_composed", composed)
+    monkeypatch.setattr(_act_handlers, "_handle_act_composed", composed)
     # The private re-check is exercised separately; here it reports "unchanged".
     monkeypatch.setattr(presented_table, "retry_rebind",
                         lambda ctx_, deadline, shown, number: FROZEN if rebind else None)
-    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
-    monkeypatch.setattr(handlers, "_act_interrupt_requested", lambda ctx_: interrupt)
+    monkeypatch.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(_act_handlers, "_act_interrupt_requested", lambda ctx_: interrupt)
     for name in ("VNFLIGHT_ACT_AUTO_RETRY", "VNFLIGHT_ACT_AUTO_RETRY_LIMIT", "VNFLIGHT_ACT_RETRY_NOTES"):
         monkeypatch.delenv(name, raising=False)
     ctx = ctx or handlers.HandlerContext(client=SimpleNamespace())
@@ -115,7 +116,7 @@ def test_auto_retry_can_be_turned_off(monkeypatch, how):
     if how == "env":
         sequence = [stale_numbered(), applied("b")]
         calls = []
-        monkeypatch.setattr(handlers, "_handle_act_composed",
+        monkeypatch.setattr(_act_handlers, "_handle_act_composed",
                             lambda c, p: calls.append(p) or sequence.pop(0))
         monkeypatch.setenv("VNFLIGHT_ACT_AUTO_RETRY", "0")
         result = handlers._act_with_auto_retry(ctx, params)
@@ -242,7 +243,7 @@ def test_real_pipeline_never_resubmits_onto_a_changed_menu(monkeypatch, target):
     # act and the bridge refuses with proven non-execution; the menu the agent
     # saw ("Yes"/"No") is gone, so no second submission may happen.
     from test_handlers import MockClient
-    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
     client = MockClient()
     client._state = {"pending_request": {"type": "choice_request", "id": "req-1", "choices": ["Yes", "No"]}}
     _ = client.presented_decision
@@ -282,7 +283,7 @@ def test_public_and_direct_routes_retry_only_onto_the_shown_menu(monkeypatch, pu
     # unchanged menu is retried, pinned by number; a menu that changes right
     # after the private check receives nothing, for labels and numbers.
     from test_handlers import MockClient
-    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
     for name in ("VNFLIGHT_ACT_AUTO_RETRY", "VNFLIGHT_ACT_AUTO_RETRY_LIMIT", "VNFLIGHT_ACT_RETRY_NOTES"):
         monkeypatch.delenv(name, raising=False)
     client = MockClient()
@@ -322,7 +323,7 @@ def test_reordered_native_buttons_beyond_any_diagnostic_cap_are_not_retried(monk
     # the agent's b61. The complete ordered table refuses.
     from test_handlers import MockClient, _state_with_decision
     from vnflight.action_surface import decision_surface_rows, project_presented_actionable_items
-    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
     for name in ("VNFLIGHT_ACT_AUTO_RETRY", "VNFLIGHT_ACT_AUTO_RETRY_LIMIT", "VNFLIGHT_ACT_RETRY_NOTES"):
         monkeypatch.delenv(name, raising=False)
     def screen(rows):
@@ -364,7 +365,7 @@ def test_reordered_request_choices_are_not_retried(monkeypatch, count):
     from test_handlers import MockClient, _state_with_decision
     from vnflight.action_surface import (actionable_request_surface, decision_surface_rows,
                                          project_presented_actionable_items)
-    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
     for name in ("VNFLIGHT_ACT_AUTO_RETRY", "VNFLIGHT_ACT_AUTO_RETRY_LIMIT", "VNFLIGHT_ACT_RETRY_NOTES"):
         monkeypatch.delenv(name, raising=False)
     def menu(labels):
@@ -497,7 +498,7 @@ def test_retry_cannot_turn_a_button_id_into_a_different_rows_label(monkeypatch, 
                         execution_applied=False, action_nonce="one", pending=False, error="frame unavailable")
         return dict(ok=True, success=True, resolved_as="button")
 
-    monkeypatch.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
     client.act = act
     handlers.handle_tool(ctx, "act", dict(target="map:Garden", by=by, wait=False))
     expected = "map:Garden" if by == "auto" else "quest:map:Garden"

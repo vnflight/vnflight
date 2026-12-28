@@ -31,7 +31,8 @@ def test_wait_read_cap_leaves_a_single_step_after_the_last_line(game, monkeypatc
     from vnflight import handlers
     g = game("capped-journey")
     # Use the actual poll deadline, not a fired handback callback.
-    monkeypatch.setattr(handlers, "STORY_READ_SECONDS", .65)
+    from vnflight import wait_handlers as _wait_handlers
+    monkeypatch.setattr(_wait_handlers, "STORY_READ_SECONDS", .65)
     g.ev("narration", text="Passage-one.")
     if nav:
         hud = dict(id="hud:menu", source="button", type="nav", category="navigation",

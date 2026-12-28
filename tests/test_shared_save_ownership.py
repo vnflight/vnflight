@@ -1,4 +1,5 @@
 """Shared save stores: each vnflight slot's saves are tagged, and another's needs an explicit choice."""
+from format_helpers import patch_text_interface
 from vnflight import lifecycle_handlers
 from vnflight import navigation_handlers
 import hashlib
@@ -116,7 +117,7 @@ def test_shared_listing_groups_this_slots_other_slots_and_the_players_saves(shar
 
 
 def test_shared_listing_text_has_one_heading_per_group(monkeypatch):
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     reply = dict(success=True, total=3, offset=0, next_offset=None, own_total=1, saves=[
         dict(slot="vnf-abc123-named-camp", name="camp", owner="own"),
         dict(slot="1-3", name="Theirs", owner="slot"), dict(slot="1-1", name="Player", owner="player")])
@@ -138,7 +139,7 @@ def test_shared_listing_text_has_one_heading_per_group(monkeypatch):
 
 
 def test_quick_load_marker_names_other_true_when_the_newest_quick_save_is_not_yours(monkeypatch):
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     reply = dict(success=True, total=1, offset=0, next_offset=None, own_total=0, quick_load_slot="quick-1",
                  quick_load_owner="player", saves=[dict(slot="quick-1", name="", owner="player", quick_load=True)])
     monkeypatch.setattr(lifecycle_handlers, "_run_readonly_command", lambda *args, **kwargs: dict(reply))

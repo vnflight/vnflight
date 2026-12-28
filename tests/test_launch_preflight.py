@@ -107,7 +107,6 @@ def test_private_mcp_launch_validates_before_stopping_existing_game(monkeypatch,
     monkeypatch.setattr(lifecycle_handlers, "handle_stop", lambda *a: calls.append("stop") or {"ok": True})
     ctx.hooks.run_cli = lambda *a, **k: calls.append("launch") or {"error": "unexpected"}
     monkeypatch.setattr(lib, "shim_report", lambda *a: (None, None))
-    monkeypatch.setattr(lib, "discover_games", lambda *a: [{"id": "known", "launch_cmd": "" if failure == "command" else "game.exe"}])
     monkeypatch.setattr(lib, "_find_game_install_path", lambda *a: Path("."))
     params = {"game_id": "missing" if failure == "game" else "known", "_stop_existing": True}
     if failure == "save_slot":

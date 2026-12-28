@@ -634,7 +634,8 @@ def test_p9_capped_state_withholding_byte_bounded_prefix_and_cli_choices_unread(
         "pending_request": {"type": "choice_request", "id": "r1", "_seq": 9, "choices": ["Go left", "Go right"], "prompt": "Where?"},
         "transcript": [{"type": "say", "who": "A", "what": "Unread line", "_seq": 8}],
     }
-    monkeypatch.setattr(handlers, "_decision_prefix_delivered", lambda _ctx, _raw: False)
+    from vnflight import read_handlers as _read_handlers
+    monkeypatch.setattr(_read_handlers, "_decision_prefix_delivered", lambda _ctx, _raw: False)
     _rc, out = run_cli(monkeypatch, cli.cmd_choices, FakeClient(state=dict(st_unread)), verbose=False)
     assert "No choices" not in out and "There is unread story. No decision is shown yet" in out
 
@@ -892,7 +893,8 @@ def test_p10_duplicate_labels_same_different_screen_a(monkeypatch: pytest.Monkey
 
         # 4b. _replace_stale_pending_from_state unread_story marking
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_decision_prefix_delivered", lambda _ctx, _raw: False)
+            from vnflight import wait_handlers as _wait_handlers
+            mp.setattr(_wait_handlers, "_decision_prefix_delivered", lambda _ctx, _raw: False)
             ctx_w = NS(client=NS(state=lambda timeout=None: {"pending_request": {"type": "choice_request", "id": "m", "choices": ["A", "B"]}}))
             d_w = {"pending": {"id": "m", "choices": ["A", "B"]}, "_pending_raw": {"id": "m", "choices": ["A", "B"]}}
             handlers._replace_stale_pending_from_state(ctx_w, d_w, deadline=None)

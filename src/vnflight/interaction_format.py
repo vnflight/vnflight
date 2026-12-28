@@ -4,13 +4,28 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from .lifecycle import (
     actions_are_disabled, item_is_default_focus_chrome, item_is_disabled,
 )
 from .target_matching import match_control_label
 from .render_text import (
     render_game_fields, render_game_label, render_game_text,
+)
+from .format_primitives import (
+    Slot,
+    tool_ref,
+    control_display_lines,
+    choice_line_suffix,
+    _yellow,
+    _dim,
+    _bold,
+    _display_text,
+    _interaction_is_story_choice_candidate,
+    _button_category_value,
+    _button_display_label,
+    _mark_disabled,
+    _normalize_label,
 )
 
 
@@ -1235,9 +1250,80 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
         ambiguous=[back(row) for row in match.ambiguous] if match.ambiguous else match.ambiguous,
         exact=match.exact)
 
-from .format import (
-    Slot, _bold, _button_category_value, _button_display_label, _dim, _display_text,
-    _interaction_is_story_choice_candidate, _mark_disabled, _normalize_label,
-    _ordered_categories, _with_display_indices, _yellow, choice_line_suffix,
-    control_display_lines, tool_ref,
-)
+def _ordered_categories(categories: Iterable[str], extra_categories: dict[str, dict] | None = None) -> list[str]:
+    """Return formatter category order with unknown categories inserted sensibly."""
+    _meta, order = get_category_meta(extra_categories)
+    order = list(order)
+    insert_idx = order.index("navigation") if "navigation" in order else len(order)
+    for cat in categories:
+        if cat not in order:
+            order.insert(insert_idx, cat)
+            insert_idx += 1
+    if "raw_item_actions" in order:
+        order.remove("raw_item_actions")
+        raw_idx = order.index("navigation") if "navigation" in order else len(order)
+        order.insert(raw_idx, "raw_item_actions")
+    seen = set()
+    return [cat for cat in order if not (cat in seen or seen.add(cat))]
+
+
+def _numbered_category(cat: str, meta: dict[str, tuple]) -> bool:
+    """Return whether this category renders numeric action targets."""
+    if cat == "info":
+        return False
+    _header, _hint, compact = meta.get(cat, (cat.upper(), None, False))
+    return not compact
+
+
+def interaction_is_control(row: Any) -> bool:
+    """Is this interaction row a control the agent is offered?
+
+    What the formatter lists as one: a number, or its label in a compact
+    category (navigation). Not a hidden, promoted, quick-menu chrome,
+    information (a NullAction title), disabled or caption row.
+    """
+    if (not isinstance(row, dict) or row.get("hidden") or row.get("promoted")
+            or item_is_default_focus_chrome(row)):
+        return False
+    return (_interaction_category(row) != "info"
+            and not item_is_disabled(row) and not row.get("caption") and not row.get("is_caption"))
+
+
+def interaction_is_numbered_control(row: Any, categories: dict | None = None) -> bool:
+    """A control the formatter numbers (a selectable decision), not a compact
+    category's label such as navigation."""
+    if not interaction_is_control(row):
+        return False
+    meta, _ = get_category_meta(categories)
+    return _numbered_category(_interaction_category(row), meta)
+
+
+def _number_control_rows(rows, field="index", start=1, preserve=False):
+    """The sole allocator of public control numbers, after visibility filtering."""
+    result = []
+    number = start
+    for item, eligible in rows:
+        row = dict(item)
+        if eligible and not item_is_disabled(row) and not row.get("caption"):
+            row[field] = row.get(field, number) if preserve else number
+            if row[field] is None:
+                row[field] = number
+            number += 1
+        else:
+            row[field] = None
+        result.append(row)
+    return result
+
+
+def _with_display_indices(by_cat, extra_categories=None):
+    """Project ordered category rows using the same allocator as choices."""
+    meta, _ = get_category_meta(extra_categories)
+    ordered = _ordered_categories(by_cat.keys(), extra_categories)
+    flattened = [(cat, item) for cat in ordered for item in by_cat.get(cat, [])]
+    rows = _number_control_rows([
+        (item if isinstance(item, dict) else {"label": item}, _numbered_category(cat, meta))
+        for cat, item in flattened], field="display_index", preserve=True)
+    out = {}
+    for (cat, _), row in zip(flattened, rows):
+        out.setdefault(cat, []).append(row)
+    return out

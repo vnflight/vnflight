@@ -1,4 +1,5 @@
 """Fixed rollback offers the recorded continuation, not a fresh answer."""
+from format_helpers import patch_text_interface
 import copy
 
 import pytest
@@ -30,7 +31,7 @@ def test_fixed_rollback_guidance_requires_a_restoration_hold(held, fixed, reason
 @pytest.mark.parametrize('kind', ['line', 'input', 'choice'])
 @pytest.mark.parametrize('fmt', ['text', 'quiet', 'json'])
 def test_state_and_wait_name_the_recorded_continuation_for_fixed_answers(kind, fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     status = fixed_status()
     raw = dict(status='running', context={'context': 'in_game'},
                game_state={'playback_status': status})
@@ -56,7 +57,7 @@ def test_state_and_wait_name_the_recorded_continuation_for_fixed_answers(kind, f
 
 
 def test_leaving_the_fixed_region_restores_ordinary_advance_guidance(monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     ns, _, _ = preference_session()
     ns['_vnf_runtime'].rewind_hold = object()
     fixed = [True]

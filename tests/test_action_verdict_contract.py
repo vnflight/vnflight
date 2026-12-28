@@ -1,4 +1,5 @@
 """One execution verdict survives frontend and transport boundaries."""
+from vnflight import act_handlers as _act_handlers
 import shlex
 
 import pytest
@@ -46,7 +47,7 @@ def test_exception_after_real_admission_keeps_nonce_and_uncertainty(agent_sessio
     def broken(*args, **kwargs):
         raise RuntimeError('probe after submission')
     if fault_at == 'settle':
-        monkeypatch.setattr(handlers, '_settle_act_after_submission', broken)
+        monkeypatch.setattr(_act_handlers, '_settle_act_after_submission', broken)
     else:
         original = client._post
         def lose_reply(path, data, **kwargs):
@@ -96,7 +97,7 @@ def test_resync_retry_reply_loss_reports_latest_submission(agent_sessions, monke
                 raise RuntimeError('lost retry reply after admission')
         return answer
     monkeypatch.setattr(client, '_post', post)
-    monkeypatch.setattr(handlers, '_run_resync_for_act_retry', lambda *a, **kw: dict(ok=True))
+    monkeypatch.setattr(_act_handlers, '_run_resync_for_act_retry', lambda *a, **kw: dict(ok=True))
     # This checks the retry's identity/outcome, not HTTP latency. Allow the
     # threaded bridge to complete both submissions on a loaded test host.
     result = handlers.handle_act(ctx, dict(target='Left', wait=True, timeout=5))
@@ -208,7 +209,7 @@ def test_tracked_nonce_without_payload_is_not_resubmitted_or_declared_refused(mo
 def test_retired_retry_keeps_state_guidance(monkeypatch, reason):
     client = BridgeClient('http://127.0.0.1:1')
     client._auto_action_nonce_retired['earlier'] = reason
-    monkeypatch.setattr(handlers, '_handle_act_pipeline', lambda *a, **kw: dict(error='Preflight failed'))
+    monkeypatch.setattr(_act_handlers, '_handle_act_pipeline', lambda *a, **kw: dict(error='Preflight failed'))
     result = handlers.handle_act(handlers.HandlerContext(client), dict(target='button', action_nonce='earlier'))
     verdict = action_verdict(result)
     assert (verdict.kind, verdict.recovery) == ('unconfirmed', 'state')

@@ -11,6 +11,48 @@ from .lifecycle import item_is_disabled
 from .render_text import (
     label_row_lines, render_game_fields, render_game_label, render_speaker, terminal_text,
 )
+from .format_primitives import (
+    choice_line_suffix,
+    _green,
+    _yellow,
+    _red,
+    _cyan,
+    _dim,
+    _bold,
+    _display_text,
+    _normalize_input_prompt,
+)
+from .interaction_format import (
+    act_call,
+    _categorize_button,
+    format_screen_buttons,
+    format_interactions,
+)
+from .surface_format import (
+    _auto_skipped_disabled_choices,
+    _build_pending,
+    _no_enabled_choices_guidance,
+    _is_suppressed_pending_action,
+    _is_suppressed_pending_choice,
+    _format_pending_action_groups,
+    PresentedSurface,
+    format_categorized_buttons,
+    _inventory_display_names,
+)
+from .wait_format import (
+    _delivery_gap_text,
+    _without_late,
+    LIFECYCLE_ROW_TYPES,
+    ENDING_ROW_TYPE,
+    _timeline_boundary_text,
+    build_wait_data,
+    _control_notice_text,
+    _late_command_result_shown,
+    _late_command_result_text,
+)
+from .state_format import (
+    build_state_data,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -778,16 +820,3 @@ def _inspect_failure_lines(data: dict) -> list[str]:
             lines.append(f"  adapter {row.get('adapter')} disabled: {row.get('reason')} "
                          f"(requires shim API {row.get('required')}, available {row.get('available')})")
     return lines
-
-from .format import (
-    ENDING_ROW_TYPE, LIFECYCLE_ROW_TYPES, PresentedSurface, _auto_skipped_disabled_choices,
-    _bold, _build_pending, _control_notice_text, _cyan, _delivery_gap_text, _dim,
-    _display_text, _format_pending_action_groups, _green, _inventory_display_names,
-    _is_suppressed_pending_action, _is_suppressed_pending_choice, _late_command_result_shown,
-    _late_command_result_text, _no_enabled_choices_guidance, _normalize_input_prompt, _red,
-    _timeline_boundary_text, _without_late, _yellow, build_state_data, build_wait_data,
-    choice_line_suffix, format_categorized_buttons,
-)
-from .interaction_format import (
-    _categorize_button, act_call, format_interactions, format_screen_buttons,
-)

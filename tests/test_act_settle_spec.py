@@ -36,6 +36,8 @@ Contracts covered (consolidating ``test_act_story_budget.py``,
   chooses ``wait()`` vs ``wait(action_nonce=...)`` accurately below the story.
 """
 from __future__ import annotations
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 from vnflight import navigation_handlers
 
 import json
@@ -201,7 +203,7 @@ def test_s1_story_window_config_precedence_and_validation(monkeypatch, tmp_path)
     monkeypatch.delenv("VNFLIGHT_STORY_WINDOW_SECONDS", raising=False)
     for configured, expected in ((None, 240.0), (45.0, 45.0)):
         seen = []
-        monkeypatch.setattr(handlers, "handle_wait", lambda _c, p: seen.append(p) or {"_interrupted": True})
+        monkeypatch.setattr(_act_handlers, "handle_wait", lambda _c, p: seen.append(p) or {"_interrupted": True})
         _choice_handoff_settle(
             _window_ctx({"story_window_seconds": configured} if configured else {}),
             {},
@@ -677,7 +679,8 @@ def test_s8_public_and_internal_wait_act_window_wiring(monkeypatch):
             idle_seconds=idle_seconds, answered_requests=answered_requests,
         )
 
-    monkeypatch.setattr(handlers, "_WaitStoryHandback", capture)
+    from vnflight import wait_handlers as _wait_handlers
+    monkeypatch.setattr(_wait_handlers, "_WaitStoryHandback", capture)
     handlers.handle_tool(handlers.HandlerContext(client=MockClient()), "wait", {})
     assert seen[-1] == dict(seconds=237.0, armed=True, idle=20.0)
     handlers.handle_tool(handlers.HandlerContext(client=MockClient()), "wait", {"timeout": 40})
@@ -691,7 +694,7 @@ def test_s8_public_and_internal_wait_act_window_wiring(monkeypatch):
         def __init__(self, *_a, **_kw): pass
         def __call__(self, _b): return True
 
-    monkeypatch.setattr(handlers, "_WaitStoryHandback", FiredHandback)
+    monkeypatch.setattr(_wait_handlers, "_WaitStoryHandback", FiredHandback)
     mc = MockClient()
     mc._wait_result = MockWaitResult(
         events=[{"type": "narration", "text": "The storm passes."}],
@@ -762,8 +765,9 @@ def _run_settle_loop(monkeypatch, outputs, *, budget=290.0, wall_step=0.0):
     from clock_helpers import HANDLER_CLOCK_MODULES, install_clock
 
     install_clock(monkeypatch, fake_time, (*HANDLER_CLOCK_MODULES, act_settle))
-    monkeypatch.setattr(handlers, "_stop_failed_or_preempted_act", lambda *_a: False)
-    monkeypatch.setattr(handlers, "_keep_rejected_render_occurrences", lambda *_a: None)
+    from vnflight import wait_handlers as _wait_handlers
+    monkeypatch.setattr(_act_handlers, "_stop_failed_or_preempted_act", lambda *_a: False)
+    monkeypatch.setattr(_wait_handlers, "_keep_rejected_render_occurrences", lambda *_a: None)
     feed = iter(outputs)
     polls = []
 
@@ -774,7 +778,7 @@ def _run_settle_loop(monkeypatch, outputs, *, budget=290.0, wall_step=0.0):
         clock["wall"] += wall_step
         return next(feed, {})
 
-    monkeypatch.setattr(handlers, "handle_wait", wait)
+    monkeypatch.setattr(_act_handlers, "handle_wait", wait)
     observer = SimpleNamespace(
         judge=lambda *_a, **_kw: _ACT_SETTLE_CONTINUE,
         handback_clock_running=False,
@@ -786,7 +790,7 @@ def _run_settle_loop(monkeypatch, outputs, *, budget=290.0, wall_step=0.0):
     if wall_step:
         params["timeout"] = 60
     else:
-        monkeypatch.setattr(handlers, "_merge_newer_render", lambda *_a, **_kw: None)
+        monkeypatch.setattr(_act_handlers, "_merge_newer_render", lambda *_a, **_kw: None)
     handlers._settle_act_until_verdict(
         SimpleNamespace(), {}, params, {"text": "opening"}, observer
     )
@@ -861,9 +865,9 @@ def test_s8_interrupt_after_settle_prevents_followup_wait(monkeypatch):
     ctx_int.hooks.on_event = lambda _events: interrupted
     rendered = {"buttons": "Old button", "_data": {"buttons": [{"label": "Old button"}]}}
     calls = []
-    monkeypatch.setattr(handlers, "handle_wait", lambda _c, p: calls.append(p) or dict(rendered))
+    monkeypatch.setattr(_act_handlers, "handle_wait", lambda _c, p: calls.append(p) or dict(rendered))
     monkeypatch.setattr(
-        handlers, "_ActSettleObserver",
+        _act_handlers, "_ActSettleObserver",
         lambda *_a, **_kw: SimpleNamespace(
             preempts=True, story_handback=False, note_transaction=lambda _v: None, judge=lambda _v: None
         ),
@@ -874,7 +878,7 @@ def test_s8_interrupt_after_settle_prevents_followup_wait(monkeypatch):
         interrupted = True
         return cur
 
-    monkeypatch.setattr(handlers, "_settle_act_until_verdict", mark_interrupted)
+    monkeypatch.setattr(_act_handlers, "_settle_act_until_verdict", mark_interrupted)
     res_int = {"ok": True, "resolved_as": "choice"}
     handlers._settle_wait_after_action(
         ctx_int, res_int, {"timeout": 10}, button_context=False, pre_state_sig=None,
@@ -939,7 +943,7 @@ def test_s9_receipt_headline_rendered_once_and_settling_continuation(monkeypatch
 
 
 def test_s9_plain_settling_continuation_and_handback_note_ordering(monkeypatch):
-    monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
 
     def settling():
         return {
@@ -1502,26 +1506,26 @@ def test_s12_base_act_wait_status(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with monkeypatch.context() as mp:
         calls_d: list[dict[str, Any]] = []
-        mp.setattr(handlers, "handle_wait", lambda _ctx, p: calls_d.append(p) or {"text": "“Need anything?”", "pending": "--- TOPICS ---\n  1: “Show me your wares.”", "status": "choice"})
+        mp.setattr(_act_handlers, "handle_wait", lambda _ctx, p: calls_d.append(p) or {"text": "“Need anything?”", "pending": "--- TOPICS ---\n  1: “Show me your wares.”", "status": "choice"})
         r1 = _base_act()
         r1["wait"] = {"unread_story": True, "transaction": {"action_nonce": "n1", "action_id": "a7", "transaction_state": "settled", "success": True}}
         r1["status"] = "unread_story\nHP 5/6"
         handlers._drain_trailing_story_before_decision(NS(output_format="text"), r1, {"_result_deadline": handlers.time.monotonic() + 4})
-        assert len(calls_d) == 1 and calls_d[0]["timeout"] <= 2.0
+        assert len(calls_d) == 1 and calls_d[0]["timeout"] <= 2.0 + 1e-6
         assert calls_d[0]["_ordinary_only"] is True and calls_d[0]["_ordinary_action_id"] == "a7"
         assert "unread_story" not in r1 and r1["status"] == "HP 5/6\nchoice" and "pacing_guidance" not in r1
         assert r1["wait"]["transaction"]["action_nonce"] == "n1"
         assert "Need anything?" in render_tool_result_text(r1)
 
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "handle_wait", lambda _ctx, _p: {"unread_story": True, "text": "[Maren] The queue is long.", "_data": {"story": [{"type": "dialogue", "text": "[Maren] The queue is long.", "_seq": 7}]}})
+        mp.setattr(_act_handlers, "handle_wait", lambda _ctx, _p: {"unread_story": True, "text": "[Maren] The queue is long.", "_data": {"story": [{"type": "dialogue", "text": "[Maren] The queue is long.", "_seq": 7}]}})
         r2 = _base_act()
         handlers._drain_trailing_story_before_decision(NS(output_format="text"), r2, {"_result_deadline": handlers.time.monotonic() + 10})
         assert "[Maren] The queue is long." in render_tool_result_text(r2) and r2["unread_story"] is True
 
     with monkeypatch.context() as mp:
         no_calls: list[Any] = []
-        mp.setattr(handlers, "handle_wait", lambda _ctx, p: no_calls.append(p) or {})
+        mp.setattr(_act_handlers, "handle_wait", lambda _ctx, p: no_calls.append(p) or {})
         handlers._drain_trailing_story_before_decision(NS(output_format="text"), {"ok": True, "pending": "1: Go"}, {})
         handlers._drain_trailing_story_before_decision(NS(output_format="text"), _base_act(), {"_result_deadline": handlers.time.monotonic() + 0.8})
         r_hb = _base_act()
@@ -1663,7 +1667,7 @@ def test_s13_act_json_cannot_restore_unavailable(monkeypatch: pytest.MonkeyPatch
             handlers._adopt_settle_render(res, nested, stale_scrape_risk=False)
 
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_settle_wait_after_action", _settle)
+            mp.setattr(_act_handlers, "_settle_wait_after_action", _settle)
             cl.act_transaction = lambda *_a, **_kw: {"ok": True, "success": True, "transaction_state": "settled", "resolved_as": "choice", "label": "Next", "action_nonce": "n"}
             res_a = handle_tool(ctx, "act", {"target": "1", "result_timeout": 0.8})
         rep_a = json.loads(mcp._mcp_result_text("act", {}, res_a, "json"))
@@ -2135,7 +2139,7 @@ def test_s14_auto_retry_request_pinning_and_rescue_bounds(
     from host_spec_helpers import MockClient, MockWaitResult
 
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
+        mp.setattr(_act_handlers, "_ACT_RETRY_BACKOFF_S", 0.0)
         for same_req in (False, True):
             cl_rt = MockClient()
             cl_rt._state = _retry_menu_state("req-1", ["Yes", "No"])
@@ -2214,7 +2218,7 @@ def test_s14_lost_cleanup_receipt_failed_shim_outcome_and_guidance_boundaries(
     assert handlers._act_failure_reason_is({"reason": "no_matching_interaction", "_no_pending_at_act": True}, "no_matching_interaction") is False
     fail_adv = {"ok": False, "success": False, "transaction_state": "accepted", "error": "No active choice request for choice resolution"}
     with monkeypatch.context() as mp:
-        mp.setattr(handlers, "handle_wait", lambda *_a, **_k: pytest.fail("Drained unrelated story"))
+        mp.setattr(_act_handlers, "handle_wait", lambda *_a, **_k: pytest.fail("Drained unrelated story"))
         assert handlers._recover_failed_act_after_advance(handlers.HandlerContext(client=None), fail_adv, {}, ("sig",), {"target": "1"}) is fail_adv
 
     for hk, ign in (
@@ -2268,8 +2272,8 @@ def test_s14_shared_rendered_action_surface_signature() -> None:
     for fn_s in (handlers._screen_action_landed, handlers._rendered_surface_left_pre_act_screen):
         src_s = inspect.getsource(fn_s)
         assert "_action_surface_changed(" in src_s and "_state_signature(" not in src_s and "_visible_output_signature(" not in src_s
-    from vnflight import lifecycle_handlers, navigation_handlers
-    for _hm in (handlers, navigation_handlers, lifecycle_handlers):
+    from vnflight import act_handlers, lifecycle_handlers, navigation_handlers, read_handlers, wait_handlers
+    for _hm in (handlers, read_handlers, wait_handlers, act_handlers, navigation_handlers, lifecycle_handlers):
         assert "_screen_action_locally_retired" not in inspect.getsource(_hm)
 
 
@@ -2293,7 +2297,7 @@ def test_s14_shared_hub_simplenamespace_settle_after(monkeypatch: pytest.MonkeyP
         ("settled", _hub(buttons=("Map",)), "applied"),
     ):
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "_wait_for_rendered_state_change", lambda *_a, _af=aft_lc, **_kw: dict(_af))
+            mp.setattr(_act_handlers, "_wait_for_rendered_state_change", lambda *_a, _af=aft_lc, **_kw: dict(_af))
             cl_d = types.SimpleNamespace(discard_rendered_action_transaction=lambda n, **_kw: types.SimpleNamespace(events=[], transaction={"action_nonce": n, "transaction_state": "acceptance_unknown", "pending": False, "reason": "result_unavailable", "retry_safe": False, "error": "Unavailable"}))
             res_d = {"ok": True, "success": True, "action_nonce": "n1", "action_id": 7, "transaction_state": st_lc, "transaction": {"action_nonce": "n1", "action_id": 7, "transaction_state": st_lc, "pending": True, "delivery": "queued"}, "resolved_as": "button"}
             handlers._settle_state_after_screen_action(types.SimpleNamespace(client=cl_d, output_format="text"), res_d, {"timeout": 1}, pre_state_sig=handlers._state_signature(bef_lc), pre_was_button_only=True, pre_surface_sig=rendered_action_surface_signature(bef_lc))
@@ -2378,7 +2382,7 @@ def test_s14_held_line_wait_advance_and_idle_note(
 
     with monkeypatch.context() as mp:
         from vnflight import settle as settle_mod
-        mp.setattr(handlers, "WAIT_IDLE_SECONDS", 2.0)
+        mp.setattr(_act_handlers, "WAIT_IDLE_SECONDS", 2.0)
         mp.setattr(settle_mod, "WAIT_IDLE_SECONDS", 2.0)
         gi = _InMemScriptedGame(tmp_path, "idle", monkeypatch, simulated_host_time)
         try:
@@ -2443,7 +2447,7 @@ def test_s14_compact_category_decisions_disabled_options_and_duplicate_labels(
         rds = [0]
         orig_hs = handlers.handle_state
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "handle_state", lambda c, p: (rds.__setitem__(0, rds[0] + 1), orig_hs(c, p))[1])
+            mp.setattr(_act_handlers, "handle_state", lambda c, p: (rds.__setitem__(0, rds[0] + 1), orig_hs(c, p))[1])
             _, t_dp, _ = _call(gdup.ctx, "act", {"target": "close shop", "wait": False})
         assert "matches more than one thing" in t_dp and rds[0] <= 3
     finally:
@@ -2466,7 +2470,7 @@ def test_s14_cli_wait_stops_on_held_lines_rewind_and_load(
     try:
         gh.frame(new=True, status=HELD)
         with monkeypatch.context() as mp:
-            mp.setattr(vf, "_TEXT_INTERFACE", ["cli"])
+            patch_text_interface(mp, ["cli"])
             mp.setattr(cli, "_cli_context", lambda _s, _a: gh.ctx)
             mp.setattr(cli, "_save_session", lambda *_a, **_kw: None)
             mp.setattr(cli, "_make_session", lambda *_a: gh.client)
@@ -2490,7 +2494,7 @@ def test_s14_cli_wait_stops_on_held_lines_rewind_and_load(
 
     with monkeypatch.context() as mp:
         rnds: list[int] = []
-        mp.setattr(vf, "_TEXT_INTERFACE", ["cli"])
+        patch_text_interface(mp, ["cli"])
         mp.setattr(cli, "handle_tool", lambda *_a: (rnds.append(1), {"warning": "Hold loop.", "_ended_by": "idle"})[1])
         mp.setattr(cli, "_cli_context", lambda *_a: None)
         mp.setattr(cli, "_save_session", lambda *_a, **_kw: None)
@@ -2730,7 +2734,7 @@ def test_as_pending_receipt_blocks_duplicate_click_and_drains_silent_predecessor
         cl._post = lambda p, body, **_kw: (posts.append((p, body)), (200, {"ok": True, "success": True, "action_nonce": body.get("nonce"), "action_id": 2, "transaction_state": "accepted", "pending": True}))[1]
         return cl, posts
 
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     for tx_state in ("accepted", "applied", "acceptance_unknown"):
         for fmt in ("text", "json"):
             cl_p, posts_p = _button_client({"transaction_state": tx_state, "pending": True})
@@ -2763,7 +2767,7 @@ def test_as_pending_receipt_blocks_duplicate_click_and_drains_silent_predecessor
             simulated_host_time.sleep(0.05)
             return {"transaction": {"transaction_state": "applied"}}
         with monkeypatch.context() as mp:
-            mp.setattr(handlers, "handle_wait", _fake_wait)
+            mp.setattr(_act_handlers, "handle_wait", _fake_wait)
             cl_d = NS(_next_auto_action_nonce=lambda: "first", _active_action_nonces=())
             call_d = NS(params={}, act_deadline=simulated_host_time.monotonic() + budget)
             t_s = simulated_host_time.monotonic()
@@ -3083,7 +3087,7 @@ def test_as_ucs_screen_action_settles_on_mute_change_without_using_deadline(monk
     before, after = _ucs_rendered_toggle(True), _ucs_rendered_toggle(False)
     clock = _ucs_install_clock(monkeypatch)
     calls = []
-    monkeypatch.setattr(handlers, "handle_state", lambda *args: calls.append(clock.now) or after)
+    monkeypatch.setattr(_act_handlers, "handle_state", lambda *args: calls.append(clock.now) or after)
     result = {"ok": True}
     handlers._settle_state_after_screen_action(
         handlers.HandlerContext(client=MockClient()), result,
@@ -3109,7 +3113,7 @@ def test_as_ucs_expiry_preserves_last_valid_preferences_snapshot(monkeypatch, ex
             return {"status": "unknown", "_data": {"status": "unknown"}}
         return before
 
-    monkeypatch.setattr(handlers, "handle_state", fetch)
+    monkeypatch.setattr(_act_handlers, "handle_state", fetch)
     result = handlers._wait_for_rendered_state_change(
         handlers.HandlerContext(client=MockClient()),
         settle.rendered_state_signature(before),

@@ -1,4 +1,5 @@
 """A scripted game on a real loopback bridge, driven through the public handlers."""
+from format_helpers import patch_text_interface
 import heapq
 import itertools
 import threading
@@ -81,7 +82,7 @@ class Game:
     """A scripted game peer writing straight into the slot's GameState."""
 
     def __init__(self, server, name, monkeypatch):
-        monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+        patch_text_interface(monkeypatch, ["mcp"])
         self.client = provision(server, name)
         self.state = server.slots.get(self.client.credential.binding.slot_id)
         self.ctx = handlers.HandlerContext(self.client)
@@ -154,7 +155,7 @@ class VirtualGame(Game):
     """Thread-free deterministic peer driven by ScheduledHostClock."""
 
     def __init__(self, server, name, monkeypatch, clock: ScheduledHostClock):
-        monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+        patch_text_interface(monkeypatch, ["mcp"])
         self.clock = clock
         self.client = provision(server, name)
         self.state = server.slots.get(self.client.credential.binding.slot_id)

@@ -79,13 +79,13 @@ instance and timeline binding.
 
 Modules under `src/vnflight/`:
 
-- `bridge.py`: the HTTP server, game state, slots, transcript and command journal.
-- `handlers.py`: shared gameplay handlers. CLI wait, state, actions, input, save/load, profiles, and command receipts use these handlers. CLI adapters own argument parsing, process lifetime, output, and durable session checkpoints; discovery, installation, and read-only diagnostics still use library helpers directly.
-- `cli.py`: argument parsing and text/JSON rendering for every verb.
+- `bridge.py` (`slot_manager.py`, `bridge_http.py`, `slot_transactions.py`, `slot_admission.py`, `slot_ingest.py`): the HTTP server, game state, slots, transcript and command journal.
+- `handlers.py` (`read_handlers.py`, `wait_handlers.py`, `act_handlers.py`, `lifecycle_handlers.py`, `navigation_handlers.py`, `wait_reconcile.py`): shared gameplay handlers and tool dispatch facade. CLI wait, state, actions, input, save/load, profiles, and command receipts use these handlers. CLI adapters own argument parsing, process lifetime, output, and durable session checkpoints; discovery, installation, and read-only diagnostics still use library helpers directly.
+- `cli.py` (`cli_install.py`, `cli_parser.py`): argument parsing, installation commands, and text/JSON rendering for every verb.
 - `mcp.py`: the MCP server; a tool table with capabilities that maps onto `handlers.py`.
-- `client.py`: the Python client for the bridge (cursor, polling, command submission, slot attachment).
-- `lib.py`: config loading, game discovery, launching, shim installation, persistent CLI state.
-- `format.py`: turns bridge events and pending requests into the text an agent reads.
+- `client.py` (`client_decisions.py`): the Python client for the bridge (cursor, polling, command submission, slot attachment).
+- `lib.py` (`launch_lock.py`, `client_state.py`, `game_discovery.py`): config loading, game discovery, launching, shim installation, persistent CLI state, and public re-export facade.
+- `format.py` (`format_primitives.py`, `interaction_format.py`, `surface_format.py`, `wait_format.py`, `state_format.py`, `event_format.py`): turns bridge events and pending requests into the text an agent reads.
 - `presentation_lane.py`: serialises presentation-changing commands and applies their deadlines.
 - `act_settle.py`: the pure policy that decides when an act has "settled" and what to report.
 - `overlay_presentation.py`, `overlay_ledger.py`: what an overlay screen has shown and what is new.

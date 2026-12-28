@@ -5,6 +5,7 @@ as a restored snapshot (not new story), so no reader delivers it. The
 restored frame (load_ready) now carries the line the loaded statements
 showed before it was drawn, and every reply quotes it in the load notice.
 """
+from format_helpers import patch_text_interface
 from types import SimpleNamespace as NS
 
 from test_session_runtime import running_bridge  # noqa: F401 (fixture)
@@ -290,7 +291,7 @@ def rows(*extra):
 
 
 def test_the_load_notice_quotes_the_line_it_opens_on(monkeypatch):
-    monkeypatch.setattr(vf, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     delivered = [row for row in rows() if not row.get('restored_snapshot')]
     text = format_wait_text(build_wait_data(delivered))['text']
     assert text.count('[Game loaded') == 1 and text.endswith(QUOTED), text
@@ -302,7 +303,7 @@ def test_the_load_notice_quotes_the_line_it_opens_on(monkeypatch):
 
 
 def test_a_reader_that_took_the_notice_earlier_gets_the_line_on_its_own(monkeypatch):
-    monkeypatch.setattr(vf, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     first, _restored, ready = rows()
     assert format_wait_text(build_wait_data([first]))['text'].endswith('what follows is the loaded save.]')
     assert (format_wait_text(build_wait_data([ready]))['text']

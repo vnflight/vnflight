@@ -311,7 +311,8 @@ def test_input_handler_keeps_the_prompt_boundary_across_hook_polling(game, monke
         return result
 
     monkeypatch.setattr(g.client, "input_text", submit)
-    monkeypatch.setattr(handlers, "_run_transport_bounded_command", hook)
+    from vnflight import navigation_handlers as _navigation_handlers
+    monkeypatch.setattr(_navigation_handlers, "_run_transport_bounded_command", hook)
     monkeypatch.setattr(g.client, "wait", observe)
     result = handlers.handle_input_text(g.ctx, dict(text="open", timeout=8))
     assert observed == [(before, "decision")], observed

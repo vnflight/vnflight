@@ -1,4 +1,5 @@
 """A selector cannot change meaning between the shown table and native action."""
+from vnflight import act_handlers as _act_handlers
 import ast
 import inspect
 import json
@@ -358,7 +359,7 @@ def test_empty_or_malformed_target_never_submits(target):
 
 def test_surface_read_exception_cannot_fall_through_to_dispatch(monkeypatch):
     ctx, _ = read_menu(menu_state(), True, "state")
-    monkeypatch.setattr(handlers, "handle_state",
+    monkeypatch.setattr(_act_handlers, "handle_state",
                         lambda *_: (_ for _ in ()).throw(ValueError("fixture")))
     result = handlers.handle_act(ctx, {"target": "Go left", "wait": False})
     assert result["reason"] == "act_state_unavailable"

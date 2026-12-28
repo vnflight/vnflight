@@ -1278,7 +1278,7 @@ def test_drain_stale_pending_request_uses_bounded_timeout():
 
     assert result is stale_pending
     assert session.poll_timeouts
-    assert session.poll_timeouts[0] <= 0.1
+    assert session.poll_timeouts[0] <= 0.1 + 1e-6
     assert session._prefetched_events
     assert session._prefetched_events[0] == {
         "type": "narration",

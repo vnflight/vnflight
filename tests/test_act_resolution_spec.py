@@ -6,6 +6,8 @@ zero ``time.sleep`` calls and zero sockets.
 """
 
 from __future__ import annotations
+from vnflight import act_handlers as _act_handlers
+from format_helpers import patch_text_interface
 
 from types import SimpleNamespace
 from typing import Any
@@ -1850,8 +1852,8 @@ def test_ar16_handlers_pre_act_surface_and_drag_seams(monkeypatch: pytest.Monkey
     from vnflight import format as fmt_mod
 
     monkeypatch.setattr(fmt_mod, "presented_controls", lambda data, _res=None: list(data.get("_controls") or []))
-    monkeypatch.setattr(hm, "read_table", lambda *_a, **_k: tbl)
-    monkeypatch.setattr(hm, "handle_state", lambda _ctx, _p: {"_data": pd, "buttons": "1. Gem"})
+    monkeypatch.setattr(_act_handlers, "read_table", lambda *_a, **_k: tbl)
+    monkeypatch.setattr(_act_handlers, "handle_state", lambda _ctx, _p: {"_data": pd, "buttons": "1. Gem"})
 
     client = SimpleNamespace(
         instance_id="i1",
@@ -1892,8 +1894,8 @@ def test_ar16_handlers_visibility_retry_timeline_start_and_target_seams(monkeypa
             },
         },
     ]
-    monkeypatch.setattr(hm, "read_table", lambda *_a, **_k: tbl)
-    monkeypatch.setattr(hm, "handle_state", lambda _ctx, _p: reads.pop(0) if len(reads) > 1 else reads[0])
+    monkeypatch.setattr(_act_handlers, "read_table", lambda *_a, **_k: tbl)
+    monkeypatch.setattr(_act_handlers, "handle_state", lambda _ctx, _p: reads.pop(0) if len(reads) > 1 else reads[0])
     monkeypatch.setattr(hm.time, "sleep", lambda _s: None)
 
     client = SimpleNamespace(
@@ -1931,8 +1933,8 @@ def test_ar16_handlers_visibility_retry_timeline_start_and_target_seams(monkeypa
 
     retry_box: dict[str, Any] = {}
     client.state = lambda timeout=3.0: {"decision": dec_live, "game_state": {"interactions": [btn_itr]}}
-    monkeypatch.setattr(hm, "shown_fence", lambda _c: {"decision": dict(dec_live, target_occurrences={tk: 0})})
-    monkeypatch.setattr(hm, "_decision_prefix_delivered", lambda *_a, **_k: False)
+    monkeypatch.setattr(_act_handlers, "shown_fence", lambda _c: {"decision": dict(dec_live, target_occurrences={tk: 0})})
+    monkeypatch.setattr(_act_handlers, "_decision_prefix_delivered", lambda *_a, **_k: False)
     call_fence = _ActCall(target="Proceed", params={"_retry_match": retry_box}, act_deadline=999.0)
     call_fence.is_numeric, call_fence.target_str, call_fence.by = False, "Proceed", "auto"
     call_fence.pre_data, call_fence.pre_state_result = pd_lbl, {}
@@ -1944,7 +1946,7 @@ def test_ar16_handlers_visibility_retry_timeline_start_and_target_seams(monkeypa
     # _bind_numeric_act_target seam: try_recovery invokes _recover_numeric_act_during_autoadvance only when True.
     rec_calls: list[Any] = []
     monkeypatch.setattr(
-        hm,
+        _act_handlers,
         "_recover_numeric_act_during_autoadvance",
         lambda *_a: (rec_calls.append(1), {"ok": True, "recovered": True})[1],
     )
@@ -2738,7 +2740,7 @@ def test_ar_covered_overlay_numeric_binding_digit_conflict_order_and_lower_bound
         expected_decision=dec, expected_snapshot=None, expected_interaction=None,
         expected_epoch=None, seen_number=None,
     )
-    monkeypatch.setattr(handlers, "_act_sameness", lambda: "seen")
+    monkeypatch.setattr(_act_handlers, "_act_sameness", lambda: "seen")
     ref_dig = handlers._resolve_act_target(SimpleNamespace(client=SimpleNamespace(instance_id="i1", _instance_reset_generation=0)), call_conf)
     assert ref_dig is not None and ref_dig["reason"] == "ambiguous_digit_target"
 
@@ -2851,7 +2853,7 @@ def test_ar_control_refusal_visibility_disabled_covered_panel_and_startup_empty(
         assert dis_res is not None and dis_res["reason"] == "interaction_disabled" and dis_res["execution_applied"] is False
         assert "disabled" in dis_res["error"] and "Closed" in dis_res["error"]
 
-    monkeypatch.setattr(vf, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     cov_rendered = {
         "_data": {
             "_hidden_menu": {"panel": "preferences", "labels": ["Leave town forever", "Stay here"]},

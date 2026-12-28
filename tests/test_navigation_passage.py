@@ -3,12 +3,13 @@ import pytest
 
 from test_native_choice_screen_successor import native_menu
 from test_settlement_truth import fake_clock
+from format_helpers import patch_text_interface
 from vnflight import format as vnformat, handlers
 from vnflight.client import BridgeClient
 
 
 def play(monkeypatch, shortcuts=2, *, start=False, timeout=None):
-    monkeypatch.setattr(vnformat, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     now = fake_clock(monkeypatch)
     if start:
         from test_target_activation_settlement import scenario
@@ -125,7 +126,7 @@ def test_progress_across_three_long_reads_is_not_lost_recovery(monkeypatch):
 
 
 def test_a_visible_successor_keeps_one_scoped_instruction_after_the_menu(monkeypatch):
-    monkeypatch.setattr(vnformat, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     result = dict(text="A fork.", pending="--- CHOICE REQUIRED ---\n  1: Stay",
                   transaction=dict(transaction_state="applied", action_nonce="pick"))
     handlers._mark_act_result_timeout(result, actionable_decision=True)

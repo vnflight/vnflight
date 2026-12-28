@@ -1,4 +1,5 @@
 """Observed AFM-off is visible, without silently reclaiming preferences."""
+from format_helpers import patch_text_interface
 import copy
 from types import SimpleNamespace as NS
 
@@ -20,7 +21,7 @@ PAUSED = dict(auto_advance_requested=True, mode='afm', native_afm_enabled=False,
 
 @pytest.mark.parametrize('fmt', ['text', 'json', 'quiet'])
 def test_bare_pause_held_for_decisions_explains_why_waiting_will_not_finish(fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     status = dict(PAUSED, pause_reason='decision_controls')
     data = build_state_data(dict(status='running', game_state={'playback_status': status}))
     for result in (format_state_text(data, fmt=fmt),
@@ -33,7 +34,7 @@ def test_bare_pause_held_for_decisions_explains_why_waiting_will_not_finish(fmt,
 
 @pytest.mark.parametrize('fmt', ['text', 'json', 'quiet'])
 def test_unverified_pause_names_discovery_failure_and_advance(fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])  # MCP wording
+    patch_text_interface(monkeypatch, ['mcp'])  # MCP wording
     status = dict(PAUSED, pause_reason='decision_unverified')
     data = build_state_data(dict(status='running', game_state={'playback_status': status}))
     for result in (format_state_text(data, fmt=fmt),
@@ -141,7 +142,7 @@ def test_pacing_metadata_preserves_existing_controls_but_does_not_hide_new_text(
 
 @pytest.mark.parametrize('fmt', ['text', 'json', 'quiet'])
 def test_public_state_and_wait_show_guidance_without_fabricating_story_or_choices(fmt, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     raw = dict(status='running', game_state={'playback_status': PAUSED, 'interactions': []})
     data = build_state_data(raw)
     for result in (format_state_text(data, fmt=fmt, include_details=False),
@@ -205,7 +206,7 @@ def test_missing_current_metadata_clears_prior_pause_without_claiming_resume():
 
 @pytest.mark.parametrize('profiles', [{}, {'reading': {'auto_advance': True}}])
 def test_pause_guidance_uses_normal_play_tools_and_configured_profile_names(profiles, monkeypatch):
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     from vnflight import mcp
     tools = {tool['name']: tool for tool in mcp.personalize_profile_tools(
         mcp.select_tools(mcp.parse_capabilities('play')), profiles)}
@@ -225,7 +226,7 @@ def test_pause_guidance_uses_normal_play_tools_and_configured_profile_names(prof
 def test_a_restored_screen_with_controls_names_them_not_advance(awaits, monkeypatch):
     # LLtQ's weekend screen after rewind(to="choice"): held, no line waits
     # for a click, and advance() refuses ("No dialogue or pause is ready").
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     status = dict(auto_advance_requested=False, mode=None, native_afm_enabled=False,
                   line_awaits_click=awaits, pause_reason='held_for_advance', rewind_hold=16)
     buttons = [dict(label='Walk in the Gardens (+1 Lonely, +1 Cheerful)', screen='castle'),
@@ -240,7 +241,7 @@ def test_a_restored_screen_with_controls_names_them_not_advance(awaits, monkeypa
 
 @pytest.mark.parametrize("screens", [[], ["end_page"]])
 def test_pause_on_a_button_page_points_to_its_controls(monkeypatch, screens):
-    monkeypatch.setattr(vnflight_format, "_TEXT_INTERFACE", ["mcp"])
+    patch_text_interface(monkeypatch, ["mcp"])
     status = dict(PAUSED, pause_reason="decision_controls")
     data = {"playback_status": status, "_live_prompt_screens": screens,
             "buttons": [{"label": "Load", "screen": "end_page", "_category": "navigation"}]}

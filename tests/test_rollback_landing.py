@@ -1,4 +1,5 @@
 """A rewind's reply names the last line shown where the game landed."""
+from format_helpers import patch_text_interface
 from vnflight import navigation_handlers
 import re
 from types import SimpleNamespace as NS
@@ -535,7 +536,7 @@ def test_the_rolled_back_notice_names_the_landing_line(monkeypatch):
 def test_a_rewind_reply_points_to_the_screen_only_when_nothing_was_read(monkeypatch, story):
     """The rolled-back notice is itself a story row; only page text counts."""
     from vnflight.format import build_wait_data, format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     events = [dict(type='game_resumed', reason='rollback', _seq=1)]
     if story:
         events.append(dict(type='narration', text='A fork in the road.', _seq=2))
@@ -553,7 +554,7 @@ def test_a_rewind_reply_points_to_the_screen_only_when_nothing_was_read(monkeypa
 
 def test_text_before_the_rollback_is_not_the_landing_page(monkeypatch):
     from vnflight.format import build_wait_data, format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     data = build_wait_data([dict(type='narration', text='The abandoned page.', _seq=1),
                             dict(type='game_resumed', reason='rollback', _seq=2)])
     data['playback_status'] = dict(pause_reason='held_for_advance')
@@ -599,7 +600,7 @@ def test_without_an_agent_rewind_origin_nothing_is_reported(hold):
 
 def test_the_reply_says_rewinding_again_goes_no_further(monkeypatch):
     from vnflight.format import format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     returned = format_wait_text(dict(playback_status=dict(pause_reason='held_for_advance', rewind_returned=True)),
                                 fmt='json')['pacing_guidance']
     assert returned.startswith('This rewind came back to where it started')
@@ -626,9 +627,9 @@ def test_the_rolled_back_notice_shows_the_lines_either_side():
 
 
 def test_a_callers_wait_releases_the_rewind_hold_and_the_landing_read_keeps_it(monkeypatch):
-    from vnflight import handlers
+    from vnflight import handlers, read_handlers
     sent = []
-    monkeypatch.setattr(navigation_handlers, '_run_transport_bounded_command',
+    monkeypatch.setattr(read_handlers, '_run_transport_bounded_command',
                         lambda ctx, name, params, **kw: sent.append((name, kw)) or {'success': True})
     reason = ['held_for_advance']
     ctx = NS(client=NS(state=lambda: dict(game_state=dict(playback_status=dict(
@@ -677,7 +678,8 @@ def test_an_expired_or_zero_timeout_wait_resumes_nothing(monkeypatch, params):
 
     def stop_after_preflight(*args):
         raise ReachedOrdinaryWait()
-    monkeypatch.setattr(handlers, '_preemptible_on_events', stop_after_preflight)
+    from vnflight import wait_handlers as _wait_handlers
+    monkeypatch.setattr(_wait_handlers, '_preemptible_on_events', stop_after_preflight)
     client = NS(state=lambda **kw: observed.append('state') or held_state(),
                 command=lambda name, **kw: observed.append(name) or dict(released=True))
     params = dict(params)
@@ -784,7 +786,7 @@ def test_the_hold_status_names_its_rewind():
 
 def test_a_returned_rewind_with_nothing_shown_still_points_to_the_screen(monkeypatch):
     from vnflight.format import format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     guidance = format_wait_text(dict(playback_status=dict(pause_reason='held_for_advance', rewind_returned=True)),
                                 fmt='json')['pacing_guidance']
     assert guidance.startswith('This rewind came back to where it started')
@@ -794,7 +796,7 @@ def test_a_returned_rewind_with_nothing_shown_still_points_to_the_screen(monkeyp
 @pytest.mark.parametrize('auto', [True, False])
 def test_the_hold_names_wait_only_when_auto_advance_would_resume(monkeypatch, auto):
     from vnflight.format import format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     guidance = format_wait_text(dict(playback_status=dict(pause_reason='held_for_advance',
                                                           auto_advance_requested=auto)), fmt='json')['pacing_guidance']
     assert 'Rewind again to go further back' in guidance
@@ -1123,7 +1125,7 @@ def test_the_rewind_tool_passes_to_choice_and_refuses_other_targets(monkeypatch)
                                             ('cli', '`rewind --to-choice 2`')])
 def test_too_few_choices_names_the_reachable_count_in_the_callers_syntax(monkeypatch, interface, hint):
     from vnflight import handlers
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', [interface])
+    patch_text_interface(monkeypatch, [interface])
     monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(
         success=False, reason='fewer_earlier_choices', reachable=2,
         error="Only 2 remembered choice(s) are within the game's rollback reach."))
@@ -1133,7 +1135,7 @@ def test_too_few_choices_names_the_reachable_count_in_the_callers_syntax(monkeyp
 
 def test_the_mcp_reply_heads_with_how_far_a_rewind_to_a_choice_went(monkeypatch):
     from vnflight import tool_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     result = dict(success=True, ok=True, confirmed=True, action_outcome='applied', command='rewind',
                   message='Rewound 2 choices back.', wait={}, text='[Game rolled back.]')
     monkeypatch.setattr(tool_text, 'render_tool_result_text', lambda result: '[Game rolled back.]')
@@ -1148,7 +1150,7 @@ def test_a_rewind_whose_landing_another_reply_delivered_still_names_its_outcome(
     # carry only the history pointer. Each still says what happened.
     from types import SimpleNamespace
     from vnflight import handlers, tool_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     monkeypatch.setattr(navigation_handlers, '_handle_story_navigation_command', lambda ctx, params, **kw: dict(
         success=True, ok=True, confirmed=True, execution_applied=True, command='rewind', wait={},
         rewind_history='Story before this point: transcript(before="c1").'))
@@ -1159,7 +1161,7 @@ def test_a_rewind_whose_landing_another_reply_delivered_still_names_its_outcome(
 
 def test_a_returned_rewind_on_a_choice_screen_says_rewinding_goes_no_further(monkeypatch):
     from vnflight.format import format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     for extra in (dict(called_screen=True), {}):
         data = dict(playback_status=dict(pause_reason='held_for_advance', rewind_returned=True, **extra),
                     pending=dict(type='choice', choices=[dict(index=1, label='A'), dict(index=2, label='B')]))
@@ -1271,7 +1273,7 @@ def test_a_release_without_the_holds_identity_releases_nothing():
 
 def test_held_player_auto_forward_says_wait_resumes_it(monkeypatch):
     from vnflight.format import format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     ns, _receipts = release_session()
     ns['vnf_player'].auto_advance = False
     prefs = ns['renpy'].game.preferences
@@ -1294,7 +1296,7 @@ def test_held_player_auto_forward_says_wait_resumes_it(monkeypatch):
 
 def test_a_restored_called_screen_is_held_for_its_controls_not_an_advance(monkeypatch):
     from vnflight.format import format_wait_text
-    monkeypatch.setattr(vnflight_format, '_TEXT_INTERFACE', ['mcp'])
+    patch_text_interface(monkeypatch, ['mcp'])
     # The shim says a called screen waits: advance() would be refused there.
     data = dict(playback_status=dict(pause_reason='held_for_advance', auto_advance_requested=True,
                                      called_screen=True))

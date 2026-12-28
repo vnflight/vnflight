@@ -2375,7 +2375,8 @@ def test_install_shim_without_a_terminal_says_to_pass_yes(tmp_path, monkeypatch,
     (tmp_path / "my_game" / "game").mkdir(parents=True)
     (tmp_path / "my_game" / "game" / "script.rpy").write_text("", encoding="utf-8")
     (tmp_path / "vnflight.json").write_text(json.dumps({"games": {}}), encoding="utf-8")
-    monkeypatch.setattr(lib, "_find_project_root", lambda: tmp_path)
+    from vnflight import game_discovery
+    monkeypatch.setattr(game_discovery, "_find_project_root", lambda: tmp_path)
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False, raising=False)
     args = Namespace(game=str(tmp_path / "my_game"), games_dir=str(tmp_path), yes=False,
                      always_on=None, no_mods=True, json=False)
@@ -2440,7 +2441,8 @@ def test_install_shim_refuses_a_missing_configured_game_dir_and_leaves_other_cop
     if launch:
         entry["launch"] = launch
     root, other = _make_install_root(tmp_path, config={"games": {"mygame": entry}})
-    monkeypatch.setattr(lib, "_find_steam_game_path", lambda app_id: other)
+    from vnflight import game_discovery
+    monkeypatch.setattr(game_discovery, "_find_steam_game_path", lambda app_id: other)
     other_game = other / "game"
     (other_game / "vnflight.rpy").write_bytes(b"# other copy's shim\n")
     (other_game / "vnf_obsolete.rpy").write_bytes(b"# other copy's adapter\n")
@@ -2615,8 +2617,9 @@ def test_install_shim_unknown_id_and_unlocated_game_say_what_to_do(tmp_path, mon
     (root / "vnflight.rpy").write_text("# shim\n", encoding="utf-8")
     (root / "vnflight.json").write_text(json.dumps({"games": {"store_game": {
         "launch": "steam://rungameid/999999999", "always_on": True}}}), encoding="utf-8")
-    monkeypatch.setattr(lib, "_find_project_root", lambda: root)
-    monkeypatch.setattr(lib, "_find_steam_game_path", lambda app_id: None)
+    from vnflight import game_discovery
+    monkeypatch.setattr(game_discovery, "_find_project_root", lambda: root)
+    monkeypatch.setattr(game_discovery, "_find_steam_game_path", lambda app_id: None)
 
     def run(game):
         args = Namespace(game=game, games_dir=str(root), yes=True, always_on=None,
