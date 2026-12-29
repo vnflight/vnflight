@@ -202,3 +202,11 @@ def test_exact_native_transform_preserves_unique_viewport_route(version, module)
     p.screen.child = Container(Transform(p.vp))
     p.ns['_vnf_nvl_auto_scroll_tick']()
     assert p.ns['_vnf_request'].scroll_claim is claim
+
+
+def test_viewport_route_reaches_nested_layout():
+    p = route_pipeline()
+    for _ in range(72):
+        p.screen.child = Container(p.screen.child)
+    route = p.ns["_vnf_choice_viewport_route"](p.screen, p.vp)
+    assert route is not None and len(route[-1]) == 73

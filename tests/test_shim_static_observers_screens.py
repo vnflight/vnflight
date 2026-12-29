@@ -1928,7 +1928,7 @@ def test_nvl_add_tracker_upgrades_committed_wrappers_on_reload(
 
     assert calls == ["base"]
     assert FakeNVLCharacter.do_add is not old_tracker
-    assert FakeNVLCharacter.do_add._vnf_nvl_tracker_version == 8
+    assert FakeNVLCharacter.do_add._vnf_nvl_tracker_version == 10
     assert counter == [1]
     assert entries == [("ARIA>", "Upgraded occurrence.")]
     assert pending_done == [
@@ -2023,7 +2023,7 @@ def test_nvl_add_tracker_upgrade_neutralizes_nested_old_merge(
     character.do_add("ARIA>", "Nested upgraded occurrence.")
 
     assert calls == ["foreign", "old", "base"]
-    assert FakeNVLCharacter.do_add._vnf_nvl_tracker_version == 8
+    assert FakeNVLCharacter.do_add._vnf_nvl_tracker_version == 10
     assert len(pushed) == events_after_add
     assert counter == [1]
     assert entries == [

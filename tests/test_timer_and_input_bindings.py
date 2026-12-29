@@ -186,6 +186,31 @@ def test_retained_input_rechecks_the_destination_of_each_write(target, redirect)
         assert receipt["success"]
 
 
+def test_input_fallback_requires_stored_destination_and_enter():
+    check = scenario("8.5.2").ns["_vnf_input_callbacks_current"]
+
+    class Value:
+        __slots__ = ("owner", "name", "enter")
+        identity_fields = ("owner",)
+        equality_fields = ("name",)
+
+        def __getattr__(self, attr):
+            pytest.fail("A binding check invoked the fallback for " + attr)
+
+    value = Value()
+    value.owner, value.name = {}, "answer"
+    widget = SimpleNamespace(value=value)
+    delivery = {}
+    assert check(widget, delivery)
+    assert not check(widget, delivery)  # Enter is dynamic.
+    value.enter = lambda: None
+    delivery = {}
+    assert check(widget, delivery)
+    assert check(widget, delivery)
+    del value.name
+    assert not check(widget, delivery)
+
+
 def test_hidden_input_destination_never_calls_a_getter_or_custom_equality():
     class Hidden:
         @property

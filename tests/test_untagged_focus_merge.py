@@ -213,7 +213,7 @@ ns["_vnf_tb_module"] = _tb
 for name in ("_vnf_scrape_visible_screens", "_vnf_called_screen_owner", "_vnf_screen_input_snapshot",
              "_vnf_native_screen_displayable", "_vnf_screen_roots_above_modal",
              "_vnf_get_showing_screens", "_vnf_walk_action_screens", "_vnf_walk_screen", "_vnf_displayable_children",
-             "_vnf_is_displayable", "_vnf_is_action_widget", "_vnf_button_subtree",
+             "_vnf_is_displayable", "_vnf_screen_depth_exceeded", "_vnf_is_action_widget", "_vnf_button_subtree",
              "_vnf_visual_input_masked", "_vnf_masked_form", "_vnf_action_descriptions", "_vnf_describe_screen_buttons",
              "_vnf_button_label", "_vnf_button_idle_image", "_vnf_choice_action_parts", "_vnf_choice_action_facts", "_vnf_control_flow_end",
              "_vnf_apply_screen_transforms", "_vnf_copy_transform_data",

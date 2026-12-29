@@ -13,7 +13,7 @@ from hypothesis import given, settings, strategies as st
 from test_shim_static import parse_shim_python
 
 SDK = json.loads((Path(__file__).parent / 'fixtures/engine_nvl_adjustments.json').read_text())
-_NAMES = {'_vnf_clock', '_vnf_is_viewport', '_vnf_choice_viewports', '_vnf_rebase_nvl_scroll', '_vnf_choice_scroll_live',
+_NAMES = {'_vnf_screen_depth_exceeded', '_vnf_clock', '_vnf_is_viewport', '_vnf_choice_viewports', '_vnf_rebase_nvl_scroll', '_vnf_choice_scroll_live',
           '_vnf_choice_scroll_failed', '_vnf_choice_scroll_guard', '_vnf_choice_scroll_scope_current',
           '_vnf_choice_viewport_route', '_vnf_choice_viewport_route_matches',
           '_vnf_release_choice_scroll', '_vnf_choice_scroll_active',

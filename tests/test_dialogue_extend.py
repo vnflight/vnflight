@@ -139,6 +139,65 @@ def test_extend_links_only_the_displayed_base_even_when_a_skipped_line_shares_it
             assert last["text"] in rendered
 
 
+def test_rewind_to_nvl_extend_baselines_the_restored_page_before_drain():
+    from shim_spec_helpers import nvl_environment
+
+    ns, rows, store, _, _ = nvl_environment()
+    runtime = ns["_vnf_runtime"]
+    runtime.rollback_serial, runtime.timeline_serial = 1, 0
+    ns["_vnf_sys_mod"]._vnf_rollback_pending = [False]
+    ns["renpy"].game.context = lambda: store
+    store.nvl_list[:] = [(None, "Rain fell."), (None, "It is")]
+    def resume():
+        runtime.timeline_serial += 1
+        ns["_vnf_baseline_nvl_capture_state"]()
+        rows.append(dict(type="game_resumed", reason="rollback"))
+    ns.update(_vnf_rollback_resume_seen=[False], _vnf_finish_rollback_resume=resume,
+              _vnf_nvl_prepublished_callbacks=[])
+    ns = load_shim_functions("_vnf_wrap_extend", "_vnf_observe_rollback_resume",
+                             "_vnf_baseline_nvl_capture_state", namespace=ns)
+
+    def extend(suffix):
+        store.nvl_list[-1] = (None, store.nvl_list[-1][1] + suffix)
+    ns["_vnf_wrap_extend"](extend)(" me.")
+    assert [(row["type"], row.get("text")) for row in rows] == [
+        ("game_resumed", None), ("narration", "It is me.")]
+
+
+@pytest.mark.parametrize("clear", [False, True, "only"])
+@pytest.mark.parametrize("same_speaker", [False, True])
+def test_nested_nvl_display_keeps_each_occurrence_once(clear, same_speaker):
+    from shim_spec_helpers import nvl_environment
+
+    ns, rows, store, outer, _ = nvl_environment()
+    inner = outer if same_speaker else type(outer)()
+    reset = load_shim_functions("_vnf_reset_nvl_capture_state", namespace=ns)["_vnf_reset_nvl_capture_state"]
+    def speak(character, text, nested=None):
+        character.do_add(None, text)
+        character.do_display(None, text, nested=nested)
+        character.do_done(None, text)
+        ns["_vnf_flush_nvl_entries"]("watch")
+
+    def child():
+        if clear:
+            reset()
+            store.nvl_list[:] = []
+        if clear == "only":
+            return
+        speak(inner, "Repeat.")
+        speak(inner, "Aside.")
+        if clear:
+            reset()
+            store.nvl_list[:] = []
+
+    speak(outer, "Start.")
+    speak(outer, "Repeat.", child)
+    speak(outer, "After.")
+    aside = [] if clear == "only" else ["Repeat.", "Aside."]
+    assert [row["text"] for row in rows] == ["Start.", "Repeat.", *aside, "After."]
+    assert not ns["_vnf_nvl_recorded_adds_pending_done"] and ns["_vnf_runtime"].nvl_display is None
+
+
 def test_extend_scope_preserves_engine_metadata_and_never_crosses_context_or_exception():
     outer, child = object(), object()
     stack, pushed = [outer], []
@@ -302,3 +361,100 @@ def test_caption_redisplay_uses_the_native_say_successor(translated):
     assert not ns['_vnf_menu_redisplay_statement']()
     say.interact, say.next = False, Say()
     assert not ns['_vnf_menu_redisplay_statement']()
+
+
+def test_extend_cannot_revise_an_intervening_row_outside_display_say():
+    ctx, rows = object(), []
+    runtime = NS(timeline_serial=1, say_serial=1, say_owner={"serial": 1})
+    ns = load_shim_functions("_vnf_wrap_extend", namespace={
+        "_vnf_runtime": runtime, "vnf_player": NS(enabled=True),
+        "_vnf_client": NS(push_event=lambda row: rows.append(dict(row))),
+        "_vnf_flush_nvl_entries": lambda reason: None,
+        "renpy": NS(game=NS(context=lambda: ctx, contexts=[ctx])),
+    })
+    publish = ns["_vnf_publish_story_event"]
+    publish(dict(type="narration", text="Base"))
+    runtime.say_owner = None
+    publish(dict(type="narration", text="System log"))
+    ns["_vnf_wrap_extend"](lambda text: publish(dict(type="narration", text="Base" + text)))(" plus")
+    assert [row["text"] for row in rows] == ["Base", "System log", "Base plus"]
+    assert "extends" not in rows[-1]
+
+
+def _nvl_extend_scene():
+    """Real trackers, watcher drain, say and extend; only the engine is modeled."""
+    from shim_spec_helpers import nvl_environment
+
+    ns, rows, store, character, _ = nvl_environment()
+    runtime = ns["_vnf_runtime"]
+    runtime.timeline_serial, runtime.say_serial, runtime.say_owner = 1, 0, None
+    ns["renpy"].game.context = lambda: store
+    ns["renpy"].game.contexts = [store]
+    ns = load_shim_functions("_vnf_wrap_extend", "_vnf_wrap_display_say", namespace=ns)
+
+    def engine(who, what, **kwargs):
+        if kwargs.get("adv"):
+            ns["_vnf_publish_story_event"](dict(type="narration", mode="adv", text=what))
+            if kwargs.get("during"):
+                kwargs["during"]()
+
+    display = ns["_vnf_wrap_display_say"](engine)
+
+    def nvl_say(text):
+        # Ren'Py 6.99 order: the row is added, shown, then drained on return.
+        character.do_add("Nia", text)
+        display("Nia", text, interact=False)
+        character.do_done("Nia", text)
+        ns["_vnf_flush_nvl_entries"]("character_return")
+
+    def adv_say(text, during=None):
+        display(None, text, interact=during is not None, adv=True, during=during)
+        ns["_vnf_flush_nvl_entries"]("character_return")
+
+    return ns, rows, store, nvl_say, adv_say
+
+
+@pytest.mark.parametrize("extra", [None, "System log", "Base"])
+def test_extend_revises_an_nvl_row_drained_after_its_say_returned(extra):
+    ns, rows, store, nvl_say, _ = _nvl_extend_scene()
+    nvl_say("Base")
+    if extra:
+        store.nvl_list.append((None, extra, {}))
+    ns["_vnf_wrap_extend"](lambda suffix: nvl_say("Base" + suffix))(" plus")
+    texts = [row["text"] for row in rows]
+    assert texts == ["Base", *([extra] if extra else []), "Base plus"]
+    if extra:
+        assert "extends" not in rows[-1] and "append_text" not in rows[-1]
+    else:
+        assert rows[-1]["extends"] == rows[0]["story_id"] and rows[-1]["append_text"] == " plus"
+
+
+@pytest.mark.parametrize("extra", ["System log", "Wait"])
+@pytest.mark.parametrize("watch", ["during", "after", "before_extend"])
+def test_unowned_nvl_row_cannot_become_the_parent_of_an_adv_extend(extra, watch):
+    ns, rows, store, _, adv_say = _nvl_extend_scene()
+
+    def append_row():
+        # A custom page can also change during an interactive say.
+        store.nvl_list.append((None, extra, {}))
+        if watch != "before_extend":
+            ns["_vnf_flush_nvl_entries"]("watch")
+
+    adv_say("Wait here", during=append_row if watch == "during" else None)
+    if watch != "during":
+        append_row()
+    ns["_vnf_wrap_extend"](lambda suffix: adv_say("Wait here" + suffix))(" please")
+    assert [row["text"] for row in rows] == ["Wait here", extra, "Wait here please"]
+    batch, split = (format_wait_text(build_wait_data(part))["text"] for part in (rows, rows[-1:]))
+    assert (batch, split) == ("Wait here\n" + extra + "\nWait here please", "Wait here please")
+    assert "extends" not in rows[-1] and "append_text" not in rows[-1]
+
+
+def test_queued_nvl_row_is_owned_only_by_the_next_matching_say():
+    ns, rows, store, _, adv_say = _nvl_extend_scene()
+    character = store.NVLCharacter()
+    character.do_add("Nia", "Base")
+    adv_say("Other")
+    serials = [receipt["serial"] for receipt in ns["_vnf_runtime"].nvl_row_says]
+    ns["_vnf_wrap_display_say"](lambda *a, **k: None)("Nia", "Base", interact=False)
+    assert serials == [None] == [r["serial"] for r in ns["_vnf_runtime"].nvl_row_says]

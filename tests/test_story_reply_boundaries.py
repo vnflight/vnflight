@@ -119,15 +119,17 @@ def test_repeat_wait_confirms_the_panel_shown_by_the_previous_wait_tail(game, mo
     assert g.client._last_poll_fast_screen and "Toolkit" in text and "Last line." not in text, text
 
 
-def test_navigation_on_the_final_refresh_does_not_hide_the_continuation(monkeypatch):
+@pytest.mark.parametrize("label,continues", [
+    ("[image button, middle center, x320 y240]", True), ("Start", True), ("Done", False)])
+def test_navigation_on_the_final_refresh_does_not_hide_the_continuation(monkeypatch, label, continues):
     from vnflight import format as vf
     patch_text_interface(monkeypatch, ["mcp"])
     row = dict(screen="_focus_list", source="button", type="nav", action_names=["ShowMenu"])
     result = dict(buttons="Settings", _data=dict(_interactions=[row]), transaction=dict(
         transaction_state="settled", resolved_as="button", click_executed=True,
-        label="[image button, middle center, x320 y240]"))
+        label=label), label=label)
     handlers._note_story_left_open(result)
-    assert "wait()" in result["warning"]
+    assert ("wait()" in result.get("warning", "")) is continues
     for field in ("timed_choice", "_live_prompt_screens", "_overlay_active"):
         assert not handlers._before_first_line(dict(_data=dict(_interactions=[row], **{field: True})))
 

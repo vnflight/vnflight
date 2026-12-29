@@ -93,6 +93,7 @@ from .wait_handlers import (
 from .wait_reconcile import (
     _SCRIPT_STORY_MARKER,
     _TRANSACTION_RESULT_RECOVERY_KEYS,
+    _TRANSACTION_VIEW_DROPPED_KEYS,
     _apply_transaction_to_output,
     _carry_delivery_gaps,
     _complete_story_sections,
@@ -140,7 +141,7 @@ _TRANSACTION_BOOKKEEPING_KEYS = frozenset({
     "current_reset_generation", "submitted_target", "request_fingerprint", "transaction_state",
     "initial_request_id", "accepted_at", "applied_at", "accepted_event_seq", "settled_by",
     "pending", "ok", "success", "deduplicated", "ended", "reason",
-    "blocking_action_id", "events", "settled_pending", "settled_screen",
+    "blocking_action_id", *_TRANSACTION_VIEW_DROPPED_KEYS,
     "delivery_cursor", "delivery_end", "drain_index", "revision",
     "compacted", "event_count", "events_truncated", "events_offloaded",
     "events_journalled", "events_reloaded", "offloaded", "last_event_at",

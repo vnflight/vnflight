@@ -316,6 +316,8 @@ def _record_wait_input(method):
                 # /pending read can carry its own, newer timeline.
                 row, decision = getattr(self, "_pending_timeline", (None, None))
                 if pending is not row:
+                    row, decision = getattr(self, "_input_event_timeline", (None, None))
+                if pending is not row:
                     decision = (self.last_decision_state or {}).get("decision")
                 record_direct_input(self, pending, decision)
         return reply
@@ -1490,8 +1492,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 # Keep held rows, but do not present an unvalidated timeline.
                 return []
             rebound = self._observe_instance(identity_state)
-            if (not rebound and identity_state.get("status") == "ended"
-                    and identity_state.get("transcript")):
+            if not rebound and identity_state.get("status") == "ended":
                 # This same-generation read already carries the tail after
                 # the parked rows. Deliver it through the ordinary ledger and
                 # ownership filters before wait can report closure.
@@ -1523,6 +1524,11 @@ class BridgeClient(ActionDeliveryOwnership):
                     if notice is not None:
                         events.insert(0, notice)
                 if retained or closing_state is None:
+                    # A private poll inside wait does not publish this row.
+                    # Retain the timeline for the outer wait if it returns it.
+                    prompt = next((e for e in reversed(events) if e.get("type") == "input_request"), None)
+                    if prompt and identity_state:
+                        self._input_event_timeline = prompt, identity_state.get("decision")
                     publish_polled_input(self, events, identity_state)
                     return self._tag_late_command_receipts(events)
                 held_prefix = events
@@ -1595,6 +1601,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     self._last_gameplay_seen = bool(data.get("gameplay_seen"))
                 pending = self._enrich_pending_from_state(data.get("pending_request"), data)
                 self._remember_pending(pending)
+                if pending and pending.get("type") == "input_request":
+                    self._pending_timeline = pending, data.get("decision")
                 self._last_poll_shown_decision = (
                     pending if self._decision_already_shown(pending, data) else None)
 
@@ -2235,6 +2243,14 @@ class BridgeClient(ActionDeliveryOwnership):
                         pass
                     events.append(event)
                 events.sort(key=_event_seq)
+                if settled_pending and settled_pending.get("type") == "input_request":
+                    self._pending_timeline = settled_pending, latest.get("settled_input_timeline")
+                timeline = latest.get("input_event_timeline")
+                if isinstance(timeline, dict) and timeline.get("seq") is not None:
+                    for event in reversed(events):
+                        if event.get("type") == "input_request" and event.get("_seq") == timeline["seq"]:
+                            self._input_event_timeline = event, timeline
+                            break
                 all_events.extend(events)
                 if should_renew_applied_action_age(
                     is_active=action_nonce in self._active_action_nonces,

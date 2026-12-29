@@ -539,6 +539,10 @@ def test_pointer_route_never_evaluates_callable_modal(modal, allowed):
     })
     ns['_vnf_key_route_type'] = lambda value: 'ScreenDisplayable'
     assert ns['_vnf_drag_pointer_tree'](screen, group, ()) is allowed
+    for _ in range(72):
+        screen = NS(phase=1, modal=False, screen=NS(sensitive=True), child=screen)
+    assert ns['_vnf_drag_pointer_tree'](screen, group, ()) is allowed
+    assert not ns['_vnf_drag_pointer_tree'](screen, group, (), budget=[3])
 
 
 @pytest.mark.parametrize('keys,allowed', [({'game_menu': object()}, True),

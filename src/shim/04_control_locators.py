@@ -486,11 +486,12 @@ def _vnf_binding_instance_dict(value):
 
 def _vnf_stored_field(owner, name, missing=None):
     """Inspect an input or action destination without running game getters."""
+    absent = _VNF_NATIVE_LIST_TYPE()
     kind = _vnf_bi_type(owner)
     if kind is _vnf_bi_type:
-        item = _vnf_key_class_attr(owner, name)
+        item = _vnf_key_class_attr(owner, name, missing)
         return item if _vnf_key_class_attr(_vnf_bi_type(item), "__get__") is None else missing
-    descriptor = _vnf_key_class_attr(kind, name)
+    descriptor = _vnf_key_class_attr(kind, name, absent)
     if _vnf_bi_type(descriptor) is _vnf_types.MemberDescriptorType:
         try:
             return descriptor.__get__(owner, kind)
@@ -499,13 +500,12 @@ def _vnf_stored_field(owner, name, missing=None):
     # A data descriptor wins over instance storage, but a normal method
     # (including InputValue.enter) can be replaced on just this instance.
     desc_type = _vnf_bi_type(descriptor)
-    binds = descriptor is not None and _vnf_key_class_attr(desc_type, "__get__") is not None
+    binds = descriptor is not absent and _vnf_key_class_attr(desc_type, "__get__") is not None
     if binds and (_vnf_key_class_attr(desc_type, "__set__") is not None
                   or _vnf_key_class_attr(desc_type, "__delete__") is not None):
         return missing
     # The SDK store may have a StoreDict subclass. Never trigger a
     # dictionary lookup on a colliding game key or bind a custom __dict__.
-    absent = _VNF_NATIVE_LIST_TYPE()
     storage = _vnf_key_class_attr(kind, "__dict__", absent)
     if (_vnf_bi_type(storage) is _vnf_types.MemberDescriptorType
             or _vnf_bi_type(storage) is _vnf_types.GetSetDescriptorType):
@@ -519,7 +519,35 @@ def _vnf_stored_field(owner, name, missing=None):
                 return item
     elif storage is not absent:
         return missing  # Custom __dict__ can hide an instance override.
-    return descriptor if descriptor is not None and not binds else missing
+    return descriptor if descriptor is not absent and not binds else missing
+
+def _vnf_input_field_lists(value):
+    """Read both field declarations without calling custom getters or iterators."""
+    cls = _vnf_bi_type(value)
+    absent = _VNF_NATIVE_LIST_TYPE()
+    getter = _vnf_key_class_attr(cls, "__getattribute__")
+    if _vnf_bi_type(getter) is not _vnf_bi_type(_vnf_bi_type.__getattribute__):
+        return None
+    storage = _vnf_key_class_attr(cls, "__dict__", absent)
+    if (storage is not absent and _vnf_bi_type(storage) is not _vnf_types.GetSetDescriptorType
+            and _vnf_bi_type(storage) is not _vnf_types.MemberDescriptorType):
+        return None
+    groups = _VNF_NATIVE_LIST_TYPE()
+    for name in ("identity_fields", "equality_fields"):
+        fields = _vnf_stored_field(value, name, absent)
+        if fields is absent:
+            if _vnf_key_class_attr(cls, name, absent) is not absent:
+                return None
+            fields = ()
+        # Ren'Py can rewrite list literals to RevertableList.
+        if issubclass(_vnf_bi_type(fields), _VNF_NATIVE_LIST_TYPE) and _VNF_NATIVE_LIST_TYPE.__len__(fields) <= 32:
+            fields = tuple(_VNF_NATIVE_LIST_TYPE.__iter__(fields))
+        if (_vnf_bi_type(fields) is not _vnf_bi_type(()) or len(fields) > 32
+                or not _vnf_bi_all(_vnf_bi_type(key) is _vnf_bi_type(u"")
+                                   or _vnf_bi_type(key) is _vnf_bi_type(b"") for key in fields)):
+            return None
+        groups.append(fields)
+    return tuple(groups)
 
 def _vnf_dotted_owners(owner, field):
     """Snapshot each intermediate owner, never the editable leaf."""
@@ -534,7 +562,7 @@ def _vnf_dotted_owners(owner, field):
     owners = _VNF_NATIVE_LIST_TYPE()
     for part in field.split(separator)[:-1]:
         getter = _vnf_key_class_attr(_vnf_bi_type(owner), "__getattribute__")
-        if _vnf_bi_type(getter) is _vnf_types.FunctionType:
+        if _vnf_bi_type(getter) is not _vnf_bi_type(_vnf_bi_type.__getattribute__):
             return None
         owner = _vnf_stored_field(owner, part)
         if owner is None:
@@ -1096,7 +1124,7 @@ def _vnf_locator_peer_key(location, shape, label):
         return (_vnf_bi_type(value),)
     return atom(location), atom(shape), label
 
-def _vnf_button_facts(widget, action, private=False, roots=None):
+def _vnf_button_facts(widget, action, private=False, roots=None, ancestors=()):
     """Raw native identity facts; presentation placeholders never enter a locator."""
     # For a one-off check try rendered text first. Only the fallback
     # to an author/inferred label requires inspecting the entire form.
@@ -1106,9 +1134,9 @@ def _vnf_button_facts(widget, action, private=False, roots=None):
     if roots is not None and _vnf_is_displayable(widget, "ImageButton"):
         private = private or _vnf_masked_form(roots)
         roots = None
-    label = _vnf_button_label(widget, action, cls, private=private or roots is not None)
+    label = _vnf_button_label(widget, action, cls, private=private or roots is not None, ancestors=ancestors)
     if not label and roots is not None and not private and not _vnf_masked_form(roots):
-        label = _vnf_button_label(widget, action, cls)
+        label = _vnf_button_label(widget, action, cls, ancestors=ancestors)
     return (label,
             _vnf_button_action_shape(action),
             _vnf_displayable_source_location(widget))

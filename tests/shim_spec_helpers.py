@@ -2291,9 +2291,12 @@ def nvl_environment():
         def do_display(self, who, what, **kw):
             store.nvl_list.append((who, what))
             ns["_vnf_flush_nvl_entries"]("display")
+            if kw.get("nested"):
+                kw["nested"]()
             if kw.get("interrupted"):
                 raise Jump()
-            store.nvl_list.pop()
+            if store.nvl_list:
+                store.nvl_list.pop()
 
         def do_done(self, who, what, **_kw):
             store.nvl_list.append((who, what))

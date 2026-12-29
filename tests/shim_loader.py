@@ -233,7 +233,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_screen_locator_index", "_vnf_locator_peer_key", "_vnf_button_facts", "_vnf_pointer_target_reachable",
         "_vnf_author_text_string", "_vnf_holds_text_input", "_vnf_author_text", "_vnf_author_group",
         "_vnf_pointer_target_verdict", "_vnf_pointer_snapshot", "_vnf_is_action_widget", "_vnf_is_viewport",
-        "_vnf_is_displayable",
+        "_vnf_is_displayable", "_vnf_screen_depth_exceeded",
         "_vnf_native_dismiss_passive", "_vnf_native_dismiss_route", "_vnf_native_dismiss_target", "_vnf_native_dismiss_current", "_vnf_native_dismiss_rows", "_vnf_run_native_dismiss",
         "_vnf_capture_hyperlink_defaults", "_vnf_hyperlink_assessment",
         "_vnf_hyperlink_labels", "_vnf_hyperlink_kind", "_vnf_hyperlink_facts", "_vnf_hyperlink_current",
@@ -271,7 +271,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_action_binding_fields", "_vnf_binding_type_name", "_vnf_capture_binding_value",
         "_vnf_capture_binding_header",
         "_vnf_binding_container_kind", "_vnf_binding_instance_dict", "_vnf_binding_reduce",
-        "_vnf_stored_field", "_vnf_dotted_owners", "_vnf_same_input_target",
+        "_vnf_input_field_lists", "_vnf_stored_field", "_vnf_dotted_owners", "_vnf_same_input_target",
         "_vnf_binding_uses_sdk_dict_equality", "_vnf_binding_scalar_key",
         "_vnf_compare_action_binding_records",
         "_vnf_capture_action_binding", "_vnf_capture_sdk_action_types",
@@ -399,6 +399,8 @@ def _support_prelude_code(source: str, filename: str):
         # Shared predicates: menu return identity, a stuck skip, the key event prelude.
         "_vnf_same_return_value", "_vnf_is_plain_value", "_vnf_skip_stuck_on", "_vnf_key_event_prelude",
         "_vnf_native_afm_plays", "_vnf_native_afm_paused",
+        # Which say queued an NVL row.
+        "_vnf_await_nvl_row_say", "_vnf_claim_nvl_row_say", "_vnf_nvl_row_say_serial",
         # The published interaction surface (rows and the tables keyed by them).
         "_vnf_set_interaction_surface", "_vnf_retain_interaction_surface",
         "_vnf_interaction_surface_snapshot", "_vnf_restore_interaction_surface",
@@ -644,7 +646,7 @@ def install_fixture_menu_owner(ns):
         ns["_vnf_runtime"].timeline_serial, game.context(), len(game.contexts))
 
 SHOWN_INPUT_HELPERS = ('_vnf_type_input_text', '_vnf_input_type', '_vnf_retire_synthetic_input', '_vnf_input_binding_owned',
-                       '_vnf_input_callbacks_current', '_vnf_same_input_target', '_vnf_key_class_attr', '_vnf_stored_field', '_vnf_dotted_owners',
+                       '_vnf_input_callbacks_current', '_vnf_same_input_target', '_vnf_key_class_attr', '_vnf_input_field_lists', '_vnf_stored_field', '_vnf_dotted_owners',
                        '_vnf_same_return_value', '_vnf_is_plain_value',
                        '_vnf_input_binding_lost', '_vnf_note_input_write',
                        '_vnf_partial_input_reason', '_vnf_agent_callback', '_vnf_input_link_evidence',

@@ -2953,6 +2953,10 @@ def _sor_say_sequence(lines, version: str = "8.5.2", kind: str = "adv"):
         ns["renpy"].store._last_say_who, ns["renpy"].store._last_say_what = who, what
         if what == "nvl clear":
             continue
+        if what == "show sprite":
+            observed = load_shim_functions("_vnf_observe_visual", namespace=ns)
+            observed["_vnf_observe_visual"]("show", ("sprite",), {})
+            continue
         callback("begin", True, what=what, type="nvl" if kind == "nvl" else "say")
     return pushed
 
@@ -2986,6 +2990,14 @@ def test_sor_nvl_fast_continuation_keeps_both_page_entries(version: str, page_br
     pushed = _sor_say_sequence(lines, version, kind="nvl")
     assert [row["text"] for row in pushed] == ["Hello.", "Hello. And goodbye."]
     assert "extends" not in pushed[1] and "append_text" not in pushed[1]
+
+
+def test_identical_fast_says_repeat_unless_redrawing_a_sprite() -> None:
+    repeated = _sor_say_sequence([("e", "Well?"), ("e", "Well?{fast}")])
+    assert [row["text"] for row in repeated] == ["Well?", "Well?"]
+    assert "extends" not in repeated[1]
+    redraw = _sor_say_sequence([("e", "Well?{nw}"), (None, "show sprite"), ("e", "Well?{fast}")])
+    assert [row["type"] for row in redraw] == ["dialogue", "show"]
 
 
 def test_sor_manual_fast_continuation_renders_once() -> None:
@@ -4124,3 +4136,10 @@ def test_ui_transient_text_is_one_story_row_per_showing_and_filters_non_story_co
     observe()
     assert pushed == []
     assert ns["_vnf_transient_text"]() is not None
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+def test_one_sprite_change_suppresses_only_one_identical_fast_redraw(version):
+    events = _sor_say_sequence([("e", "Hi."), (None, "show sprite"),
+                                ("e", "Hi.{fast}"), ("e", "Hi.{fast}")], version)
+    assert [row["text"] for row in events if row["type"] == "dialogue"] == ["Hi.", "Hi."]

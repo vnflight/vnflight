@@ -84,9 +84,12 @@ _TRANSACTION_PROMOTED_KEYS = (
     ),
 )
 
-# Raw settle snapshots are diagnostics, not agent-facing text: they duplicate
-# the whole pending request and the whole screen scrape into every act result.
-_TRANSACTION_VIEW_DROPPED_KEYS = ("settled_pending", "settled_screen", "events")
+# The client uses raw snapshots to drain events and bind successor prompts.
+# Keep these fields out of both the transaction view and the act envelope.
+_TRANSACTION_VIEW_DROPPED_KEYS = (
+    "settled_pending", "settled_screen", "events",
+    "input_event_timeline", "settled_input_timeline",
+)
 
 # A formatted act result is not itself a transaction view. When an older or
 # partial path omitted result["transaction"], recover only the lifecycle and

@@ -313,8 +313,12 @@ def test_masked_enter_descriptor_runs_inside_agent_link_scope(monkeypatch, versi
     p.run()
     assert p.opened == []
     event, = [e for e in p.client.events if e['type'] == 'input_resolved']
-    assert event['success'] is False and event['external_link_returned']
-    assert event['urls'] == ['[masked]'] and 'abc123' not in repr(p.client.events)
+    assert event['success'] is False and 'abc123' not in repr(p.client.events)
+    if kind == 'descriptor':
+        # A computed Enter is refused before typing, so its getter never runs.
+        assert 'external_link_returned' not in event and 'Nothing was entered' in event['reason']
+    else:
+        assert event['external_link_returned'] and event['urls'] == ['[masked]']
 
 
 @pytest.mark.parametrize('version', ['7.5.2', '8.5.2'])

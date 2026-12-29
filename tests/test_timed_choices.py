@@ -1038,7 +1038,7 @@ def nested_timer(engine, levels):
 
 
 @pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
-@pytest.mark.parametrize('levels', [32, 33, 64])
+@pytest.mark.parametrize('levels', [32, 33, 64, 128, 129])
 def test_a_timer_is_held_only_where_its_release_control_reaches(engine, levels):
     # One reachability rule: a held timer always offers its release; a timer
     # the walk cannot reach keeps the game's schedule.
@@ -1046,7 +1046,7 @@ def test_a_timer_is_held_only_where_its_release_control_reaches(engine, levels):
         q.render(0)
         assert tick(0) is None
         rows = q.ns['_vnf_timed_rows']()
-        if levels <= 32:
+        if levels <= 128:
             assert q.ns['_vnf_timed_metadata']()['held'] and len(rows) == 1
             assert tick(5) is None  # Held until released.
             rows[0]['_action_obj']()
@@ -1057,7 +1057,8 @@ def test_a_timer_is_held_only_where_its_release_control_reaches(engine, levels):
             assert q.ns['_vnf_timer_observe'](q.p.timer, 0.5) is False
             assert tick(1.1) == 'timed_out'
         assert q.p.timer.state.next_event is None  # The one-shot timer is spent.
-        assert not q.faults
+        warning = "Screen tree exceeds 128 levels. Some controls or text may be missing."
+        assert q.faults == ([warning] if levels > 128 else [])
 
 
 def modal_covered_timer(engine, screen_modal, timer_modal=None):
@@ -1266,9 +1267,13 @@ def test_a_rendered_timer_beyond_the_tree_bound_does_not_revoke_release():
     live = _new_timer(q, sdk.Return('late'))
     deep = _new_timer(q, sdk.Return('unreachable'), 9)
     branch = deep
-    for _ in range(32):
+    for _ in range(128):
         branch = NS(children=[branch])
-    q.runtime.key_event_frame = (NS(children=[live, branch]), q.context, q.runtime.timeline_serial)
+    # The reachable timer is also deep, inside the shared displayable bound.
+    reachable = live
+    for _ in range(72):
+        reachable = NS(children=[reachable])
+    q.runtime.key_event_frame = (NS(children=[reachable, branch]), q.context, q.runtime.timeline_serial)
 
     def draw(st):
         for timer in (deep, live):
@@ -1282,7 +1287,8 @@ def test_a_rendered_timer_beyond_the_tree_bound_does_not_revoke_release():
     q.ns['_vnf_timed_rows']()[0]['_action_obj']()
     q.tick(.01)
     assert draw(.3)['id'] == first['id']
-    assert q.tick(1.5) == 'late' and not q.faults
+    assert q.tick(1.5) == 'late'
+    assert q.faults == ["Screen tree exceeds 128 levels. Some controls or text may be missing."]
 
 
 @pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])

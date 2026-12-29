@@ -117,6 +117,17 @@ def test_nonmodal_above_modal_remains_public_and_executes(layer):
     assert e.calls == ['Upper']
 
 
+def test_deep_button_survives_publication_lookup_and_native_execution():
+    e = engine()
+    root = e.add('owned', label='Deep')
+    for _ in range(72):
+        root.child = Container(root.child)
+    root.children = [root.child]
+    assert controls(e.publish()) == [('Deep', 'owned:Deep')]
+    e.act('owned:Deep')
+    assert e.calls == ['Deep']
+
+
 def test_cross_layer_modal_blocks_default_even_when_same_tag():
     e = engine()
     lower = e.add('same', label='Same')

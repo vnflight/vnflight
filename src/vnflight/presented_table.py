@@ -1094,7 +1094,10 @@ def restore_shown_decision(client, saved, *, verified=True) -> None:
     shown = saved.get("last_shown_decision")
     epoch = saved.get("rendered_epoch")
     client._direct_input_prompt = None
-    client._polled_input_prompt = saved.get("polled_input_prompt") if verified else None
+    polled = saved.get("polled_input_prompt")
+    # Even a raw poll with no rendered menu fences a later answer. None
+    # would authorize first-use binding to the replacement game's prompt.
+    client._polled_input_prompt = {} if not verified and polled is not None else polled
     client.presented_decision = presented if verified else None
     client.last_shown_decision = shown
     instance = getattr(client, "instance_id", None)

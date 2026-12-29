@@ -918,6 +918,7 @@ class TestHandleAct:
             "action_nonce": "tx-button", "action_id": 4,
             "transaction_state": "settled", "pending": False,
             "resolved_as": "button", "resolved_label": "Options",
+            "input_event_timeline": {"seq": 12}, "settled_input_timeline": {"timeline_serial": 2},
         })
         hook_sources = []
 
@@ -932,6 +933,9 @@ class TestHandleAct:
         assert result["transaction_state"] == "settled"
         assert result["resolved_as"] == "button"
         assert result["transaction_pending"] is False
+        assert result["transaction"]["action_nonce"] == "tx-button"
+        for key in ("input_event_timeline", "settled_input_timeline"):
+            assert key not in result and key not in result["transaction"]
         assert getattr(client, "_acted_request_id", None) is None
 
     def test_numeric_target(self, ctx):

@@ -1274,7 +1274,7 @@ def _vnf_exempt_timer(timer):
         pending, seen = [(root, 0) for root in roots], set()
         while pending and not found:
             node, depth = pending.pop()
-            if node is None or depth > 40 or _vnf_bi_id(node) in seen:
+            if node is None or _vnf_screen_depth_exceeded(depth) or _vnf_bi_id(node) in seen:
                 continue
             if _vnf_bi_id(node) == target:
                 found = True
@@ -1315,7 +1315,7 @@ def _vnf_timed_tree(timed):
     while pending:
         node, depth, parent = pending.pop()
         key = _vnf_bi_id(node)
-        if node is None or key in active or depth > 32:
+        if node is None or key in active or _vnf_screen_depth_exceeded(depth):
             continue
         active[key] = parent
         pending.extend((child, depth + 1, key) for child in _vnf_displayable_children(node))
@@ -1735,6 +1735,17 @@ def _vnf_cmd_timed_observed(cmd_name, cmd_args):
         renpy.game.interface.timeout(0)
     return dict(success=True, timer_observed=timed["id"])
 
+def _vnf_screen_depth_exceeded(depth):
+    # Screen language nests several displayables per layout. Allow room
+    # for the caption below a deeply nested button, but keep a backstop
+    # for dynamically generated trees that never reach a leaf.
+    if depth <= 128:
+        return False
+    if not getattr(_vnf_runtime, "screen_depth_warned", False):
+        _vnf_runtime.screen_depth_warned = True
+        _vnf_log("Screen tree exceeds 128 levels. Some controls or text may be missing.")
+    return True
+
 def _vnf_screen_locator_index(snapshot, root):
     """One tree/peer pass per root, shared by every locator in this scrape."""
     indexes = getattr(snapshot, "indexes", None)
@@ -1748,9 +1759,10 @@ def _vnf_screen_locator_index(snapshot, root):
     index = dict(paths={}, routes={}, peers={}, facts={}, widget_ids={})
     for key, widget in getattr(root, "widgets", {}).items():
         index["widget_ids"].setdefault(_vnf_bi_id(widget), key)
-    def visit(node, path=(), counts=(), sources=()):
-        if node is None or len(path) > 32:
+    def visit(node, path=(), counts=(), sources=(), ancestors=()):
+        if node is None or _vnf_bi_id(node) in ancestors or _vnf_screen_depth_exceeded(len(path)):
             return
+        ancestors += (_vnf_bi_id(node),)
         index["paths"].setdefault(_vnf_bi_id(node), path)
         index["routes"][path] = (counts, sources)
         kind = _vnf_bi_type(node).__name__
@@ -1759,7 +1771,7 @@ def _vnf_screen_locator_index(snapshot, root):
             if action is None:
                 action = getattr(node, "clicked", None)
             if action:
-                label, shape, location = _vnf_button_facts(node, action, private)
+                label, shape, location = _vnf_button_facts(node, action, private, ancestors=ancestors[:-1])
                 index["facts"][_vnf_bi_id(node)] = (label, shape, location)
                 key = _vnf_locator_peer_key(location, shape, label)
                 index["peers"][key] = index["peers"].get(key, 0) + 1
@@ -1777,7 +1789,7 @@ def _vnf_screen_locator_index(snapshot, root):
         for n, (child, source, key) in enumerate(_vnf_bi_zip(children, locations, keys)):
             unique = source is not None and frequencies[key] == 1
             visit(child, path + (n,), counts + (len(children),),
-                  sources + ((child, _vnf_bi_type(child), source, parent, unique),))
+                  sources + ((child, _vnf_bi_type(child), source, parent, unique),), ancestors)
     visit(root)
     indexes[_vnf_bi_id(root)] = index
     return index
@@ -1839,8 +1851,9 @@ def _vnf_pointer_snapshot(snapshot):
     # subsurface may prune the offscreen Render itself. A retained native
     # viewport supplies the target's order in that case; an unrelated new
     # widget outside a viewport still waits for its first draw.
-    def clipped_order(node, position=None, viewport=None, depth=0):
-        if node is None or depth > 32 or blocks_events(node):
+    def clipped_order(node, position=None, viewport=None, ancestors=()):
+        if (node is None or _vnf_bi_id(node) in ancestors
+                or _vnf_screen_depth_exceeded(len(ancestors)) or blocks_events(node)):
             return
         position = facts["positions"].get(_vnf_bi_id(node), position)
         if _vnf_is_viewport(node):
@@ -1849,7 +1862,7 @@ def _vnf_pointer_snapshot(snapshot):
             facts["positions"].setdefault(_vnf_bi_id(node), position)
             facts["viewports"][_vnf_bi_id(node)] = viewport
         for child in _vnf_displayable_children(node):
-            clipped_order(child, position, viewport, depth + 1)
+            clipped_order(child, position, viewport, ancestors + (_vnf_bi_id(node),))
     for record in snapshot[0]:
         clipped_order(record[2])
     for focus in renpy.display.focus.focus_list:
@@ -2771,13 +2784,13 @@ def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapsho
         records, reachable = input_snapshot
     except Exception:
         records = []
-    def find(node, route=()):
+    def find(node, route=(), ancestors=()):
+        if _vnf_bi_id(node) in ancestors or _vnf_screen_depth_exceeded(len(route)):
+            return None
         if node is widget:
             return route
-        if len(route) >= 32:
-            return None
         for i, child in enumerate(_vnf_displayable_children(node)):
-            found = find(child, route + (i,))
+            found = find(child, route + (i,), ancestors + (_vnf_bi_id(node),))
             if found is not None:
                 return found
         return None
@@ -2802,10 +2815,12 @@ def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapsho
         action = getattr(widget, "clicked", None)
     counts = []
     route_sources = []
+    ancestors = ()
     node = root
     indexed_route = index["routes"].get(tuple(path or ())) if index is not None else None
     for part in (() if indexed_route is not None else path or ()):
         children = _vnf_displayable_children(node)
+        ancestors += (_vnf_bi_id(node),)
         counts.append(len(children))
         screen_parent = (node if node is native_parent and len(children) == 1
                          and children[0] is getattr(node, "child", None) else None)
@@ -2825,7 +2840,7 @@ def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapsho
         widget_id = index["widget_ids"].get(_vnf_bi_id(widget))
     facts = index["facts"].get(_vnf_bi_id(widget)) if index is not None else None
     label, shape, location = facts if facts is not None else _vnf_button_facts(
-        widget, action, roots=(root, widget))
+        widget, action, roots=(root, widget), ancestors=ancestors)
     if index is not None:
         ambiguous = index["peers"].get(_vnf_locator_peer_key(location, shape, label), 0) > 1
     else:
@@ -3001,6 +3016,7 @@ def _vnf_live_button_action(action, screen_name, locator=None, refusal=None, scr
             native_screen, original_root, path, original_widget, label, shape, location, counts, widget_id, was_ambiguous = locator[:10]
             current_root = _vnf_bi_next((row[2] for row in snapshot[0]
                 if row[2] is original_root), None)
+            ancestors = ()
             if original_root is not None and path is not None:
                 if current_root is not original_root:
                     return None
@@ -3009,6 +3025,7 @@ def _vnf_live_button_action(action, screen_name, locator=None, refusal=None, scr
                 route_sources = locator[12] if len(locator) > 12 else ()
                 same_route = len(route_sources) == len(path)
                 for depth, index in enumerate(path):
+                    ancestors += (_vnf_bi_id(widget),)
                     children = _vnf_displayable_children(widget)
                     if index >= len(children):
                         return None
@@ -3065,7 +3082,7 @@ def _vnf_live_button_action(action, screen_name, locator=None, refusal=None, scr
                 if refusal is not None:
                     refusal.append(binding_error)
                 return None
-            if _vnf_button_facts(widget, candidate, roots=(current_root, widget)) != (label, shape, location):
+            if _vnf_button_facts(widget, candidate, roots=(current_root, widget), ancestors=ancestors) != (label, shape, location):
                 return None
             if not _vnf_pointer_target_reachable(widget, snapshot):
                 return None
@@ -3178,8 +3195,9 @@ def _vnf_hidden_menu_indices(menu):
     if not menu:
         return set()
     hidden, visible = [], []
-    def visit(displayable, blocked=False, depth=0):
-        if displayable is None or depth > 32:
+    def visit(displayable, blocked=False, ancestors=()):
+        if (displayable is None or _vnf_bi_id(displayable) in ancestors
+                or _vnf_screen_depth_exceeded(len(ancestors))):
             return
         blocked = blocked or (_vnf_bi_type(displayable).__name__ == "ShowIf"
                               and not getattr(displayable, "condition", False))
@@ -3194,7 +3212,7 @@ def _vnf_hidden_menu_indices(menu):
                     _vnf_normalize_focus_label(_vnf_plain_text(
                         getattr(item, "label", "") or u"", allow=set()).replace(u"[[", u"["))))
         for child in _vnf_displayable_children(displayable, include_hidden=True):
-            visit(child, blocked, depth + 1)
+            visit(child, blocked, ancestors + (_vnf_bi_id(displayable),))
     screens = list(_vnf_get_showing_screens())
     if not _vnf_bi_any(tag == "choice" for tag, screen in screens):
         screen = renpy.exports.get_screen("choice")
@@ -3264,7 +3282,8 @@ def _vnf_update_menu_visibility(menu):
         menu["visibility_hidden"] = signature
     return True
 
-def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=None, private=False, observed=None):
+def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=None,
+                        private=False, observed=None, ancestors=()):
     """Descend a button to collect its rendered text + inline tags.
 
     Checks both ``children`` and ``child``: on Ren'Py 6.x a Button's
@@ -3275,14 +3294,15 @@ def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=No
     the button boundary.
     """
     _bd = {"texts": [], "choices": [], "value_map": {}, "buttons": [],
-           "_discover_inputs": discover_inputs, "_masked_form": private}
+           "_discover_inputs": discover_inputs, "_masked_form": private, "_button_caption": True}
     if viewport_adjustments is not None:
         _bd["_viewport_adjustments"] = viewport_adjustments
     children = observed.get(_vnf_bi_id(d)) if observed else None
     if children is None:
         children = _vnf_displayable_children(d)
     for child_index, c in enumerate(children):
-        _vnf_walk_screen(c, _bd, depth + 1, _path=(child_index,), _observed=observed)
+        _vnf_walk_screen(c, _bd, depth + 1, _path=(child_index,), _observed=observed,
+                         _ancestors=ancestors + (_vnf_bi_id(d),))
     return _bd
 
 def _vnf_button_idle_image(d):
@@ -3426,7 +3446,7 @@ def _vnf_author_group(widget):
     except Exception:
         return None
 
-def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=None, private=False):
+def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=None, private=False, ancestors=()):
     """Canonical button-label extraction.
 
     Shared by the scraper walker (_vnf_walk_screen, agent-facing
@@ -3445,7 +3465,7 @@ def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=Non
     and adapters can distinguish generated filenames from authored text.
     """
     if subtree is None:
-        subtree = _vnf_button_subtree(d, depth, private=private)
+        subtree = _vnf_button_subtree(d, depth or len(ancestors), private=private, ancestors=ancestors)
     texts = subtree["texts"]
     # u"".join with duck-typed conversion — str() on a unicode label
     # raises UnicodeEncodeError on plain-Py2 (Ren'Py 6.x) builds.
@@ -3519,13 +3539,14 @@ def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=Non
         provenance["_label_source"] = source
     return label or u""
 
-def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=False, private=None, observed=None):
+def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=False,
+                                private=None, observed=None, _ancestors=()):
     """
     Walk a displayable tree and collect (displayable, action, label, screen)
     tuples for every button that has an action.  Used by the shim act
     command to find the actual action object to invoke.
     """
-    if d is None or depth > 32:
+    if d is None or _vnf_bi_id(d) in _ancestors or _vnf_screen_depth_exceeded(depth):
         return
     if private is None:
         observed = _VNF_NATIVE_DICT_TYPE()
@@ -3538,7 +3559,7 @@ def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=
             action = getattr(d, "clicked", None)
         # Canonical label — must match _vnf_walk_screen so the
         # executor finds the button the agent was shown.
-        label = _vnf_button_facts(d, action, private)[0]
+        label = _vnf_button_facts(d, action, private, ancestors=_ancestors)[0]
 
         if action:
             # Store the raw action (list or single) for renpy.run().
@@ -3550,7 +3571,8 @@ def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=
     if children is None:
         children = _vnf_displayable_children(d, include_hidden=include_hidden)
     for c in children:
-        _vnf_collect_button_actions(c, result, screen_name, depth + 1, include_hidden, private, observed)
+        _vnf_collect_button_actions(c, result, screen_name, depth + 1, include_hidden,
+                                    private, observed, _ancestors + (_vnf_bi_id(d),))
 
 def _vnf_button_is_selected(widget, selection_atl=None):
     """The engine's selected state, when the game draws it.
@@ -3923,7 +3945,7 @@ def _vnf_masked_form(roots, observed=None, bounded=False):
             seen.add(_vnf_bi_id(node))
             # Latency-sensitive click checks can decline a huge form.
             # Publication still examines the whole tree once for labels.
-            if depth > 64 or (bounded and len(seen) > 16384):
+            if _vnf_screen_depth_exceeded(depth) or (bounded and len(seen) > 16384):
                 return True
             if ((_vnf_is_displayable(node, "Text") or _vnf_is_displayable(node, "Input"))
                     and getattr(node, "mask", None) is not None):
@@ -4206,7 +4228,8 @@ def _vnf_apply_layout_names(root, data):
             # Shared names would make act and adjust ambiguous.
             owners[index]["label"] = name
 
-def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(), _group_description=None, _observed=None):
+def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(),
+                     _group_description=None, _observed=None, _hidden_text=False, _ancestors=()):
     """
     Recursively walk a displayable tree to extract text and return-actions.
     Useful for custom dialogue boxes used in games like Roadwarden.
@@ -4228,7 +4251,7 @@ def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, 
         _current_section — inherited section index for all descendants
         _path            — tuple of child indices from root to current node
     """
-    if d is None or depth > 32:
+    if d is None or _vnf_bi_id(d) in _ancestors or _vnf_screen_depth_exceeded(depth):
         return
     if depth == 0 and "_masked_form" not in data:
         # A description can read a field that follows its button.
@@ -4269,7 +4292,7 @@ def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, 
     masked = (is_text or is_input) and getattr(d, "mask", None) is not None
     if masked:
         data["_masked_form"] = True
-    if is_text and not is_input and not masked:
+    if is_text and not is_input and not masked and not _hidden_text:
         try:
             txt_list = getattr(d, "text", None)
             _raw_text = txt_list is None
@@ -4334,7 +4357,7 @@ def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, 
         # Reuse the subtree walk so inline image tags stay available.
         btn_data = _vnf_button_subtree(d, depth, data.get("_discover_inputs", False),
                                        data.setdefault("_viewport_adjustments", []),
-                                       data.get("_masked_form", False), _observed)
+                                       data.get("_masked_form", False), _observed, _ancestors)
         if btn_data.get("_other_interactive"):
             data["_other_interactive"] = True
         for row in btn_data.get("_input_controls", []):
@@ -4520,11 +4543,34 @@ def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, 
             for c in _children:
                 if _vnf_is_action_widget(c):
                     _marked[_vnf_bi_id(c)] = _names
+        # Transform alpha affects pixels, not event routing. Suppress only
+        # narrative text, never controls or their labels. Read the current
+        # state on each walk, including when a fade reuses the same tree.
+        if (not _hidden_text and not data.get("_button_caption")
+                and _vnf_is_displayable(d, "Transform")):
+            try:
+                state = getattr(d, "state", None)
+                alpha = getattr(state, "alpha", None)
+                numbers = (_vnf_bi_type(0), _vnf_bi_type(1 << 64), _vnf_bi_type(0.0))
+                _hidden_text = _vnf_bi_type(alpha) in numbers and alpha <= 0
+                # A standalone SDK OpacityMatrix multiplies every channel.
+                # Never evaluate a custom matrix or run an ATL animation.
+                if not _hidden_text:
+                    matrix = getattr(state, "matrixcolor", None)
+                    if matrix is not None and _vnf_bi_type(matrix) is getattr(renpy.store, "OpacityMatrix", None):
+                        opacity = matrix.value
+                        _hidden_text = _vnf_bi_type(opacity) in numbers and opacity == 0
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception:
+                # Unknown opacity is not evidence that the text is hidden.
+                pass
         for _ci, c in enumerate(_children):
             _section = (_ci if _section_depth is not None and depth == _section_depth
                         else _current_section)
             _vnf_walk_screen(c, data, depth + 1,
-                             _section_depth, _section, _path + (_ci,), _group_description, _observed)
+                             _section_depth, _section, _path + (_ci,), _group_description, _observed,
+                             _hidden_text, _ancestors + (_vnf_bi_id(d),))
     if depth == 0:
         if not data.pop("_defer_descriptions", False):
             _vnf_describe_screen_buttons((data,))

@@ -5213,7 +5213,7 @@ init -990 python:
         if budget is None:
             budget = [2048]
         budget[0] -= 1
-        if depth >= 64 or budget[0] < 0:
+        if _vnf_screen_depth_exceeded(depth) or budget[0] < 0:
             return "unknown"
         kind = _vnf_key_route_type(node)
         if kind == "Keymap":
@@ -6585,8 +6585,11 @@ init -990 python:
                 return False
         return True
 
-    def _vnf_drag_route_passive(node, group, depth=0):
-        if depth > 20:
+    def _vnf_drag_route_passive(node, group, depth=0, budget=None):
+        if budget is None:
+            budget = [2048]
+        budget[0] -= 1
+        if budget[0] < 0 or _vnf_screen_depth_exceeded(depth):
             return False
         if node is group:
             return True
@@ -6606,13 +6609,13 @@ init -990 python:
             return False
         children = _vnf_binding_instance_dict(node).get("children")
         return (children is not None and len(children) <= 64
-            and _vnf_bi_all(_vnf_drag_route_passive(child, group, depth + 1) for child in children))
+            and _vnf_bi_all(_vnf_drag_route_passive(child, group, depth + 1, budget) for child in children))
 
     def _vnf_drag_pointer_tree(node, group, events, depth=0, budget=None, extra_passive=None):
         """Conservative whole rendered-root proof, including underlays."""
         if budget is None: budget = [2048]
         budget[0] -= 1
-        if depth > 48 or budget[0] < 0: return False
+        if _vnf_screen_depth_exceeded(depth) or budget[0] < 0: return False
         if node is group or _vnf_drag_passive(node): return True
         if extra_passive is not None and extra_passive(node, group, events, depth, budget): return True
         if _vnf_bi_type(node) is renpy.display.im.Image or _vnf_bi_type(node) is renpy.display.im.Tile:
@@ -7375,11 +7378,12 @@ init -990 python:
 
     def _vnf_stored_field(owner, name, missing=None):
         """Inspect an input or action destination without running game getters."""
+        absent = _VNF_NATIVE_LIST_TYPE()
         kind = _vnf_bi_type(owner)
         if kind is _vnf_bi_type:
-            item = _vnf_key_class_attr(owner, name)
+            item = _vnf_key_class_attr(owner, name, missing)
             return item if _vnf_key_class_attr(_vnf_bi_type(item), "__get__") is None else missing
-        descriptor = _vnf_key_class_attr(kind, name)
+        descriptor = _vnf_key_class_attr(kind, name, absent)
         if _vnf_bi_type(descriptor) is _vnf_types.MemberDescriptorType:
             try:
                 return descriptor.__get__(owner, kind)
@@ -7388,13 +7392,12 @@ init -990 python:
         # A data descriptor wins over instance storage, but a normal method
         # (including InputValue.enter) can be replaced on just this instance.
         desc_type = _vnf_bi_type(descriptor)
-        binds = descriptor is not None and _vnf_key_class_attr(desc_type, "__get__") is not None
+        binds = descriptor is not absent and _vnf_key_class_attr(desc_type, "__get__") is not None
         if binds and (_vnf_key_class_attr(desc_type, "__set__") is not None
                       or _vnf_key_class_attr(desc_type, "__delete__") is not None):
             return missing
         # The SDK store may have a StoreDict subclass. Never trigger a
         # dictionary lookup on a colliding game key or bind a custom __dict__.
-        absent = _VNF_NATIVE_LIST_TYPE()
         storage = _vnf_key_class_attr(kind, "__dict__", absent)
         if (_vnf_bi_type(storage) is _vnf_types.MemberDescriptorType
                 or _vnf_bi_type(storage) is _vnf_types.GetSetDescriptorType):
@@ -7408,7 +7411,35 @@ init -990 python:
                     return item
         elif storage is not absent:
             return missing  # Custom __dict__ can hide an instance override.
-        return descriptor if descriptor is not None and not binds else missing
+        return descriptor if descriptor is not absent and not binds else missing
+
+    def _vnf_input_field_lists(value):
+        """Read both field declarations without calling custom getters or iterators."""
+        cls = _vnf_bi_type(value)
+        absent = _VNF_NATIVE_LIST_TYPE()
+        getter = _vnf_key_class_attr(cls, "__getattribute__")
+        if _vnf_bi_type(getter) is not _vnf_bi_type(_vnf_bi_type.__getattribute__):
+            return None
+        storage = _vnf_key_class_attr(cls, "__dict__", absent)
+        if (storage is not absent and _vnf_bi_type(storage) is not _vnf_types.GetSetDescriptorType
+                and _vnf_bi_type(storage) is not _vnf_types.MemberDescriptorType):
+            return None
+        groups = _VNF_NATIVE_LIST_TYPE()
+        for name in ("identity_fields", "equality_fields"):
+            fields = _vnf_stored_field(value, name, absent)
+            if fields is absent:
+                if _vnf_key_class_attr(cls, name, absent) is not absent:
+                    return None
+                fields = ()
+            # Ren'Py can rewrite list literals to RevertableList.
+            if issubclass(_vnf_bi_type(fields), _VNF_NATIVE_LIST_TYPE) and _VNF_NATIVE_LIST_TYPE.__len__(fields) <= 32:
+                fields = tuple(_VNF_NATIVE_LIST_TYPE.__iter__(fields))
+            if (_vnf_bi_type(fields) is not _vnf_bi_type(()) or len(fields) > 32
+                    or not _vnf_bi_all(_vnf_bi_type(key) is _vnf_bi_type(u"")
+                                       or _vnf_bi_type(key) is _vnf_bi_type(b"") for key in fields)):
+                return None
+            groups.append(fields)
+        return tuple(groups)
 
     def _vnf_dotted_owners(owner, field):
         """Snapshot each intermediate owner, never the editable leaf."""
@@ -7423,7 +7454,7 @@ init -990 python:
         owners = _VNF_NATIVE_LIST_TYPE()
         for part in field.split(separator)[:-1]:
             getter = _vnf_key_class_attr(_vnf_bi_type(owner), "__getattribute__")
-            if _vnf_bi_type(getter) is _vnf_types.FunctionType:
+            if _vnf_bi_type(getter) is not _vnf_bi_type(_vnf_bi_type.__getattribute__):
                 return None
             owner = _vnf_stored_field(owner, part)
             if owner is None:
@@ -7985,7 +8016,7 @@ init -990 python:
             return (_vnf_bi_type(value),)
         return atom(location), atom(shape), label
 
-    def _vnf_button_facts(widget, action, private=False, roots=None):
+    def _vnf_button_facts(widget, action, private=False, roots=None, ancestors=()):
         """Raw native identity facts; presentation placeholders never enter a locator."""
         # For a one-off check try rendered text first. Only the fallback
         # to an author/inferred label requires inspecting the entire form.
@@ -7995,9 +8026,9 @@ init -990 python:
         if roots is not None and _vnf_is_displayable(widget, "ImageButton"):
             private = private or _vnf_masked_form(roots)
             roots = None
-        label = _vnf_button_label(widget, action, cls, private=private or roots is not None)
+        label = _vnf_button_label(widget, action, cls, private=private or roots is not None, ancestors=ancestors)
         if not label and roots is not None and not private and not _vnf_masked_form(roots):
-            label = _vnf_button_label(widget, action, cls)
+            label = _vnf_button_label(widget, action, cls, ancestors=ancestors)
         return (label,
                 _vnf_button_action_shape(action),
                 _vnf_displayable_source_location(widget))
@@ -9283,7 +9314,7 @@ init -990 python:
             pending, seen = [(root, 0) for root in roots], set()
             while pending and not found:
                 node, depth = pending.pop()
-                if node is None or depth > 40 or _vnf_bi_id(node) in seen:
+                if node is None or _vnf_screen_depth_exceeded(depth) or _vnf_bi_id(node) in seen:
                     continue
                 if _vnf_bi_id(node) == target:
                     found = True
@@ -9324,7 +9355,7 @@ init -990 python:
         while pending:
             node, depth, parent = pending.pop()
             key = _vnf_bi_id(node)
-            if node is None or key in active or depth > 32:
+            if node is None or key in active or _vnf_screen_depth_exceeded(depth):
                 continue
             active[key] = parent
             pending.extend((child, depth + 1, key) for child in _vnf_displayable_children(node))
@@ -9744,6 +9775,17 @@ init -990 python:
             renpy.game.interface.timeout(0)
         return dict(success=True, timer_observed=timed["id"])
 
+    def _vnf_screen_depth_exceeded(depth):
+        # Screen language nests several displayables per layout. Allow room
+        # for the caption below a deeply nested button, but keep a backstop
+        # for dynamically generated trees that never reach a leaf.
+        if depth <= 128:
+            return False
+        if not getattr(_vnf_runtime, "screen_depth_warned", False):
+            _vnf_runtime.screen_depth_warned = True
+            _vnf_log("Screen tree exceeds 128 levels. Some controls or text may be missing.")
+        return True
+
     def _vnf_screen_locator_index(snapshot, root):
         """One tree/peer pass per root, shared by every locator in this scrape."""
         indexes = getattr(snapshot, "indexes", None)
@@ -9757,9 +9799,10 @@ init -990 python:
         index = dict(paths={}, routes={}, peers={}, facts={}, widget_ids={})
         for key, widget in getattr(root, "widgets", {}).items():
             index["widget_ids"].setdefault(_vnf_bi_id(widget), key)
-        def visit(node, path=(), counts=(), sources=()):
-            if node is None or len(path) > 32:
+        def visit(node, path=(), counts=(), sources=(), ancestors=()):
+            if node is None or _vnf_bi_id(node) in ancestors or _vnf_screen_depth_exceeded(len(path)):
                 return
+            ancestors += (_vnf_bi_id(node),)
             index["paths"].setdefault(_vnf_bi_id(node), path)
             index["routes"][path] = (counts, sources)
             kind = _vnf_bi_type(node).__name__
@@ -9768,7 +9811,7 @@ init -990 python:
                 if action is None:
                     action = getattr(node, "clicked", None)
                 if action:
-                    label, shape, location = _vnf_button_facts(node, action, private)
+                    label, shape, location = _vnf_button_facts(node, action, private, ancestors=ancestors[:-1])
                     index["facts"][_vnf_bi_id(node)] = (label, shape, location)
                     key = _vnf_locator_peer_key(location, shape, label)
                     index["peers"][key] = index["peers"].get(key, 0) + 1
@@ -9786,7 +9829,7 @@ init -990 python:
             for n, (child, source, key) in enumerate(_vnf_bi_zip(children, locations, keys)):
                 unique = source is not None and frequencies[key] == 1
                 visit(child, path + (n,), counts + (len(children),),
-                      sources + ((child, _vnf_bi_type(child), source, parent, unique),))
+                      sources + ((child, _vnf_bi_type(child), source, parent, unique),), ancestors)
         visit(root)
         indexes[_vnf_bi_id(root)] = index
         return index
@@ -9848,8 +9891,9 @@ init -990 python:
         # subsurface may prune the offscreen Render itself. A retained native
         # viewport supplies the target's order in that case; an unrelated new
         # widget outside a viewport still waits for its first draw.
-        def clipped_order(node, position=None, viewport=None, depth=0):
-            if node is None or depth > 32 or blocks_events(node):
+        def clipped_order(node, position=None, viewport=None, ancestors=()):
+            if (node is None or _vnf_bi_id(node) in ancestors
+                    or _vnf_screen_depth_exceeded(len(ancestors)) or blocks_events(node)):
                 return
             position = facts["positions"].get(_vnf_bi_id(node), position)
             if _vnf_is_viewport(node):
@@ -9858,7 +9902,7 @@ init -990 python:
                 facts["positions"].setdefault(_vnf_bi_id(node), position)
                 facts["viewports"][_vnf_bi_id(node)] = viewport
             for child in _vnf_displayable_children(node):
-                clipped_order(child, position, viewport, depth + 1)
+                clipped_order(child, position, viewport, ancestors + (_vnf_bi_id(node),))
         for record in snapshot[0]:
             clipped_order(record[2])
         for focus in renpy.display.focus.focus_list:
@@ -10780,13 +10824,13 @@ init -990 python:
             records, reachable = input_snapshot
         except Exception:
             records = []
-        def find(node, route=()):
+        def find(node, route=(), ancestors=()):
+            if _vnf_bi_id(node) in ancestors or _vnf_screen_depth_exceeded(len(route)):
+                return None
             if node is widget:
                 return route
-            if len(route) >= 32:
-                return None
             for i, child in enumerate(_vnf_displayable_children(node)):
-                found = find(child, route + (i,))
+                found = find(child, route + (i,), ancestors + (_vnf_bi_id(node),))
                 if found is not None:
                     return found
             return None
@@ -10811,10 +10855,12 @@ init -990 python:
             action = getattr(widget, "clicked", None)
         counts = []
         route_sources = []
+        ancestors = ()
         node = root
         indexed_route = index["routes"].get(tuple(path or ())) if index is not None else None
         for part in (() if indexed_route is not None else path or ()):
             children = _vnf_displayable_children(node)
+            ancestors += (_vnf_bi_id(node),)
             counts.append(len(children))
             screen_parent = (node if node is native_parent and len(children) == 1
                              and children[0] is getattr(node, "child", None) else None)
@@ -10834,7 +10880,7 @@ init -990 python:
             widget_id = index["widget_ids"].get(_vnf_bi_id(widget))
         facts = index["facts"].get(_vnf_bi_id(widget)) if index is not None else None
         label, shape, location = facts if facts is not None else _vnf_button_facts(
-            widget, action, roots=(root, widget))
+            widget, action, roots=(root, widget), ancestors=ancestors)
         if index is not None:
             ambiguous = index["peers"].get(_vnf_locator_peer_key(location, shape, label), 0) > 1
         else:
@@ -11010,6 +11056,7 @@ init -990 python:
                 native_screen, original_root, path, original_widget, label, shape, location, counts, widget_id, was_ambiguous = locator[:10]
                 current_root = _vnf_bi_next((row[2] for row in snapshot[0]
                     if row[2] is original_root), None)
+                ancestors = ()
                 if original_root is not None and path is not None:
                     if current_root is not original_root:
                         return None
@@ -11018,6 +11065,7 @@ init -990 python:
                     route_sources = locator[12] if len(locator) > 12 else ()
                     same_route = len(route_sources) == len(path)
                     for depth, index in enumerate(path):
+                        ancestors += (_vnf_bi_id(widget),)
                         children = _vnf_displayable_children(widget)
                         if index >= len(children):
                             return None
@@ -11074,7 +11122,7 @@ init -990 python:
                     if refusal is not None:
                         refusal.append(binding_error)
                     return None
-                if _vnf_button_facts(widget, candidate, roots=(current_root, widget)) != (label, shape, location):
+                if _vnf_button_facts(widget, candidate, roots=(current_root, widget), ancestors=ancestors) != (label, shape, location):
                     return None
                 if not _vnf_pointer_target_reachable(widget, snapshot):
                     return None
@@ -11187,8 +11235,9 @@ init -990 python:
         if not menu:
             return set()
         hidden, visible = [], []
-        def visit(displayable, blocked=False, depth=0):
-            if displayable is None or depth > 32:
+        def visit(displayable, blocked=False, ancestors=()):
+            if (displayable is None or _vnf_bi_id(displayable) in ancestors
+                    or _vnf_screen_depth_exceeded(len(ancestors))):
                 return
             blocked = blocked or (_vnf_bi_type(displayable).__name__ == "ShowIf"
                                   and not getattr(displayable, "condition", False))
@@ -11203,7 +11252,7 @@ init -990 python:
                         _vnf_normalize_focus_label(_vnf_plain_text(
                             getattr(item, "label", "") or u"", allow=set()).replace(u"[[", u"["))))
             for child in _vnf_displayable_children(displayable, include_hidden=True):
-                visit(child, blocked, depth + 1)
+                visit(child, blocked, ancestors + (_vnf_bi_id(displayable),))
         screens = list(_vnf_get_showing_screens())
         if not _vnf_bi_any(tag == "choice" for tag, screen in screens):
             screen = renpy.exports.get_screen("choice")
@@ -11273,7 +11322,8 @@ init -990 python:
             menu["visibility_hidden"] = signature
         return True
 
-    def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=None, private=False, observed=None):
+    def _vnf_button_subtree(d, depth, discover_inputs=False, viewport_adjustments=None,
+                            private=False, observed=None, ancestors=()):
         """Descend a button to collect its rendered text + inline tags.
 
         Checks both ``children`` and ``child``: on Ren'Py 6.x a Button's
@@ -11284,14 +11334,15 @@ init -990 python:
         the button boundary.
         """
         _bd = {"texts": [], "choices": [], "value_map": {}, "buttons": [],
-               "_discover_inputs": discover_inputs, "_masked_form": private}
+               "_discover_inputs": discover_inputs, "_masked_form": private, "_button_caption": True}
         if viewport_adjustments is not None:
             _bd["_viewport_adjustments"] = viewport_adjustments
         children = observed.get(_vnf_bi_id(d)) if observed else None
         if children is None:
             children = _vnf_displayable_children(d)
         for child_index, c in enumerate(children):
-            _vnf_walk_screen(c, _bd, depth + 1, _path=(child_index,), _observed=observed)
+            _vnf_walk_screen(c, _bd, depth + 1, _path=(child_index,), _observed=observed,
+                             _ancestors=ancestors + (_vnf_bi_id(d),))
         return _bd
 
     def _vnf_button_idle_image(d):
@@ -11435,7 +11486,7 @@ init -990 python:
         except Exception:
             return None
 
-    def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=None, private=False):
+    def _vnf_button_label(d, action, cls_name, depth=0, subtree=None, provenance=None, private=False, ancestors=()):
         """Canonical button-label extraction.
 
         Shared by the scraper walker (_vnf_walk_screen, agent-facing
@@ -11454,7 +11505,7 @@ init -990 python:
         and adapters can distinguish generated filenames from authored text.
         """
         if subtree is None:
-            subtree = _vnf_button_subtree(d, depth, private=private)
+            subtree = _vnf_button_subtree(d, depth or len(ancestors), private=private, ancestors=ancestors)
         texts = subtree["texts"]
         # u"".join with duck-typed conversion — str() on a unicode label
         # raises UnicodeEncodeError on plain-Py2 (Ren'Py 6.x) builds.
@@ -11528,13 +11579,14 @@ init -990 python:
             provenance["_label_source"] = source
         return label or u""
 
-    def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=False, private=None, observed=None):
+    def _vnf_collect_button_actions(d, result, screen_name, depth=0, include_hidden=False,
+                                    private=None, observed=None, _ancestors=()):
         """
         Walk a displayable tree and collect (displayable, action, label, screen)
         tuples for every button that has an action.  Used by the shim act
         command to find the actual action object to invoke.
         """
-        if d is None or depth > 32:
+        if d is None or _vnf_bi_id(d) in _ancestors or _vnf_screen_depth_exceeded(depth):
             return
         if private is None:
             observed = _VNF_NATIVE_DICT_TYPE()
@@ -11547,7 +11599,7 @@ init -990 python:
                 action = getattr(d, "clicked", None)
             # Canonical label — must match _vnf_walk_screen so the
             # executor finds the button the agent was shown.
-            label = _vnf_button_facts(d, action, private)[0]
+            label = _vnf_button_facts(d, action, private, ancestors=_ancestors)[0]
 
             if action:
                 # Store the raw action (list or single) for renpy.run().
@@ -11559,7 +11611,8 @@ init -990 python:
         if children is None:
             children = _vnf_displayable_children(d, include_hidden=include_hidden)
         for c in children:
-            _vnf_collect_button_actions(c, result, screen_name, depth + 1, include_hidden, private, observed)
+            _vnf_collect_button_actions(c, result, screen_name, depth + 1, include_hidden,
+                                        private, observed, _ancestors + (_vnf_bi_id(d),))
 
     def _vnf_button_is_selected(widget, selection_atl=None):
         """The engine's selected state, when the game draws it.
@@ -11932,7 +11985,7 @@ init -990 python:
                 seen.add(_vnf_bi_id(node))
                 # Latency-sensitive click checks can decline a huge form.
                 # Publication still examines the whole tree once for labels.
-                if depth > 64 or (bounded and len(seen) > 16384):
+                if _vnf_screen_depth_exceeded(depth) or (bounded and len(seen) > 16384):
                     return True
                 if ((_vnf_is_displayable(node, "Text") or _vnf_is_displayable(node, "Input"))
                         and getattr(node, "mask", None) is not None):
@@ -12215,7 +12268,8 @@ init -990 python:
                 # Shared names would make act and adjust ambiguous.
                 owners[index]["label"] = name
 
-    def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(), _group_description=None, _observed=None):
+    def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(),
+                         _group_description=None, _observed=None, _hidden_text=False, _ancestors=()):
         """
         Recursively walk a displayable tree to extract text and return-actions.
         Useful for custom dialogue boxes used in games like Roadwarden.
@@ -12237,7 +12291,7 @@ init -990 python:
             _current_section — inherited section index for all descendants
             _path            — tuple of child indices from root to current node
         """
-        if d is None or depth > 32:
+        if d is None or _vnf_bi_id(d) in _ancestors or _vnf_screen_depth_exceeded(depth):
             return
         if depth == 0 and "_masked_form" not in data:
             # A description can read a field that follows its button.
@@ -12278,7 +12332,7 @@ init -990 python:
         masked = (is_text or is_input) and getattr(d, "mask", None) is not None
         if masked:
             data["_masked_form"] = True
-        if is_text and not is_input and not masked:
+        if is_text and not is_input and not masked and not _hidden_text:
             try:
                 txt_list = getattr(d, "text", None)
                 _raw_text = txt_list is None
@@ -12343,7 +12397,7 @@ init -990 python:
             # Reuse the subtree walk so inline image tags stay available.
             btn_data = _vnf_button_subtree(d, depth, data.get("_discover_inputs", False),
                                            data.setdefault("_viewport_adjustments", []),
-                                           data.get("_masked_form", False), _observed)
+                                           data.get("_masked_form", False), _observed, _ancestors)
             if btn_data.get("_other_interactive"):
                 data["_other_interactive"] = True
             for row in btn_data.get("_input_controls", []):
@@ -12529,11 +12583,34 @@ init -990 python:
                 for c in _children:
                     if _vnf_is_action_widget(c):
                         _marked[_vnf_bi_id(c)] = _names
+            # Transform alpha affects pixels, not event routing. Suppress only
+            # narrative text, never controls or their labels. Read the current
+            # state on each walk, including when a fade reuses the same tree.
+            if (not _hidden_text and not data.get("_button_caption")
+                    and _vnf_is_displayable(d, "Transform")):
+                try:
+                    state = getattr(d, "state", None)
+                    alpha = getattr(state, "alpha", None)
+                    numbers = (_vnf_bi_type(0), _vnf_bi_type(1 << 64), _vnf_bi_type(0.0))
+                    _hidden_text = _vnf_bi_type(alpha) in numbers and alpha <= 0
+                    # A standalone SDK OpacityMatrix multiplies every channel.
+                    # Never evaluate a custom matrix or run an ATL animation.
+                    if not _hidden_text:
+                        matrix = getattr(state, "matrixcolor", None)
+                        if matrix is not None and _vnf_bi_type(matrix) is getattr(renpy.store, "OpacityMatrix", None):
+                            opacity = matrix.value
+                            _hidden_text = _vnf_bi_type(opacity) in numbers and opacity == 0
+                except _VNF_CONTROL_EXCEPTIONS:
+                    raise
+                except Exception:
+                    # Unknown opacity is not evidence that the text is hidden.
+                    pass
             for _ci, c in enumerate(_children):
                 _section = (_ci if _section_depth is not None and depth == _section_depth
                             else _current_section)
                 _vnf_walk_screen(c, data, depth + 1,
-                                 _section_depth, _section, _path + (_ci,), _group_description, _observed)
+                                 _section_depth, _section, _path + (_ci,), _group_description, _observed,
+                                 _hidden_text, _ancestors + (_vnf_bi_id(d),))
         if depth == 0:
             if not data.pop("_defer_descriptions", False):
                 _vnf_describe_screen_buttons((data,))
@@ -18665,13 +18742,17 @@ init -990 python:
                     return item
                 # A property-backed destination exists, but cannot be
                 # pinned by inspecting storage. Do not treat it as absent.
-                if _vnf_key_class_attr(cls, name) is not None:
+                if _vnf_key_class_attr(cls, name, absent) is not absent:
                     unreadable.append(name)
                 return missing
 
             if action is None:
                 enter_class = _vnf_key_class_attr(cls, "enter")
                 enter_slot = _vnf_stored_field(value, "enter")
+                if (_vnf_bi_type(enter_class) is not _vnf_types.FunctionType
+                        and _vnf_bi_type(enter_class) is not _vnf_types.MemberDescriptorType
+                        and _vnf_key_class_attr(_vnf_bi_type(enter_class), "__get__", absent) is not absent):
+                    unreadable.append("enter")
             # Dict/LocalVariable, Field/Variable, ScreenVariable, and the
             # older VariableInputValue that writes globals()[variable].
             owner, field, screen = stored("object"), stored("field"), stored("screen")
@@ -18689,16 +18770,10 @@ init -990 python:
             # A custom InputValue can declare the same destination evidence
             # as SDK values using different attribute names. Freeze the field
             # lists as well as their targets before accepting any edits.
-            for group in ("identity_fields", "equality_fields"):
-                declared = stored(group, ())
-                # Ren'Py can rewrite list literals to RevertableList.
-                if isinstance(declared, _VNF_NATIVE_LIST_TYPE) and _VNF_NATIVE_LIST_TYPE.__len__(declared) <= 32:
-                    declared = tuple(_VNF_NATIVE_LIST_TYPE.__iter__(declared))
-                if (_vnf_bi_type(declared) is not _vnf_bi_type(()) or len(declared) > 32
-                        or not _vnf_bi_all(_vnf_bi_type(key) is _vnf_bi_type(u"")
-                                           or _vnf_bi_type(key) is _vnf_bi_type(b"") for key in declared)):
-                    unresolved = True
-                    break
+            declarations = _vnf_input_field_lists(value)
+            if declarations is None:
+                unresolved = True
+            for group, declared in _vnf_bi_zip(("identity_fields", "equality_fields"), declarations or ()):
                 names += (declared,)
                 for key in declared:
                     item = stored(key, missing_key)
@@ -18708,6 +18783,20 @@ init -990 python:
                         owners.append(item)
                     else:
                         names += (item,)
+            if _vnf_key_class_attr(cls, "__getattr__", absent) is not absent:
+                # A fallback can supply a different destination or Enter on each
+                # lookup. Require stored evidence without probing the fallback.
+                pairs = ((owner is not None, field is not None),
+                         (owners[0] is not None, has_key),
+                         (screen is not None, names[2] is not None))
+                if _vnf_bi_any(left != right for left, right in pairs):
+                    unresolved = True
+                if not (_vnf_bi_any(left for left, right in pairs)
+                        or (declarations and declarations[0] and declarations[1])):
+                    unresolved = True
+                if (action is None and enter_slot is None and
+                        (enter_class is None or _vnf_bi_type(enter_class) is _vnf_types.MemberDescriptorType)):
+                    unresolved = True
             unresolved = unresolved or bool(unreadable)
             destination = (owners, names, has_key, unresolved)
         prior = delivery.get("input_callbacks")
@@ -18815,6 +18904,14 @@ init -990 python:
                     "Typing stopped at a blocked external link. The game may have received "
                     "partial text. Enter was not pressed. Read state before answering again.")
             return False
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            # A filter may remove a masked sibling before raising. Large forms
+            # skip the per-keystroke scan, so their diagnostics are untrusted.
+            if delivery.get("_large_input_form"):
+                delivery["private_callbacks"] = True
+            raise
 
     def _vnf_type_input_text(text, widget, delivery, target=None):
         # A progressive prefix on narrow Python 2 can end halfway through
@@ -19186,7 +19283,7 @@ init -990 python:
                 return None
             found, active, budget = [], set(), [4096]
             def source_key(node, depth=0):
-                if depth >= 32:
+                if _vnf_screen_depth_exceeded(depth):
                     return None
                 if _vnf_bi_any(_vnf_bi_type(node) is cls for cls in transforms):
                     child = getattr(node, "child", None)
@@ -19210,7 +19307,7 @@ init -990 python:
                 return None
             def walk(node, route):
                 budget[0] -= 1
-                if len(route) >= 32 or budget[0] < 0 or _vnf_bi_id(node) in active:
+                if _vnf_screen_depth_exceeded(len(route)) or budget[0] < 0 or _vnf_bi_id(node) in active:
                     return
                 if node is widget:
                     found.append(route)
@@ -19507,7 +19604,7 @@ init -990 python:
         boxes, active, budget = [], set(), [4096]
         def walk(node, y, depth):
             budget[0] -= 1
-            if depth >= 32 or budget[0] < 0 or _vnf_bi_id(node) in active:
+            if _vnf_screen_depth_exceeded(depth) or budget[0] < 0 or _vnf_bi_id(node) in active:
                 return
             if node is target_widget:
                 height = getattr(node, "window_size", (0, 0))[1]
@@ -22968,12 +23065,15 @@ init -990 python:
         target = None
         if value is not None:
             absent = _VNF_NATIVE_LIST_TYPE()
-            identity = _vnf_stored_field(value, "identity_fields", ())
-            equality = _vnf_stored_field(value, "equality_fields", ())
-            if identity or equality:
-                target = (_vnf_bi_type(value),
-                    tuple((name, _vnf_bi_id(_vnf_stored_field(value, name, None))) for name in identity),
-                    tuple((name, _vnf_stored_field(value, name, None)) for name in equality))
+            declarations = _vnf_input_field_lists(value)
+            identity, equality = declarations or ((), ())
+            if declarations is None or identity or equality:
+                owners = tuple((name, _vnf_stored_field(value, name, absent)) for name in identity)
+                names = tuple((name, _vnf_stored_field(value, name, absent)) for name in equality)
+                if declarations is None or _vnf_bi_any(item is absent for name, item in owners + names):
+                    target = (_vnf_bi_type(value), _vnf_bi_id(value))
+                else:
+                    target = (_vnf_bi_type(value), tuple((name, _vnf_bi_id(item)) for name, item in owners), names)
             else:
                 # Common custom values can still expose their destination.
                 target = (_vnf_bi_type(value),
@@ -23174,7 +23274,10 @@ init -990 python:
             if value is None:
                 return None
             absent = _VNF_NATIVE_LIST_TYPE()
-            identity = _vnf_stored_field(value, "identity_fields", ())
+            declarations = _vnf_input_field_lists(value)
+            if declarations is None:
+                return None
+            identity, equality = declarations
             if not identity and _vnf_input_type(value) == "VariableInputValue":
                 # In 7.x this exact SDK class writes globals()[variable].
                 # In 8.x it uses the usual FieldInputValue owner below.
@@ -23183,8 +23286,9 @@ init -990 python:
                     return (_vnf_bi_type(value), (renpy.store,), (name,))
             if identity:
                 owners = tuple(_vnf_stored_field(value, name, None) for name in identity)
-                names = tuple(_vnf_stored_field(value, name, None)
-                              for name in _vnf_stored_field(value, "equality_fields", ()))
+                names = tuple(_vnf_stored_field(value, name, absent) for name in equality)
+                if _vnf_bi_any(item is absent for item in names):
+                    return None
             else:
                 pairs = [(owner, name) for owner, name in (("object", "field"), ("dict", "key"),
                                                            ("screen", "variable")) if _vnf_stored_field(value, owner, absent) is not absent]
@@ -25852,7 +25956,10 @@ init 999 python:
         prefix, suffix = _vnf_story_decoration(text)
         if (prefix, suffix) != (parent.get("text_prefix", ""), parent.get("text_suffix", "")):
             return None
-        if _vnf_story_extension_delta(parent.get("text"), text, prefix, suffix) is None:
+        delta = _vnf_story_extension_delta(parent.get("text"), text, prefix, suffix)
+        # A second identical say is its own occurrence. Preserve the idiom
+        # that redraws the same words around a sprite change with {fast}.
+        if delta is None or (not delta and not parent.get("_visual_change")):
             return None
         return parent
 
@@ -25881,7 +25988,7 @@ init 999 python:
                 if delta is not None:
                     event["append_text"] = delta
 
-    def _vnf_publish_story_event(event, fast_parent=None):
+    def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None):
         """Metadata failure may lose an edit hint, never the spoken line."""
         try:
             _vnf_story_edit_metadata(event, fast_parent)
@@ -25890,12 +25997,19 @@ init 999 python:
         except Exception:
             event.pop("extends", None)
             event.pop("append_text", None)
-        serial = getattr(_vnf_runtime, "say_serial", None)
+        if nvl_entry is None:
+            serial = (getattr(_vnf_runtime, "say_owner", None) or {}).get("serial")
+        else:
+            # A watcher can drain an unowned page row during an unrelated
+            # display_say. A missing receipt must stay unowned in that case.
+            serial = _vnf_nvl_row_say_serial(nvl_entry)
         if event.get("append_text") == "":
             # No new story row, but a further extend still owns this base.
             previous = getattr(_vnf_runtime, "last_story", None)
             if previous and previous[1].get("story_id") == event.get("extends"):
                 previous[1]["_say_serial"] = serial
+                if fast_parent is not None:
+                    previous[1].pop("_visual_change", None)
             return
         _vnf_client.push_event(event)
         if event.get("story_id"):
@@ -25949,6 +26063,9 @@ init 999 python:
 
     def _vnf_wrap_extend(original):
         def before(state, *args, **kwargs):
+            # A rewind can replay extend before do_add or the next interaction.
+            # Baseline the restored page before the legacy drain sees its rows.
+            _vnf_engine_entry(_vnf_observe_rollback_resume)
             # A legacy NVL row may still be queued when do_extend removes it.
             _vnf_flush_nvl_entries("before_extend")
             context = renpy.game.context()
@@ -25999,6 +26116,7 @@ init 999 python:
                 state["hold"] = _vnf_claim_rewind_hold()
             serial = getattr(_vnf_runtime, "say_serial", 0) + 1
             _vnf_runtime.say_serial = serial
+            _vnf_claim_nvl_row_say(who, what, serial)
             state["owner"] = _vnf_runtime.say_owner = _VNF_NATIVE_DICT_TYPE(
                 serial=serial, context=renpy.game.context(), interactive=bool(interactive),
                 interaction_type=interaction_type, advance=bool(advance),
@@ -26161,7 +26279,7 @@ init 999 python:
         seen, pending = set(), [(frame[0], 0)]
         while pending:
             node, depth = pending.pop()
-            if node is None or depth > 32 or _vnf_bi_id(node) in seen:
+            if node is None or _vnf_screen_depth_exceeded(depth) or _vnf_bi_id(node) in seen:
                 continue
             seen.add(_vnf_bi_id(node))
             if isinstance(node, timer_type) and not _vnf_internal_timer(node):
@@ -26679,11 +26797,35 @@ init 999 python:
     _vnf_nvl_done_in_progress_entries = (
         _vnf_sys_mod._vnf_nvl_done_in_progress_entries)
 
+    def _vnf_await_nvl_row_say(row):
+        """Let the next display_say, and no later one, own this queued row."""
+        _receipts = [
+            _receipt for _receipt in getattr(_vnf_runtime, "nvl_row_says", None) or ()
+            if _vnf_bi_any(_receipt["row"] is _entry for _entry in
+                           _vnf_sys_mod._vnf_nvl_entries_since_watch)]
+        _receipts.append(_VNF_NATIVE_DICT_TYPE(row=row, serial=None, open=True))
+        _vnf_runtime.nvl_row_says = _VNF_NATIVE_LIST_TYPE(_receipts)
+
+    def _vnf_claim_nvl_row_say(who, what, serial):
+        """Native do_add runs just before its display_say, with the same text."""
+        _receipts = getattr(_vnf_runtime, "nvl_row_says", None)
+        if _receipts and _receipts[-1]["open"]:
+            _receipts[-1]["open"] = False
+            if _receipts[-1]["row"] == (who, what):
+                _receipts[-1]["serial"] = serial
+
+    def _vnf_nvl_row_say_serial(row):
+        """The say that queued this exact row; a row added by a screen has none."""
+        for _receipt in getattr(_vnf_runtime, "nvl_row_says", None) or ():
+            if _receipt["row"] is row:
+                return _receipt["serial"]
+        return None
+
     def _vnf_install_nvl_add_tracker():
         """Track NVL occurrences before display, independent of callbacks."""
         # v5 existed in development builds before the era-aware wrapper was
         # committed. Keep the number monotonic so Shift+R upgrades those too.
-        _tracker_version = 8
+        _tracker_version = 10
         _state_list_type = _vnf_bi_type(_vnf_sys_mod._vnf_nvl_added_since_watch)
         if not hasattr(_vnf_sys_mod, "_vnf_nvl_recorded_adds_pending_done"):
             _vnf_sys_mod._vnf_nvl_recorded_adds_pending_done = _state_list_type()
@@ -26761,6 +26903,17 @@ init 999 python:
                     # ordinary do_add calls. Publish those rows before the
                     # next callback so their story order is retained.
                     _vnf_capture_untracked_nvl_delta("pre-add", True)
+                    # A nested say shares the outer display's temporary page.
+                    # Count the outer row as part of the baseline while the
+                    # child runs, without letting its do_done consume the
+                    # parent's receipt (even for the same speaker and words).
+                    outer = getattr(_vnf_runtime, "nvl_display", None)
+                    if outer is not None and not outer["nested"]:
+                        outer["nested"] = True
+                        _vnf_claim_recorded_nvl_add(outer["character"], outer["args"])
+                        page = _vnf_nvl_fingerprint(getattr(renpy.store, "nvl_list", None))
+                        _vnf_nvl_tracker_page_fp[0] = _vnf_nvl_watch_first_fp[0] = page
+                        _vnf_nvl_watch_last_len[0] = len(page or ())
                 except Exception:
                     pass
             try:
@@ -26924,8 +27077,12 @@ init 999 python:
             if vnf_player.enabled:
                 _vnf_sys_mod._vnf_nvl_added_since_watch[0] += 1
                 if len(args) >= 2:
-                    _vnf_sys_mod._vnf_nvl_entries_since_watch.append(
-                        (args[0], args[1]))
+                    _row = (args[0], args[1])
+                    _vnf_sys_mod._vnf_nvl_entries_since_watch.append(_row)
+                    try:
+                        _vnf_await_nvl_row_say(_row)
+                    except Exception:
+                        pass
                     if not _legacy_completed:
                         try:
                             # A character instance has at most one active NVL
@@ -27098,16 +27255,34 @@ init 999 python:
 
         def _tracked_display(self, *args, **kwargs):
             _epoch = _vnf_nvl_capture_reset_epoch[0]
+            _timeline = getattr(_vnf_runtime, "timeline_serial", None)
             _rollback_serial = getattr(_vnf_runtime, "rollback_serial", 0)
             _game = getattr(renpy, "game", None)
             _log = getattr(_game, "log", None)
             _completed = False
+            _outer = getattr(_vnf_runtime, "nvl_display", None)
+            _display = None
+            if (vnf_player.enabled and _vnf_renpy_version >= (6, 99, 13) and len(args) >= 2
+                    and _vnf_nvl_recorded_adds_pending_done
+                    and _vnf_nvl_recorded_adds_pending_done[-1][0] == _vnf_bi_id(self)):
+                _display = _VNF_NATIVE_DICT_TYPE(character=self, args=args[:2], nested=False)
+                _vnf_runtime.nvl_display = _display
             try:
                 _result = _original(self, *args, **kwargs)
                 _completed = True
                 return _result
             finally:
                 try:
+                    if _display is not None and _vnf_runtime.nvl_display is _display:
+                        _vnf_runtime.nvl_display = _outer
+                        if (_completed and vnf_player.enabled
+                                and (_display["nested"] or _epoch != _vnf_nvl_capture_reset_epoch[0])
+                                and _timeline == getattr(_vnf_runtime, "timeline_serial", None)
+                                and _rollback_serial == getattr(_vnf_runtime, "rollback_serial", 0)):
+                            # A nested nvl clear retires the page, but the
+                            # suspended call still persists its own row next.
+                            _vnf_nvl_recorded_adds_pending_done.append(
+                                (_vnf_bi_id(self), args[0], args[1], False))
                     if (vnf_player.enabled and _epoch == _vnf_nvl_capture_reset_epoch[0]
                             and len(args) >= 2):
                         # Capture extra native rows while the temporary row is
@@ -27280,7 +27455,9 @@ init 999 python:
         _vnf_log(u"[NVL {}] {}: {}".format(
             source, _ev.get("character") or "Narrator",
             _ev.get("text", "")[:80]))
-        _vnf_publish_story_event(_ev)
+        # A legacy row is drained after its say returned and restored the
+        # owner. The next extend still replaces this row on the page.
+        _vnf_publish_story_event(_ev, nvl_entry=_nvl_entry)
         return True
 
     def _vnf_nvl_fingerprint(nvl):
@@ -28025,6 +28202,9 @@ init 999 python:
     _vnf_original_scene = _vnf_save_original("scene", renpy.exports, "scene")
 
     def _vnf_observe_visual(kind, args, kwargs):
+        previous = getattr(_vnf_runtime, "last_story", None)
+        if previous is not None:
+            previous[1]["_visual_change"] = True
         if kind in ("show", "hide"):
             name = args[0] if args else kwargs.get("name")
             img_name = name if isinstance(name, str) else " ".join(name) if isinstance(name, tuple) else _vnf_text(name)
@@ -40004,6 +40184,7 @@ init 999 python:
                 "_vnf_screenshot_capture_active": ("operation", None),
                 "mouse_event_claims": ("process", None),
                 "layout_names_failed": ("process", None),
+                "screen_depth_warned": ("process", False),
                 "_vnf_auto_advance_last_what": ("timeline", None),
                 "_vnf_auto_advance_say_time": ("timeline", None),
                 "_vnf_back_pending": ("operation", None),
@@ -40168,6 +40349,8 @@ init 999 python:
                 "rollback_serial": ("process", 0),
                 "rollback_observed_serial": ("process", 0),
                 "extend_scope": ("timeline", None),
+                "nvl_display": ("timeline", None),
+                "nvl_row_says": ("timeline", None),
                 "last_story": ("timeline", None),
                 "visual_view": ("timeline", None),
                 "visual_say": ("timeline", None),

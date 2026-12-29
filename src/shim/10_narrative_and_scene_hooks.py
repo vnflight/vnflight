@@ -624,7 +624,10 @@ def _vnf_fast_continuation_parent(raw, text, speaker, mode):
     prefix, suffix = _vnf_story_decoration(text)
     if (prefix, suffix) != (parent.get("text_prefix", ""), parent.get("text_suffix", "")):
         return None
-    if _vnf_story_extension_delta(parent.get("text"), text, prefix, suffix) is None:
+    delta = _vnf_story_extension_delta(parent.get("text"), text, prefix, suffix)
+    # A second identical say is its own occurrence. Preserve the idiom
+    # that redraws the same words around a sprite change with {fast}.
+    if delta is None or (not delta and not parent.get("_visual_change")):
         return None
     return parent
 
@@ -653,7 +656,7 @@ def _vnf_story_edit_metadata(event, fast_parent=None):
             if delta is not None:
                 event["append_text"] = delta
 
-def _vnf_publish_story_event(event, fast_parent=None):
+def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None):
     """Metadata failure may lose an edit hint, never the spoken line."""
     try:
         _vnf_story_edit_metadata(event, fast_parent)
@@ -662,12 +665,19 @@ def _vnf_publish_story_event(event, fast_parent=None):
     except Exception:
         event.pop("extends", None)
         event.pop("append_text", None)
-    serial = getattr(_vnf_runtime, "say_serial", None)
+    if nvl_entry is None:
+        serial = (getattr(_vnf_runtime, "say_owner", None) or {}).get("serial")
+    else:
+        # A watcher can drain an unowned page row during an unrelated
+        # display_say. A missing receipt must stay unowned in that case.
+        serial = _vnf_nvl_row_say_serial(nvl_entry)
     if event.get("append_text") == "":
         # No new story row, but a further extend still owns this base.
         previous = getattr(_vnf_runtime, "last_story", None)
         if previous and previous[1].get("story_id") == event.get("extends"):
             previous[1]["_say_serial"] = serial
+            if fast_parent is not None:
+                previous[1].pop("_visual_change", None)
         return
     _vnf_client.push_event(event)
     if event.get("story_id"):
@@ -721,6 +731,9 @@ def _vnf_menu_redisplay_statement():
 
 def _vnf_wrap_extend(original):
     def before(state, *args, **kwargs):
+        # A rewind can replay extend before do_add or the next interaction.
+        # Baseline the restored page before the legacy drain sees its rows.
+        _vnf_engine_entry(_vnf_observe_rollback_resume)
         # A legacy NVL row may still be queued when do_extend removes it.
         _vnf_flush_nvl_entries("before_extend")
         context = renpy.game.context()
@@ -771,6 +784,7 @@ def _vnf_wrap_display_say(original, public_name="renpy.display_say"):
             state["hold"] = _vnf_claim_rewind_hold()
         serial = getattr(_vnf_runtime, "say_serial", 0) + 1
         _vnf_runtime.say_serial = serial
+        _vnf_claim_nvl_row_say(who, what, serial)
         state["owner"] = _vnf_runtime.say_owner = _VNF_NATIVE_DICT_TYPE(
             serial=serial, context=renpy.game.context(), interactive=bool(interactive),
             interaction_type=interaction_type, advance=bool(advance),
@@ -933,7 +947,7 @@ def _vnf_drawn_game_timer():
     seen, pending = set(), [(frame[0], 0)]
     while pending:
         node, depth = pending.pop()
-        if node is None or depth > 32 or _vnf_bi_id(node) in seen:
+        if node is None or _vnf_screen_depth_exceeded(depth) or _vnf_bi_id(node) in seen:
             continue
         seen.add(_vnf_bi_id(node))
         if isinstance(node, timer_type) and not _vnf_internal_timer(node):
@@ -1451,11 +1465,35 @@ else:
 _vnf_nvl_done_in_progress_entries = (
     _vnf_sys_mod._vnf_nvl_done_in_progress_entries)
 
+def _vnf_await_nvl_row_say(row):
+    """Let the next display_say, and no later one, own this queued row."""
+    _receipts = [
+        _receipt for _receipt in getattr(_vnf_runtime, "nvl_row_says", None) or ()
+        if _vnf_bi_any(_receipt["row"] is _entry for _entry in
+                       _vnf_sys_mod._vnf_nvl_entries_since_watch)]
+    _receipts.append(_VNF_NATIVE_DICT_TYPE(row=row, serial=None, open=True))
+    _vnf_runtime.nvl_row_says = _VNF_NATIVE_LIST_TYPE(_receipts)
+
+def _vnf_claim_nvl_row_say(who, what, serial):
+    """Native do_add runs just before its display_say, with the same text."""
+    _receipts = getattr(_vnf_runtime, "nvl_row_says", None)
+    if _receipts and _receipts[-1]["open"]:
+        _receipts[-1]["open"] = False
+        if _receipts[-1]["row"] == (who, what):
+            _receipts[-1]["serial"] = serial
+
+def _vnf_nvl_row_say_serial(row):
+    """The say that queued this exact row; a row added by a screen has none."""
+    for _receipt in getattr(_vnf_runtime, "nvl_row_says", None) or ():
+        if _receipt["row"] is row:
+            return _receipt["serial"]
+    return None
+
 def _vnf_install_nvl_add_tracker():
     """Track NVL occurrences before display, independent of callbacks."""
     # v5 existed in development builds before the era-aware wrapper was
     # committed. Keep the number monotonic so Shift+R upgrades those too.
-    _tracker_version = 8
+    _tracker_version = 10
     _state_list_type = _vnf_bi_type(_vnf_sys_mod._vnf_nvl_added_since_watch)
     if not hasattr(_vnf_sys_mod, "_vnf_nvl_recorded_adds_pending_done"):
         _vnf_sys_mod._vnf_nvl_recorded_adds_pending_done = _state_list_type()
@@ -1533,6 +1571,17 @@ def _vnf_install_nvl_add_tracker():
                 # ordinary do_add calls. Publish those rows before the
                 # next callback so their story order is retained.
                 _vnf_capture_untracked_nvl_delta("pre-add", True)
+                # A nested say shares the outer display's temporary page.
+                # Count the outer row as part of the baseline while the
+                # child runs, without letting its do_done consume the
+                # parent's receipt (even for the same speaker and words).
+                outer = getattr(_vnf_runtime, "nvl_display", None)
+                if outer is not None and not outer["nested"]:
+                    outer["nested"] = True
+                    _vnf_claim_recorded_nvl_add(outer["character"], outer["args"])
+                    page = _vnf_nvl_fingerprint(getattr(renpy.store, "nvl_list", None))
+                    _vnf_nvl_tracker_page_fp[0] = _vnf_nvl_watch_first_fp[0] = page
+                    _vnf_nvl_watch_last_len[0] = len(page or ())
             except Exception:
                 pass
         try:
@@ -1696,8 +1745,12 @@ def _vnf_install_nvl_add_tracker():
         if vnf_player.enabled:
             _vnf_sys_mod._vnf_nvl_added_since_watch[0] += 1
             if len(args) >= 2:
-                _vnf_sys_mod._vnf_nvl_entries_since_watch.append(
-                    (args[0], args[1]))
+                _row = (args[0], args[1])
+                _vnf_sys_mod._vnf_nvl_entries_since_watch.append(_row)
+                try:
+                    _vnf_await_nvl_row_say(_row)
+                except Exception:
+                    pass
                 if not _legacy_completed:
                     try:
                         # A character instance has at most one active NVL
@@ -1870,16 +1923,34 @@ def _vnf_install_nvl_display_tracker():
 
     def _tracked_display(self, *args, **kwargs):
         _epoch = _vnf_nvl_capture_reset_epoch[0]
+        _timeline = getattr(_vnf_runtime, "timeline_serial", None)
         _rollback_serial = getattr(_vnf_runtime, "rollback_serial", 0)
         _game = getattr(renpy, "game", None)
         _log = getattr(_game, "log", None)
         _completed = False
+        _outer = getattr(_vnf_runtime, "nvl_display", None)
+        _display = None
+        if (vnf_player.enabled and _vnf_renpy_version >= (6, 99, 13) and len(args) >= 2
+                and _vnf_nvl_recorded_adds_pending_done
+                and _vnf_nvl_recorded_adds_pending_done[-1][0] == _vnf_bi_id(self)):
+            _display = _VNF_NATIVE_DICT_TYPE(character=self, args=args[:2], nested=False)
+            _vnf_runtime.nvl_display = _display
         try:
             _result = _original(self, *args, **kwargs)
             _completed = True
             return _result
         finally:
             try:
+                if _display is not None and _vnf_runtime.nvl_display is _display:
+                    _vnf_runtime.nvl_display = _outer
+                    if (_completed and vnf_player.enabled
+                            and (_display["nested"] or _epoch != _vnf_nvl_capture_reset_epoch[0])
+                            and _timeline == getattr(_vnf_runtime, "timeline_serial", None)
+                            and _rollback_serial == getattr(_vnf_runtime, "rollback_serial", 0)):
+                        # A nested nvl clear retires the page, but the
+                        # suspended call still persists its own row next.
+                        _vnf_nvl_recorded_adds_pending_done.append(
+                            (_vnf_bi_id(self), args[0], args[1], False))
                 if (vnf_player.enabled and _epoch == _vnf_nvl_capture_reset_epoch[0]
                         and len(args) >= 2):
                     # Capture extra native rows while the temporary row is
@@ -2052,7 +2123,9 @@ def _vnf_publish_nvl_entry(_nvl_entry, source, include_fallback=True):
     _vnf_log(u"[NVL {}] {}: {}".format(
         source, _ev.get("character") or "Narrator",
         _ev.get("text", "")[:80]))
-    _vnf_publish_story_event(_ev)
+    # A legacy row is drained after its say returned and restored the
+    # owner. The next extend still replaces this row on the page.
+    _vnf_publish_story_event(_ev, nvl_entry=_nvl_entry)
     return True
 
 def _vnf_nvl_fingerprint(nvl):
@@ -2797,6 +2870,9 @@ _vnf_original_hide = _vnf_save_original("hide", renpy.exports, "hide")
 _vnf_original_scene = _vnf_save_original("scene", renpy.exports, "scene")
 
 def _vnf_observe_visual(kind, args, kwargs):
+    previous = getattr(_vnf_runtime, "last_story", None)
+    if previous is not None:
+        previous[1]["_visual_change"] = True
     if kind in ("show", "hide"):
         name = args[0] if args else kwargs.get("name")
         img_name = name if isinstance(name, str) else " ".join(name) if isinstance(name, tuple) else _vnf_text(name)

@@ -3750,13 +3750,17 @@ def _vnf_input_callbacks_current(widget, delivery):
                 return item
             # A property-backed destination exists, but cannot be
             # pinned by inspecting storage. Do not treat it as absent.
-            if _vnf_key_class_attr(cls, name) is not None:
+            if _vnf_key_class_attr(cls, name, absent) is not absent:
                 unreadable.append(name)
             return missing
 
         if action is None:
             enter_class = _vnf_key_class_attr(cls, "enter")
             enter_slot = _vnf_stored_field(value, "enter")
+            if (_vnf_bi_type(enter_class) is not _vnf_types.FunctionType
+                    and _vnf_bi_type(enter_class) is not _vnf_types.MemberDescriptorType
+                    and _vnf_key_class_attr(_vnf_bi_type(enter_class), "__get__", absent) is not absent):
+                unreadable.append("enter")
         # Dict/LocalVariable, Field/Variable, ScreenVariable, and the
         # older VariableInputValue that writes globals()[variable].
         owner, field, screen = stored("object"), stored("field"), stored("screen")
@@ -3774,16 +3778,10 @@ def _vnf_input_callbacks_current(widget, delivery):
         # A custom InputValue can declare the same destination evidence
         # as SDK values using different attribute names. Freeze the field
         # lists as well as their targets before accepting any edits.
-        for group in ("identity_fields", "equality_fields"):
-            declared = stored(group, ())
-            # Ren'Py can rewrite list literals to RevertableList.
-            if isinstance(declared, _VNF_NATIVE_LIST_TYPE) and _VNF_NATIVE_LIST_TYPE.__len__(declared) <= 32:
-                declared = tuple(_VNF_NATIVE_LIST_TYPE.__iter__(declared))
-            if (_vnf_bi_type(declared) is not _vnf_bi_type(()) or len(declared) > 32
-                    or not _vnf_bi_all(_vnf_bi_type(key) is _vnf_bi_type(u"")
-                                       or _vnf_bi_type(key) is _vnf_bi_type(b"") for key in declared)):
-                unresolved = True
-                break
+        declarations = _vnf_input_field_lists(value)
+        if declarations is None:
+            unresolved = True
+        for group, declared in _vnf_bi_zip(("identity_fields", "equality_fields"), declarations or ()):
             names += (declared,)
             for key in declared:
                 item = stored(key, missing_key)
@@ -3793,6 +3791,20 @@ def _vnf_input_callbacks_current(widget, delivery):
                     owners.append(item)
                 else:
                     names += (item,)
+        if _vnf_key_class_attr(cls, "__getattr__", absent) is not absent:
+            # A fallback can supply a different destination or Enter on each
+            # lookup. Require stored evidence without probing the fallback.
+            pairs = ((owner is not None, field is not None),
+                     (owners[0] is not None, has_key),
+                     (screen is not None, names[2] is not None))
+            if _vnf_bi_any(left != right for left, right in pairs):
+                unresolved = True
+            if not (_vnf_bi_any(left for left, right in pairs)
+                    or (declarations and declarations[0] and declarations[1])):
+                unresolved = True
+            if (action is None and enter_slot is None and
+                    (enter_class is None or _vnf_bi_type(enter_class) is _vnf_types.MemberDescriptorType)):
+                unresolved = True
         unresolved = unresolved or bool(unreadable)
         destination = (owners, names, has_key, unresolved)
     prior = delivery.get("input_callbacks")
@@ -3900,6 +3912,14 @@ def _vnf_show_input_text(text):
                 "Typing stopped at a blocked external link. The game may have received "
                 "partial text. Enter was not pressed. Read state before answering again.")
         return False
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
+    except Exception:
+        # A filter may remove a masked sibling before raising. Large forms
+        # skip the per-keystroke scan, so their diagnostics are untrusted.
+        if delivery.get("_large_input_form"):
+            delivery["private_callbacks"] = True
+        raise
 
 def _vnf_type_input_text(text, widget, delivery, target=None):
     # A progressive prefix on narrow Python 2 can end halfway through
@@ -4271,7 +4291,7 @@ def _vnf_choice_viewport_route(screen, widget):
             return None
         found, active, budget = [], set(), [4096]
         def source_key(node, depth=0):
-            if depth >= 32:
+            if _vnf_screen_depth_exceeded(depth):
                 return None
             if _vnf_bi_any(_vnf_bi_type(node) is cls for cls in transforms):
                 child = getattr(node, "child", None)
@@ -4295,7 +4315,7 @@ def _vnf_choice_viewport_route(screen, widget):
             return None
         def walk(node, route):
             budget[0] -= 1
-            if len(route) >= 32 or budget[0] < 0 or _vnf_bi_id(node) in active:
+            if _vnf_screen_depth_exceeded(len(route)) or budget[0] < 0 or _vnf_bi_id(node) in active:
                 return
             if node is widget:
                 found.append(route)
@@ -4592,7 +4612,7 @@ def _vnf_choice_content_box(adj, target_idx):
     boxes, active, budget = [], set(), [4096]
     def walk(node, y, depth):
         budget[0] -= 1
-        if depth >= 32 or budget[0] < 0 or _vnf_bi_id(node) in active:
+        if _vnf_screen_depth_exceeded(depth) or budget[0] < 0 or _vnf_bi_id(node) in active:
             return
         if node is target_widget:
             height = getattr(node, "window_size", (0, 0))[1]

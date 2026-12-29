@@ -472,3 +472,32 @@ def test_nonmodal_input_only_owns_progress_when_its_screen_is_called(called):
     assert ns['_vnf_refresh_screen_inputs']([screen]) is called
     assert bool(requests) is called
     assert bool(request.request_id) is called
+
+
+def test_unreadable_declared_slot_does_not_match_another_field():
+    ns, request, requests, events, _ = _field_environment()
+
+    class Row:
+        identity_fields = ("owner",)
+        equality_fields = ("slot",)
+        owner = object()
+
+        @property
+        def slot(self):
+            pytest.fail("passive discovery must not resolve the slot")
+
+        def set_text(self, text):
+            pytest.fail("passive discovery must not edit the field")
+
+    def field():
+        widget = _field()
+        widget.value = Row()
+        widget.changed = widget.value.set_text
+        return _screen(widget)
+
+    scrape = ns["_vnf_refresh_screen_inputs"]
+    scrape([field()])
+    request.input_delivery = dict(input_nonce="original", accepted=True, text="Alice")
+    scrape([field()])
+    assert len(requests) == 2 and not request.input_delivery.get("accepted")
+    assert len(events) == 1 and events[0]["input_nonce"] == "original" and not events[0]["success"]

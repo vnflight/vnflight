@@ -21,6 +21,64 @@ from shim_spec_helpers import (
 )
 
 
+def test_transparent_transform_hides_text_until_fade_without_hiding_controls():
+    ns = shim()
+
+    class Transform(Container):
+        def __init__(self, alpha, *children):
+            super().__init__(*children)
+            self.state = NS(alpha=alpha)
+
+    ns["renpy"].display.transform = NS(Transform=Transform)
+    button = Button("Continue", Return(1))
+    button.child = Transform(0, button.child)
+    button.children = [button.child]
+    fading = Transform(0.0, Transform(1.0, Text("Revealed")), button)
+    root = Container(Text("Before"), fading, Text("After"))
+    hidden = scrape(ns, root)
+    assert hidden["texts"] == ["Before", "After"]
+    assert hidden["choices"] == ["Continue"]
+    assert hidden["_text_paths"] == [(0,), (2,)]
+    fading.state.alpha = 0.01
+    shown = scrape(ns, root)
+    assert shown["texts"] == ["Before", "Revealed", "After"]
+    assert shown["choices"] == ["Continue"]
+    fading.state.alpha = 0
+    assert scrape(ns, root)["texts"] == hidden["texts"]
+
+
+def test_deep_shared_displayables_keep_distinct_paths_and_ignore_cycles():
+    ns = shim()
+    button = Button("Deep", Return(7))
+    button.child = Container(button.child, button)
+    button.children = [button.child]
+    branch = Container(Text("Deep text"), button)
+    for _ in range(72):
+        branch = Container(branch)
+    root = Container(branch, branch)
+    root.children.insert(0, root)
+    seen = scrape(ns, root)
+    assert seen["texts"] == ["Deep text", "Deep text"]
+    assert seen["_text_paths"] == [(i,) + (0,) * 73 for i in (1, 2)]
+    assert seen["choices"] == ["Deep", "Deep"]
+    actions = []
+    ns["_vnf_collect_button_actions"](root, actions, "owned")
+    assert [row[2] for row in actions] == ["Deep", "Deep"]
+
+
+def test_screen_depth_backstop_warns_once_and_preserves_siblings():
+    ns = shim()
+    logged = []
+    ns["_vnf_log"] = logged.append
+    branch = Text("Past the safety limit")
+    for _ in range(140):
+        branch = Container(branch)
+    root = Container(branch, Text("Visible"))
+    for _ in range(2):
+        assert scrape(ns, root)["texts"] == ["Visible"]
+    assert len(logged) == 1 and "128" in logged[0]
+
+
 def native_screens(ns, pairs):
     """Supply explicit native scene ownership for live-execution fixtures."""
     class Screen(Container):
@@ -329,3 +387,64 @@ def test_hidden_choice_reissue_and_next_scrape_keep_one_identity(hidden):
             assert menu['value_map'][index] == row['choice_index']
             assert ns['_vnf_runtime']._vnf_choice_pre_sets[index] == [('value',row['choice_index'])]
             assert menu['pre_sets'][index] == (('value', row['choice_index']),)
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_button_label_agrees_across_scrape_index_and_action_lookup(cycle):
+    ns = shim()
+    button = Button("", Return(1))
+    root = Container(Text("Title"), button) if cycle else button
+    button.child = Container(Text("Deep"), root) if cycle else Container(Text("Deep"))
+    button.children = [button.child]
+    if not cycle:
+        for _ in range(127):
+            root = Container(root)
+    row, = scrape(ns, root)["buttons"]
+    actions = []
+    ns["_vnf_collect_button_actions"](root, actions, "owned")
+
+    class Snapshot(list):
+        indexes = {}
+
+    index = ns["_vnf_screen_locator_index"](Snapshot([[]]), root)
+    label = "Deep" if cycle else ""
+    assert row["label"] == (label or "[unlabelled]")
+    assert actions[0][2] == index["facts"][id(button)][0] == label
+
+
+def test_unreadable_transform_state_preserves_text_controls_and_siblings():
+    ns = shim()
+
+    class Transform(Container):
+        @property
+        def state(self):
+            raise ValueError("state not initialized")
+
+    ns["renpy"].display.transform = NS(Transform=Transform)
+    root = Container(Transform(Text("First"), Button("Go", Return(1))), Text("Last"))
+    result = scrape(ns, root)
+    assert result["texts"] == ["First", "Last"] and result["choices"] == ["Go"]
+
+
+def test_direct_opacity_matrix_fades_without_executing_game_matrices():
+    ns = shim()
+
+    class OpacityMatrix:
+        value = 0
+
+        def __call__(self, *args):
+            pytest.fail("the observer must not run matrix callbacks")
+
+    class Transform(Container):
+        active = False
+
+    ns["renpy"].display.transform = NS(Transform=Transform)
+    ns["renpy"].store = NS(OpacityMatrix=OpacityMatrix)
+    root = Transform(Text("Narration"), Button("Go", Return(1)))
+    root.state = NS(alpha=1.0, matrixcolor=OpacityMatrix())
+    result = scrape(ns, root)
+    assert result["texts"] == [] and result["choices"] == ["Go"]
+    root.state.matrixcolor.value = .25
+    assert scrape(ns, root)["texts"] == ["Narration"]
+    root.state.matrixcolor = type("Custom", (OpacityMatrix,), {})()
+    assert scrape(ns, root)["texts"] == ["Narration"]

@@ -17602,6 +17602,9 @@ def record_transaction_event(slot: Any, event: Mapping[str, Any], *, now_mono: f
         events_list = list(events_list or ())
         record["events"] = events_list
     events_list.append(dict(event))
+    if event_type == "input_request":
+        # A receipt can expose a prompt before there is a settled decision.
+        record["input_event_timeline"] = dict(decision_timeline(slot), seq=event.get("_seq"))
     gate_revoked = revoke_released_admission_record(record, now_mono=now_mono)
     record["last_event_at"] = now_mono
     if event_type in ACTION_OUTCOME_EVENT_TYPES:
@@ -17848,6 +17851,11 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
         record.pop("settle_observed_by", None)
     if effective_pending is not None:
         record["settled_pending"] = dict(effective_pending)
+        if effective_pending.get("type") == "input_request":
+            # A scoped wait may never read /state on this new timeline.
+            record["settled_input_timeline"] = decision_timeline(slot)
+        else:
+            record.pop("settled_input_timeline", None)
     if screen_dict is not None:
         record["settled_screen"] = screen_dict
     if ended:
@@ -20290,7 +20298,10 @@ def restore_shown_decision(client, saved, *, verified=True) -> None:
     shown = saved.get("last_shown_decision")
     epoch = saved.get("rendered_epoch")
     client._direct_input_prompt = None
-    client._polled_input_prompt = saved.get("polled_input_prompt") if verified else None
+    polled = saved.get("polled_input_prompt")
+    # Even a raw poll with no rendered menu fences a later answer. None
+    # would authorize first-use binding to the replacement game's prompt.
+    client._polled_input_prompt = {} if not verified and polled is not None else polled
     client.presented_decision = presented if verified else None
     client.last_shown_decision = shown
     instance = getattr(client, "instance_id", None)
@@ -23446,6 +23457,8 @@ def _record_wait_input(method):
                 # /pending read can carry its own, newer timeline.
                 row, decision = getattr(self, "_pending_timeline", (None, None))
                 if pending is not row:
+                    row, decision = getattr(self, "_input_event_timeline", (None, None))
+                if pending is not row:
                     decision = (self.last_decision_state or {}).get("decision")
                 record_direct_input(self, pending, decision)
         return reply
@@ -24627,8 +24640,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 # Keep held rows, but do not present an unvalidated timeline.
                 return []
             rebound = self._observe_instance(identity_state)
-            if (not rebound and identity_state.get("status") == "ended"
-                    and identity_state.get("transcript")):
+            if not rebound and identity_state.get("status") == "ended":
                 # This same-generation read already carries the tail after
                 # the parked rows. Deliver it through the ordinary ledger and
                 # ownership filters before wait can report closure.
@@ -24660,6 +24672,11 @@ class BridgeClient(ActionDeliveryOwnership):
                     if notice is not None:
                         events.insert(0, notice)
                 if retained or closing_state is None:
+                    # A private poll inside wait does not publish this row.
+                    # Retain the timeline for the outer wait if it returns it.
+                    prompt = next((e for e in reversed(events) if e.get("type") == "input_request"), None)
+                    if prompt and identity_state:
+                        self._input_event_timeline = prompt, identity_state.get("decision")
                     publish_polled_input(self, events, identity_state)
                     return self._tag_late_command_receipts(events)
                 held_prefix = events
@@ -24733,6 +24750,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     self._last_gameplay_seen = bool(data.get("gameplay_seen"))
                 pending = self._enrich_pending_from_state(data.get("pending_request"), data)
                 self._remember_pending(pending)
+                if pending and pending.get("type") == "input_request":
+                    self._pending_timeline = pending, data.get("decision")
                 self._last_poll_shown_decision = (
                     pending if self._decision_already_shown(pending, data) else None)
 
@@ -25373,6 +25392,14 @@ class BridgeClient(ActionDeliveryOwnership):
                         pass
                     events.append(event)
                 events.sort(key=_event_seq)
+                if settled_pending and settled_pending.get("type") == "input_request":
+                    self._pending_timeline = settled_pending, latest.get("settled_input_timeline")
+                timeline = latest.get("input_event_timeline")
+                if isinstance(timeline, dict) and timeline.get("seq") is not None:
+                    for event in reversed(events):
+                        if event.get("type") == "input_request" and event.get("_seq") == timeline["seq"]:
+                            self._input_event_timeline = event, timeline
+                            break
                 all_events.extend(events)
                 if should_renew_applied_action_age(
                     is_active=action_nonce in self._active_action_nonces,
@@ -46405,9 +46432,12 @@ _TRANSACTION_PROMOTED_KEYS = (
     ),
 )
 
-# Raw settle snapshots are diagnostics, not agent-facing text: they duplicate
-# the whole pending request and the whole screen scrape into every act result.
-_TRANSACTION_VIEW_DROPPED_KEYS = ("settled_pending", "settled_screen", "events")
+# The client uses raw snapshots to drain events and bind successor prompts.
+# Keep these fields out of both the transaction view and the act envelope.
+_TRANSACTION_VIEW_DROPPED_KEYS = (
+    "settled_pending", "settled_screen", "events",
+    "input_event_timeline", "settled_input_timeline",
+)
 
 # A formatted act result is not itself a transaction view. When an older or
 # partial path omitted result["transaction"], recover only the lifecycle and
@@ -52573,7 +52603,9 @@ def _note_story_left_open(result: dict) -> None:
         return
     # A state-only refresh can also pick up the shortcut after the
     # scoped read. Do not let it invite an advance past unread lines.
-    if _completed_image_click(transaction or result, result) and _before_first_line(result):
+    # Start can likewise show the quick menu before the opening line.
+    if ((_completed_image_click(transaction or result, result) or _button_action_is_story_entry(result))
+            and _before_first_line(result)):
         _mark_act_story_continues(result)
         return
     if _reply_offers_controls(result) or _has_actionable_rendered_state(result):
@@ -52844,7 +52876,7 @@ _TRANSACTION_BOOKKEEPING_KEYS = frozenset({
     "current_reset_generation", "submitted_target", "request_fingerprint", "transaction_state",
     "initial_request_id", "accepted_at", "applied_at", "accepted_event_seq", "settled_by",
     "pending", "ok", "success", "deduplicated", "ended", "reason",
-    "blocking_action_id", "events", "settled_pending", "settled_screen",
+    "blocking_action_id", *_TRANSACTION_VIEW_DROPPED_KEYS,
     "delivery_cursor", "delivery_end", "drain_index", "revision",
     "compacted", "event_count", "events_truncated", "events_offloaded",
     "events_journalled", "events_reloaded", "offloaded", "last_event_at",

@@ -1938,3 +1938,73 @@ def adjust_controls_snapshot() -> dict:
     ]
     buttons = [dict(row, label=row["display_label"], _category=row["category"]) for row in rows]
     return dict(status="running", game_state=dict(interactions=rows, screen_buttons=buttons, input_controls=[disc]))
+
+import random as _spec_random
+import struct as _spec_struct
+import zlib as _spec_zlib
+
+PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    crc = _spec_zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return _spec_struct.pack(">I", len(payload)) + kind + payload + _spec_struct.pack(">I", crc)
+
+
+def _synthetic_png_bytes(width: int = 24, height: int = 16, level: int = 0, seed: int | None = None) -> bytes:
+    if seed is None:
+        raw_pixels = (b"\x00" + (b"\x1d\x3c\x5a" * width)) * height
+    else:
+        rng = _spec_random.Random(seed)
+        raw_pixels = b"".join(b"\x00" + rng.randbytes(width * 3) for _ in range(height))
+    packed = _spec_zlib.compress(raw_pixels, level)
+    ihdr = _png_chunk(b"IHDR", _spec_struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    text = _png_chunk(b"tEXt", b"comment\x00owned")
+    idat = _png_chunk(b"IDAT", packed)
+    iend = _png_chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + ihdr + text + idat + iend
+
+
+def _frame(seq: int, image: str = PNG_1X1, source: str = "capture-source", **context: Any) -> dict[str, Any]:
+    if not context:
+        context["before_story"] = True
+    return {
+        "type": "screenshot",
+        "image": image,
+        "_source_id": source,
+        "visual": {
+            "sequence": seq,
+            "captured_at": float(seq),
+            "timeline_serial": context.pop("timeline_serial", 1),
+            "say_serial": context.pop("say_serial", 2),
+            "triggers": context.pop("triggers", ["scene_change"]),
+            **context,
+        },
+    }
+
+
+def _assert_private_dacl(path: Path) -> None:
+    import os
+    import stat
+
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    size = wintypes.DWORD()
+    api.GetFileSecurityW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    api.GetFileSecurityW(str(path), 4, None, 0, ctypes.byref(size))
+    buffer = ctypes.create_string_buffer(size.value)
+    assert api.GetFileSecurityW(str(path), 4, buffer, size, ctypes.byref(size))
+    control, revision = wintypes.WORD(), wintypes.DWORD()
+    assert api.GetSecurityDescriptorControl(buffer, ctypes.byref(control), ctypes.byref(revision))
+    assert control.value & 0x1000  # SE_DACL_PROTECTED

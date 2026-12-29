@@ -124,6 +124,9 @@ def record_transaction_event(slot: Any, event: Mapping[str, Any], *, now_mono: f
         events_list = list(events_list or ())
         record["events"] = events_list
     events_list.append(dict(event))
+    if event_type == "input_request":
+        # A receipt can expose a prompt before there is a settled decision.
+        record["input_event_timeline"] = dict(decision_timeline(slot), seq=event.get("_seq"))
     gate_revoked = revoke_released_admission_record(record, now_mono=now_mono)
     record["last_event_at"] = now_mono
     if event_type in ACTION_OUTCOME_EVENT_TYPES:
@@ -370,6 +373,11 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
         record.pop("settle_observed_by", None)
     if effective_pending is not None:
         record["settled_pending"] = dict(effective_pending)
+        if effective_pending.get("type") == "input_request":
+            # A scoped wait may never read /state on this new timeline.
+            record["settled_input_timeline"] = decision_timeline(slot)
+        else:
+            record.pop("settled_input_timeline", None)
     if screen_dict is not None:
         record["settled_screen"] = screen_dict
     if ended:

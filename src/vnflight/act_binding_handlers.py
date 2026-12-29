@@ -73,6 +73,7 @@ from .read_handlers import (
 )
 from .settle import (
     _before_first_line,
+    _button_action_is_story_entry,
     _call_with_timeout,
     _completed_image_click,
     _delivered_rollback_hold,
@@ -1134,7 +1135,9 @@ def _note_story_left_open(result: dict) -> None:
         return
     # A state-only refresh can also pick up the shortcut after the
     # scoped read. Do not let it invite an advance past unread lines.
-    if _completed_image_click(transaction or result, result) and _before_first_line(result):
+    # Start can likewise show the quick menu before the opening line.
+    if ((_completed_image_click(transaction or result, result) or _button_action_is_story_entry(result))
+            and _before_first_line(result)):
         _mark_act_story_continues(result)
         return
     if _reply_offers_controls(result) or _has_actionable_rendered_state(result):

@@ -736,3 +736,108 @@ def test_typing_does_not_rescan_large_public_form_for_every_edit(running_bridge)
     m.selected.mask = "*"
     invoke(delivery, m.selected.changed, "last")
     assert delivery["masked"]
+
+
+@pytest.mark.parametrize("large", [True, False])
+def test_filter_removing_masked_sibling_cannot_publish_its_error(large, running_bridge):
+    m = synthetic_privacy_model("8.5.2", running_bridge, None)
+    root = m.p.current.scene_lists.screens["screens", "form"]
+    if large:
+        root.child.children.extend(Container() for _ in range(4100))
+    sibling = m.p.Input(dict(default="", editable=False, mask="*"))
+    marker = "owned-synthetic-marker"
+    sibling.update_text(marker, False)
+    m.refresh()
+    key = m.ns["_vnf_request"].request_id
+    m.accept("try", key)
+    root.child.children.append(sibling)
+
+    class Filter:
+        def search(self, ch):
+            root.child.children.remove(sibling)
+            raise ValueError(sibling.content)
+
+    m.selected.allow = Filter()
+    with pytest.raises(ValueError):
+        m.ns["_vnf_execute_observation"]()
+    event, = [e for e in m.p.client.events if e["type"] == "input_resolved"]
+    code, result = m.peer._get("/input-result", params={"request_id": key})
+    assert code == 200 and result["status"] == "cancelled" and not event["success"]
+    assert marker not in repr((event, result))
+
+
+@pytest.mark.parametrize("storage", ["normal", "hidden", "property", "getter", "enter"])
+def test_input_rechecks_destination_before_writing(storage, running_bridge):
+    m = synthetic_privacy_model("8.5.2", running_bridge, None)
+    original, other = {}, {}
+
+    class Value:
+        if storage == "hidden":
+            __dict__ = None
+        elif storage == "property":
+            __dict__ = property(lambda self: pytest.fail("unexpected dictionary lookup"))
+        elif storage == "getter":
+            def __getattribute__(self, name):
+                return object.__getattribute__(self, name)
+
+        def set_text(self, value):
+            self.object[self.field] = value
+
+        def enter(self):
+            return None
+
+        if storage == "enter":
+            enter = property(lambda self: pytest.fail("unexpected Enter lookup"))
+
+    value = Value()
+    value.object, value.field = original, "owned"
+    m.selected.value, m.selected.changed = value, value.set_text
+    m.refresh()
+    m.accept("sample", m.ns["_vnf_request"].request_id)
+    if storage != "normal":
+        value.object = other
+    m.ns["_vnf_execute_observation"]()
+    assert not other
+    assert original == ({"owned": "sample"} if storage == "normal" else {})
+
+
+@pytest.mark.parametrize("storage", ["dynamic", "owner_only", "field_only", "stored", "removed"])
+def test_input_rechecks_dynamic_destination_before_writing(running_bridge, storage):
+    m = synthetic_privacy_model("8.5.2", running_bridge, None)
+    original, replacement = {}, {}
+    accesses = []
+
+    class DynamicValue:
+        def __getattr__(self, name):
+            if name in ("object", "field"):
+                accesses.append(name)
+                return self._target if name == "object" else "answer"
+            raise AttributeError(name)
+
+        def set_text(self, text):
+            self.object[self.field] = text
+
+        def enter(self):
+            return None
+
+    value = DynamicValue()
+    if storage in ("owner_only", "stored", "removed"):
+        value.object = original
+    if storage in ("field_only", "stored", "removed"):
+        value.field = "answer"
+    value._target = original
+    m.selected.value, m.selected.changed = value, value.set_text
+    m.refresh()
+    key = m.ns["_vnf_request"].request_id
+    m.accept("sample", key)
+    value._target = replacement
+    if storage == "removed":
+        del value.object
+    m.ns["_vnf_execute_observation"]()
+    assert not accesses and not replacement
+    if storage == "stored":
+        assert original == {"answer": "sample"}
+        return
+    assert not original
+    code, receipt = m.peer._get("/input-result", params={"request_id": key})
+    assert code == 200 and receipt["status"] == "cancelled" and not receipt["success"]

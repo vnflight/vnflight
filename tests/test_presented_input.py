@@ -452,3 +452,120 @@ def test_private_poll_cannot_grant_a_prompt(prompt, changed):
     reply = handle_tool(ctx, "input_text", {"text": "fake-secret", "wait": False})
     assert reply["accepted"] is not changed
     assert (game.consume_action("pin") is None) is changed
+
+
+def test_unverified_restore_keeps_raw_poll_fence(prompt):
+    from vnflight.presented_table import restore_shown_decision, shown_decision_snapshot
+
+    ctx, game, _ = prompt
+    client = ctx.client
+    assert client.poll(timeout=0)[-1]["prompt"] == "PIN?"
+    saved = shown_decision_snapshot(client)
+    assert game.reset()
+    assert game.set_pending_request(dict(type="input_request", id="dest", prompt="Destination?"))
+    replacement = type(client)(client.bridge_url, credential=client.credential)
+    replacement.instance_id = game.instance_id
+    replacement._instance_reset_generation = game.reset_generation
+    restore_shown_decision(replacement, saved, verified=False)
+    assert replacement.input_text("old", wait=False)["reason"] == "input_prompt_changed"
+    assert game.consume_action("dest") is None
+    assert replacement.wait(timeout=.5).pending["id"] == "dest"
+    assert replacement.input_text("Home", wait=False)["accepted"]
+    assert game.consume_action("dest")["text"] == "Home"
+
+
+def _menu_to_input(prompt, *, settled):
+    ctx, game, shim = prompt
+    client = ctx.client
+    assert shim("POST", "event", dict(type="input_resolved", request_id="pin",
+                                       success=True, masked=True))[0] == 200
+    assert shim("POST", "request", dict(type="choice_request", id="menu", timeline_serial=1,
+                                       choices=[{"index": 1, "label": "Ask"}]))[0] == 200
+    assert client.wait(timeout=.5).pending["id"] == "menu"
+    nonce = client.act(1)["action_nonce"]
+    assert shim("GET", "command")[1]["command"]["nonce"] == nonce
+    aid = game._act_transactions[nonce]["action_id"]
+    if settled:
+        assert shim("POST", "event", dict(type="command_result", command="act", nonce=nonce,
+                                         success=True, resolved_as="choice"))[0] == 200
+    assert shim("POST", "event", dict(type="choice_resolved", request_id="menu",
+                                     action_nonce=nonce, action_id=aid, timeline_serial=2, success=True))[0] == 200
+    assert shim("POST", "request", dict(type="input_request", id="next", prompt="Where?",
+                                       timeline_serial=2, action_id=aid))[0] == 200
+    return nonce
+
+
+def test_input_timelines_stay_private_while_successor_remains_answerable(prompt):
+    from vnflight.act_settle_handlers import _probe_act_resolution
+
+    ctx, game, _ = prompt
+    nonce = _menu_to_input(prompt, settled=True)
+    internal = {"input_event_timeline", "settled_input_timeline"}
+    assert internal <= ctx.client.action_transaction(nonce).keys()
+    act = _probe_act_resolution(ctx, {"action_nonce": nonce, "transaction_state": "accepted"})
+    assert act["resolved_as"] == "choice"
+    wait = handle_tool(ctx, "wait", {"action_nonce": nonce, "timeout": 2})
+    assert wait["transaction"]["action_nonce"] == nonce
+    assert internal.isdisjoint(act)
+    assert internal.isdisjoint(wait["transaction"])
+    assert internal.isdisjoint(wait)
+    assert handle_tool(ctx, "input_text", {"text": "Home", "wait": False})["accepted"]
+    assert game.consume_action("next")["text"] == "Home"
+
+
+@pytest.mark.parametrize("route", ["scoped", "settled", "prefetch", "ordinary"])
+def test_direct_wait_pins_successor_input_on_its_own_timeline(prompt, route):
+    ctx, game, _ = prompt
+    client = ctx.client
+    nonce = _menu_to_input(prompt, settled=route == "settled")
+    if route == "prefetch":
+        from vnflight.presented_table import poll_unpublished
+        client._hold_events(poll_unpublished(client, timeout=0))
+    reply = client.wait(action_nonce=nonce if route in ("scoped", "settled") else None, timeout=2)
+    if route == "settled":
+        assert reply.pending["id"] == "next"
+    else:
+        assert (reply.pending or reply.events[-1])["id"] == "next"
+    assert client.input_text("Home", wait=False)["accepted"]
+    assert game.consume_action("next")["text"] == "Home"
+
+
+def test_final_prefetched_line_and_empty_ended_tail_close_in_same_wait(prompt, monkeypatch):
+    ctx, game, shim = prompt
+    client = ctx.client
+    assert shim("POST", "event", dict(type="dialogue", text="Last line."))[0] == 200
+    state = client.state()
+    client.cursor = state["event_counter"]
+    client._hold_events([state["transcript"][-1]])
+    get = client._get
+
+    def ended(path, **kwargs):
+        code, data = get(path, **kwargs)
+        if path == "/state":
+            assert not data["transcript"]
+            data = dict(data, status="ended", process="gone", reservation_ended=True, pending_request=None)
+        return code, data
+
+    monkeypatch.setattr(client, "_get", ended)
+    reply = client.wait(timeout=0)
+    assert [row["text"] for row in reply.events] == ["Last line."]
+    assert reply.stream_closed and client._stream_closed_seen and client.reservation_ended
+    assert client._stream_process == "gone" and not client._prefetched_events
+
+
+def test_private_prefetch_keeps_pending_and_event_timeline_separate(prompt):
+    from vnflight.presented_table import poll_unpublished, private_read
+
+    ctx, game, shim = prompt
+    client = ctx.client
+    assert client.wait(timeout=.5).pending["id"] == "pin"
+    assert shim("POST", "event", dict(type="input_resolved", request_id="pin",
+                                       success=True, masked=True, timeline_serial=2))[0] == 200
+    assert shim("POST", "request", dict(type="input_request", id="dest", prompt="Next?",
+                                        timeline_serial=2))[0] == 200
+    with private_read(client):
+        client._hold_events(poll_unpublished(client, timeout=0))
+    reply = client.wait(timeout=0)
+    assert reply.pending["id"] == reply.events[-1]["id"] == "dest"
+    assert client.input_text("Home", wait=False)["accepted"]
+    assert game.consume_action("dest")["text"] == "Home"

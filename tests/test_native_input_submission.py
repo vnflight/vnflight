@@ -938,13 +938,13 @@ def test_retained_input_value_binds_enter_without_reading_game_descriptors(versi
 
     p = scenario(version, kind='value', prepare=prepare, exercise=exercise)
     result = p.run()
-    assert p.changed == ['abc123']
-    if storage == 'property':
-        assert p.calls == ['getter'] and result == 'first'
-    else:
-        assert not p.calls and result == 'still open'
-        receipt, = [e for e in p.client.events if e['type'] == 'input_resolved' and e.get('input_nonce') == 'once']
-        assert not receipt['success'] and 'Enter was not pressed' in receipt['reason']
+    # A property can return a different Enter on every lookup. Refuse
+    # before the edit instead of calling the getter to discover its target.
+    assert p.changed == ([] if storage == 'property' else ['abc123'])
+    assert not p.calls and result == 'still open'
+    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved' and e.get('input_nonce') == 'once']
+    expected = "Nothing was entered" if storage == "property" else "Enter was not pressed"
+    assert not receipt["success"] and expected in receipt["reason"]
 
 
 @pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
@@ -1123,11 +1123,13 @@ def test_masked_enter_rechecks_binding_after_game_lookup(version, phase, change)
                     redirect()
                 return True
 
-            @property
             def enter(self):
-                if phase == 'descriptor':
-                    redirect()
-                return lambda: invoked.append(widget.content)
+                invoked.append(widget.content)
+
+            if phase == 'descriptor':
+                @property
+                def enter(self):
+                    pytest.fail("unverifiable Enter descriptor evaluated")
         widget.value = Value()
 
     def exercise(p):
@@ -1135,7 +1137,8 @@ def test_masked_enter_rechecks_binding_after_game_lookup(version, phase, change)
         if change == 'prompt':
             p.ns['_vnf_input_after_draw']()
             first, second = p.client.requests
-            assert second['id'] != first['id'] and second['prompt'] == 'Home?'
+            assert second['id'] != first['id']
+            assert second['prompt'] == ('Home?' if phase == 'truth' else 'Name?')
             assert second['masked'] and 'abc123' not in repr(second)
         return 'local answer'
 
@@ -1146,7 +1149,7 @@ def test_masked_enter_rechecks_binding_after_game_lookup(version, phase, change)
                 and e['request_id'] == p.client.requests[0]['id']]
     assert receipt['input_nonce'] == 'once'
     assert not receipt['success'] and 'abc123' not in repr(receipt)
-    if change == 'prompt':
+    if change == 'prompt' and phase == 'truth':
         assert 'prompt changed' in receipt['reason']
         assert 'Enter was not pressed' in receipt['reason']
 
@@ -1218,3 +1221,50 @@ def test_native_masked_truncation_has_a_value_free_receipt(version):
     event, = [e for e in p.client.events if e["type"] == "input_resolved"]
     assert event["success"] and event["masked"] and event.get("text_altered"), event
     assert "value" not in event and "text" not in event
+
+
+def test_passive_input_declarations_require_stored_bounded_fields():
+    ns = make_model("8.5.2").ns
+
+    load_shim(["_vnf_input_field_key"], ns)
+
+    class Fields:
+        def __bool__(self):
+            pytest.fail("truth hook")
+        def __iter__(self):
+            pytest.fail("iterator hook")
+
+    class Value:
+        identity_fields = ("owner",)
+        owner = object()
+        equality_fields = ("slot",)
+        slot = None
+        key = None
+
+    value = Value()
+    widget = N(value=value, changed=None, action=None)
+    check = ns["_vnf_input_callbacks_current"]
+    delivery = {}
+    assert check(widget, delivery) and check(widget, delivery)
+    assert delivery["input_callbacks"][-1][2]  # None is a valid key.
+    missing = object()
+    assert ns["_vnf_stored_field"](Value, "unknown", missing) is missing
+    for invalid in (Fields(), None, ("slot",) * 33, (Fields(),)):
+        value.equality_fields = invalid
+        ns["_vnf_input_field_key"]((0,), widget)
+        delivery = {}
+        assert check(widget, delivery) and not check(widget, delivery)
+
+
+def test_dotted_input_rejects_callable_getattribute():
+    ns = make_model("8.5.2").ns
+
+    class Getter:
+        def __call__(self, name):
+            pytest.fail("dynamic lookup")
+
+    class Owner:
+        __getattribute__ = Getter()
+        sub = object()
+
+    assert ns["_vnf_dotted_owners"](Owner(), "sub.answer") is None

@@ -515,3 +515,15 @@ def test_a_key_action_is_matched_by_its_published_label():
     from test_shim_static import SHIM
     source = SHIM.read_text(encoding='utf-8')
     assert 'label = _vnf_text(row.get("label") or u"").strip() or u"Key " + row["key"]' in source
+
+
+def test_native_key_route_reaches_deep_layout_but_keeps_its_work_budget():
+    ns = environment()
+    key = Keymap()
+    branch = key
+    for _ in range(72):
+        branch = MultiBox(branch)
+    owner = ScreenDisplayable(branch)
+    assert ns["_vnf_key_route"](owner, None) == (key, owner)
+    bounded = ns["_vnf_key_route_facts"](owner, budget=[2])
+    assert ns["_vnf_key_route_result"](bounded, None, ns["_vnf_key_match"]) == "unknown"

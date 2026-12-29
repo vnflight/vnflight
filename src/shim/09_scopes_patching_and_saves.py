@@ -704,12 +704,15 @@ def _vnf_input_field_key(path, widget):
     target = None
     if value is not None:
         absent = _VNF_NATIVE_LIST_TYPE()
-        identity = _vnf_stored_field(value, "identity_fields", ())
-        equality = _vnf_stored_field(value, "equality_fields", ())
-        if identity or equality:
-            target = (_vnf_bi_type(value),
-                tuple((name, _vnf_bi_id(_vnf_stored_field(value, name, None))) for name in identity),
-                tuple((name, _vnf_stored_field(value, name, None)) for name in equality))
+        declarations = _vnf_input_field_lists(value)
+        identity, equality = declarations or ((), ())
+        if declarations is None or identity or equality:
+            owners = tuple((name, _vnf_stored_field(value, name, absent)) for name in identity)
+            names = tuple((name, _vnf_stored_field(value, name, absent)) for name in equality)
+            if declarations is None or _vnf_bi_any(item is absent for name, item in owners + names):
+                target = (_vnf_bi_type(value), _vnf_bi_id(value))
+            else:
+                target = (_vnf_bi_type(value), tuple((name, _vnf_bi_id(item)) for name, item in owners), names)
         else:
             # Common custom values can still expose their destination.
             target = (_vnf_bi_type(value),
@@ -910,7 +913,10 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True, click_frame=
         if value is None:
             return None
         absent = _VNF_NATIVE_LIST_TYPE()
-        identity = _vnf_stored_field(value, "identity_fields", ())
+        declarations = _vnf_input_field_lists(value)
+        if declarations is None:
+            return None
+        identity, equality = declarations
         if not identity and _vnf_input_type(value) == "VariableInputValue":
             # In 7.x this exact SDK class writes globals()[variable].
             # In 8.x it uses the usual FieldInputValue owner below.
@@ -919,8 +925,9 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True, click_frame=
                 return (_vnf_bi_type(value), (renpy.store,), (name,))
         if identity:
             owners = tuple(_vnf_stored_field(value, name, None) for name in identity)
-            names = tuple(_vnf_stored_field(value, name, None)
-                          for name in _vnf_stored_field(value, "equality_fields", ()))
+            names = tuple(_vnf_stored_field(value, name, absent) for name in equality)
+            if _vnf_bi_any(item is absent for item in names):
+                return None
         else:
             pairs = [(owner, name) for owner, name in (("object", "field"), ("dict", "key"),
                                                        ("screen", "variable")) if _vnf_stored_field(value, owner, absent) is not absent]

@@ -745,7 +745,7 @@ def _vnf_key_route_facts_checked(node, owner=None, depth=0, budget=None, st=0):
     if budget is None:
         budget = [2048]
     budget[0] -= 1
-    if depth >= 64 or budget[0] < 0:
+    if _vnf_screen_depth_exceeded(depth) or budget[0] < 0:
         return "unknown"
     kind = _vnf_key_route_type(node)
     if kind == "Keymap":
@@ -2117,8 +2117,11 @@ def _vnf_drag_hooks_current():
             return False
     return True
 
-def _vnf_drag_route_passive(node, group, depth=0):
-    if depth > 20:
+def _vnf_drag_route_passive(node, group, depth=0, budget=None):
+    if budget is None:
+        budget = [2048]
+    budget[0] -= 1
+    if budget[0] < 0 or _vnf_screen_depth_exceeded(depth):
         return False
     if node is group:
         return True
@@ -2138,13 +2141,13 @@ def _vnf_drag_route_passive(node, group, depth=0):
         return False
     children = _vnf_binding_instance_dict(node).get("children")
     return (children is not None and len(children) <= 64
-        and _vnf_bi_all(_vnf_drag_route_passive(child, group, depth + 1) for child in children))
+        and _vnf_bi_all(_vnf_drag_route_passive(child, group, depth + 1, budget) for child in children))
 
 def _vnf_drag_pointer_tree(node, group, events, depth=0, budget=None, extra_passive=None):
     """Conservative whole rendered-root proof, including underlays."""
     if budget is None: budget = [2048]
     budget[0] -= 1
-    if depth > 48 or budget[0] < 0: return False
+    if _vnf_screen_depth_exceeded(depth) or budget[0] < 0: return False
     if node is group or _vnf_drag_passive(node): return True
     if extra_passive is not None and extra_passive(node, group, events, depth, budget): return True
     if _vnf_bi_type(node) is renpy.display.im.Image or _vnf_bi_type(node) is renpy.display.im.Tile:
