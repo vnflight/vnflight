@@ -102,7 +102,7 @@ def capture_namespace(size=(320, 180), failure=None):
         '_vnf_time': NS(time=lambda: 100.), '_vnf_hashlib': hashlib,
         '_vnf_base64_module': base64, '_vnf_os': os,
         '_vnf_screenshot_last_push': [0.], '_vnf_screenshot_last_hash': [None],
-        '_vnf_screenshot_capture_id': [None], 'basestring': str,
+        'basestring': str,
         '_vnf_renpy_version': (6, 99, 12, 4),
     })
     return ns, iface, calls, events

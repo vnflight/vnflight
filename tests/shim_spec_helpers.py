@@ -441,6 +441,7 @@ def mouse_pipeline(monkeypatch, initial=(False, False, False)):
     )
     player = NS(
         enabled=True,
+        auto_skip_single_choice=True,
         lock_input_during_observation=True,
         choice_highlight_delay=3.0,
         scrape_visible_list=None,

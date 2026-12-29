@@ -105,6 +105,73 @@ def scenario(version='8.5.2', kind='plain', result='validated-result', layer=Fal
     return p
 
 
+def test_native_input_redraw_reoffers_changed_rendered_question_before_polling():
+    transformed = []
+    def prepare(p):
+        screen = p.renpy.exports.get_screen('custom_input')
+        label = screen.child.children[0]
+        label.text = ['Name for Alice?']
+        draw = p.ns['_vnf_input_after_draw']
+        draw()
+        draw()
+        assert transformed == ['Name for Alice?']
+        label.text = ['Name for Bob?']
+        draw()
+        assert p.ns['_vnf_request'].request_id is None
+        assert not p.client.events[-1]['success']
+        assert p.widgets['owned'].content == ''
+        # scenario.answer will draw and answer the replacement question.
+
+    p = scenario(prepare=prepare)
+    p.ns['_vnf_transform_input_prompt'] = lambda prompt, *args: (
+        transformed.append(prompt) or prompt.upper())
+    assert p.ns['_vnf_input_wrapper']('Name for [role]?', screen='custom_input') == 'abc123'
+    assert transformed == ['Name for Alice?', 'Name for Bob?']
+    first, second = p.client.requests
+    assert first['prompt'] == 'NAME FOR ALICE?' and second['prompt'] == 'NAME FOR BOB?'
+    assert first['id'] != second['id'] == p.client.events[-1]['request_id']
+
+
+@pytest.mark.parametrize('when', ('before_edit', 'after_edit', 'hidden'))
+@pytest.mark.parametrize('masked', (True, False))
+def test_changed_native_question_stops_accepted_answer_before_enter(when, masked):
+    def exercise(p):
+        screen = p.renpy.exports.get_screen('custom_input')
+        label = screen.child.children[0]
+        if when == 'hidden':
+            screen.child.children.remove(label)
+        elif when == 'before_edit':
+            label.text = ['Home?']
+        p.ns['_vnf_execute_observation']()
+        assert p.calls == []
+        assert p.widgets['owned'].content == ('abc123' if when == 'after_edit' else '')
+        event = p.client.events[-1]
+        assert not event['success'] and event['input_nonce'] == 'once'
+        assert 'prompt changed' in event['reason']
+        assert ('Enter was not pressed' in event['reason']) == (when == 'after_edit')
+        p.ns['_vnf_input_after_draw']()
+        first, second = p.client.requests
+        assert first['id'] != second['id']
+        if when == 'hidden':
+            assert second['prompt_unverified']
+        else:
+            assert second['prompt'] == 'Home?'
+        if masked:
+            assert event['masked'] and second['masked']
+            assert 'abc123' not in repr([p.client.events, p.client.requests])
+        return 'local answer'
+
+    def changed(text):
+        p.renpy.exports.get_screen('custom_input').child.children[0].text = ['Home?']
+
+    def prepare(p):
+        if when == 'after_edit':
+            p.widgets['owned'].changed = changed
+
+    p = scenario(kind='action', prepare=prepare, exercise=exercise, masked=masked)
+    assert p.run() == 'local answer'
+
+
 CASES = [(version, kind, result) for version in VERSIONS
          for kind in (('plain', 'changed') if version == '6.99.4'
                       else ('plain', 'changed', 'value') if version == '7.5.2'
@@ -411,6 +478,62 @@ def test_input_diagnostic_never_formats_the_native_return_object(version, masked
 
 
 @pytest.mark.parametrize('version', VERSIONS)
+@pytest.mark.parametrize('case', ['unavailable', 'late-reenable', 'partial', 'rearm', 'partial-rearm', 'instant', 'instant-rearm'])
+def test_uneditable_input_expires_without_replaying_the_accepted_text(version, case):
+    def exercise(p):
+        partial = case.startswith('partial')
+        request = p.ns['_vnf_request']
+        field = p.widgets['owned']
+        deadline = request.obs_deadline
+        if partial:
+            p.ns['_vnf_clock'] = lambda: request.obs_start + .11
+            p.ns['_vnf_execute_observation']()
+            assert p.changed == ['a']
+        field.editable = False
+        for stamp in (deadline - 1, deadline, deadline + 3600):
+            # A partial edit fails on the first observation of a changed
+            # field. Restart polling before that draw, while it is pending.
+            if case.startswith('instant') and stamp == deadline:
+                p.ns['vnf_player'].allow_user_override = False
+                p.ns['_vnf_reconcile_request_input_policy']()
+                assert request.external_mode
+            if ((case == 'partial-rearm' and stamp == deadline - 1)
+                    or (case in ('rearm', 'instant-rearm') and stamp == deadline)):
+                delivery = request.input_delivery
+                p.ns['vnf_player'].enabled = False
+                p.runtime.poll_enabled_token = object()
+                p.ns['_vnf_retire_request_poll']()
+                p.ns['vnf_player'].enabled = True
+                p.ns['_vnf_arm_request_poll']()
+                assert request.input_delivery is delivery
+                assert p.runtime.request_poll_owner['acquired']
+            if (case in ('late-reenable', 'instant') or case.endswith('rearm')) and stamp >= deadline:
+                field.editable = True
+            p.ns['_vnf_clock'] = lambda: stamp
+            p.ns['_vnf_input_after_draw']()
+            p.ns['_vnf_periodic_action_poll']()
+            p.ns['_vnf_execute_observation']()
+        field.editable = True
+        p.ns['_vnf_execute_observation']()
+        receipt, = [e for e in p.client.events if e.get('input_nonce') == 'once']
+        assert not receipt['success']
+        assert p.changed == (['a'] if partial else [])
+        assert field.content == ('a' if partial else '')
+        if partial:
+            assert "received 'a'" in receipt['reason'] and 'Enter was not pressed' in receipt['reason']
+        else:
+            assert 'Nothing was entered' in receipt['reason']
+        p.ns['_vnf_input_after_draw']()
+        assert len(p.client.requests) == 2 and not request.input_delivery.get('accepted')
+        return 'still open'
+
+    p = scenario(version, kind='changed', exercise=exercise)
+    p.ns['vnf_player'].allow_user_override = True
+    p.ns['vnf_player'].typing_speed = 10.0
+    assert p.run() == 'still open'
+
+
+@pytest.mark.parametrize('version', VERSIONS)
 @pytest.mark.parametrize('hybrid', (False, True), ids=('external', 'hybrid'))
 @pytest.mark.parametrize('covered', (False, True), ids=('baseline', 'covered'))
 def test_modal_blocks_typing_callback_and_resumes_same_accepted_answer(version, hybrid, covered):
@@ -419,7 +542,8 @@ def test_modal_blocks_typing_callback_and_resumes_same_accepted_answer(version, 
         observation_start = p.ns['_vnf_request'].obs_start
         # Complete the delay deterministically; modal refusal must preserve
         # both this observation and its immutable accepted delivery.
-        p.ns['_vnf_elapsed_time'] = lambda: observation_start + 10
+        deadline = p.ns['_vnf_request'].obs_deadline
+        p.ns['_vnf_clock'] = lambda: deadline + 3600
         if covered:
             modal = ScreenDisplayable()
             modal.tag, modal.layer, modal.modal, modal.screen = 'cover', 'overlay', True, N()
@@ -979,14 +1103,19 @@ def test_input_rebound_inside_callback_receives_no_later_keys_or_enter(version, 
 
 @pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
 @pytest.mark.parametrize('phase', ['truth', 'descriptor'])
-def test_masked_enter_rechecks_binding_after_game_lookup(version, phase):
+@pytest.mark.parametrize('change', ['binding', 'prompt'])
+def test_masked_enter_rechecks_binding_after_game_lookup(version, phase, change):
     invoked = []
 
     def prepare(p):
         widget = p.widgets['owned']
 
         def redirect():
-            widget.value = N(enter=lambda: invoked.append(widget.content))
+            if change == 'prompt':
+                label = p.renpy.exports.get_screen('custom_input').child.children[0]
+                label.text = ['Home?']
+            else:
+                widget.value = N(enter=lambda: invoked.append(widget.content))
 
         class Value:
             def __bool__(self):
@@ -1001,11 +1130,25 @@ def test_masked_enter_rechecks_binding_after_game_lookup(version, phase):
                 return lambda: invoked.append(widget.content)
         widget.value = Value()
 
-    p = scenario(version, prepare=prepare, masked=True)
+    def exercise(p):
+        p.ns['_vnf_execute_observation']()
+        if change == 'prompt':
+            p.ns['_vnf_input_after_draw']()
+            first, second = p.client.requests
+            assert second['id'] != first['id'] and second['prompt'] == 'Home?'
+            assert second['masked'] and 'abc123' not in repr(second)
+        return 'local answer'
+
+    p = scenario(version, prepare=prepare, masked=True, exercise=exercise)
     p.run()
     assert not invoked
-    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    receipt, = [e for e in p.client.events if e['type'] == 'input_resolved'
+                and e['request_id'] == p.client.requests[0]['id']]
+    assert receipt['input_nonce'] == 'once'
     assert not receipt['success'] and 'abc123' not in repr(receipt)
+    if change == 'prompt':
+        assert 'prompt changed' in receipt['reason']
+        assert 'Enter was not pressed' in receipt['reason']
 
 
 def test_unresolved_dotted_destination_never_compares_equal():
@@ -1027,6 +1170,23 @@ def test_unresolved_dotted_destination_never_compares_equal():
     widget = N(value=value, changed=value.set_text, action=None)
     delivery = {}
     assert check(widget, delivery)
+    assert not check(widget, delivery)
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+def test_native_input_detects_instance_override_of_enter(version):
+    check = scenario(version).ns['_vnf_input_callbacks_current']
+
+    class Value:
+        def enter(self):
+            pytest.fail("must not execute Enter while checking the binding")
+
+    value = Value()
+    widget = N(value=value, changed=None, action=None)
+    delivery = {}
+    assert check(widget, delivery)
+    assert check(widget, delivery)
+    value.enter = lambda: None
     assert not check(widget, delivery)
 
 

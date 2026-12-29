@@ -4129,6 +4129,33 @@ def test_snc_late_failure_never_replaces_newer_held_sample() -> None:
         assert [r["context"] for r in sent if r["type"] == "context" and not r.get("failed")] == ["second"]
 
 
+@pytest.mark.parametrize("newer_edge", [False, True])
+def test_snc_overflow_progress_keeps_sample_freshness_after_story_drains(newer_edge: bool) -> None:
+    from shim_spec_helpers import shim_outbox_client, wait_shim_outbox
+
+    with shim_outbox_client() as client:
+        with client._outbox_condition:
+            client._story_event_limit = client._outbox_limit = 1
+            client._queue_post("/event", dict(type="narration", text="First"))
+            client._queue_post("/event", dict(type="game_state", interactions=[]))
+            client._queue_post("/event", dict(type="progress_change", to="old"))
+            revision, epoch, held = client._republish_events[0]
+        wait_shim_outbox(lambda: not client._outbox and not client._story_event_items)
+
+        with client._outbox_condition:
+            client._story_event_limit = 2
+            if newer_edge:
+                client._queue_post("/event", dict(type="progress_change", to="new"))
+            assert client.take_snapshot_retry()
+            item, = client._outbox
+            if newer_edge:
+                assert item["data"]["to"] == "new" and item["delivery_policy"] == "story"
+            else:
+                assert item["data"]["_source_seq"] == held["_source_seq"]
+                assert item["delivery_policy"] == "observation"
+                assert item["sample"] == (revision, epoch)
+
+
 def test_snc_held_sample_is_not_resent_over_newer_one() -> None:
     from shim_spec_helpers import shim_outbox_client, wait_shim_outbox
 
@@ -4756,3 +4783,108 @@ def test_load_and_save_refusals_use_refusal_constructor(function: str, reason: s
         if kw.arg == "reason" and isinstance(kw.value, py_ast.Constant)
     }
     assert reason in built and reason_category(reason) == "refused"
+
+
+@pytest.mark.parametrize("version", WAIT_SDK)
+def test_mouse_only_dismiss_follows_reroute_and_modifier_passes_returns_true(version: str) -> None:
+    from shim_spec_helpers import advance_keyboard, advance_pause
+
+    mouse_only = {"dismiss": ["mouseup_1"], "button_select": ["mouseup_1"]}
+    p = wait_model(version)
+    advance_keyboard(p, mouse_only)
+
+    class Jump(Exception):
+        pass
+
+    p.ns["_VNF_CONTROL_EXCEPTIONS"] = p.ns["_VNF_CONTROL_EXCEPTIONS"] + (Jump,)
+
+    class RerouteRoot:
+        def event(self, ev, x, y, st):
+            raise Jump("caught")
+
+    with pytest.raises(Jump):
+        advance_pause(p, RerouteRoot())
+    assert [r["success"] for r in p.receipts] == [True]
+
+    p2 = wait_model(version)
+    advance_keyboard(p2, {"dismiss": ["shift_K_RETURN"], "button_select": ["mouseup_1"]})
+
+    class Passes:
+        def event(self, ev, x, y, st):
+            return None
+
+    assert advance_pause(p2, Passes()) is True
+
+
+def test_click_through_root_answering_branch_and_declined_release_unconfirmed_fields() -> None:
+    from shim_spec_helpers import Event, click_helpers
+
+    ns, *_ = click_helpers()
+
+    class IgnoreEvent(Exception):
+        pass
+
+    scene, focus_api = NS(focused=None), NS(argument=None)
+    context = NS(scene_lists=scene)
+    pg = NS(MOUSEBUTTONDOWN=5, MOUSEBUTTONUP=6, event=NS(Event=lambda kind, **f: Event(type=kind, **f)))
+    ns["renpy"] = NS(
+        game=NS(context=lambda: context),
+        display=NS(behavior=NS(pygame=pg), focus=focus_api, core=NS(IgnoreEvent=IgnoreEvent)),
+    )
+    focus = NS(x=0, y=0, w=10, h=10, arg=None)
+
+    class Answering:
+        def event(self, ev, x, y, st):
+            if ev.type == pg.MOUSEBUTTONDOWN:
+                raise IgnoreEvent()
+            return "value"
+
+    assert ns["_vnf_click_through_root"](object(), (Answering(), focus)) == (True, True, "value")
+
+    e = modal_engine()
+    root = e.add("owned_shop", label="Sell")
+    widget = root.child
+    e.ns["renpy"].display.behavior = NS(Button=type(widget), pygame=None)
+    e.ns["_vnf_button_event_overridden"] = lambda w: w is widget
+    e.ns["_vnf_click_root_target"] = lambda w, owner: ("root", "focus")
+    e.ns["_vnf_click_through_root"] = lambda w, target: (True, False, None)
+    receipts: list[dict] = []
+    push = e.ns["_vnf_client"].push_event
+
+    def record(event, *args, **kwargs):
+        receipts.append(event)
+        return push(event, *args, **kwargs)
+
+    e.ns["_vnf_client"].push_event = record
+    e.publish()
+    e.act("owned_shop:Sell")
+    final = [r for r in receipts if r.get("nonce") == "owned-act" and "success" in r][-1]
+    assert final["success"] is False and final["reason"] == "click_outcome_unconfirmed"
+    assert final["execution_applied"] is True and final["mutation_may_have_applied"] is True
+    assert final["retry_safe"] is False and "nothing happened" not in final["error"]
+
+
+def test_fault_after_partial_typing_reports_partial_outcome_and_redacts_text() -> None:
+    from shim_spec_helpers import _WidthInput, faulting_input_attempt
+
+    widget = _WidthInput(200)
+    delivery = {"accepted": True, "input_nonce": "n-1", "text": "Max", "submitted": False}
+    ns = load_shim_functions(
+        "_vnf_show_input_text",
+        "_vnf_constrain_input_text",
+        namespace={
+            "_vnf_find_input_widget": lambda: widget,
+            "_vnf_synthetic_input_req": None,
+            "_vnf_request": NS(input_delivery=delivery),
+            "renpy": NS(exports=NS(restart_interaction=lambda: None), display=NS(screen=NS())),
+        },
+    )
+    ns["_vnf_input_observation_current"] = lambda: True
+    assert ns["_vnf_show_input_text"]("Ma") is True
+    assert widget.content == "Ma" and widget.changes == ["Ma"]
+    events, _request, scope = faulting_input_attempt(delivery)[:3]
+    resolved, = [e for e in events if e["type"] == "input_resolved"]
+    assert resolved["success"] is False
+    assert "not entered" not in resolved["reason"] and "partly typed" in resolved["reason"]
+    assert "Max" not in repr(resolved) and "Ma" not in resolved["reason"]
+    assert scope.request_id is None

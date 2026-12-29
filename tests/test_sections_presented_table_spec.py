@@ -1680,3 +1680,358 @@ def test_spt_quiet_act_input_prompts_screen_choices_and_compact_label_disambigua
             assert label in str(handlers.handle_tool(ctx_mk, "state", {"brief": False, "format": fmt})["buttons"])
             tree_act(ctx_mk, abbrev, wait=False)
             assert tree_acted(ctx_mk) == ["nav-row"]
+
+
+def test_presented_table_round_trip_omits_unrecorded_and_rejects_non_dict() -> None:
+    from vnflight.presented_table import PresentedTable
+
+    value = {
+        "request_id": "r1",
+        "choices": ["Yes"],
+        "snapshot": {"s": 1},
+        "decision": {"target_occurrences": {"a": 1, "b": 2}},
+        "interactions": [{"id": "a"}],
+        "controls": [{"number": 1, "id": "a", "label": "A"}],
+    }
+    table = PresentedTable.from_dict(value)
+    assert table and table.as_dict() == value
+    assert "closed_sections" not in table.as_dict() and "delivered" not in table.as_dict()
+    recorded = dict(value, closed_sections=[], delivered=["a"])
+    assert PresentedTable.from_dict(recorded).as_dict() == recorded
+    for bad in (None, {}, ["not", "a", "table"]):
+        empty = PresentedTable.from_dict(bad)
+        assert not empty and empty.controls is None and empty.delivers({"id": "a"}) is None
+
+
+def test_presented_table_deferred_info_retract_clear_and_frozen_reader() -> None:
+    import threading
+    from types import SimpleNamespace as NS
+    from vnflight import presented_table as pt
+    from vnflight.presented_table import PresentedTable
+
+    raw_table = {
+        "request_id": "r1",
+        "choices": ["Yes"],
+        "snapshot": {"s": 1},
+        "decision": {"target_occurrences": {"a": 1, "b": 2}},
+        "interactions": [{"id": "a"}],
+        "controls": [{"number": 1, "id": "a", "label": "A"}],
+    }
+    ctx = NS(client=NS(presented_decision=dict(raw_table)), _presentation_lane_epoch=0, _presentation_owner_lock=threading.Lock())
+    reply = {"ok": True, "pending": "1: Yes", "buttons": "--- MAP ---", "controls": [1], "wait": {"buttons": "x", "story": "s"}, "story": "line"}
+    assert pt.publish(ctx, reply, kind="deferred") == {"ok": True, "wait": {"story": "s"}, "story": "line"}
+    assert pt.publish(ctx, reply, kind="info") is reply
+    assert ctx.client.presented_decision == raw_table
+
+    ctx_sec = NS(
+        client=NS(
+            presented_decision=dict(raw_table),
+            last_request_id="r1",
+            last_choices=["Yes"],
+            last_actionable_snapshot={"s": 1},
+            last_shown_decision={"kept": True},
+        ),
+        _presentation_lane_epoch=0,
+        _presentation_owner_lock=threading.Lock(),
+    )
+    sec_reply = {"buttons": "--- LIST ---", "_sections_table": None}
+    assert pt.publish(ctx_sec, sec_reply, kind="sections", epoch=0) is sec_reply
+    assert "_sections_table" not in sec_reply and ctx_sec.client.presented_decision is None
+    assert (ctx_sec.client.last_request_id, ctx_sec.client.last_choices, ctx_sec.client.last_actionable_snapshot) == (None, None, None)
+    assert ctx_sec.client.last_shown_decision == {"kept": True}
+
+    ctx_comp = NS(
+        client=NS(presented_decision=dict(raw_table), last_request_id="r1"),
+        _presentation_lane_epoch=0,
+        _presentation_owner_lock=threading.Lock(),
+    )
+    tok = pt._COMPOSING_ACT_RESPONSE.set(1)
+    try:
+        comp_reply = {"pending": "1: No", "_pending_raw": {"id": "r2", "choices": ["No"]}}
+        pt.publish(ctx_comp, comp_reply, kind="act")
+        pt.publish(ctx_comp, comp_reply, kind="read")
+    finally:
+        pt._COMPOSING_ACT_RESPONSE.reset(tok)
+    assert ctx_comp.client.presented_decision == raw_table and ctx_comp.client.last_request_id == "r1"
+
+    cl_ret = NS(presented_decision=dict(raw_table), last_shown_decision={"new": 1}, last_request_id="r", last_choices=[], last_actionable_snapshot={})
+    pt.retract_published(cl_ret, {"old": 1})
+    assert cl_ret.presented_decision is None and cl_ret.last_shown_decision == {"old": 1}
+    assert (cl_ret.last_request_id, cl_ret.last_choices, cl_ret.last_actionable_snapshot) == (None, None, None)
+
+    cl_bind = NS(last_request_id="r", last_choices=["a"], last_actionable_snapshot={"s": 1})
+    pt.clear_binding(cl_bind, pt.AWAITING_SUCCESSOR)
+    assert cl_bind.last_request_id == pt.AWAITING_SUCCESSOR and cl_bind.last_choices is None
+
+    cl_rd = NS(presented_decision=dict(raw_table))
+    assert pt.read_table(cl_rd).request_id == "r1"
+    assert pt.read_table(cl_rd, frozen=dict(raw_table, request_id="r9")).request_id == "r9"
+    assert not pt.read_table(NS())
+
+    closed = [{"cat": "list", "section": "LIST", "members": [{"number": 7, "id": None, "label": "Alpha"}, {"number": 8, "id": "b", "label": "Beta"}]}]
+    closed_table = PresentedTable.from_dict(dict(raw_table, closed_sections=closed))
+    assert closed_table.closed_entry(number=7)["section"] == "LIST"
+    assert closed_table.closed_entry(number=1) is None
+    assert closed_table.closed_entry(row={"id": "b"})["section"] == "LIST"
+    refusal = pt.closed_section_refusal(closed_table.closed_entry(number=7), "7")
+    assert refusal["reason"] == "section_closed" and '"LIST"' in refusal["error"]
+
+
+def test_unverified_restore_keeps_rendered_epoch_and_fence_without_table() -> None:
+    from types import SimpleNamespace as NS
+    from vnflight.presented_table import restore_shown_decision, shown_decision_snapshot
+
+    shown = {"request_id": "r1", "decision": {"kind": "screen", "seq": 4}}
+    saved = shown_decision_snapshot(NS(presented_decision=shown, last_shown_decision=shown["decision"], last_rendered_epoch=("game-1", 0)))
+    client = NS(instance_id="game-2", _instance_reset_generation=0)
+    restore_shown_decision(client, saved, verified=False)
+    assert client.presented_decision is None
+    assert client.last_shown_decision == shown["decision"]
+    assert client.last_rendered_epoch == ("game-1", 0)
+    with pytest.raises(ValueError):
+        restore_shown_decision(client, dict(saved, presented_decision=["not", "a", "table"]))
+
+
+@pytest.mark.parametrize("change", ["label", "order", "missing"])
+def test_decorated_screen_menu_refuses_label_order_and_missing_changes(change: str) -> None:
+    from vnflight import presented_table
+    from vnflight.format import choice_line_suffix
+
+    rows = [
+        {"label": "HABITAT", "annotation": "Canteen & quarters"},
+        {"label": "STORAGE", "annotation": "Requisitions"},
+        {"label": "LAB (current)", "annotation": "ARIA station", "is_selected": True},
+        {"label": "COMMS", "tooltip": "Antenna array"},
+    ]
+    interactions = [
+        {
+            "id": "map:" + row["label"],
+            "source": "button",
+            "type": "choice",
+            "screen": "station_map",
+            "display_label": row["label"],
+            "index": idx,
+            "action_strs": [f"Return value={idx}"],
+        }
+        for idx, row in enumerate(rows, 1)
+    ]
+    shown = [f"  {idx}: {row['label']}{choice_line_suffix(row, idx)}" for idx, row in enumerate(rows, 1)]
+    if change == "label":
+        shown[0] = shown[0].replace("HABITAT", "HANGAR")
+    elif change == "order":
+        shown[0], shown[1] = shown[1], shown[0]
+    else:
+        shown = shown[:-1]
+    rendered = {
+        "pending": "--- CHOICE REQUIRED ---\n" + "\n".join(shown),
+        "_data": {
+            "_pending_raw": {"id": "", "choices": [dict(row, id="map:" + row["label"]) for row in rows]},
+            "_presentation": {"snapshot": {"screen": {"interactions": interactions}}, "decision": {"request_id": None}},
+        },
+    }
+    assert presented_table.screen_choice_binding(rendered) is None
+
+
+def test_displayed_labels_match_decorated_named_menu_and_consumed_menu_not_rebound() -> None:
+    from types import SimpleNamespace as NS
+    from vnflight.format import choice_line_suffix
+
+    attitudes = [
+        {"index": 1, "label": "I was hoping you'd tell me.", "annotation": "friendly"},
+        {"index": 2, "label": "Leave.", "is_selected": True},
+        {"index": 3, "label": "Ask about the bridge.", "disabled": True},
+    ]
+    shown = [f"  {row['index']}: {row['label']}{choice_line_suffix(row, row['index'])}" for row in attitudes if not row.get("disabled")]
+    raw = {"id": "r1", "type": "choice", "choices": [dict(row) for row in attitudes]}
+    rendered = {"pending": "--- CHOICE REQUIRED ---\n" + "\n".join(shown), "_data": {"_pending_raw": raw, "pending": raw}}
+    assert handlers._displayed_pending_labels(rendered["_data"]["_pending_raw"]) == handlers._formatted_pending_labels(rendered)
+
+    client = NS(last_request_id="r1", last_choices=None, last_actionable_snapshot=None, _acted_request_id=None, state=lambda: {})
+    handlers._bind_returned_pending(NS(client=client), rendered, acted_request_id="r1")
+    assert "pending" not in rendered and rendered.get("_stale_pending_suppressed") is True
+    assert client.last_request_id != "r1"
+
+
+def test_native_menu_lists_hud_buttons_under_other_section() -> None:
+    from vnflight.format import build_state_data, format_state_text
+
+    request = {
+        "type": "choice_request",
+        "id": "menu-1",
+        "choices": [{"id": "1", "label": "Stay"}, {"id": "2", "label": "Go"}],
+        "interactions": [
+            {"id": "1", "source": "choice", "type": "choice", "display_label": "Stay", "index": 1},
+            {"id": "2", "source": "choice", "type": "choice", "display_label": "Go", "index": 2},
+        ],
+    }
+    hud = {
+        "id": "observatory_hud:Settings",
+        "source": "button",
+        "type": "other",
+        "display_label": "Settings",
+        "screen": "observatory_hud",
+        "index": 3,
+        "disabled": False,
+        "action_strs": ["ToggleScreen"],
+    }
+    game = {
+        "type": "game_state",
+        "choice_request_id": "menu-1",
+        "interactions": request["interactions"] + [hud],
+        "screen_buttons": [{"label": "Settings", "id": "observatory_hud:Settings", "screen": "observatory_hud", "index": 3, "action_strs": ["ToggleScreen"]}],
+    }
+    text = handlers.render_tool_result_text(format_state_text(build_state_data({"game_state": game, "pending_request": request, "status": "playing"})))
+    assert "1: Stay" in text and "2: Go" in text
+    assert "--- OTHER ---\n  3: Settings" in text
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "quiet", "debug"])
+@pytest.mark.parametrize("by", ["auto", "number", "label"])
+@pytest.mark.parametrize("tab", ["1", "1\u200b", "\u200e1", "[1]", "1."])
+def test_compact_digit_tabs_are_labels_only_when_displayed(fmt: str, by: str, tab: str) -> None:
+    from host_spec_helpers import MockClient
+
+    def _btn(label: str, cat: str, idx: int) -> dict[str, Any]:
+        return {
+            "id": "shop:" + label,
+            "label": label,
+            "display_label": label,
+            "screen": "shop",
+            "source": "button",
+            "type": "other",
+            "index": idx,
+            "category": cat,
+            "_category": cat,
+            "actions": ["SetField"],
+            "action_strs": ["SetField"],
+        }
+
+    buttons = [_btn(tab, "navigation", 1), _btn("2", "navigation", 2), _btn("Buy", "other", 3), _btn("Leave", "other", 4)]
+    client = MockClient()
+    client._state = {
+        "status": "running",
+        "screen": {"screens": ["shop"], "buttons": buttons},
+        "game_state": {"interactions": buttons, "screen_buttons": buttons},
+    }
+    client._game_state = client._state["game_state"]
+    client._act_result = {"ok": True, "success": True, "execution_applied": True}
+    ctx = handlers.HandlerContext(client=client, output_format=fmt)
+    handlers.handle_tool(ctx, "state", {})
+    result = handlers.handle_tool(ctx, "act", {"target": "1", "by": by, "wait": False})
+    submissions = [value for name, value in client.calls if name == "act"]
+    if by == "auto" and fmt != "quiet":
+        assert submissions == [] and result.get("reason") == "ambiguous_digit_target"
+        assert len(result["ambiguous_controls"]) == 2
+    else:
+        assert submissions == ["shop:" + tab if by == "label" else "shop:Buy"]
+
+
+@pytest.mark.parametrize("label", ["Copper lever", "Use: Copper lever", "1: Copper lever"])
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_visible_compact_label_matches_bare_copper_in_text_and_json(label: str, fmt: str) -> None:
+    from host_spec_helpers import MockClient, MockWaitResult, _scraped_button_state
+
+    page = {
+        "status": "running",
+        "game_state": {
+            "screen_buttons": [
+                {"id": "nav-test-id", "label": label, "screen": "store", "_category": "navigation", "actions": ["SetField"]},
+                {"id": "help", "label": "Help", "screen": "store", "_category": "other", "actions": ["SetField"]},
+            ]
+        },
+    }
+    raw = _scraped_button_state(page)
+    client = MockClient()
+    client.presented_decision = None
+    client._state = raw
+    client._game_state = raw["game_state"]
+    client._wait_result = MockWaitResult()
+    client._act_result = {"ok": True, "success": True, "execution_applied": True}
+    client.state()
+    ctx = handlers.HandlerContext(client=client)
+    reply = handlers.handle_tool(ctx, "state", {"brief": False, "format": fmt})
+    assert label in str(reply["buttons"])
+    handlers.handle_tool(ctx, "act", {"target": "Copper", "wait": False})
+    assert [v for n, v in client.calls if n == "act"] == ["nav-test-id"], reply["buttons"]
+
+
+@pytest.mark.parametrize("with_input", [False, True])
+@pytest.mark.parametrize("annotated", [False, True])
+def test_hidden_navigation_cannot_borrow_annotation_with_or_without_input(
+    with_input: bool, annotated: bool
+) -> None:
+    from host_spec_helpers import MockClient, MockWaitResult, _scraped_button_state
+
+    visible: dict[str, Any] = {"id": "visible", "label": "Inspect", "screen": "panel", "_category": "other", "actions": ["Return"]}
+    if annotated:
+        visible["annotation"] = "Copper lever"
+    hidden = {
+        "id": "navigation-item",
+        "label": "Inspect \u2014 Copper lever",
+        "screen": "panel",
+        "_category": "navigation",
+        "aliases": ["Service passage"],
+        "actions": ["SetField"],
+    }
+    raw_in: dict[str, Any] = {"status": "running", "game_state": {"screen_buttons": [visible, hidden]}}
+    if with_input:
+        raw_in["pending_request"] = {"type": "input_request", "id": "name-1", "prompt": "Your name?"}
+    raw = _scraped_button_state(raw_in)
+    client = MockClient()
+    client.presented_decision = None
+    client._state = raw
+    client._game_state = raw["game_state"]
+    client._pending = raw.get("pending_request")
+    client._wait_result = MockWaitResult(pending=client._pending)
+    client._act_result = {"ok": True, "success": True, "execution_applied": True}
+    client.state()
+    ctx = handlers.HandlerContext(client=client)
+    result = handlers.handle_tool(ctx, "wait", {"timeout": 1, "format": "quiet"})
+    assert "Inspect" in result["buttons"] and "NAVIGATION" not in result["buttons"]
+    assert {r["id"] for r in result["controls"]} == {"visible"}
+    if with_input:
+        assert "Your name?" in result["pending"], result.get("pending")
+    handlers.handle_tool(ctx, "act", {"target": "Service", "wait": False})
+    assert [v for n, v in client.calls if n == "act"] == []
+
+
+@pytest.mark.parametrize("section,label,category", [("INFO", "Map legend", "info"), ("OTHER", "Check map", "other")])
+def test_pinned_choice_beside_separate_info_or_other_section(section: str, label: str, category: str) -> None:
+    from host_spec_helpers import MockClient, MockWaitResult, _state_with_decision
+    from vnflight.decision import decision_interactions
+
+    raw_in = {
+        "status": "running",
+        "pending_request": {"type": "choice_request", "id": "menu", "choices": ["Enter", "Leave"]},
+        "game_state": {
+            "choices": ["Enter", "Leave"],
+            "interactions": [],
+            "screen_buttons": [
+                {
+                    "label": label,
+                    "id": "map-row",
+                    "screen": "map",
+                    "_category": category,
+                    "actions": ["NullAction" if category == "info" else "Show"],
+                }
+            ],
+        },
+    }
+    raw = _state_with_decision(raw_in)
+    client = MockClient()
+    client.presented_decision = None
+    client._state = raw
+    client._game_state = raw["game_state"]
+    client._pending = raw.get("pending_request")
+    client._wait_result = MockWaitResult(pending=client._pending)
+    client._act_result = {"ok": True, "success": True, "execution_applied": True}
+    client.state()
+    ctx = handlers.HandlerContext(client=client)
+    pinned = [r for r in decision_interactions(ctx.client._state) if r.get("_request_only")]
+    assert len(pinned) == 2, pinned
+    page = handlers.handle_tool(ctx, "state", {})
+    assert "1: Enter" in page["pending"] and label not in (page.get("buttons") or "")
+    part = handlers.handle_tool(ctx, "sections", {"show": section})
+    assert label in part["buttons"] and "pending" not in part
+    handlers.handle_tool(ctx, "act", {"target": "1", "wait": False})
+    assert [v for n, v in client.calls if n == "act"] == [1]

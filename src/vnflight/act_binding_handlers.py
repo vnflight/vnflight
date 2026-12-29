@@ -26,6 +26,7 @@ from .delivery_ownership import (
     ActionDeliveryOwnership,
     _DECISION_EVENT_TYPES,
     row_shown_in_story_order,
+    stream_drained,
 )
 from .format import (
     _normalize_label,
@@ -137,8 +138,7 @@ def _finish_stream_reply(ctx, result):
     process = result.get("process") or getattr(ctx.client, "_stream_process", None)
     outage = (result.get("reason") == "bridge_unavailable" or result.get("_outage_reported")
               or result.get("observation_error") == "bridge_unreachable")
-    drained = getattr(ctx.client, "_stream_closed_seen", False) is True
-    if outage and drained and process in ("gone", "exiting"):
+    if outage and stream_drained(ctx.client) and process in ("gone", "exiting"):
         # A transport failure cannot reopen the already closed stream.
         result.update(stream_closed=True, process=process)
         if result.get("reason") == "bridge_unavailable":

@@ -2611,6 +2611,11 @@ def test_ct29_client_caller_seams_action_in_flight_input_probe_and_load_override
         })
         shim.push_request({"id": "inp-new", "type": "input_request", "prompt": "New?"})
         client.last_request_id = "inp-new"
+        # A question that no read returned is not this answer's target.
+        unseen = client.input_text("Fresh", wait=False, timeout=1.0)
+        assert unseen.get("accepted") is not True and not unseen.get("input_pending"), unseen
+        assert shim.poll_action("inp-new") is None
+        assert client.pending()["id"] == "inp-new"
         res_probe = client.input_text("Fresh", wait=False, timeout=1.0)
         assert res_probe["request_id"] == "inp-new" and res_probe["input_pending"] is True
 
@@ -4306,3 +4311,40 @@ def test_http_malformed_nonce_rejection_allows_fresh_string_123_and_replays_fail
         assert shim_peer.poll_command() is None
     finally:
         transport.close()
+
+
+def test_wait_reports_reservation_pending_only_after_own_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    import vnflight.client as client_module
+    from vnflight.client import BridgeClient, RESERVATION_PENDING_MESSAGE
+
+    client = BridgeClient("http://127.0.0.1:1")
+    client._bridge_up = True
+    now = [100.0]
+    polls: list[Any] = []
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def poll(*, timeout: float = 0, **kwargs: Any) -> list[dict[str, Any]]:
+        polls.append(timeout)
+        now[0] += 0.01
+        client.last_http_status, client.last_http_error = 409, "reservation_not_claimed"
+        return []
+
+    monkeypatch.setattr(
+        client_module,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=sleep,
+            strftime=lambda *a: "00:00:00",
+            time=lambda: now[0],
+        ),
+    )
+    monkeypatch.setattr(client, "poll", poll)
+    monkeypatch.setattr(client, "_get", lambda path, **kwargs: (200, {}))
+    result = client.wait(timeout=5)
+    assert result.transaction["reason"] == "reservation_pending"
+    assert result.transaction["error"] == RESERVATION_PENDING_MESSAGE
+    assert now[0] - 100.0 >= 5 - 0.6 and len(polls) > 1

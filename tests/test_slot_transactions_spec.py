@@ -4093,3 +4093,697 @@ def test_recover_transport_retry_never_claims_unperformed_retry(report: dict[str
     assert result["reason"] == reason and action_outcome(result) == "refused"
     assert result["message"] == transport_health(report)["message"]
     assert "retried" in render_tool_text("recover_transport", result) or report["state"] == "healthy"
+
+
+def _apply_elapsed_act(state: GameState, nonce: str = "first") -> dict[str, Any]:
+    state.set_pending_request({"type": "choice_request", "id": f"menu-{nonce}", "choices": ["Go", "Stay"]})
+    ok, msg, _ = state.submit_command_with_ack(
+        {
+            "name": "act",
+            "nonce": nonce,
+            "reset_generation": state.reset_generation,
+            "args": {"index": 1, "decision": state.get_state()["decision"]},
+        }
+    )
+    assert ok, msg
+    assert state.consume_command()["nonce"] == nonce
+    state.push_event(
+        {"type": "command_result", "command": "act", "nonce": nonce, "success": True, "resolved_as": "choice", "label": "Go"}
+    )
+    return state._act_transactions[nonce]
+
+
+@pytest.mark.parametrize("jump", [-3600, 3600])
+@pytest.mark.parametrize("kind", ["click", "drag"])
+def test_render_observation_timeout_follows_elapsed_time_across_clock_jumps(
+    monkeypatch: pytest.MonkeyPatch, jump: int, kind: str
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(0.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState()
+    try:
+        record = _apply_elapsed_act(state)
+        if kind == "drag":
+            record.update(operation="drag", drag_render_pending=True)
+        else:
+            record.update(
+                resolved_as="button",
+                interaction_type="input",
+                click_executed=True,
+                click_render_pending=True,
+                click_render_floor=("shim", 1, 0),
+            )
+        clock.epoch += jump
+        assert state.get_action_transaction("first")["transaction_state"] == "applied"
+        clock.advance(state._CLICK_RENDER_OBSERVATION_TIMEOUT + 0.1)
+        result = state.get_action_transaction("first")
+        assert result["transaction_state"] == "failed"
+        assert result["observation_unconfirmed"] and not result["retry_safe"]
+        assert result["observation_reason"] == "render_observation_timeout"
+    finally:
+        state._durability.close()
+
+
+@pytest.mark.parametrize("jump", [-3600, 3600])
+def test_heartbeat_at_elapsed_origin_is_live_and_expires_after_idle(
+    monkeypatch: pytest.MonkeyPatch, jump: int
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(0.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState()
+    try:
+        assert state.consume_command() is None
+        clock.epoch += jump
+        assert state._shim_heartbeat_alive_locked(clock.elapsed)
+        clock.advance(state._ACTION_APPLIED_IDLE_TTL + 0.1)
+        assert not state._shim_heartbeat_alive_locked(clock.elapsed)
+    finally:
+        state._durability.close()
+
+
+def test_recovery_restarts_live_settle_wait_with_outcome_without_reusing_old_clock_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(2000000.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(storage_dir=str(tmp_path))
+    state.configure_identity(1, "owned-clock", 1234)
+    record = _apply_elapsed_act(state)
+    state.set_pending_request({"type": "choice_request", "id": "next", "choices": ["On"]})
+    original_epoch = record["applied_at"]
+    state._durability.close()
+
+    clock.elapsed, clock.epoch = 0.0, clock.epoch + 3600
+    restored = GameState(storage_dir=str(tmp_path))
+    try:
+        restored.configure_identity(1, "owned-clock", 1234)
+        early = restored.get_action_transaction("first")
+        assert early["transaction_state"] == "applied" and not early.get("admission_open")
+        assert early["applied_at"] == original_epoch
+        clock.epoch -= 7200
+        clock.advance(restored._ACTION_SETTLE_GRACE + 0.1)
+        late = restored.get_action_transaction("first")
+        assert late["transaction_state"] == "settled"
+    finally:
+        restored._durability.close()
+
+
+@pytest.mark.parametrize("gameplay", [False, True])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_context_samples_never_infer_an_ending(tmp_path: Path, gameplay: bool, enabled: Any) -> None:
+    state = GameState(storage_dir=str(tmp_path))
+    try:
+        state.configure_identity(1, "synthetic-context", 0)
+        state.update_config({"infer_endings": enabled})
+        state.push_event({"type": "game_started"})
+        state.push_event({"type": "context", "context": "in_game"})
+        if gameplay:
+            state.push_event({"type": "narration", "text": "Story"})
+        state.push_event({"type": "context", "context": "main_menu"})
+        kinds = [e["type"] for e in state.get_transcript()]
+        assert "ending" not in kinds and "left_to_title" not in kinds
+        assert state.get_state()["status"] != "ended"
+        assert state._title_hold is False
+    finally:
+        state._close_log()
+        state._durability.close()
+
+
+def test_late_confirmation_recovers_transient_event_journal_sync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vnflight.jsonl_store import JsonlStore
+
+    state = GameState(storage_dir=str(tmp_path))
+    try:
+        state.configure_identity(1, "synthetic-sync", 0)
+        state.set_pending_request({"type": "choice_request", "id": "menu", "choices": ["Go", "Stay"]})
+        ok, msg, _ = state.submit_command_with_ack(
+            {"name": "act", "nonce": "late", "reset_generation": state.reset_generation, "args": {"index": 1, "decision": state.get_state()["decision"]}}
+        )
+        assert ok, msg
+        assert state.consume_command()["nonce"] == "late"
+        state.push_event({"type": "narration", "text": "Unread"})
+        assert state.reset()
+        real_sync = JsonlStore.sync
+        attempts: list[bool] = []
+
+        def fail_once(stream):
+            attempts.append(True)
+            if len(attempts) == 1:
+                raise OSError("temporary journal failure")
+            real_sync(stream)
+
+        monkeypatch.setattr(JsonlStore, "sync", staticmethod(fail_once))
+        state.push_event({"type": "command_result", "command": "act", "nonce": "late", "success": True})
+        assert len(attempts) >= 2
+        live = state.get_action_transaction("late")
+        assert [e["type"] for e in live["events"]] == ["narration", "command_result"]
+        assert not state._transaction_event_backlog
+    finally:
+        state._close_log()
+        state._durability.close()
+
+    restored = GameState(storage_dir=str(tmp_path))
+    try:
+        restored.configure_identity(1, "synthetic-sync", 0)
+        assert restored.get_action_transaction("late")["events"] == live["events"]
+    finally:
+        restored._close_log()
+        restored._durability.close()
+
+
+@pytest.mark.parametrize("inferred", [False, True])
+@pytest.mark.parametrize("interaction_type", ["choice", "nav"])
+def test_title_return_preserves_action_ownership_ended_and_restart_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inferred: bool, interaction_type: str
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(1000.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(storage_dir=str(tmp_path))
+    try:
+        state.configure_identity(1, "synthetic-title", 0)
+        _apply_elapsed_act(state, nonce="ending")
+        state._act_transactions["ending"]["interaction_type"] = interaction_type
+        state.push_event({"type": "choice_resolved", "request_id": "menu-ending", "index": 0})
+        if inferred:
+            state.push_event({"type": "ending", "basis": "inferred", "adapter_declared": False})
+        state.push_event({"type": "left_to_title"})
+        state.push_event({"type": "game_state", "interactions": [{"kind": "button", "label": "Start"}]})
+        live = state.get_action_transaction("ending")
+        returns = [e for e in live["events"] if e["type"] == "left_to_title"]
+        assert len(returns) == 1 and returns[0]["action_id"] == live["action_id"]
+        endings = [e for e in live["events"] if e["type"] == "ending"]
+        assert len(endings) == int(inferred)
+        assert all(e["action_id"] == live["action_id"] for e in endings)
+        assert live["ended"] is True
+        record = state._act_transactions["ending"]
+        assert record["settle_observed"] is True and record.get("settle_observed_by") != "attributed_state_change"
+        clock.elapsed = 1000.74
+        assert state._transaction_holds_admission_locked(record)
+        clock.elapsed = 1000.76
+        assert not state._transaction_holds_admission_locked(record)
+    finally:
+        state._close_log()
+        state._durability.close()
+
+    restored = GameState(storage_dir=str(tmp_path))
+    try:
+        restored.configure_identity(1, "synthetic-title", 0)
+        assert restored.get_action_transaction("ending")["events"] == live["events"]
+        assert restored.get_action_transaction("ending")["ended"] is True
+    finally:
+        restored._close_log()
+        restored._durability.close()
+
+
+@pytest.mark.parametrize("offloaded", [False, True])
+def test_generic_command_cannot_borrow_retained_act_nonce(offloaded: bool) -> None:
+    state = GameState()
+    if offloaded:
+        state._offloaded_transaction_nonces["original"] = None
+    else:
+        state._act_transactions["original"] = {"action_nonce": "original"}
+    accepted, _, ack = state.submit_command_with_ack({"name": "save", "nonce": "original", "args": {"slot": "owned-only"}})
+    assert not accepted and ack["reason"] == "nonce_family_mismatch"
+    assert not state.pending_commands
+
+
+def test_late_act_receipt_cannot_retire_another_command_family() -> None:
+    state = GameState()
+    state.set_pending_request({"type": "choice_request", "id": "menu", "choices": ["Continue"]})
+    act = {
+        "name": "act",
+        "nonce": "shared",
+        "reset_generation": state.reset_generation,
+        "args": {"index": 1, "decision": state.get_state()["decision"]},
+    }
+    assert state.submit_command_with_ack(act)[0]
+    assert state.consume_command()["name"] == "act"
+    state.pending_commands.append({"name": "save", "nonce": "shared", "args": {"slot": "owned-only"}})
+    state.push_event({"type": "command_result", "command": "act", "nonce": "shared", "success": True})
+    assert [cmd["name"] for cmd in state.pending_commands] == ["save"]
+
+
+@pytest.mark.parametrize("sweep,age", [(True, 301), (False, 301), (False, 299)])
+def test_follower_expiry_survives_promotion_across_sweep_and_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sweep: bool, age: int
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(2000.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState(str(tmp_path))
+    try:
+        first = {
+            "name": "progress",
+            "nonce": "head",
+            "args": {},
+            "instance_id": state.instance_id,
+            "reset_generation": state.reset_generation,
+            "command_replay_epoch": state._command_replay_epoch,
+        }
+        assert state.submit_command_with_ack(first)[0]
+        assert state.consume_command() == first
+        second = {
+            "name": "advance",
+            "nonce": "follower",
+            "args": {},
+            "instance_id": state.instance_id,
+            "reset_generation": state.reset_generation,
+            "command_replay_epoch": state._command_replay_epoch,
+        }
+        assert state.submit_command_with_ack(second)[0]
+        clock.advance(age)
+        if sweep:
+            assert state.consume_command() == first
+        state.push_event({"type": "command_result", "command": "progress", "nonce": "head", "success": True, "execution_pending": False})
+        returned = state.consume_command()
+        if age >= 300:
+            assert returned is None
+            receipt = state.observe_command_result({"name": "advance", "nonce": "follower"})[2]
+            assert receipt["command_result"]["reason"] == "queue_expired_before_dispatch"
+        else:
+            assert returned == second
+    finally:
+        state._close_log()
+        state._durability.close()
+
+
+@pytest.mark.parametrize("churn,boundary", [(64, True), (65, True), (65, False)])
+def test_native_completion_corrects_retired_deferred_command_with_or_without_boundary(
+    tmp_path: Path, churn: int, boundary: bool
+) -> None:
+    state = GameState(str(tmp_path))
+    try:
+        def _submit(name: str, nonce: str) -> dict[str, Any]:
+            cmd = {
+                "name": name,
+                "nonce": nonce,
+                "args": {},
+                "instance_id": state.instance_id,
+                "reset_generation": state.reset_generation,
+                "command_replay_epoch": state._command_replay_epoch,
+            }
+            assert state.submit_command_with_ack(cmd)[0]
+            return cmd
+
+        first = _submit("inventory_scan", "original")
+        assert state.consume_command() == first
+        state.push_event({"type": "command_result", "command": "inventory_scan", "nonce": "original", "success": True, "execution_pending": True})
+        for idx in range(churn):
+            other = _submit("progress", str(idx))
+            assert state.consume_command() == other
+            state.push_event({"type": "command_result", "command": "progress", "nonce": str(idx), "success": True, "execution_pending": False})
+        query = {"name": "inventory_scan", "nonce": "original"}
+        assert state.observe_command_result(query)[2]["command_result"]["execution_pending"]
+        if boundary:
+            state.push_event({"type": "game_resumed", "reason": "rollback"})
+            assert state.observe_command_result(query)[2]["command_result"]["outcome_unconfirmed"]
+        seq = state.event_counter
+        state.push_event({"type": "command_result", "command": "inventory_scan", "nonce": "original", "success": True, "execution_pending": False})
+        receipt = state.observe_command_result(query)[2]["command_result"]
+        assert receipt["success"] and not receipt.get("execution_pending")
+        assert state.event_counter == seq + 1
+    finally:
+        state._close_log()
+        state._durability.close()
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_title_boundary_survives_reset_and_yields_to_real_load_result(tmp_path: Path, handoff: bool) -> None:
+    state = GameState(str(tmp_path))
+    try:
+        cmd = {
+            "name": "load",
+            "nonce": "dispatched",
+            "args": {},
+            "instance_id": state.instance_id,
+            "reset_generation": state.reset_generation,
+            "command_replay_epoch": state._command_replay_epoch,
+        }
+        assert state.submit_command_with_ack(cmd)[0]
+        assert state.consume_command() == cmd
+        if handoff:
+            state.push_event({"type": "command_result", "command": "load", "nonce": "dispatched", "success": True, "execution_pending": True})
+            assert not state.pending_commands
+        state.push_event({"type": "left_to_title"})
+        assert state.reset()
+        records = state.get_state()["restoration_invalidations"]
+        assert any(r["command_nonce"] == "dispatched" and r["dispatch_started"] for r in records)
+        state.push_event(
+            {"type": "command_result", "command": "load", "nonce": "dispatched", "success": False, "reason": "load_declined", "error": "Declined"}
+        )
+        assert not any(r["command_nonce"] == "dispatched" for r in state.get_state()["restoration_invalidations"])
+    finally:
+        state._close_log()
+        state._durability.close()
+
+
+def test_receipt_and_unfinished_command_pins_remain_bounded() -> None:
+    state = GameState()
+    state._MAX_COMMAND_NONCES = 2
+    state._MAX_COMMAND_RESULT_NONCES = 3
+    state._MAX_PENDING_COMMANDS = 4
+    for idx in range(12):
+        nonce = f"completed-{idx}"
+        assert state.submit_command({"name": "set", "nonce": nonce, "args": {"key": "typing_speed", "value": 100}})[0]
+        assert state.consume_command()["nonce"] == nonce
+        state.push_event({"type": "command_result", "command": "set", "nonce": nonce, "success": True, "value": 100})
+        assert len(state._delivered_command_result_nonces) <= 3
+        assert set(state._delivered_command_result_nonces) <= set(state._recent_command_nonces)
+        assert len(state._recent_command_nonces) <= 7
+    for idx in range(4):
+        assert state.submit_command({"name": "advance", "nonce": f"unfinished-{idx}"})[0]
+    assert state.consume_command()["nonce"] == "unfinished-0"
+    assert state.consume_command() is None
+    assert not state.submit_command({"name": "advance", "nonce": "overflow"})[0]
+    assert len(state._recent_command_nonces) == 7
+    assert all(f"unfinished-{idx}" in state._recent_command_nonces for idx in range(4))
+
+
+def test_churn_preserves_back_receipt_and_timeline_identity() -> None:
+    state = GameState()
+    state._MAX_COMMAND_NONCES = 1
+    assert state.submit_command_with_ack({"name": "back", "nonce": "back"})[0]
+    native = state.consume_command()
+    state.push_event(
+        {
+            "type": "command_result",
+            "command": "back",
+            "nonce": "back",
+            "success": True,
+            "instance_id": native["instance_id"],
+            "reset_generation": native["reset_generation"],
+            "presentation_ready": True,
+            "context": {"context": "in_game"},
+            "screen_content": {"screens": ["story"]},
+            "game_state": {"interactions": []},
+            "pending_request": None,
+        }
+    )
+    for nonce in ("second", "third"):
+        assert state.submit_command({"name": "set", "nonce": nonce, "args": {"key": "typing_speed", "value": 100}})[0]
+        assert state.consume_command()["nonce"] == nonce
+        state.push_event({"type": "command_result", "command": "set", "nonce": nonce, "success": True, "value": 100})
+    command = {"name": "back", "nonce": "back"}
+    success, _, ack = state.submit_command_with_ack(command)
+    assert success and ack["command_result"]["presentation_ready"]
+    assert not state.pending_commands
+    state.push_event({"type": "game_resumed", "reason": "rollback"})
+    success, message, _ = state.submit_command_with_ack(command)
+    assert not success and "superseded game timeline" in message
+    assert not state.pending_commands
+
+
+def test_retained_nonce_reads_result_before_expired_window_guard(tmp_path: Path) -> None:
+    game = GameState(storage_dir=str(tmp_path))
+    try:
+        def _env(nonce: str) -> dict[str, Any]:
+            snap = game.get_state()
+            return {
+                "name": "set",
+                "args": {"setting": "owned-fixture", "value": 1},
+                "nonce": nonce,
+                "instance_id": snap["instance_id"],
+                "reset_generation": snap["reset_generation"],
+                "command_replay_epoch": snap["command_replay_epoch"],
+            }
+
+        command = _env("retry")
+        assert game.submit_command_with_ack(command)[0]
+        for idx in range(game._MAX_COMMAND_RESULT_NONCES + game._MAX_COMMAND_NONCES + 1):
+            cur = _env(f"other-{idx}")
+            assert game.submit_command_with_ack(cur)[0]
+            game.push_event({"type": "command_result", "command": "set", "nonce": cur["nonce"], "success": True})
+        assert game.get_state()["command_replay_epoch"] > command["command_replay_epoch"]
+        assert game.observe_command_result(command)[0]
+        assert game.submit_command_with_ack(command)[0]
+        assert game.pending_commands == [command]
+    finally:
+        game._close_log()
+        game._durability.close()
+
+
+@pytest.mark.parametrize("position", [-1, True, 0.5, 999])
+def test_invalid_replay_position_rejected_on_submit_and_observe(tmp_path: Path, position: Any) -> None:
+    game = GameState(storage_dir=str(tmp_path))
+    try:
+        snap = game.get_state()
+        command = {
+            "name": "set",
+            "args": {"setting": "owned-fixture", "value": 1},
+            "nonce": "retry",
+            "instance_id": snap["instance_id"],
+            "reset_generation": snap["reset_generation"],
+            "command_replay_epoch": position,
+        }
+        for operation in (game.observe_command_result, game.submit_command_with_ack):
+            ok, _, result = operation(command)
+            assert not ok and result["reason"] == "command_replay_window_expired"
+        assert not game.pending_commands
+    finally:
+        game._close_log()
+        game._durability.close()
+
+
+def _enter_navigation_child(state: GameState, *, complete: bool = True, withdrawn: bool = True) -> None:
+    state.set_pending_request({"type": "choice_request", "id": "parent", "choices": ["One", "Two"]})
+    state.push_event({"type": "game_state", "screen_buttons": [{"label": "Pointer checks", "index": 1}]})
+    assert state.submit_command_with_ack(
+        {"name": "act", "nonce": "open-child", "reset_generation": 0, "args": {"label": "Pointer checks"}}
+    )[0]
+    assert state.consume_command()["nonce"] == "open-child"
+    state.push_event(
+        {
+            "type": "command_result",
+            "command": "act",
+            "nonce": "open-child",
+            "success": True,
+            "execution_pending": True,
+            "resolved_as": "button",
+            "interaction_type": "other",
+        }
+    )
+    if withdrawn:
+        state.push_event({"type": "choice_withdrawn", "request_id": "parent", "reason": "menu_not_current"})
+    if complete:
+        state.push_event(
+            {
+                "type": "command_result",
+                "command": "act",
+                "nonce": "open-child",
+                "success": True,
+                "execution_pending": False,
+                "navigation_entered": True,
+                "resolved_as": "button",
+                "interaction_type": "other",
+            }
+        )
+    state.push_event({"type": "screen_content", "screens": ["child"], "buttons": [{"label": "Icon", "index": 1}]})
+    state.push_event({"type": "game_state", "screen_buttons": [{"label": "Icon", "index": 1}]})
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_pre_execution_output_never_finishes_navigation(monkeypatch: pytest.MonkeyPatch, withdrawn: bool) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(1000.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState()
+    try:
+        _enter_navigation_child(state, complete=False, withdrawn=withdrawn)
+        clock.advance(20.0)
+        assert state.get_action_transaction("open-child")["transaction_state"] == "accepted"
+        assert not state._act_transactions["open-child"].get("settle_observed")
+    finally:
+        state._durability.close()
+
+
+@pytest.mark.parametrize("drained", [False, True])
+def test_output_during_navigation_execution_uses_one_finite_settlement_clock(
+    monkeypatch: pytest.MonkeyPatch, drained: bool
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+    from host_spec_helpers import Clock
+
+    clock = Clock(1000.0)
+    install_clock(monkeypatch, clock, BRIDGE_CLOCK_MODULES)
+    state = GameState()
+    try:
+        _enter_navigation_child(state)
+        clock.advance(state._ACTION_SETTLE_GRACE / 2)
+        assert state.get_action_transaction("open-child")["transaction_state"] == "applied"
+        clock.advance(state._ACTION_SETTLE_GRACE / 2 + 0.01)
+        view = state.get_action_transaction("open-child")
+        assert view["transaction_state"] == "settled"
+        if drained:
+            assert state.acknowledge_action_events("open-child", view["delivery_end"])
+        assert state.submit_command_with_ack(
+            {"name": "act", "nonce": "child-icon", "reset_generation": 0, "args": {"label": "Icon"}}
+        )[0]
+        assert state.consume_command()["nonce"] == "child-icon"
+        state.push_event(
+            {
+                "type": "command_result",
+                "command": "act",
+                "nonce": "open-child",
+                "success": False,
+                "execution_pending": False,
+                "error": "Late native unwind",
+            }
+        )
+        assert state.get_action_transaction("open-child")["transaction_state"] == "failed"
+        assert state.get_action_transaction("child-icon")["transaction_state"] == "accepted"
+        assert state._active_action_nonce == "child-icon"
+    finally:
+        state._durability.close()
+
+
+@pytest.mark.parametrize("drained", [False, True])
+def test_late_native_menu_failure_updates_original_not_successor_across_drain_state(drained: bool) -> None:
+    state = GameState()
+    state._ACTION_SETTLE_GRACE = 0
+    command = {"name": "act", "args": {"index": 1}, "nonce": "prefs", "reset_generation": 0}
+    assert state.submit_command_with_ack(command)[0]
+    state.consume_command()
+    state.push_event({"type": "command_result", "command": "act", "nonce": "prefs", "success": True, "execution_pending": True})
+    state.push_event({"type": "screen_content", "screens": ["preferences"], "buttons": [{"label": "Return", "index": 1}]})
+    state.push_event(
+        {
+            "type": "command_result",
+            "command": "act",
+            "nonce": "prefs",
+            "success": True,
+            "execution_pending": False,
+            "navigation_entered": True,
+            "resolved_as": "button",
+            "interaction_type": "nav",
+        }
+    )
+    state.push_event({"type": "game_state", "screen_buttons": [{"label": "Return", "index": 1}]})
+    view = state.get_action_transaction("prefs")
+    assert view["transaction_state"] == "settled"
+    if drained:
+        assert state.acknowledge_action_events("prefs", view["delivery_end"])
+    assert state.submit_command_with_ack(dict(command, nonce="return"))[0]
+    state.consume_command()
+    state.push_event(
+        {"type": "command_result", "command": "act", "nonce": "prefs", "success": False, "error": "Native menu unwound with an error"}
+    )
+    failed = state.get_action_transaction("prefs")
+    assert failed["transaction_state"] == "failed" and failed["error"] == "Native menu unwound with an error"
+    assert state._active_action_nonce == "return"
+    assert state.get_action_transaction("return")["transaction_state"] == "accepted"
+
+
+def test_queued_act_behind_receiptless_command_expires_and_reopens_admission() -> None:
+    state = GameState()
+    assert state.submit_command({"name": "save", "nonce": "sv", "args": {}})[0]
+    assert state.consume_command()["nonce"] == "sv"
+    ok, _, ack = state.submit_command_with_ack(
+        {"name": "act", "nonce": "a1", "reset_generation": state.reset_generation, "args": {"label": "Stay"}, "decision_expires_at": time.time() + 600}
+    )
+    assert ok and ack["transaction_state"] == "accepted"
+    state._act_transactions["a1"]["decision_deadline"] = time.monotonic() - 1
+    state._expire_stale_transactions_locked()
+    record = state._act_transactions["a1"]
+    assert record["transaction_state"] == "failed" and record["reason"] == "decision_expired_before_dispatch"
+    assert not record.get("dispatched") and record["outcome_unconfirmed"] is False
+    assert [cmd["nonce"] for cmd in state.pending_commands] == ["sv"]
+    ok2, _, ack2 = state.submit_command_with_ack(
+        {"name": "act", "nonce": "a2", "reset_generation": state.reset_generation, "args": {"label": "Stay"}, "decision_expires_at": time.time() + 600}
+    )
+    assert ok2 and ack2["transaction_state"] == "accepted"
+
+
+def test_queued_act_before_deadline_keeps_waiting_behind_command() -> None:
+    state = GameState()
+    state.submit_command({"name": "save", "nonce": "sv", "args": {}})
+    state.consume_command()
+    state.submit_command_with_ack(
+        {"name": "act", "nonce": "a1", "reset_generation": state.reset_generation, "args": {"label": "Stay"}, "decision_expires_at": time.time() + 600}
+    )
+    state._expire_stale_transactions_locked()
+    assert state._act_transactions["a1"]["transaction_state"] == "accepted"
+    assert [cmd["nonce"] for cmd in state.pending_commands] == ["sv", "a1"]
+
+
+def test_overdue_act_at_queue_head_retires_as_expired() -> None:
+    state = GameState()
+    ok, _, _ = state.submit_command_with_ack(
+        {"name": "act", "nonce": "a1", "reset_generation": state.reset_generation, "args": {"label": "Stay"}, "decision_expires_at": time.time() + 600}
+    )
+    assert ok
+    state._act_transactions["a1"]["decision_deadline"] = time.monotonic() - 1
+    state._expire_stale_transactions_locked()
+    assert state._act_transactions["a1"]["reason"] == "decision_expired_before_dispatch"
+    assert state.pending_commands == []
+
+
+def test_queued_act_without_expiry_receives_bounded_decision_age() -> None:
+    state = GameState()
+    ok, _, _ = state.submit_command_with_ack(
+        {"name": "act", "nonce": "a1", "reset_generation": state.reset_generation, "args": {"label": "Stay"}}
+    )
+    assert ok
+    deadline = state._act_transactions["a1"]["decision_deadline"]
+    assert deadline is not None and deadline - time.monotonic() <= GameState._QUEUED_COMMAND_MAX_AGE + 1
+
+
+def test_generic_commands_behind_receiptless_head_expire_unapplied_after_max_age() -> None:
+    state = GameState()
+    assert state.submit_command({"name": "save", "nonce": "sv", "args": {}})[0]
+    assert state.consume_command()["nonce"] == "sv"
+    assert state.submit_command({"name": "advance", "nonce": "adv", "args": {}})[0]
+    state._expire_stale_transactions_locked()
+    assert [c["nonce"] for c in state.pending_commands] == ["sv", "adv"]
+    state._recent_command_nonces["adv"]["queued_at"] -= GameState._QUEUED_COMMAND_MAX_AGE + 1
+    state._expire_stale_transactions_locked()
+    assert [c["nonce"] for c in state.pending_commands] == ["sv"]
+    receipt = [row for row in state.transcript if row.get("nonce") == "adv"][-1]
+    assert receipt["success"] is False and receipt["reason"] == "queue_expired_before_dispatch"
+    assert receipt["mutation_may_have_applied"] is False and receipt["retry_safe"] is True
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "reason,flag",
+    [
+        ("click_render_unconfirmed", "observation_unconfirmed"),
+        ("drag_render_unconfirmed", "observation_unconfirmed"),
+        ("timeline_superseded", "outcome_unconfirmed"),
+    ],
+)
+def test_retired_uncertainty_needs_state_when_nested_in_transaction_wrapper(
+    nested: bool, reason: str, flag: str
+) -> None:
+    from vnflight.action_outcome import action_verdict
+
+    row: dict[str, Any] = {
+        "action_nonce": "a",
+        "transaction_state": "failed",
+        "pending": False,
+        "reason": reason,
+        "delivery": "sent",
+        flag: True,
+    }
+    result: dict[str, Any] = {"transaction": row} if nested else row
+    verdict = action_verdict(result)
+    assert (verdict.kind, verdict.recovery) == ("unconfirmed", "state")
+    row.update(transaction_state="applied", pending=True)
+    assert action_verdict(result).recovery == "wait"

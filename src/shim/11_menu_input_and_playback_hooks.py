@@ -1720,6 +1720,10 @@ def _vnf_input_after_draw():
     _vnf_input_callbacks_current(widget, delivery)
     prompt = _vnf_native_prompt_text(root, scope.input_prompt)
     prompt_unverified = prompt is None
+    if not prompt_unverified:
+        # Pin the rendered question before adapter transformation. A
+        # retained native screen can redraw a different substitution.
+        delivery["verified_prompt"] = prompt
     if prompt_unverified:
         # One completed draw is the bounded observation window. The
         # native field is already owned above, even when its screen hides,
@@ -2222,10 +2226,10 @@ def _vnf_decide_auto_resolve():
         _deadline = _vnf_autoskip.resolve_after
         _highlight_due = (_deadline > 0 and not _vnf_autoskip.highlighted
             and _now >= _deadline - vnf_player.choice_highlight_delay)
-        if (_now < _vnf_autoskip.next_check
+        if (vnf_player.auto_skip_single_choice and _now < _vnf_autoskip.next_check
                 and not (_vnf_autoskip.ready and (_highlight_due or _now >= _deadline))):
             return
-        _blocked = not _vnf_autoskip_ready(_vnf_autoskip.resolve_choices,
+        _ready = vnf_player.auto_skip_single_choice and _vnf_autoskip_ready(_vnf_autoskip.resolve_choices,
             _vnf_autoskip.resolve_value_map or {1: _vnf_autoskip.resolve_value},
             menu=getattr(_vnf_autoskip, "resolve_menu", None))
         # Transforms can run game callbacks. Do not dispatch a stale menu
@@ -2243,18 +2247,21 @@ def _vnf_decide_auto_resolve():
                 and renpy.game.context() is _vnf_autoskip.resolve_context)
         except Exception:
             _same_context = False
-        _vnf_autoskip.ready = bool(not _blocked and _same_context)
+        # A runtime opt-out during pacing hands this menu back immediately.
+        # Re-read after the transforms, which may change the setting too.
+        _disabled = not vnf_player.auto_skip_single_choice
+        _vnf_autoskip.ready = bool(_ready and _same_context and not _disabled)
         _vnf_autoskip.next_check = _now + _vnf_bi_max(0.0, vnf_player.scrape_screens_delay)
         if not _same_context:
             _vnf_autoskip.blocked_since = None
-        if _blocked or not _same_context:
+        if not _vnf_autoskip.ready:
             _vnf_release_mouse_claim(("autoskip", _owner))
             _vnf_autoskip.highlighted = False
             if _same_context:
                 _now = _vnf_time_monotonic()
                 if _vnf_autoskip.blocked_since is None:
                     _vnf_autoskip.blocked_since = _now
-                if (_now >= _vnf_autoskip.resolve_after
+                if _disabled or (_now >= _vnf_autoskip.resolve_after
                         and _now - _vnf_autoskip.blocked_since >= 1.0
                         and _vnf_autoskip.handover is not None):
                     _handover = _vnf_autoskip.handover
@@ -2289,6 +2296,8 @@ def _vnf_decide_auto_resolve():
                 value_map=_vnf_autoskip.resolve_value_map or {1: _val}, choices=_vnf_autoskip.resolve_choices or ())
             index = _vnf_bi_next(key for key, value in menu["value_map"].items() if _vnf_same_return_value(value, _val))
             _plan = _vnf_plan_choice(menu, index)
+            if not vnf_player.auto_skip_single_choice:
+                raise ValueError("Auto-skip disabled during choice validation")
             if _plan["error"]:
                 raise ValueError(_plan["error"])
             # Exactly one native return proves the sole option completes
@@ -2343,6 +2352,14 @@ def _vnf_periodic_auto_resolve():
         _vnf_run_menu_choice(value, plan=plan, unresolved=handover, completion=completion)
     except _VNF_CONTROL_EXCEPTIONS:
         raise
+    except _VNFExternalLinkReturned:
+        # An opaque callback hit the URL guard after execution began. The
+        # timer is already retired. Warn before showing the manual choice,
+        # without publishing a possibly private URL or replaying effects.
+        _vnf_engine_entry(_vnf_client.push_event, dict(type="notification",
+            text="Automatic choice stopped at a blocked external link. "
+                 "Earlier actions may have run. Check the game before choosing again."))
+        _vnf_engine_entry(handover)
     except Exception as error:
         # A game exception must reach Ren'Py once. Do not hand a partly
         # executed action back as a fresh, safe choice.

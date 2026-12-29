@@ -315,7 +315,7 @@ def test_auto_skip_resolve_waits_while_a_game_menu_is_on_top():
     contexts = [story_context]
     ns = load_shim_functions("_vnf_periodic_auto_resolve", "_vnf_observe_legacy_menu",
         "_vnf_choice_return_value", namespace={
-        "vnf_player": NS(enabled=True, choice_highlight_delay=0.5, scrape_visible_list=None,
+        "vnf_player": NS(enabled=True, auto_skip_single_choice=True, choice_highlight_delay=0.5, scrape_visible_list=None,
                          scrape_screens_delay=0.1),
         "_vnf_time_monotonic": lambda: 5.0,
         "_vnf_request": NS(), "_vnf_unblock_mouse": lambda: None,

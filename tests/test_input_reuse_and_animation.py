@@ -46,6 +46,142 @@ def screen_value(m):
 
 
 @pytest.mark.parametrize('version', SDK)
+def test_shown_input_rearm_keeps_the_accepted_attempt(running_bridge, version):
+    m = synthetic_privacy_model(version, running_bridge, '*')
+    m.p.runtime.called_screen_owner = None
+    m.refresh()
+    req = m.ns['_vnf_request']
+    request_id = req.request_id
+    m.accept('answer', request_id)
+    delivery, started = req.input_delivery, req.obs_start
+    m.ns['vnf_player'].enabled = False
+    m.p.runtime.poll_enabled_token = object()
+    m.ns['_vnf_retire_request_poll']()
+    m.ns['vnf_player'].enabled = True
+    m.selected.mask = None
+    m.ns['_vnf_execute_observation']()
+    assert not m.writes and not any(e['type'] == 'input_resolved' for e in m.p.client.events)
+    m.selected.mask = '*'
+    m.refresh()
+    assert req.request_id == request_id and req.obs_start == started
+    assert req.input_delivery is delivery and delivery['input_nonce'] and delivery['masked']
+    assert m.p.runtime.request_poll_owner['acquired']
+    m.ns['_vnf_execute_observation']()
+    receipt, = [e for e in m.p.client.events if e['type'] == 'input_resolved']
+    assert receipt['success'] and receipt['masked'] and 'value' not in receipt
+    assert receipt['input_nonce'] == delivery['input_nonce']
+
+
+@pytest.mark.parametrize('version', SDK)
+def test_shown_input_accepts_sdk_field_lists_without_game_iteration(running_bridge, version):
+    class RevertableList(list):
+        def __iter__(self):
+            pytest.fail('must use native iteration')
+
+    m = synthetic_privacy_model(version, running_bridge, '*')
+    owner, value, _ = screen_value(m)
+    m.refresh()
+    check = m.ns['_vnf_input_callbacks_current']
+    delivery = m.ns['_vnf_request'].input_delivery
+    value.identity_fields = RevertableList(value.identity_fields)
+    value.equality_fields = RevertableList(value.equality_fields)
+    assert check(m.selected, delivery)
+    value.identity_fields.append('another')
+    assert not check(m.selected, delivery)
+
+
+@pytest.mark.parametrize('version', SDK)
+@pytest.mark.parametrize('change', ['variable', 'rearmed', 'scope', 'dotted-owner', 'writer', 'enter-list',
+                                    'enter-override', 'declared-owner', 'declared-field', 'property-owner', 'declared-tuple'])
+def test_shown_input_binds_writer_and_enter_at_publication(running_bridge, version, change):
+    m = synthetic_privacy_model(version, running_bridge, '*')
+    owner, value, _ = screen_value(m)
+    owner.scope['other'] = ''
+    original = owner.hero = N(name='')
+    calls = []
+
+    class Field:
+        object, field = owner, 'hero.name'
+
+        def set_text(self, text):
+            self.object.hero.name = text
+
+        def enter(self):
+            calls.append('enter')
+
+    if change.startswith('declared-'):
+        class Custom:
+            identity_fields = ('dest',)
+            equality_fields = ('attr',)
+            dest, attr = original, 'name'
+
+            def set_text(self, text):
+                setattr(self.dest, self.attr, text)
+
+            def enter(self):
+                calls.append('entered')
+
+        if change == 'declared-tuple':
+            class FieldRef(tuple):
+                def __new__(cls, sink):
+                    ref = tuple.__new__(cls, ('name',))
+                    ref.sink = sink
+                    return ref
+
+            Custom.identity_fields = ()
+            Custom.equality_fields = ('dest',)
+            Custom.dest = FieldRef(original)
+            Custom.set_text = lambda self, text: setattr(self.dest.sink, 'name', text)
+        value = m.selected.value = Custom()
+        m.selected.changed = value.set_text
+    elif change in ('dotted-owner', 'property-owner'):
+        if change == 'property-owner':
+            Field.object = property(lambda self: calls.append('getter') or owner)
+        m.selected.value = Field()
+        m.selected.changed = m.selected.value.set_text
+    elif change == 'enter-list':
+        m.selected.action = [lambda: calls.append('first')]
+        m.p.renpy.display.behavior.run = lambda actions: [action() for action in actions][-1]
+    m.refresh()
+    request_id = m.ns['_vnf_request'].request_id
+    if change == 'rearmed':
+        m.p.runtime.poll_enabled_token = object()
+        m.refresh()
+        assert m.ns['_vnf_request'].request_id == request_id
+    m.accept('For A', request_id)
+    if change in ('variable', 'rearmed'):
+        value.variable = 'other'  # No intervening screen scrape.
+    elif change == 'declared-tuple':
+        owner.hero = N(name='')
+        value.dest = FieldRef(owner.hero)
+        m.refresh()
+    elif change == 'declared-owner':
+        value.dest = N(name='')
+    elif change == 'declared-field':
+        value.attr = 'other'
+    elif change == 'scope':
+        owner.scope = dict(owner.scope)
+    elif change == 'writer':
+        m.selected.changed = calls.append
+    elif change == 'enter-override':
+        value.enter = lambda: calls.append('new-enter')
+    elif change in ('dotted-owner', 'property-owner'):
+        owner.hero = N(name='')
+        if change == 'dotted-owner':
+            m.refresh()
+    else:
+        m.selected.action[0] = lambda: calls.append('second')
+        m.refresh()
+    for _ in range(2):
+        m.ns['_vnf_execute_observation']()
+    code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
+    assert code == 200 and receipt['status'] == 'cancelled' and receipt['masked']
+    assert 'For A' not in repr(receipt)
+    assert owner.scope['answer'] == owner.scope['other'] == original.name == owner.hero.name == ''
+    assert m.selected.content == '' and calls == []
+
+
+@pytest.mark.parametrize('version', SDK)
 @pytest.mark.parametrize('change', ['equivalent', 'destination', 'retained', 'enter', 'filter'])
 def test_native_field_binds_before_first_edit(version, change):
     from copy import copy
@@ -157,6 +293,39 @@ def test_completed_screen_variable_is_reoffered_only_when_native_content_changes
     if masked:
         public = json.dumps([m.p.client.requests, m.p.client.events, m.peer.state(), receipt])
         assert wrong not in public and correct not in public
+
+
+@pytest.mark.parametrize('version', SDK)
+@pytest.mark.parametrize('masked', (True, False))
+def test_retained_answer_can_be_corrected_after_a_rendered_form_click(
+        running_bridge, version, masked):
+    m = synthetic_privacy_model(version, running_bridge, '*' if masked else None)
+    owner, value, redraw = screen_value(m)
+    m.refresh()
+    first = m.ns['_vnf_request'].request_id
+    m.accept('Al', first)
+    m.ns['_vnf_execute_observation']()
+    redraw()
+    m.refresh()
+    assert m.peer.pending() is None
+
+    frame = dict(owner=owner)
+    def refresh():
+        m.ns['_vnf_refresh_screen_inputs']([dict(_tag='form', _layer='screens',
+            modal=False, texts=['Name too short'], _input_widgets=[((1,), m.selected)])],
+            click_frame=frame)
+
+    refresh()
+    second = m.ns['_vnf_request'].request_id
+    assert second and second != first and m.peer.pending()['id'] == second
+    assert m.p.client.requests[-1]['default'] == ('' if masked else 'Al')
+    assert not m.peer.input_text('Alice', request_id=first, wait=False, timeout=1).get('accepted')
+    m.accept('Alice', second)
+    m.ns['_vnf_execute_observation']()
+    assert owner.scope['answer'] == m.selected.content == 'Alice'
+    for _ in range(3):
+        refresh()  # A retry of the same click frame cannot renew the request.
+    assert len(m.p.client.requests) == 2 and m.peer.pending() is None
 
 
 @pytest.mark.parametrize('version', SDK)
@@ -797,8 +966,9 @@ class Sink(object):
 @pytest.mark.parametrize('version', SDK)
 @pytest.mark.parametrize('shape', ('bound-method', 'tuple', 'list', 'history'))
 @pytest.mark.parametrize('redraw', ('single-rebuilt', 'rebuilt', 'first-removed'))
+@pytest.mark.parametrize('declared', [False, True])
 def test_rebuilt_custom_value_rows_match_fields_pointing_at_the_same_destination(
-        running_bridge, version, shape, redraw):
+        running_bridge, version, shape, redraw, declared):
     """A screen update rebuilds each row's value with new method/tuple objects.
 
     A lone field keeps its answer when the rebuilt value points at the same
@@ -814,6 +984,9 @@ def test_rebuilt_custom_value_rows_match_fields_pointing_at_the_same_destination
     execute_sdk(SDK[version]['input_post_per_interact'], sdk)
 
     class RowValue(sdk['InputValue']):
+        if declared:
+            equality_fields = ('target',)
+
         def __init__(self, sink, index):
             if shape == 'bound-method':
                 self.target = sink.put
@@ -870,7 +1043,10 @@ def test_rebuilt_custom_value_rows_match_fields_pointing_at_the_same_destination
     m.ns['_vnf_execute_observation']()
     code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
     assert code == 200
-    if redraw == 'single-rebuilt' and shape != 'list':
+    # A declared target also distinguishes two same-location rows
+    # when each names a distinct bound method or (sink, index) tuple.
+    distinct = declared and shape in ('tuple', 'bound-method') and redraw == 'rebuilt'
+    if distinct or (redraw == 'single-rebuilt' and shape != 'list'):
         assert receipt['status'] == 'resolved' and receipt['success'], receipt
         assert written(sink_a) == ['For passenger A'] and written(sink_b) == []
     else:
@@ -1048,6 +1224,8 @@ def test_the_waiting_input_reply_carries_the_enter_warning(running_bridge, versi
     draw([a, b], 'A')
     request_id = m.ns['_vnf_request'].request_id
     ctx = HandlerContext(client=m.peer)
+    shown = handle_tool(ctx, 'state', {'format': 'json'})
+    assert shown['pending']['id'] == request_id
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(handle_tool, ctx, 'input_text', dict(request_id=request_id, text='done', timeout=5))
         until = monotonic() + 4

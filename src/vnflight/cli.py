@@ -35,9 +35,9 @@ from .session_runtime import (BridgeOffline, open_session, stop_reservation, sto
 from . import __version__
 from .mod_fetch import fetch_mods_manifest
 from .adapter_provenance import RECEIPT_LIMIT, adapter_record, valid_adapter_records
-from .delivery_ownership import ActionDeliveryOwnership
-from .presented_table import (private_read, restore_shown_decision, set_binding, shown_decision_snapshot,
-                              without_screen)
+from .delivery_ownership import ActionDeliveryOwnership, stream_drained
+from .presented_table import (poll_unpublished, private_read, publish_polled_input, restore_shown_decision,
+                              set_binding, shown_decision_snapshot, without_screen)
 from .sections import restore_section_view
 from .shim_schema import transport_health
 from pathlib import Path
@@ -276,7 +276,7 @@ def _offline_stream_end(args, client_state):
         if next((k for k in reversed(client_state.data) if k.startswith(prefix)), None) != key:
             return None
     saved = client_state.data.get(key, {})
-    if any(saved.get(field) for field in ("active_actions", "uncertain_act_commands",
+    if any(saved.get(field) for field in ("deferred_events", "active_actions", "uncertain_act_commands",
             "uncertain_command_submissions", "pending_load", "pending_input")):
         return None
     _restore_stream_end(session, saved)
@@ -633,7 +633,7 @@ def _bridge_unreachable_error(args: argparse.Namespace, session: Any) -> int:
     from .action_outcome import bridge_outage_refusal, reservation_ended_refusal
     from .presentation_lane import bridge_outage_message
     process = getattr(session, "_stream_process", None)
-    if getattr(session, "_stream_closed_seen", False) is True and process in ("gone", "exiting"):
+    if stream_drained(session) and process in ("gone", "exiting"):
         ended = reservation_ended_refusal(process)
         return _emit_cli_result(args, ended)
     return _emit_cli_result(args, bridge_outage_refusal(
@@ -1402,10 +1402,17 @@ def cmd_poll(args: argparse.Namespace, client_state: ClientState) -> int:
     events = []
     incomplete = None
     if history is not None:
-        events = session.poll(timeout=0 if history else timeout, include_prefetched=False)
+        events = poll_unpublished(session, timeout=0 if history else timeout, include_prefetched=False)
         parked = ActionDeliveryOwnership._take_held_events(session)
         preserve_prefetched_events(session, parked + events)
-    if show_all and history is not None and not _same_game_instance(session, history_identity):
+    read_error = getattr(session, "poll_error", None)
+    if history and isinstance(read_error, dict):
+        # A failed live read cannot establish that the game changed or that
+        # the historical snapshot includes the latest rows.
+        incomplete = dict(
+            read_error, reason="history_read_incomplete", error_reason=read_error.get("reason"),
+            error=f"History is incomplete. The live read failed ({read_error['error']}). Retry poll --all.")
+    elif show_all and history is not None and not _same_game_instance(session, history_identity):
         # The game was replaced between the two reads: sequence numbers of
         # the two instances do not compare. Show the new instance's history
         # (up to what the poll consumed) and say the game restarted.
@@ -1426,15 +1433,16 @@ def cmd_poll(args: argparse.Namespace, client_state: ClientState) -> int:
                 ok=False, success=False, reason="history_read_incomplete", retry_safe=True,
                 error="The game restarted during poll --all and its history could not be read; only the "
                       "rows received since are shown. Retry poll --all for the full history.")
-    _save_session(session, args, client_state)
     if show_all and history is not None:
         last = max((int(e.get("_seq", 0) or 0) for e in history), default=0)
         events = history + [e for e in events if int(e.get("_seq", 0) or 0) > last]
+    if not incomplete:
+        publish_polled_input(session, events)
+    _save_session(session, args, client_state)
 
     if not events:
         if _slot_access_denied(session):
             return _access_denied_error(args, session)
-        read_error = getattr(session, "poll_error", None)
         if isinstance(read_error, dict) and read_error.get("reason") == "history_read_incomplete":
             return _emit_cli_result(args, read_error)
         if isinstance(read_error, dict) and read_error.get("http_status"):

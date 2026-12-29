@@ -26,6 +26,30 @@ def _check_next_step(result, text):
         assert len(instructions) == 1, text
 
 
+def test_wait_on_an_action_the_game_has_not_run_gives_one_next_step(game):
+    g = game("slow-turn")
+    run = threading.Event()
+
+    def turn(g, command):
+        assert run.wait(30)
+        g.ack_choice(command, "Explore")
+        g.ev("narration", text="Passage-one.")
+        g.menu("continue", ["Continue"], status=HELD)
+
+    g.script["act"] = turn
+    g.menu("start", ["Explore", "Stay"], status=HELD)
+    try:
+        assert "Explore" in call(g.ctx, "wait", dict(timeout=3))[1]
+        call(g.ctx, "act", dict(target="1", wait=False, result_timeout=.5))
+        result, text, _ = call(g.ctx, "wait", dict(timeout=.5))
+        assert "Action accepted; execution is not yet confirmed." in text, text
+        assert len(re.findall(r"\bwait\(action_nonce=", text)) == 1, text
+        _check_next_step(result, text)
+    finally:
+        run.set()
+    assert "Passage-one." in call(g.ctx, "wait", dict(timeout=10))[1]
+
+
 @pytest.mark.parametrize("status, nav", [(AUTO, False), (AUTO, True), (HELD, False)])
 def test_wait_read_cap_leaves_a_single_step_after_the_last_line(game, monkeypatch, status, nav):
     from vnflight import handlers

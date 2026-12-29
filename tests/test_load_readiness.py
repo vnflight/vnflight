@@ -641,3 +641,179 @@ def test_failed_rows_read_after_a_capped_full_read_moves_no_cursor(monkeypatch):
     result = c._wait_load_ready("missing", .3)
     assert result.get("success") is not True, result
     assert c.cursor == 1 and not c._prefetched_events
+
+
+@pytest.mark.parametrize(
+    "event,fetch,lose_ack",
+    [
+        ({"type": "left_to_title"}, True, False),
+        ({"type": "left_to_title"}, False, False),
+        ({"type": "game_resumed", "reason": "rollback"}, True, False),
+        ({"type": "game_resumed", "reason": "rollback"}, True, True),
+        ({"type": "left_to_title"}, True, True),
+    ],
+)
+def test_load_recovery_after_timeline_exit_all_combinations(tmp_path, event, fetch, lose_ack):
+    from vnflight.bridge import GameState
+
+    state = GameState(str(tmp_path))
+    try:
+        state.push_event({"type": "narration", "text": "Original"})
+        c = BridgeClient("http://127.0.0.1:1")
+        submits = []
+
+        def get(path, params=None, **kw):
+            assert path == "/state"
+            return 200, state.get_state(since=int((params or {}).get("since", 0)))
+
+        def post(path, body, **kw):
+            assert path == "/command"
+            submits.append(body["nonce"])
+            ok, msg, ack = state.submit_command_with_ack(body)
+            if len(submits) == 1:
+                assert ok
+                if fetch:
+                    assert state.consume_command() == body
+                state.push_event(event)
+                assert not state.pending_commands
+                if lose_ack:
+                    return 0, {"error": "simulated lost ack"}
+            return (200 if ok else 400), dict(ack, message=msg)
+
+        c._get = get
+        c._post = post
+        ctx = handlers.HandlerContext(c)
+
+        def call(**kw):
+            return handlers.handle_tool(ctx, "load", dict(kw, _transport_deadline=_now() + 1))
+
+        result = call(slot="1-owned")
+        if lose_ack:
+            result = call(command_nonce=submits[0])
+        assert result["reason"] == ("load_superseded" if fetch else "load_superseded_before_dispatch")
+        assert c._pending_load is None
+        assert len(set(submits)) == 1
+    finally:
+        state._close_log()
+        state._durability.close()
+
+
+def _superseded_load_invalidation(kind):
+    base = {
+        "command_nonce": "load",
+        "restore_id": None if kind == "queued" else "restore",
+        "dispatch_started": kind != "queued",
+        "applied": kind == "applied",
+        "superseded": True,
+        "superseded_by": "rollback",
+    }
+    if kind != "queued":
+        base.update(boundary_seq=11, ready=False)
+    return base
+
+
+def _assert_superseded_load_outcome(result, kind):
+    from vnflight.action_outcome import action_verdict
+    from vnflight.shim_schema import reason_category
+
+    verdict = action_verdict(result)
+    if kind == "queued":
+        assert reason_category(result["reason"]) == "not_dispatched"
+        assert result["delivery"] == "not_sent" and result["execution_applied"] is False
+        assert result["retry_safe"] is True and not result.get("mutation_may_have_applied")
+        assert (verdict.kind, verdict.exit_code) == ("refused", 1)
+    elif kind == "applied":
+        assert result["success"] is True and result["applied"] is True and result["confirmed"] is True
+        assert result["left_before_ready"] == "rollback" and result["presentation_ready"] is False
+        assert not result.get("outcome_unconfirmed") and verdict.exit_code == 0
+    else:
+        assert result["reason"] == "load_superseded"
+        assert result["mutation_may_have_applied"] is True and result["retry_safe"] is False
+        assert "delivery" not in result and "execution_applied" not in result
+        assert (verdict.kind, verdict.exit_code) == ("unconfirmed", 3)
+
+
+@pytest.mark.parametrize("kind", ["queued", "begun", "applied", "queued_plus_begun"])
+def test_waiter_reports_superseded_load_by_dispatch_and_apply_evidence(monkeypatch, kind):
+    c = client()
+    if kind == "queued_plus_begun":
+        records = [_superseded_load_invalidation("queued"), _superseded_load_invalidation("begun")]
+        expected = "begun"
+    else:
+        records = [_superseded_load_invalidation(kind)]
+        expected = kind
+    reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 3, "restoration": None, "restoration_invalidations": records}])
+    _assert_superseded_load_outcome(c._wait_load_ready("load", 0.2), expected)
+    assert c._pending_load is None
+
+
+@pytest.mark.parametrize("mode", ["erased", "rollback"])
+def test_dispatched_not_applied_supersession_is_unconfirmed_via_waiter(monkeypatch, mode):
+    c = client()
+    if mode == "erased":
+        reader(monkeypatch, c, [frame(applied=False)])
+        assert not c._wait_load_ready("load", 0.02)["success"]
+        reader(monkeypatch, c, [{"instance_id": "bridge", "reset_generation": 3, "restoration": None}])
+    else:
+        c._pending_load = {"nonce": "load", "instance_id": "bridge", "start_seq": 10}
+        reader(
+            monkeypatch,
+            c,
+            [
+                {
+                    "instance_id": "bridge",
+                    "reset_generation": 3,
+                    "restoration": None,
+                    "transcript": [{"type": "game_resumed", "reason": "rollback", "_seq": 15}],
+                }
+            ],
+        )
+    _assert_superseded_load_outcome(c._wait_load_ready("load", 0.2), "begun")
+
+
+def test_bridge_dispatched_load_leaves_no_not_dispatched_record():
+    from vnflight.bridge import GameState
+
+    state = GameState()
+    cmd = {
+        "name": "load",
+        "nonce": "load",
+        "instance_id": state.instance_id,
+        "reset_generation": state.reset_generation,
+        "args": {"slot": "1-1"},
+    }
+    assert state.submit_command_with_ack(cmd)[0]
+    assert state.consume_command()["nonce"] == "load"
+    state.push_event({"type": "game_resumed", "reason": "rollback"})
+    assert not any(
+        r.get("command_nonce") == "load" and r.get("dispatch_started") is False
+        for r in state.get_state()["restoration_invalidations"]
+    )
+
+
+def test_bridge_ack_for_begun_superseded_load_is_unconfirmed():
+    from vnflight.bridge import GameState
+
+    state = GameState()
+    cmd = {
+        "name": "load",
+        "nonce": "load-1",
+        "instance_id": state.instance_id,
+        "reset_generation": state.reset_generation,
+        "args": {"slot": "1-1"},
+    }
+    assert state.submit_command_with_ack(cmd)[0]
+    assert state.consume_command()["nonce"] == "load-1"
+    state.push_event({"type": "game_resumed", "reason": "load", "restore_id": "restore", "command_nonce": "load-1"})
+    state.push_event({"type": "game_resumed", "reason": "load", "restore_id": "native-load", "command_nonce": None})
+    success, message, ack = state.submit_command_with_ack(cmd)
+    assert not success
+    _assert_superseded_load_outcome(dict(ack, ok=False, success=False, error=message), "begun")
+
+
+def test_fresh_save_preflight_refusal_keeps_not_sent_evidence():
+    from vnflight.action_outcome import action_verdict, transport_timeout_before_submission
+
+    result = client_mod._save_preflight_refusal(transport_timeout_before_submission(), None)
+    assert result["delivery"] == "not_sent" and result["execution_applied"] is False
+    assert action_verdict(result).kind == "refused"

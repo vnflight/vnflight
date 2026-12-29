@@ -644,6 +644,131 @@ def test_binding_a_new_credential_forgets_the_old_closure():
     assert client._stream_closed_seen is False and client._stream_process is None
 
 
+@pytest.mark.parametrize("timeout", [0, 0.4])
+def test_wait_drains_parked_save_story_and_archived_ending_together(tmp_path, monkeypatch, timeout):
+    from inmem_bridge_helpers import _inmem_bridge_client
+    from vnflight.handlers import HandlerContext, handle_tool
+
+    manager, client, shim, *_ = _inmem_bridge_client(tmp_path)
+    slot = client.credential.binding.slot_id
+    game = manager.get(slot)
+    ctx = HandlerContext(client, output_format="json")
+    post = client._post
+
+    def complete_save(path, data, **kwargs):
+        response = post(path, data, **kwargs)
+        if path == "/command" and response[0] == 200:
+            command = game.consume_command()
+            assert command["name"] == "save"
+            assert shim("POST", "event", dict(type="command_result", command="save",
+                                              nonce=command["nonce"], success=True))[0] == 200
+        return response
+
+    try:
+        monkeypatch.setattr(client, "_post", complete_save)
+        assert shim("POST", "event", dict(type="narration", text="Earlier."))[0] == 200
+        assert handle_tool(ctx, "save", {})["success"]
+        assert [row["text"] for row in client._prefetched_events] == ["Earlier."]
+        assert shim("POST", "event", dict(type="narration", text="Final line."))[0] == 200
+        assert shim("POST", "event", dict(type="ending", basis="inferred"))[0] == 200
+        assert manager.free_with_status(slot)[0]
+        assert handle_tool(ctx, "state", {})["reservation_ended"]
+        result = handle_tool(ctx, "wait", {"timeout": timeout})
+        assert result["stream_closed"]
+        assert [row["text"] for row in result["story"][:2]] == ["Earlier.", "Final line."]
+        assert [row["seq"] for row in result["endings"]] == [4]
+        assert [row["seq"] for row in result["lifecycle"]] == [client.cursor] == [5]
+        again = handle_tool(ctx, "wait", {"timeout": 0})
+        assert again["stream_closed"] and not again.get("story") and not again.get("endings")
+    finally:
+        game._durability.close()
+
+
+@pytest.mark.parametrize("timeout", [0, 0.4])
+@pytest.mark.parametrize("archived", [True, False])
+def test_settled_act_leaves_a_foreign_ending_for_the_next_wait(tmp_path, monkeypatch, timeout, archived):
+    from inmem_bridge_helpers import _inmem_bridge_client
+    from vnflight.handlers import HandlerContext, handle_tool
+
+    manager, client, shim, *_ = _inmem_bridge_client(tmp_path)
+    slot = client.credential.binding.slot_id
+    game = manager.get(slot)
+    other = type(client)(client.bridge_url, credential=client.credential)
+    first, second = [HandlerContext(c, output_format="json") for c in (client, other)]
+
+    def play(ctx, request, nonce, text):
+        assert handle_tool(ctx, "wait", {"timeout": 0.4})["pending"]["id"] == request
+        receipt = handle_tool(ctx, "act", dict(target="1", wait=False, action_nonce=nonce))
+        assert receipt["transaction_state"] == "accepted"
+        assert game.consume_command()["nonce"] == nonce
+        assert shim("POST", "event", dict(type="command_result", command="act", nonce=nonce,
+                                          success=True, execution_applied=True, resolved_as="choice"))[0] == 200
+        assert shim("POST", "event", dict(type="narration", text=text))[0] == 200
+
+    try:
+        monkeypatch.setattr(game, "_ACTION_SETTLE_GRACE", 0)
+        assert shim("POST", "request", dict(type="choice_request", id="q1", choices=["Open", "Leave"]))[0] == 200
+        play(first, "q1", "act1", "The door opens.")
+        assert shim("POST", "request", dict(type="choice_request", id="q2", choices=["Enter", "Back"]))[0] == 200
+        play(second, "q2", "act2", "You step inside.")
+        assert shim("POST", "event", dict(type="ending", basis="inferred"))[0] == 200
+        if archived:
+            assert manager.free_with_status(slot)[0]
+        else:
+            game.push_event({"type": "process_gone", "reason": "process_exit"})
+
+        prefix = handle_tool(first, "wait", {"timeout": timeout})
+        assert not prefix.get("stream_closed") and not prefix.get("pending")
+        assert "wait" in prefix["closure_note"] and not prefix.get("warning")
+        assert [row["text"] for row in prefix["story"]] == ["The door opens."]
+        assert not prefix.get("endings") and not prefix.get("lifecycle")
+        # A timeout validating the held suffix or a disconnected bridge
+        # cannot convert an observed process exit into completed delivery.
+        held = list(client._prefetched_events)
+        assert held
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(client, "_get", lambda *a, **kw: (0, None))
+            missed = handle_tool(first, "wait", {"timeout": 0})
+            assert not missed.get("stream_closed") and missed["reason"] == "state_read_failed"
+            interrupted.setattr(client, "_bridge_up", False)
+            interrupted.setattr(client, "_request", lambda *a, **kw: (0, None))
+            offline = handle_tool(first, "wait", {"timeout": 0})
+            assert not offline.get("stream_closed") and offline["reason"] == "bridge_unavailable"
+            assert client._prefetched_events == held
+        tail = handle_tool(first, "wait", {"timeout": 0})
+        assert tail["stream_closed"] and tail["story"][0]["text"] == "You step inside."
+        assert [row["seq"] for row in tail["endings"]] == [7]
+        assert [row["seq"] for row in tail["lifecycle"]] == [8]
+        again = handle_tool(first, "wait", {"timeout": 0})
+        assert again["stream_closed"] and not again.get("story") and not again.get("endings")
+    finally:
+        game._durability.close()
+
+
+def test_archived_tail_stops_before_a_foreign_action_even_after_prefetch():
+    from vnflight.client import BridgeClient
+
+    client = BridgeClient()
+    client.instance_id = "same"
+    client.cursor = 1
+    client.reservation_ended = True
+    client._hold_events([dict(type="narration", text="Earlier.", _seq=1)])
+    tail = [dict(type="narration", action_id=2, text="Different action.", _seq=2),
+            dict(type="reservation_ended", process="unconfirmed", _seq=3)]
+
+    def archived(path, params, **kwargs):
+        assert path == "/state"
+        return 200, dict(status="ended", reservation_ended=True, instance_id="same", transcript_seq=3,
+                         transcript=[row for row in tail if row["_seq"] > int(params["since"])])
+
+    client._get = archived
+    first = client.wait(timeout=0, ordinary_only=True, ordinary_action_id=1)
+    assert first.foreign_action_boundary and not first.stream_closed
+    assert [row["_seq"] for row in first.events] == [1]
+    second = client.wait(timeout=0)
+    assert second.stream_closed and [row["_seq"] for row in second.events] == [2, 3]
+
+
 def test_the_closing_drain_waits_for_transcript_rows_not_screenshots():
     """A screenshot counted after the closing row is not an unread story row."""
     from vnflight.handlers import HandlerContext, handle_tool

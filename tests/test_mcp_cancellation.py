@@ -340,6 +340,8 @@ def test_stdio_cancelled_masked_input_retains_receipt_without_text(bridge, tmp_p
     secret = 'owned-secret-92041'
     with mcp_peer(peer, tmp_path / 'mcp') as call:
         call('set_format', {'format': 'json'})
+        _, shown = call('state', {})
+        assert shown['pending']['id'] == 'owned-pin'
         identity = call.start('input_text', {'text': secret, 'timeout': 30})
         deadline = time.monotonic() + 4
         while not state.pending_action and time.monotonic() < deadline:

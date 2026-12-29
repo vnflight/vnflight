@@ -6,6 +6,7 @@ Used by the vnflight CLI, the MCP server and custom integrations.
 
 from __future__ import annotations
 
+from functools import wraps
 from typing import Set
 
 from .reset_outcomes import summarize_reset
@@ -15,7 +16,9 @@ from .action_outcome import (DELIVERY_NOT_SENT, DELIVERY_UNKNOWN, applied_supers
                              transport_timeout_before_submission)
 from .decision import (DecisionRef, decision_change, decision_interactions, interaction_fingerprint)
 from .process_ownership import pid_state
-from .presented_table import clear_binding, clear_table, decisions_equivalent, forget_shown_decision, read_table
+from .presented_table import (clear_binding, clear_table, decisions_equivalent, forget_shown_decision,
+                              poll_unpublished, presented_input_prompt, private_read,
+                              publish_polled_input, read_table, record_direct_input)
 
 import json
 import http.client
@@ -32,7 +35,7 @@ from .credentials import Credential, CredentialRole, CredentialError, credential
 from .action_surface import screen_signature
 from .delivery_ownership import (
     ActionDeliveryOwnership, _event_seq, _VISIBLE_STORY_EVENT_TYPES, retired_receipt_delivery_key,
-    row_shown_in_story_order,
+    row_shown_in_story_order, stream_drained,
 )
 from .lifecycle import has_actionable_screen_buttons
 from .shim_schema import (
@@ -54,6 +57,7 @@ from .client_decisions import (
     _timeline_history_row, _transcript_starts_after, _unconfirmed_check,
     actionable_snapshots_equivalent, actionable_state_snapshot, build_compact_drag_claim,
     build_input_unavailable_reply, build_load_pending_result, build_transcript_gap_notices,
+    live_input_prompt,
     build_unresolved_action_view, classify_transaction_poll_error, client_notice,
     command_continuation_metadata, command_receipt_watches, command_replay_pins, compute_anomaly_key,
     compute_late_command_receipt_tags, compute_poll_backoff_delay, compute_receipt_source_window,
@@ -143,7 +147,7 @@ def drain_stale_pending_request(
         while time.monotonic() < deadline and not cancellation_requested():
             # (start + budget) - now can round above budget; never exceed it.
             remaining = min(budget, max(0.0, deadline - time.monotonic()))
-            events = client.poll(timeout=min(poll_interval, remaining))
+            events = poll_unpublished(client, timeout=min(poll_interval, remaining))
             for index, event in enumerate(events or []):
                 if event.get("type") not in ("choice_request", "input_request"):
                     buffered_events.append(event)
@@ -155,7 +159,8 @@ def drain_stale_pending_request(
                     return event
                 latest = event
 
-            candidate = client.pending()
+            with private_read(None):
+                candidate = client.pending()
             if candidate:
                 candidate_id = candidate.get("id")
                 if candidate_id and candidate_id != old_id:
@@ -295,6 +300,26 @@ def bridge_urlopen(request, timeout=3.0):
     parts = urllib.parse.urlsplit(url)
     credential_bridge_url(urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", "")))
     return _BRIDGE_OPENER.open(request, timeout=timeout)
+
+
+def _record_wait_input(method):
+    """Only the outer wait's returned prompt is visible to a Python caller."""
+    @wraps(method)
+    def wait_for_reply(self, *args, **kwargs):
+        with private_read(None):
+            reply = method(self, *args, **kwargs)
+        if not observation_superseded():
+            pending = reply.pending or next((row for row in reversed(reply.events or ())
+                                             if isinstance(row, dict) and row.get("type") == "input_request"), None)
+            if pending:
+                # Most requests come from the last /state snapshot. A late
+                # /pending read can carry its own, newer timeline.
+                row, decision = getattr(self, "_pending_timeline", (None, None))
+                if pending is not row:
+                    decision = (self.last_decision_state or {}).get("decision")
+                record_direct_input(self, pending, decision)
+        return reply
+    return wait_for_reply
 
 
 class BridgeClient(ActionDeliveryOwnership):
@@ -790,7 +815,7 @@ class BridgeClient(ActionDeliveryOwnership):
             # only rows not already held are added after them (otherwise the
             # notice split and rows were delivered twice).
             held = {int(e.get("_seq", 0) or 0) for e in getattr(self, "_prefetched_events", None) or ()}
-            events = self.poll(timeout=0, one_shot=True, include_prefetched=False)
+            events = poll_unpublished(self, timeout=0, one_shot=True, include_prefetched=False)
             notices = [e for e in events if e.get("_load_skip_notice")]
             self._hold_events([e for e in events if not e.get("_load_skip_notice")
                                and int(e.get("_seq", 0) or 0) not in held])
@@ -1450,6 +1475,8 @@ class BridgeClient(ActionDeliveryOwnership):
         def partition_action_events(events: list[dict]) -> tuple[list[dict], list[dict]]:
             return partition_ordinary_action_events(events, ordinary_action_id)
 
+        closing_state = identity_state = None
+        held_prefix = []
         if (include_prefetched and getattr(self, "_prefetched_events", None)
                 and self.instance_id is not None):
             code, identity_state = self._get(
@@ -1462,7 +1489,13 @@ class BridgeClient(ActionDeliveryOwnership):
                     or not identity_state.get("instance_id")):
                 # Keep held rows, but do not present an unvalidated timeline.
                 return []
-            self._observe_instance(identity_state)
+            rebound = self._observe_instance(identity_state)
+            if (not rebound and identity_state.get("status") == "ended"
+                    and identity_state.get("transcript")):
+                # This same-generation read already carries the tail after
+                # the parked rows. Deliver it through the ordinary ledger and
+                # ownership filters before wait can report closure.
+                closing_state = identity_state
 
         if include_prefetched and getattr(self, "_prefetched_events", None):
             events = self._take_held_events()
@@ -1489,7 +1522,10 @@ class BridgeClient(ActionDeliveryOwnership):
                     notice = self._pop_load_skip_notice()
                     if notice is not None:
                         events.insert(0, notice)
-                return self._tag_late_command_receipts(events)
+                if retained or closing_state is None:
+                    publish_polled_input(self, events, identity_state)
+                    return self._tag_late_command_receipts(events)
+                held_prefix = events
             if retained:
                 # The retained row is an ordering fence, not merely a filter.
                 # A fresh /state read here could expose later durable rows and
@@ -1499,15 +1535,19 @@ class BridgeClient(ActionDeliveryOwnership):
         deadline = time.monotonic() + timeout if timeout > 0 else 0
 
         while True:
-            if cancellation_requested():
-                return []
             params = {"since": str(self.cursor)} if self.cursor > 0 else {}
-            request_timeout = 3.0
-            if timeout > 0:
-                request_timeout = min(request_timeout, max(0.0, deadline - time.monotonic()))
-                if request_timeout <= 0:
+            if closing_state is not None:
+                code, data = 200, closing_state
+                closing_state = None
+            else:
+                if cancellation_requested():
                     return []
-            code, data = self._get("/state", params=params, timeout=request_timeout)
+                request_timeout = 3.0
+                if timeout > 0:
+                    request_timeout = min(request_timeout, max(0.0, deadline - time.monotonic()))
+                    if request_timeout <= 0:
+                        return []
+                code, data = self._get("/state", params=params, timeout=request_timeout)
             if observation_superseded():
                 # A takeover replaced this binding while the read was in
                 # flight. Its cursor, prefetch and identity are not ours.
@@ -1576,6 +1616,10 @@ class BridgeClient(ActionDeliveryOwnership):
                 events = [notice for notice in (self._pop_reading_position_notice(),
                                                 self._pop_load_skip_notice())
                           if notice is not None]
+            if not events and held_prefix:
+                # The reset gap filter may have consumed the entire tail.
+                publish_polled_input(self, held_prefix, data)
+                return self._tag_late_command_receipts(held_prefix)
             if events:
                 max_seq = max(e.get("_seq", 0) for e in events)
                 if max_seq > self.cursor:
@@ -1645,7 +1689,9 @@ class BridgeClient(ActionDeliveryOwnership):
                     for event in events
                     if event.get("action_id")
                 )
-                if events:
+                if held_prefix or events:
+                    events = held_prefix + events
+                    publish_polled_input(self, events, data)
                     return self._tag_late_command_receipts(events)
                 if retained:
                     # Fence-emptied batch. The retained rows are an ordering
@@ -1759,6 +1805,8 @@ class BridgeClient(ActionDeliveryOwnership):
                         continue
                     if rid:
                         self._acted_request_id = None
+                    if pending.get("type") == "input_request":
+                        self._pending_timeline = pending, data.get("decision")
                     return pending
             sleep_s = delay
             if deadline is not None:
@@ -2043,7 +2091,14 @@ class BridgeClient(ActionDeliveryOwnership):
             if result.stream_closed:
                 self._stream_closed_seen = True
             elif getattr(self, "_stream_closed_seen", False):
-                result.stream_closed = True
+                if self._prefetched_events:
+                    # The prefix read saw the end, but this receipt could
+                    # only claim rows before another action. Keep the final
+                    # rows together and prevent transcript rescue across it.
+                    result.foreign_action_boundary = True
+                    result.pending = result.screen = None
+                else:
+                    result.stream_closed = True
             return result
 
         first_lookup = True
@@ -2083,6 +2138,10 @@ class BridgeClient(ActionDeliveryOwnership):
                 ):
                     self._retire_auto_action_nonce(action_nonce, "timeline_reset")
                 raw_events = latest.pop("events", []) or []
+                terminal = latest.get("transaction_state") in {"settled", "failed", "rejected"}
+                # With no wait budget, finish one available terminal receipt
+                # (one prefix read and ack). Pending acts get just the lookup.
+                finish_now = timeout == 0 and terminal
                 # Scoped receipts omit unattributed ADV rows. Automatic waits
                 # fetch the ordinary prefix before publishing newer receipt
                 # rows. Do this before checking generation: /state can reveal
@@ -2091,8 +2150,8 @@ class BridgeClient(ActionDeliveryOwnership):
                 if include_unowned_prefetch and receipt_seq > self.cursor:
                     remaining = max(0.0, deadline - time.monotonic())
                     poll_serial = self._state_poll_serial
-                    if remaining > 0:
-                        prefix = self.poll(
+                    if remaining > 0 or finish_now:
+                        prefix = poll_unpublished(self,
                             timeout=min(1.0, remaining), include_prefetched=False, one_shot=True,
                         )
                         if observation_superseded():
@@ -2207,10 +2266,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 # recovery_required is a warning, not an outcome: the act can
                 # still complete, so keep waiting on it until the deadline.
                 state = latest.get("transaction_state")
-                terminal_observation_open = (
-                    state in {"settled", "failed", "rejected"}
-                    and time.monotonic() < min_wait_until
-                )
+                terminal_observation_open = terminal and time.monotonic() < min_wait_until
                 # A terminal transaction can still receive bounded trailing
                 # story output. Do not acknowledge/compact it until the
                 # observation window closes; local event dedup makes replayed
@@ -2219,7 +2275,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 if raw_events and not terminal_observation_open:
                     ack_end = latest.get("delivery_end")
                     if ack_end is not None:
-                        remaining = deadline - time.monotonic()
+                        remaining = 3.0 if finish_now else deadline - time.monotonic()
                         if remaining <= 0:
                             break
                         ack_code, _ = self._get(
@@ -2230,11 +2286,7 @@ class BridgeClient(ActionDeliveryOwnership):
                             return finish(events=all_events, pending=settled_pending,
                                           screen=settled_screen, transaction=latest)
                         ack_ok = ack_code == 200
-                if (
-                    state in {"settled", "failed", "rejected"}
-                    and ack_ok
-                    and time.monotonic() >= min_wait_until
-                ):
+                if terminal and ack_ok and time.monotonic() >= min_wait_until:
                     self._retire_auto_action_nonce(action_nonce, state)
                     return finish(
                         events=all_events, pending=settled_pending, screen=settled_screen,
@@ -2272,7 +2324,7 @@ class BridgeClient(ActionDeliveryOwnership):
             elif code == 404 and action_nonce in self._uncertain_act_commands:
                 command = self._uncertain_act_commands[action_nonce]
                 decision_deadline = self._act_decision_deadline(action_nonce, command)
-                current = self.state(timeout=min(3.0, max(0.001, deadline - time.monotonic())))
+                current = self._preflight_state(max(0.001, deadline - time.monotonic()))
                 if not current:
                     return finish(events=all_events, transaction={
                         'action_nonce': action_nonce, 'transaction_state': 'acceptance_unknown',
@@ -2344,6 +2396,7 @@ class BridgeClient(ActionDeliveryOwnership):
         frame = (getattr(self, "last_decision_state", None) or {}).get("game_state") or {}
         return self.cursor, frame.get("interaction_serial")
 
+    @_record_wait_input
     def wait(
         self,
         timeout: float = 60,
@@ -2454,6 +2507,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 or scoped.pending
                 or scoped.screen
                 or scoped.stream_closed
+                or scoped.foreign_action_boundary
                 or scoped.interrupted
                 # Native input completion/readback is itself an outcome,
                 # even when it produced no story or successor screen.
@@ -2662,7 +2716,7 @@ class BridgeClient(ActionDeliveryOwnership):
             if budget is not None and not reading_through:
                 remaining = budget(remaining)
             if ordinary_only:
-                events = self.poll(
+                events = poll_unpublished(self,
                     timeout=0 if single_poll else min(remaining, 5.0),
                     ordinary_action_id=(
                         ordinary_action_id
@@ -2671,7 +2725,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     one_shot=reading_through,
                 )
             else:
-                events = self.poll(timeout=0 if single_poll else min(remaining, _poll_chunk),
+                events = poll_unpublished(self, timeout=0 if single_poll else min(remaining, _poll_chunk),
                                    one_shot=reading_through)
             if events:
                 _poll_chunk = 5.0
@@ -2689,7 +2743,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     # the state that can bind its controls.
                     screen_snapshot = None
             _emit(events)
-            if getattr(self, "reservation_ended", False):
+            if getattr(self, "reservation_ended", False) and self.poll_error is None:
                 if (ordinary_only
                         and getattr(self, "_last_poll_foreign_action_boundary", False)):
                     # Held rows (another action's, up to the closure) come
@@ -2888,7 +2942,7 @@ class BridgeClient(ActionDeliveryOwnership):
                         drained = set(e.get("_seq") for e in all_events if isinstance(e.get("_seq"), int))
                         fenced = ({"ordinary_action_id": ordinary_action_id if ordinary_action_id is not None else 0}
                                   if ordinary_only else {})
-                        tail = [e for e in self.poll(timeout=max(0.05, min(budget, 3.0)), one_shot=True, **fenced)
+                        tail = [e for e in poll_unpublished(self, timeout=max(0.05, min(budget, 3.0)), one_shot=True, **fenced)
                                 if not isinstance(e.get("_seq"), int) or e["_seq"] not in drained]
                         _emit(tail)
                         if ordinary_only and getattr(self, "_last_poll_foreign_action_boundary", False):
@@ -3070,6 +3124,7 @@ class BridgeClient(ActionDeliveryOwnership):
                                    else screen_data.get("event_counter"))
                     if not (type(last_before) is int and last_before > (self.cursor or 0)):
                         self._remember_pending(self._enrich_pending_from_state(late_request, screen_data))
+                        self._pending_timeline = self._last_poll_pending, screen_data.get("decision")
                         screen_snapshot = screen_data.get("screen") or screen_snapshot
                     break
                 if code == 200 and screen_data:
@@ -3225,13 +3280,13 @@ class BridgeClient(ActionDeliveryOwnership):
             return WaitResult(events=all_events, screen=screen_snapshot, interrupted=True)
         if not self._bridge_up:
             return unavailable()
-        if read_failure is not None and read_failure.get("http_status"):
-            # The bridge answered the last read with an error. (A read the
-            # deadline cut short is no answer: the reply composes as usual.)
+        if read_failure is not None and (read_failure.get("http_status") or self._prefetched_events):
+            # Even a timeout leaves held rows unvalidated. Neither a cached
+            # decision nor a previously observed closure may pass those rows.
             return story_unread()
         pending = self._read_through_cached_pending()
         _dbg(f"final pending: {pending.get('id') if pending else None}")
-        closed = bool(getattr(self, "_stream_closed_seen", False))
+        closed = stream_drained(self)
         # The loop ran out its timeout; a decision already on screen is
         # still the decision the caller returns to.
         return WaitResult(events=all_events, pending=pending,
@@ -3532,9 +3587,15 @@ class BridgeClient(ActionDeliveryOwnership):
         """
         return self.act_transaction(target, action_nonce=_nonce)
 
+    def _preflight_state(self, timeout):
+        # A preflight must not become the next call's displayed prompt.
+        with private_read(None):
+            return self.state(timeout=min(3.0, timeout))
+
     def input_text(
         self, text: str, *, deadline: float | None = None, request_id: str | None = None,
         wait: bool = True, timeout: float = 15.0, expected_request_id: str | None = None,
+        expected_prompt: dict | None = None,
     ) -> dict:
         """Submit one pinned input and confirm its retained native outcome.
 
@@ -3544,7 +3605,23 @@ class BridgeClient(ActionDeliveryOwnership):
         names the prompt the caller presented: a new input for the live
         prompt is refused when another prompt has replaced it. An empty
         expected ID means the caller checked but could not verify a prompt.
+        ``expected_prompt`` also pins the timeline and privacy of that prompt.
+        Direct calls use the question returned by wait(), state(), pending()
+        or poll(). With no previous presentation, the first direct submission
+        binds the question during preflight.
         """
+        if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()):
+            return refusal("invalid_arguments", "A retry requires a non-blank input request_id.",
+                           accepted=False, confirmed=False, retry_safe=False)
+        if expected_prompt is None and expected_request_id != "":
+            expected_prompt = getattr(self, "_direct_input_prompt", None)
+            if expected_prompt is None:
+                expected_prompt = presented_input_prompt(self)
+        # Raw reads pin a prompt without updating a rendered menu's binding.
+        # A shown successor can take the same answer as the previous prompt.
+        shown_id = (expected_prompt or {}).get("id")
+        if expected_request_id is None and shown_id:
+            expected_request_id = shown_id
         if deadline is not None:
             timeout = min(timeout, max(0.0, deadline - time.monotonic()))
         stop_at = time.monotonic() + max(0.0, timeout)
@@ -3552,12 +3629,12 @@ class BridgeClient(ActionDeliveryOwnership):
         wanted = str(text)
         selected_id, needs_successor_probe = select_input_request_id(
             request_id=request_id, continuation=continuation, expected_request_id=expected_request_id,
-            last_request_id=self.last_request_id, wanted_text=wanted,
+            last_request_id=shown_id or self.last_request_id, wanted_text=wanted,
         )
         if needs_successor_probe:
             observed_id = self.last_request_id
             remaining = stop_at - time.monotonic()
-            current = self.state(timeout=min(3.0, remaining)) if remaining > 0 else {}
+            current = self._preflight_state(remaining) if remaining > 0 else {}
             prompt = current.get("pending_request") or {}
             if prompt.get("type") == "input_request" and prompt.get("id") == observed_id:
                 selected_id = observed_id
@@ -3592,7 +3669,7 @@ class BridgeClient(ActionDeliveryOwnership):
                     if outcome.get('reservation_ended') is True:
                         return unavailable(previous['request_id'], 'input_outcome_unknown')
                     remaining = stop_at - time.monotonic()
-                    current = self.state(timeout=min(3.0, remaining)) if remaining > 0 else {}
+                    current = self._preflight_state(remaining) if remaining > 0 else {}
                     prompt = current.get('pending_request') or {}
                     if (prompt.get('type') == 'input_request' and prompt.get('id') == selected_id
                             and current.get('instance_id') == previous['instance_id']
@@ -3617,17 +3694,22 @@ class BridgeClient(ActionDeliveryOwnership):
             remaining = stop_at - time.monotonic()
             if remaining <= 0:
                 return transport_timeout_before_submission()
-            raw = self.state(timeout=min(3.0, remaining))
+            raw = self._preflight_state(remaining)
             from .format import tool_ref
             preflight_refusal, new_body = decide_new_input_preflight(
                 raw, is_outage=isinstance(raw, UnreadableState) and raw.outage, request_id=request_id,
-                expected_request_id=expected_request_id, wanted_text=wanted,
+                expected_request_id=expected_request_id, expected_prompt=expected_prompt, wanted_text=wanted,
                 attempt_id=uuid.uuid4().hex, act_tool_name=tool_ref("act"),
                 wait_tool_name=tool_ref("wait"),
             )
             if preflight_refusal is not None:
                 return preflight_refusal
             body = new_body
+            if expected_prompt is None and "input_prompt_fingerprint" in body:
+                # The first direct call chose this question, or only looked
+                # up a receipt. A retry must not choose another question.
+                self._direct_input_prompt = (live_input_prompt(raw)
+                                             if body["input_prompt_fingerprint"] else {})
             continuation = {"body": body, "submission_unknown": False}
             self._pending_input = continuation
             created_here = True
@@ -3967,7 +4049,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 held_rows = self._tag_late_command_receipts(e for e in new_rows
                     if not (e.get("type") == "command_result" and e.get("nonce") == nonce))
                 # A restored frame that names its line is held too: the
-                # load notice quotes it (format._merge_load_landing).
+                # load notice quotes it (wait_format._merge_load_landing).
                 self._hold_events(e for e in held_rows if (e.get("late_command_result") or e.get("type") not in {
                                       "command_result", "load_ready", "choice_request", "input_request"}
                                       or (e.get("type") == "load_ready" and e.get("landed_after")))
@@ -4140,7 +4222,7 @@ class BridgeClient(ActionDeliveryOwnership):
             # even when the durable command_result already exists.  Give each
             # attempt enough time to reach the server while preserving the
             # final full-transcript lookup below.
-            events = self.poll(timeout=min(2.0, remaining), include_prefetched=False)
+            events = poll_unpublished(self, timeout=min(2.0, remaining), include_prefetched=False)
             # One batch can contain interruption followed by a definitive
             # receipt for that same nonce. The later evidence wins.
             for ev in reversed(events):
@@ -4686,6 +4768,7 @@ class BridgeClient(ActionDeliveryOwnership):
             # Read caches only; a private read leaves them too.
             self._remember_actionable_state(data)
             self._remember_pending(pending)
+            record_direct_input(self, pending, data.get("decision"))
             if "gameplay_seen" in data:
                 self._last_gameplay_seen = bool(data.get("gameplay_seen"))
         return data if code == 200 and data else UnreadableState(self.state_error)
@@ -4696,6 +4779,9 @@ class BridgeClient(ActionDeliveryOwnership):
         if code == 200 and data:
             p = data.get("pending")
             self._remember_pending(p)
+            if not observation_superseded() and p and p.get("type") == "input_request":
+                self._pending_timeline = p, data.get("decision")
+                record_direct_input(self, p, data.get("decision"))
             return p
         return None
 

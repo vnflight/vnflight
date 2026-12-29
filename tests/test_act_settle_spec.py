@@ -3393,3 +3393,481 @@ def test_combined_status_drops_only_unread_line_when_tail_omits_status(monkeypat
     result["status"] = "unread_story\nHP 5/6"
     handlers._drain_trailing_story_before_decision(SimpleNamespace(output_format="text"), result, {"_result_deadline": time.monotonic() + 10})
     assert result["status"] == "HP 5/6"
+
+
+def test_story_left_open_preserves_existing_guidance_and_excludes_hide_story_entry() -> None:
+    from vnflight.format import tool_ref
+
+    guided = {
+        "ok": True,
+        "transaction_state": "settled",
+        "text": "Clicked Yes",
+        "_data": {},
+        "warning": "The action ran; more story may still follow. Call " + tool_ref("wait") + " to read it.",
+    }
+    before = dict(guided)
+    handlers._note_story_left_open(guided)
+    assert guided == before
+
+    with_rows = {
+        "ok": True,
+        "transaction_state": "settled",
+        "text": "Clicked Return",
+        "buttons": "--- NAVIGATION ---\n  Start game  |  Quit",
+        "controls": [{"label": "Start game", "disabled": False}, {"label": "Quit", "disabled": False}],
+        "_data": {"buttons": [{"label": "Start game", "screen": "main_menu"}, {"label": "Quit", "screen": "main_menu"}]},
+    }
+    handlers._note_story_left_open(with_rows)
+    assert "warning" not in with_rows and "story_continues" not in with_rows
+
+    for state in ("accepted", "applied", "acceptance_unknown"):
+        unsettled = {"ok": True, "transaction": {"transaction_state": state}, "text": "", "_data": {}}
+        handlers._note_story_left_open(unsettled)
+        assert "warning" not in unsettled and "story_continues" not in unsettled
+
+    yes = {"resolved_as": "button", "label": "Yes", "action_names": ["FileLoad"]}
+    close = {"resolved_as": "button", "label": "Close", "action_names": ["Hide"]}
+    assert handlers._button_runs_start_action(yes, None, actions=handlers._STORY_ENTRY_ACTIONS)
+    assert not handlers._button_runs_start_action(yes, None)
+    assert not handlers._button_runs_start_action(close, None, actions=handlers._STORY_ENTRY_ACTIONS)
+
+
+def test_action_surface_distinct_contracts_normalization_and_screen_signature_override() -> None:
+    from vnflight.action_surface import (
+        actionable_request_content_signature,
+        actionable_request_signature,
+        choice_screen_content_signature,
+    )
+    from vnflight.bridge import GameState
+
+    original = {
+        "id": "request-1",
+        "type": "choice_request",
+        "interactions": [{"id": "choice:1", "label": "Proceed", "aliases": ["go", "continue"], "action_strs": ["Return(True)"]}],
+    }
+    reissued = {**original, "id": "request-2", "reissue_root_request_id": "request-1"}
+    successor = {**original, "id": "request-3"}
+    assert actionable_request_signature(original) == actionable_request_signature(reissued)
+    assert actionable_request_signature(original) != actionable_request_signature(successor)
+    assert actionable_request_content_signature(original) == actionable_request_content_signature(successor)
+
+    first = {
+        "interactions": [
+            {
+                "id": "menu:1",
+                "type": "choice",
+                "label": "  Ask   about  ARIA ",
+                "aliases": ["  second ", "first"],
+                "screen": "menu",
+                "index": 0,
+                "action_strs": ["Return('aria')"],
+            },
+            {"id": "quick:1", "type": "button", "label": "Save"},
+        ],
+        "choices": [],
+    }
+    rebuilt = {
+        "interactions": [
+            {
+                "id": "focus:8",
+                "type": "choice",
+                "label": "Ask about ARIA",
+                "aliases": ["first", "second"],
+                "screen": "_focus_list",
+                "index": 8,
+                "action_strs": ["Return('aria')"],
+            }
+        ],
+        "choices": [],
+    }
+    assert choice_screen_content_signature(first) == choice_screen_content_signature(rebuilt)
+
+    class CustomizedGameState(GameState):
+        @classmethod
+        def _project_actionable_items(cls, items):
+            return [{"custom_items": len(items or [])}]
+
+    projected = json.loads(
+        CustomizedGameState._actionable_screen_signature({"interactions": [{"type": "choice", "label": "Continue"}]})
+    )
+    assert projected == {
+        "interactions": [{"custom_items": 1}],
+        "screen_buttons": [{"custom_items": 0}],
+        "choices": [{"custom_items": 0}],
+    }
+
+
+def _real_shim_act_receipt(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
+    from vnflight.bridge import GameState
+
+    focus_refusal = (
+        "Did not act: the current screen could not be confirmed in time (waited on: focus), "
+        "so this action did not run. Read state and choose again."
+    )
+    event: dict[str, Any] = {
+        "error": focus_refusal,
+        "error_code": "stale_surface",
+        "reason": "stale_surface",
+        "execution_applied": False,
+        "defer_reason": "focus",
+    }
+    event.update(overrides)
+    filtered = {k: v for k, v in event.items() if v is not None}
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    state = GameState(storage_dir=str(tmp_path))
+    try:
+        state.configure_identity(1, "g", 1234)
+        state.push_event({"type": "game_started"})
+        choices = [{"label": "A", "index": 1}, {"label": "B", "index": 2}]
+        state.set_pending_request({"type": "choice_request", "id": "r1", "choices": choices, "full_items": choices})
+        ok, _, ack = state.submit_command_with_ack(
+            {"name": "act", "nonce": "n1", "reset_generation": state.reset_generation, "args": {"index": 1}}
+        )
+        assert ok, ack
+        assert state.consume_command()["nonce"] == "n1"
+        state.push_event({"type": "command_result", "command": "act", "nonce": "n1", "success": False, **filtered})
+        tx = state.get_action_transaction("n1")
+        return dict(tx, transaction=tx)
+    finally:
+        state._durability.close()
+        state._close_log()
+
+
+def test_shim_stale_surface_and_non_execution_receipts_via_real_gamestate(tmp_path: Path) -> None:
+    from vnflight.action_outcome import action_verdict
+    from vnflight.mcp import _mcp_result_text
+
+    stale = _real_shim_act_receipt(tmp_path / "stale")
+    assert stale["delivery"] == "sent" and stale["transaction_state"] == "failed"
+    verdict = action_verdict(stale)
+    assert verdict.kind == "refused" and verdict.exit_code == 1
+    assert handlers._act_retryable_refusal(dict(stale, action_nonce="n1")) == "stale_surface"
+
+    text = _mcp_result_text("act", {"target": "1"}, dict(stale, message="Command 'act' failed.", status="failed"), "text")
+    assert text.startswith("Did not act: the current screen could not be confirmed in time")
+    assert "\u2717 ERROR" not in text and "Command 'act' failed." not in text
+    assert "failed" not in text.replace(stale["error"], "")
+
+    for idx, failure_ev in enumerate(
+        (
+            {"error": "Native action failed", "reason": None, "error_code": None, "defer_reason": None, "execution_applied": None},
+            {"execution_applied": True},
+            {"execution_applied": None},
+        )
+    ):
+        failed_receipt = _real_shim_act_receipt(tmp_path / f"fail-{idx}", **failure_ev)
+        assert action_verdict(failed_receipt).kind == "failed", failure_ev
+        assert handlers._act_retryable_refusal(dict(failed_receipt, action_nonce="n1")) is None, failure_ev
+
+    non_exec = _real_shim_act_receipt(
+        tmp_path / "non-exec",
+        error="No interaction matching x.",
+        reason="no_matching_interaction",
+        error_code=None,
+        defer_reason=None,
+    )
+    assert action_verdict(non_exec).kind == "refused"
+    assert handlers._act_retryable_refusal(dict(non_exec, action_nonce="n1")) is None
+    assert handlers._act_receipt_did_not_run({"transaction_state": "settled"}) is False
+
+
+def _closure_parity_game(with_controls: bool = True):
+    from vnflight.bridge import GameState
+    from vnflight.client import BridgeClient
+
+    rows = [{"id": "tavern", "source": "button", "type": "shop", "display_label": "Tavern", "label": "Tavern", "screen": "hub", "enabled": True}]
+    gs = GameState()
+    gs.push_event({"type": "game_started"})
+    gs.push_event({"type": "context", "context": "in_game"})
+    if with_controls:
+        gs.push_event({"type": "game_state", "interactions": rows, "screen_buttons": rows})
+    client = BridgeClient("http://127.0.0.1:1")
+    client._get = lambda path, params=None, **kw: (
+        (200, gs.get_state(since=int((params or {}).get("since", 0))))
+        if path == "/state"
+        else (200, gs.get_screen_response())
+        if path == "/screen"
+        else (200, {"pending": gs.get_pending_request()})
+        if path == "/pending"
+        else (200, {"game_state": gs.get_game_state()})
+        if path == "/game_state"
+        else (200, {"status": "running"})
+    )
+    client._refresh_dynamic_slot = lambda: None
+    return gs, client, handlers.HandlerContext(client)
+
+
+@pytest.mark.parametrize("learned_by,with_controls", [("stream", True), ("stream", False), ("composition", True)])
+def test_ended_only_after_act_compares_changed_including_without_controls(learned_by: str, with_controls: bool) -> None:
+    from vnflight.settle import rendered_action_surface_signature
+
+    gs, client, ctx = _closure_parity_game(with_controls)
+    try:
+        pre = rendered_action_surface_signature(handlers.handle_state(ctx, {"brief": False, "_suppress_details": True}))
+        assert pre[-1] is False
+        if learned_by == "stream":
+            gs.push_event({"type": "process_exiting", "reason": "quit"})
+        else:
+            real_wait = client.wait
+
+            def _wait(**kw):
+                res = real_wait(**kw)
+                gs.push_event({"type": "process_exiting", "reason": "quit"})
+                return res
+
+            client.wait = _wait
+        post = handlers.handle_wait(ctx, {"timeout": 0})
+        assert rendered_action_surface_signature(post)[-1] is True
+        assert rendered_action_surface_signature(post) != pre
+    finally:
+        gs._durability.close()
+        gs._close_log()
+
+
+def test_ended_closing_wait_agrees_with_state_for_left_pre_act_screen() -> None:
+    from vnflight.settle import rendered_action_surface_signature
+
+    gs, client, ctx = _closure_parity_game(True)
+    try:
+        real_wait = client.wait
+
+        def _wait(**kw):
+            res = real_wait(**kw)
+            gs.push_event({"type": "process_exiting", "reason": "quit"})
+            return res
+
+        client.wait = _wait
+        post = handlers.handle_wait(ctx, {"timeout": 0})
+        assert (post.get("_data") or {}).get("_closure_pending") and not post.get("stream_closed")
+        pre = rendered_action_surface_signature(handlers.handle_state(ctx, {"brief": False, "_suppress_details": True}))
+        assert pre[-1] is True and rendered_action_surface_signature(post) == pre
+        assert handlers._rendered_surface_left_pre_act_screen(post, pre) is False
+    finally:
+        gs._durability.close()
+        gs._close_log()
+
+
+def test_pre_click_topics_never_adopt_as_successor_and_topic_replies_suppress_auto_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from host_spec_helpers import MockWaitResult, _scraped_button_state
+
+    taken = "Option taken."
+    auto_row = {
+        "status": "running",
+        "game_state": {
+            "type": "game_state",
+            "_auto_advancing": True,
+            "interactions": [
+                {
+                    "type": "choice",
+                    "source": "choice",
+                    "screen": "nvl",
+                    "index": 1,
+                    "display_label": taken,
+                    "label": taken,
+                    "id": "nvl:" + taken,
+                    "disabled": False,
+                    "_auto_advancing": True,
+                }
+            ],
+        },
+    }
+
+    def _btn(label: str, screen: str, cat: str) -> dict[str, Any]:
+        return {"label": label, "screen": screen, "actions": ["Function"], "_category": cat}
+
+    before = {"status": "running", "screen": {"buttons": [_btn("Topic A", "nvl", "topics"), _btn("Topic B", "nvl", "topics"), _btn("Travel", "hud", "navigation")]}}
+    after = {"status": "running", "screen": {"buttons": [_btn("Topic C", "nvl", "topics"), _btn("Topic D", "nvl", "topics"), _btn("Travel", "hud", "navigation")]}}
+
+    clock = _ucs_install_clock(monkeypatch)
+
+    class _TopicClient(MockClient):
+        def __init__(self, pre_s: dict[str, Any], mid_s: dict[str, Any], post_s: dict[str, Any], delay: float | None):
+            super().__init__()
+            self._phases = [_scraped_button_state(s) for s in (pre_s, mid_s, post_s)]
+            self._state = self._phases[0]
+            self._acted = False
+            self._delay = delay
+            self._first_wait_at: float | None = None
+            self._waited = 0
+            self._waits = [
+                MockWaitResult(events=[{"type": "narration", "text": "The reply begins.", "_seq": 10}]),
+                MockWaitResult(
+                    events=[
+                        {"type": "auto_skipped", "label": taken, "_seq": 11},
+                        {"type": "narration", "text": "The reply goes on.", "_seq": 12},
+                    ]
+                ),
+            ]
+
+        def _now_state(self) -> dict[str, Any]:
+            if not self._acted:
+                return self._phases[0]
+            settled = self._waited >= 2 or (
+                self._delay is not None and self._first_wait_at is not None and clock.now - self._first_wait_at >= self._delay
+            )
+            return self._phases[2 if settled else 1]
+
+        def act(self, target, _nonce=None):
+            self._acted = True
+            return super().act(target, _nonce)
+
+        def state(self, *, timeout=3.0):
+            return self._now_state()
+
+        def _get(self, path, timeout=5.0):
+            if path == "/state":
+                return (200, self._now_state())
+            return super()._get(path, timeout)
+
+        def game_state(self, *, timeout=2.0):
+            return self._now_state().get("game_state")
+
+        def wait(self, timeout=60, **kw):
+            result = self._waits.pop(0) if self._waits else MockWaitResult()
+            self._waited += 1
+            if self._first_wait_at is None:
+                self._first_wait_at = clock.now
+            nonce = kw.get("action_nonce")
+            if nonce and result.transaction is None and nonce in self._act_transactions:
+                result = replace(result, transaction=dict(self._act_transactions[nonce]))
+            return result
+
+    for delay in (0.15, None):
+        cl = _TopicClient(before, auto_row, after, delay)
+        cl._act_result = {"ok": True, "resolved_as": "button", "interaction_type": "topic", "screen": "nvl", "label": "Topic A"}
+        res = handlers.handle_act(handlers.HandlerContext(cl), {"target": "Topic A", "wait": True, "timeout": 30})
+        text = handlers.render_tool_result_text(handlers.strip_internal_result_fields(res))
+        assert "No choice yet" not in text
+        assert "Topic C" in text and "Topic D" in text
+        assert "The reply begins." in text and "The reply goes on." in text
+        assert "will be taken automatically" not in text
+
+    adopted: list[Any] = []
+    original = _act_settle_handlers._adopt_settle_render
+    monkeypatch.setattr(
+        _act_settle_handlers,
+        "_adopt_settle_render",
+        lambda result, rendered, **kw: (adopted.append(rendered), original(result, rendered, **kw))[1],
+    )
+    stale_cl = _TopicClient(before, before, before, None)
+    stale_cl._act_result = {"ok": True, "resolved_as": "button", "interaction_type": "topic", "screen": "nvl", "label": "Topic A"}
+    handlers.handle_act(handlers.HandlerContext(stale_cl), {"target": "Topic A", "wait": True, "timeout": 30})
+    assert adopted == []
+
+
+def test_alternating_counters_do_not_count_as_growing_panels() -> None:
+    window = handlers._StoryWindow(0, 240, 20)
+
+    def tick(name: str, n: int, rows: int) -> bool:
+        last = f"{name} {n}"
+        return window.new_story(
+            {
+                "type": "screen_text",
+                "overlay_screens": [name],
+                "passive_overlay_delta": [last],
+                "overlay_texts": ["header"] * rows + [last],
+            }
+        )
+
+    assert tick("health", 3, 0)
+    assert tick("countdown", 10, 2)
+    assert not tick("health", 4, 0)
+    assert not tick("countdown", 9, 2)
+
+
+def test_long_screen_read_tracks_new_lines_and_suppresses_trailing_duplicate() -> None:
+    window = handlers._StoryWindow(0, 240, 20)
+    for n in range(1050):
+        assert window.new_story({"type": "screen_text", "text": "Chapter " + chr(0x4E00 + n)})
+    assert not window.new_story({"type": "screen_text", "text": "Chapter " + chr(0x4E00 + 1049)})
+    assert len(window._screen_lines) == 1024
+
+
+def test_save_scan_refuses_network_and_device_paths_before_filesystem_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vnflight.save_scan import bounded_save_scan
+
+    def forbidden(*_args: Any) -> bool:
+        raise AssertionError("unexpected path access")
+
+    monkeypatch.setattr(Path, "exists", forbidden)
+    for raw in (r"\\example\share", "//example/share", r"\\?\C:\saves", r"\\.\C:\saves"):
+        assert handlers.handle_save_scan(None, {"path": raw})["reason"] == "invalid_arguments"
+    assert bounded_save_scan(Path(r"\\example\share"))["error"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("nonce", ["valid", "", "  "])
+def test_repeated_act_on_reusable_control_with_wait_and_simulated_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nonce: str
+) -> None:
+    from clock_helpers import BRIDGE_CLOCK_MODULES, HANDLER_CLOCK_MODULES, install_clock
+    from vnflight import client as client_mod
+    from vnflight.bridge import GameState
+    from vnflight.client import BridgeClient
+
+    clock = SimpleNamespace(now=1000.0)
+    clock.time = lambda: clock.now
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda delay: setattr(clock, "now", clock.now + delay)
+    install_clock(monkeypatch, clock, (*BRIDGE_CLOCK_MODULES, *HANDLER_CLOCK_MODULES, settle, client_mod))
+
+    g = GameState(storage_dir=str(tmp_path))
+    try:
+        g.configure_identity(1, "probe")
+        g._ACTION_ATTRIBUTED_OUTCOME_SETTLE_GRACE = 0.05
+        g.push_event({"type": "context", "context": "in_game"})
+        g.push_event(
+            {
+                "type": "game_state",
+                "interactions": [{"id": "go", "type": "other", "source": "button", "index": 1, "screen": "hub", "display_label": "Go", "label": "Go"}],
+            }
+        )
+        g.push_event({"type": "screen_content", "screens": ["hub"], "buttons": [{"label": "Go", "screen": "hub"}]})
+        c = BridgeClient()
+
+        def get(path: str, params: dict[str, Any] | None = None, **_kw: Any):
+            p = params or {}
+            if path == "/state":
+                return 200, g.get_state(since=int(p.get("since", 0)))
+            if path == "/transaction":
+                if "ack" in p:
+                    ack = g.acknowledge_action_events(p["action_nonce"], int(p["ack"]))
+                    return (200 if ack == "ok" else 500), {}
+                return 200, {"transaction": g.get_action_transaction(p["action_nonce"])}
+            if path == "/screen":
+                return 200, g.get_screen_response()
+            if path == "/pending":
+                return 200, {"pending": g.get_pending_request()}
+            if path == "/status":
+                return 200, {"status": "running"}
+            if path == "/game_state":
+                return 200, {"game_state": g.get_game_state()}
+            raise AssertionError(path)
+
+        delivered: list[str] = []
+
+        def post(path: str, body: dict[str, Any], **_kw: Any):
+            assert path == "/command"
+            ok, msg, ack = g.submit_command_with_ack(body)
+            cmd = g.consume_command() if ok else None
+            if cmd:
+                delivered.append(cmd["nonce"])
+                g.push_event({"type": "command_result", "command": "act", "success": True, "nonce": cmd["nonce"], "resolved_as": "button"})
+                g.push_event({"type": "notification", "text": "Counter +1"})
+                clock.now += 0.65
+            return (200 if ok else 409), dict(ack, message=msg)
+
+        c._get, c._post = get, post
+        ctx = handlers.HandlerContext(c)
+        c.poll()
+        result = {}
+        for _ in range(2):
+            result = handlers.handle_tool(ctx, "act", {"target": "Go", "action_nonce": nonce, "wait": True, "timeout": 1.5})
+        assert delivered == (["valid"] if nonce == "valid" else [])
+        if not delivered:
+            assert result["reason"] == "invalid_arguments"
+    finally:
+        g._durability.close()
+        g._close_log()

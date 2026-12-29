@@ -3814,3 +3814,313 @@ def test_duplicate_text_removal_keeps_parallel_metadata_arrays_aligned() -> None
     reshaped = dict(texts=["A", "A", "B"], _text_ids=[1, 2], _text_paths=[(0,), (1,), (2,)])
     screen_reshaped, = ns["_vnf_transform_drop_duplicate_texts"]([reshaped])
     assert screen_reshaped["texts"] == ["A", "B"] and screen_reshaped["_text_paths"] == [(0,), (2,)]
+
+
+def test_inventory_stats_capture_is_value_copy_and_preserves_caller_unsupported_keys() -> None:
+    inventory: list[dict[Any, Any]] = [{"name": "Sword"}]
+    stats: dict[Any, Any] = {"skills": {"sword": 1}}
+    ns = load_shim_functions(
+        "_vnf_capture_inventory_stats",
+        namespace={"_vnf_get_inventory_stats": lambda: (inventory, stats), "_VNF_CONTROL_EXCEPTIONS": ()},
+    )
+    before = ns["_vnf_capture_inventory_stats"]()
+    inventory[0]["name"] = "Shield"
+    stats["skills"]["sword"] = 2
+    after = ns["_vnf_capture_inventory_stats"]()
+    assert before == ([{"name": "Sword"}], {"skills": {"sword": 1}})
+    assert after != before
+
+    inv_unsup: list[dict[Any, Any]] = [{"name": "Sword", ("unsupported",): "ignored", "stats": {"damage": 4}}]
+    stats_unsup: dict[Any, Any] = {"health": 12, ("unsupported",): 1, "skills": {"sword": 2, (1, 2): 3}}
+    ns2 = load_shim_functions(
+        "_vnf_capture_inventory_stats",
+        namespace={"_vnf_get_inventory_stats": lambda: (inv_unsup, stats_unsup), "_VNF_CONTROL_EXCEPTIONS": ()},
+    )
+    result = ns2["_vnf_capture_inventory_stats"]()
+    assert result == ([{"name": "Sword", "stats": {"damage": 4}}], {"health": 12, "skills": {"sword": 2}})
+    assert ("unsupported",) in inv_unsup[0]
+    stats_unsup["skills"]["sword"] = 99
+    assert result[1]["skills"]["sword"] == 2
+
+
+def test_label_callback_engine_control_flow_is_not_swallowed() -> None:
+    class Jump(Exception):
+        pass
+
+    calls: list[Any] = []
+    jump = Jump()
+
+    def game(*_a: Any) -> None:
+        raise jump
+
+    config = NS(label_callback=game)
+    ns = load_shim_functions(
+        "_vnf_register_label_callback",
+        namespace={
+            "renpy": NS(config=config),
+            "vnf_player": NS(enabled=True),
+            "_vnf_runtime": NS(),
+            "_VNF_NATIVE_LIST_TYPE": list,
+            "_VNF_CONTROL_EXCEPTIONS": (Jump,),
+            "_vnf_text": str,
+            "_vnf_log": calls.append,
+        },
+    )
+    ns["_vnf_register_label_callback"](lambda *_a: calls.append("mod"))
+    with pytest.raises(Jump) as raised:
+        config.label_callback("start", False)
+    assert raised.value is jump and calls == ["mod"]
+
+
+@pytest.mark.parametrize("with_blocker", [False, True])
+def test_blocker_and_failure_after_delivered_step_may_have_applied(with_blocker: bool) -> None:
+    from vnflight import handlers
+    from vnflight.action_outcome import action_verdict
+
+    published: list[dict[str, Any]] = []
+    steps = [{"type": "click_button", "label": "Open map"}, {"type": "click_button", "label": "Pick herb"}]
+    preresolve = NS(
+        steps=steps,
+        delivered=True,
+        step_idx=1,
+        button_only=False,
+        in_flight=False,
+        final_target=1,
+        final_value_map={1: "b"},
+        step_start=None,
+        step_focus=False,
+    )
+    preresolve.reset = lambda: steps.__delitem__(slice(None))
+    request = NS(
+        action_nonce="n1",
+        choice_attempt=None,
+        obs_start=None,
+        obs_target=None,
+        received_action=None,
+        focus_applied=False,
+        scroll_correction=False,
+        state=None,
+        obs_deadline=None,
+    )
+    stubs: dict[str, Any] = {
+        "_VNF_NATIVE_DICT_TYPE": dict,
+        "_vnf_preresolve": preresolve,
+        "_vnf_request": request,
+        "_VNFRequestState": NS(POLLING="polling"),
+        "_vnf_engine_entry": lambda fn, *a, **k: fn(*a, **k),
+        "_vnf_release_choice_scroll": lambda: None,
+        "_vnf_unblock_mouse": lambda: None,
+        "_vnf_runtime": NS(action_binding_counts={}, active_menu_serial=1, timeline_serial=1),
+        "_vnf_finish_choice_attempt": lambda attempt, success, error, resolution=None: error,
+        "_vnf_publish_command_result": lambda nonce, event, deliver=None: published.append(event),
+        "_vnf_client": NS(push_event=None),
+        "vnf_player": NS(enabled=True, scrape_visible_list=()),
+        "_vnf_current_menu_context": [{}],
+        "_vnf_hidden_menu_indices": lambda m: set(),
+        "_vnf_clock": lambda: 0.0,
+        "_vnf_log": lambda *a: None,
+        "_vnf_collect_reachable_buttons": lambda: [],
+        "_vnf_match_step_button": lambda step, rows: rows[0] if rows else None,
+        "_vnf_complete_pre_resolve_sequence": lambda: published.append({"completed": True}),
+        "_VNF_CONTROL_EXCEPTIONS": (KeyboardInterrupt,),
+        "_vnf_autoskip_request_blocker": (lambda: ("The selected choice is hidden.", "choice_hidden")) if with_blocker else (lambda: None),
+    }
+    ns = load_shim_functions(
+        "_vnf_execute_pre_resolve_steps",
+        "_vnf_fail_pre_resolve",
+        "_vnf_report_pending_choice",
+        "_vnf_receipt",
+        namespace=dict(stubs),
+    )
+    ns.update(stubs)
+    ns["_vnf_execute_pre_resolve_steps"]()
+    receipt = published[0]
+    assert receipt["execution_applied"] is True and receipt["mutation_may_have_applied"] is True
+    assert receipt["retry_safe"] is False
+    host_row = dict(receipt, delivery="sent", transaction_state="failed")
+    assert action_verdict(host_row).kind == "unconfirmed"
+    client = NS(_unconfirmed_act_mark=("n1", "req-1", "req-0"), _acted_request_id="req-1")
+    handlers._release_unrun_act_mark(NS(client=client), dict(host_row, action_nonce="n1"))
+    assert client._acted_request_id == "req-1"
+    if not with_blocker:
+        assert "Earlier setup steps already ran" in receipt["error"]
+
+
+@pytest.mark.parametrize("depth,same_scope", [(0, True), (1, False)])
+def test_command_runs_when_no_action_executes_or_in_child_interaction(depth: int, same_scope: bool) -> None:
+    scope = object()
+    started: list[Any] = []
+    runtime = NS(
+        agent_action_depth=depth,
+        native_dismiss_scope=scope,
+        agent_action_scope=scope if same_scope else object(),
+        _vnf_back_pending=None,
+    )
+    box: list[Any] = [{"name": "load", "nonce": "load-1", "args": {}}]
+    ns = load_shim_functions(
+        "_vnf_execute_pending_command",
+        namespace={
+            "_vnf_runtime": runtime,
+            "_vnf_pending_command_box": box,
+            "vnf_player": NS(enabled=True),
+            "_vnf_client": NS(has_pending_critical_events=lambda: False),
+        },
+    )
+    ns["_vnf_reject_stale_polled_command"] = lambda cmd: started.append(cmd) or True
+    ns["_vnf_execute_pending_command"]()
+    assert started and box[0] is None
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_choice_refusal_reports_setup_wording_and_does_not_leak_to_second_attempt(applied: bool) -> None:
+    events: list[dict[str, Any]] = []
+    ns = load_shim_functions(
+        "_vnf_fail_pre_resolve",
+        namespace={
+            "_vnf_request": NS(action_nonce="owned", choice_attempt={"setup_applied": applied}),
+            "_vnf_preresolve": NS(steps=[], reset=lambda: None),
+            "_vnf_unblock_mouse": lambda: None,
+            "_VNFRequestState": NS(POLLING="polling"),
+            "_vnf_client": NS(push_event=events.append),
+        },
+    )
+    ns["_vnf_fail_pre_resolve"]("Covered by a popup", reason="control_unavailable")
+    assert len(events) == 1 and events[0]["success"] is False
+    assert events[0]["reason"] == ("setup_applied_choice_unreachable" if applied else "control_unavailable")
+    assert ("setup-button actions may have run" in events[0]["error"]) == applied
+    ns["_vnf_request"].action_nonce = "second"
+    ns["_vnf_fail_pre_resolve"]("Covered by a popup", reason="control_unavailable")
+    assert events[-1]["reason"] == "control_unavailable"
+    assert "setup" not in events[-1]["error"].lower()
+
+
+def test_main_menu_save_load_shape_key_screen_mismatch_and_called_controls() -> None:
+    from shim_spec_helpers import (
+        advance_called_screen_refusal,
+        prompt_frame,
+        prompt_interact,
+        prompt_pipeline,
+        prompt_published,
+        run_prompt_shape,
+        screen_text_rows,
+    )
+
+    s = prompt_pipeline(None)
+    s.p.contexts[-1]._menu = True
+    s.ns["renpy"].exports.current_interact_type = lambda: "misc"
+    prompt_interact(s)
+    page = s.scrape("menu", text="Load", button=True)
+    assert not screen_text_rows(page)
+    assert prompt_published(s)["awaited_screens"] == ["menu"]
+
+    frames = [
+        prompt_frame(1, {"q": ["East or west?"]}, ["East or west?"], act=True),
+        prompt_frame(2, {"menu": ["Save", "Page 1"]}, ctx="menu", stack=["main", "menu"], menu=True, drawn=1, settles=True),
+        prompt_frame(2, {"menu": ["Load", "Page 1"]}, ctx="menu", stack=["main", "menu"], menu=True, drawn=2),
+        prompt_frame(1, {"q": ["East or west?"]}, drawn=2),
+    ]
+    got = run_prompt_shape(frames)
+    want = [(fr["rows"], fr["settles"] if fr["settles"] is not None else got[i][1]) for i, fr in enumerate(frames)]
+    assert got == want
+
+    ns_tags = load_shim_functions("_vnf_prompt_screen_tags", "_vnf_screen_awaits_return")
+    ns_tags["_vnf_called_screen_owner"] = lambda: None
+    ns_tags["renpy"] = NS(
+        exports=NS(current_interact_type=lambda: "misc"),
+        game=NS(interface=NS(trans_pause=False), context=lambda: NS(interacting=True), contexts=[]),
+        display=NS(behavior=NS(), focus=NS(focus_list=[])),
+    )
+    ns_tags["_vnf_choice_action_facts"] = lambda action: [{"kind": "returning" if action == "return" else "nonreturning"}]
+    ns_tags["_vnf_runtime"].key_actions = [{"screen": "hud", "label": "Key K_ESCAPE", "_action_obj": "return"}]
+    assert ns_tags["_vnf_prompt_screen_tags"]([{"_tag": "map", "buttons": []}], []) == []
+
+    use_msg = "A call_screen interaction is active; <use act()> on a visible control."
+    wait_msg = "A called screen is waiting with no control to use yet; <wait()> if it may go on by itself, or <use rewind()>."
+    assert advance_called_screen_refusal([{"screen": "door", "type": "key", "disabled": False}])["error"] == use_msg
+    assert advance_called_screen_refusal([{"screen": "door", "type": "info", "disabled": False, "caption": True}])["error"] == wait_msg
+    assert (
+        advance_called_screen_refusal(
+            [
+                {"screen": "_focus_list", "type": "other", "disabled": False, "action_names": ["Rollback"]},
+                {"screen": "_focus_list", "type": "other", "disabled": False, "action_names": ["ToggleField"]},
+            ]
+        )["error"]
+        == wait_msg
+    )
+
+    owner = dict.fromkeys(
+        ("error_screen", "main_menu", "game_menu", "menu_screen", "modal", "menu", "held", "choice_screen", "input_screen", "overlay"),
+        False,
+    )
+    owner.update(called_screen="screen", request=None)
+    ns_fb = load_shim_functions("_vnf_story_advance_block_reason")
+    ns_fb.update(
+        vnf_player=NS(enabled=True),
+        _vnf_flow_command_refusal=lambda *a: None,
+        _vnf_interaction_owner=lambda: owner,
+        _vnf_refusal=lambda **kw: kw,
+        _vnf_guidance=lambda s: s,
+    )
+    ns_fb["_vnf_runtime"]._vnf_current_interactions = [{"screen": "door", "type": "choice", "disabled": False}]
+    assert ns_fb["_vnf_story_advance_block_reason"]()["error"] == use_msg
+
+
+def test_ui_transient_text_is_one_story_row_per_showing_and_filters_non_story_contexts() -> None:
+    pushed: list[dict[str, Any]] = []
+    context = NS(interacting=True, scene_lists=NS(layers={}))
+    state = NS(kind="misc", called=None, menu=False, drawn=0)
+    renpy = NS(
+        game=NS(context=lambda: context, interface=NS(trans_pause=False)),
+        exports=NS(current_interact_type=lambda: state.kind),
+        config=NS(transient_layers=["transient"]),
+    )
+
+    def walk(d: Any, data: dict[str, Any]) -> None:
+        data["texts"].extend(getattr(d, "texts", ()))
+
+    ns = load_shim_functions(
+        "_vnf_transient_text",
+        "_vnf_observe_transient_text",
+        "_vnf_prompt_body_due_tags",
+        namespace={"renpy": renpy, "_vnf_runtime": NS(), "_VNF_NATIVE_LIST_TYPE": list},
+    )
+    ns.update(
+        {
+            "_vnf_called_screen_owner": lambda binding=False: state.called,
+            "_vnf_walk_screen": walk,
+            "_vnf_prompt_drawn_action": lambda: state.drawn,
+            "_vnf_prompt_context": lambda: (context, [context]),
+            "_vnf_in_game_menu_context": lambda: state.menu,
+            "_vnf_client": NS(push_event=lambda event: pushed.append(event)),
+        }
+    )
+
+    def show(*entries: tuple[Any, list[str]], layer: str = "transient") -> None:
+        context.scene_lists.layers = {
+            layer: [NS(tag=tag, displayable=NS(texts=list(texts))) for tag, texts in entries]
+        }
+
+    observe = ns["_vnf_observe_transient_text"]
+    show((None, ["A question?"]), (None, []))
+    observe()
+    observe()
+    assert pushed == [{"type": "screen_text", "texts": ["A question?"], "screens": ["_transient"]}]
+    show((None, ["A question?"]))
+    observe()
+    assert len(pushed) == 2
+
+    pushed.clear()
+    show(("hud", ["Day 3"]))
+    observe()
+    show((None, ["Gold: 5"]), layer="overlay")
+    observe()
+    for kind in ("say", "menu", "input"):
+        state.kind = kind
+        show((None, ["Line"]))
+        observe()
+    state.kind, state.called = "misc", "map"
+    observe()
+    state.called, state.menu = None, True
+    observe()
+    assert pushed == []
+    assert ns["_vnf_transient_text"]() is not None

@@ -32,7 +32,7 @@ class MouseEvents:
 def mouse_pipeline(monkeypatch, initial=(False, False, False)):
     events = MouseEvents(initial)
     monkeypatch.setitem(sys.modules, 'pygame_sdl2', NS(event=events, MOUSEMOTION=0, MOUSEBUTTONDOWN=1, MOUSEBUTTONUP=2))
-    player = NS(enabled=True, lock_input_during_observation=True, choice_highlight_delay=3.0,
+    player = NS(enabled=True, auto_skip_single_choice=True, lock_input_during_observation=True, choice_highlight_delay=3.0,
                 scrape_visible_list=None, scrape_screens_delay=0.0)
     contexts = [object()]
     ns = load_shim_functions('_vnf_periodic_auto_resolve', '_vnf_apply_visual_highlight',

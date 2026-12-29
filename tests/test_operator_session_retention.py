@@ -629,3 +629,18 @@ def test_junction_root_does_not_authorize_orphan_journal_cleanup(tmp_path, monke
             os.rmdir(link)
         else:
             link.unlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and symlinks")
+def test_screenshot_replace_keeps_mode_and_writes_through_a_symlink(tmp_path):
+    import stat
+    from vnflight import cli
+
+    real = tmp_path / "real.png"
+    real.write_bytes(b"old")
+    os.chmod(real, 0o644)
+    link = tmp_path / "link.png"
+    link.symlink_to(real)
+    cli._replace_file_contents(str(link), b"new")
+    assert link.is_symlink() and real.read_bytes() == b"new"
+    assert stat.S_IMODE(os.stat(real).st_mode) == 0o644

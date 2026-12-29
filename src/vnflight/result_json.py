@@ -149,7 +149,7 @@ def recorded_status_line(result: Any) -> str | None:
     line, act and wait as their footer (``_footer``, which a render drops
     when the sampled stats disagree with the deltas it shows). A JSON render
     carries it only in its source data (``_data``) or, for state, as
-    ``_status_line`` (format.state_status_line: the summary) or ``_stats_summary``. None
+    ``_status_line`` (state_format.state_status_line: the summary) or ``_stats_summary``. None
     when text shows no such line.
     """
     if not isinstance(result, dict) or result.get("surface_current") is False:

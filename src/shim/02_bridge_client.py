@@ -513,7 +513,7 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
     def _suspend_delivery(self, item, attempts, rejection=None):
         """Park an uncertain receipt until its exact suspension is retried.
 
-        Only diagnostic traffic bypasses the story lane. The original
+        Only diagnostic traffic bypasses the story lane.
         A rejected frozen receipt cannot be repaired by resending its bytes.
         Never fabricate a failed operation from a rejected
         receipt: the operation may already have succeeded. The original
@@ -1120,9 +1120,10 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
             deadline = _vnf_clock() + _vnf_bi_max(0.0, timeout)
             latest_type = self._latest_value_type(payload)
             if payload.get("type") == "progress_change" and policy_name == "story":
-                if len(self._story_event_items) >= self._story_event_limit:
-                    # Not a story line: with the story budget full, keep the
-                    # newest progress as a state sample, sent again later.
+                if sample is not None or len(self._story_event_items) >= self._story_event_limit:
+                    # Overflow progress is a state sample. Even if the story
+                    # queue drained, a retry must check its original revision
+                    # and epoch below before it can follow a newer edge.
                     policy_name, critical_key, latest_type = "observation", None, "progress_change"
                 else:
                     # This edge supersedes a held restored progress sample.

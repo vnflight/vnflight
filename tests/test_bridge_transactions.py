@@ -264,6 +264,103 @@ class TestActTransactionLifecycle:
         assert record["transaction_state"] == "applied"
         assert gs._active_action_nonce == "active"
 
+    @pytest.mark.parametrize("name", ["advance", "rewind", "mod_advance", "load"])
+    @pytest.mark.parametrize("reset_again", [False, True])
+    def test_late_command_completion_cannot_settle_a_new_timeline_act(self, name, reset_again):
+        gs = GameState()
+        command = dict(name=name, nonce="old", instance_id=gs.instance_id,
+                       reset_generation=gs.reset_generation,
+                       args={"slot": "1-owned"} if name == "load" else {})
+        assert gs.submit_command_with_ack(command)[0]
+        assert gs.consume_command()["nonce"] == "old"
+        gs.push_event(dict(type="game_resumed", reason="rollback"))
+        if reset_again:
+            assert gs.reset()
+            assert not gs.transcript and not gs._delivered_command_result_nonces
+        gs.set_pending_request(dict(type="choice_request", id="new", choices=["Go"]))
+        self._apply(gs, "active")
+
+        live_timeline = gs.get_state()["decision"]["timeline_serial"]
+        receipt = dict(type="command_result", command=name, nonce="old",
+                       success=True, execution_pending=False, timeline_serial=42)
+        if name == "mod_advance":
+            receipt["causal_boundary"] = True
+        if name == "load":
+            receipt["restore_id"] = "old-restore"
+        gs.push_event(receipt)
+        assert gs.observe_command_result(command)[2]["command_result"]["success"] is True
+        assert gs.get_action_transaction("active")["transaction_state"] == "applied"
+        assert gs._rewind_awaiting is None
+        assert gs.get_state()["decision"]["timeline_serial"] == live_timeline
+        gs.push_event(dict(type="narration", text="New timeline"))
+        assert gs.get_action_transaction("active")["events"][-1]["text"] == "New timeline"
+
+    @pytest.mark.parametrize("name", ["advance", "rewind", "load", "mod_advance"])
+    @pytest.mark.parametrize("corrected", [False, True])
+    def test_completed_receipt_replayed_after_reset_is_only_historical(self, name, corrected):
+        gs = GameState()
+        command = dict(name=name, nonce="old", instance_id=gs.instance_id,
+                       reset_generation=gs.reset_generation,
+                       args={"slot": "1-owned"} if name == "load" else {})
+        assert gs.submit_command_with_ack(command)[0]
+        assert gs.consume_command()["nonce"] == "old"
+        if corrected:
+            gs.push_event(dict(type="game_resumed", reason="rollback"))
+        receipt = dict(type="command_result", command=name, nonce="old",
+                       success=True, timeline_serial=42, _source_id="shim", _source_seq=3)
+        if name == "load":
+            receipt["restore_id"] = "old-restore"
+        if name == "mod_advance":
+            receipt["causal_boundary"] = True
+        gs.push_event(dict(receipt))
+        assert gs.reset()
+        gs.set_pending_request(dict(type="choice_request", id="new", choices=["Go"]))
+        self._apply(gs, "active")
+        timeline = gs.get_state()["decision"]["timeline_serial"]
+
+        # Even the pending acknowledgment cannot reopen a finished command.
+        gs.push_event(dict(receipt, _source_seq=2, execution_pending=True))
+        gs.push_event(dict(receipt))
+        assert [row.get("success") for row in gs.transcript if row.get("nonce") == "old"] == [True]
+        assert gs.get_action_transaction("active")["transaction_state"] == "applied"
+        assert gs.get_state()["decision"]["timeline_serial"] == timeline
+        assert gs._rewind_awaiting is None
+        assert not gs._load_applied_receipts
+
+    @pytest.mark.parametrize("started_boundary", [True, False])
+    @pytest.mark.parametrize("evicted", [False, True])
+    def test_deferred_command_crosses_its_causal_boundary_only_once(self, started_boundary, evicted):
+        gs = GameState()
+        command = dict(name="mod_advance", nonce="outer", args={},
+                       instance_id=gs.instance_id, reset_generation=gs.reset_generation)
+        assert gs.submit_command_with_ack(command)[0]
+        assert gs.consume_command()["nonce"] == "outer"
+        gs.push_event(dict(type="command_result", command="mod_advance", nonce="outer",
+                           success=True, execution_pending=True, causal_boundary=started_boundary))
+        if evicted:
+            for index in range(gs._MAX_COMMAND_RESULT_NONCES + 1):
+                nonce = f"observe-{index}"
+                assert gs.submit_command_with_ack(dict(command, name="saves", nonce=nonce))[0]
+                assert gs.consume_command()["nonce"] == nonce
+                gs.push_event(dict(type="command_result", command="saves", nonce=nonce, success=True))
+            assert "outer" not in gs._recent_command_nonces
+            assert "outer" not in gs._delivered_command_result_nonces
+        gs.set_pending_request(dict(type="choice_request", id="nested", choices=["Go"]))
+        self._apply(gs, "nested-act")
+        gs.push_event(dict(type="command_result", command="mod_advance", nonce="outer",
+                           success=True, execution_pending=False, causal_boundary=True))
+        if evicted:
+            assert not gs._retained_command_result_locked("outer")["execution_pending"]
+        else:
+            assert not gs.observe_command_result(command)[2]["command_result"]["execution_pending"]
+        record = gs.get_action_transaction("nested-act")
+        if started_boundary:
+            assert record["transaction_state"] == "applied"
+            gs.push_event(dict(type="narration", text="Choice outcome"))
+            assert gs.get_action_transaction("nested-act")["events"][-1]["text"] == "Choice outcome"
+        else:
+            assert record["settled_by"] == "superseded_by_command"
+
     def test_extension_command_can_declare_a_causal_boundary(self):
         gs = GameState()
         self._apply(gs, "active")

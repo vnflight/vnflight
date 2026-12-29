@@ -112,20 +112,30 @@ def test_reset_releases_observer_of_success_before_begin(admitted, cause):
     assert state.consume_command()["args"] == {"slot": "second"}
 
 
-def test_delayed_begin_after_reset_requires_current_application_proof(admitted):
+@pytest.mark.parametrize("replay", [None, "matching", "other"])
+def test_delayed_begin_after_reset_requires_current_application_proof(admitted, replay):
     state, client, nonce, posts = admitted
     receipt = dict(type="command_result", command="load", nonce=nonce,
                    success=True, slot="1-first", restore_id="restore")
     state.push_event(dict(receipt))
     assert load(client, command_nonce=nonce)["applied"]
     assert state.reset()
+    if replay:
+        state.push_event(dict(receipt, restore_id="restore" if replay == "matching" else "different"))
+        assert not state._load_applied_receipts
     state.push_event(dict(type="game_resumed", reason="load", command_nonce=nonce, restore_id="restore"))
     state.push_event(dict(type="load_ready", command_nonce=nonce, restore_id="restore",
                           screen_content={}, game_state={}, pending_request=None))
     result = load(client, command_nonce=nonce)
-    assert result["pending"] and not result["applied"] and not result["confirmed"], result
-    state.push_event(dict(receipt))
-    assert load(client, command_nonce=nonce)["confirmed"]
+    if replay == "matching":
+        assert result["confirmed"] and result["slot"] == "1-first", result
+    elif replay == "other":
+        assert not state.restoration["applied"] and not result.get("confirmed"), result
+    else:
+        assert result["pending"] and not result["applied"] and not result["confirmed"], result
+    if replay != "other":
+        state.push_event(dict(receipt))
+        assert load(client, command_nonce=nonce)["confirmed"]
     assert not posts
 
 

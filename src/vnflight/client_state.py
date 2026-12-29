@@ -37,7 +37,7 @@ class ClientState:
 
     _DISPLAY_CACHE_LIMIT = 128
     _DISPLAY_CACHE_FIELDS = frozenset({
-        "presented_decision", "actionable_snapshot", "last_choices",
+        "presented_decision", "polled_input_prompt", "actionable_snapshot", "last_choices",
         "rendered_epoch", "last_request_id",
     })
 
@@ -284,7 +284,7 @@ class ClientState:
                         or any(not isinstance(source, str) or type(seq) is not int or seq < 0
                                for source, seq in sources.items())):
                     raise ValueError('Invalid presentation timeline')
-                for name in ('pending_input', 'pending_load', 'presented_decision', 'actionable_snapshot'):
+                for name in ('pending_input', 'pending_load', 'presented_decision', 'polled_input_prompt', 'actionable_snapshot'):
                     if row.get(name) is not None and not isinstance(row[name], dict):
                         raise ValueError('Invalid saved identity')
                 for name in ('instance_id', 'last_request_id'):

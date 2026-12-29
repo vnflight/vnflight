@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -64,6 +65,27 @@ def worker_environment(root, desktop=None, proof=None, timeout=5400):
     environment['VNFLIGHT_NATIVE_WORKER_ROOT'] = str(root)
     environment['VNFLIGHT_MOVE_HOST_POINTER'] = '0'
     return environment
+
+
+def reserve_port():
+    """Choose a free loopback port that no other worker of this run was given.
+
+    A run releases the port before its bridge starts, seconds later. Without a
+    shared claim, another worker can be offered the same port in between.
+    """
+    claims = os.environ.get('VNFLIGHT_NATIVE_PORT_CLAIMS')
+    for _attempt in range(100):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        if not claims:
+            return port
+        try:
+            (Path(claims) / str(port)).open('x').close()
+        except FileExistsError:
+            continue
+        return port
+    raise RuntimeError('No unclaimed loopback port')
 
 
 def combine_reports(engines, reports):
@@ -136,6 +158,8 @@ def run_engines(script, engines, output, *, workers, timeout, arguments=(), desk
         raise ValueError('Invalid native engine names')
     script, output = Path(script).resolve(), Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
+    ports = output / 'ports'
+    ports.mkdir()
     started = time.monotonic()
     schedule = dict(schema=1, workers=workers, desktop_mode=desktop, engine_timeout=timeout, started_at=time.time(),
                     jobs={}, passed=False, max_active=0, host_load=[])
@@ -237,8 +261,9 @@ def run_engines(script, engines, output, *, workers, timeout, arguments=(), desk
                         worker_desktop = WindowsDesktop(row.setdefault('desktop', {}))
                     with worker_desktop.creation() if worker_desktop is not None else nullcontext():
                         child = ledger.spawn(command, cwd=script.parent.parent,
-                            env=engine_environment(engines[name], worker_environment(
+                            env=dict(engine_environment(engines[name], worker_environment(
                                 root / 'profile', worker_desktop, root / 'desktop.json', timeout)),
+                                VNFLIGHT_NATIVE_PORT_CLAIMS=str(ports)),
                             stdout=log, stderr=subprocess.STDOUT,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 except BaseException:

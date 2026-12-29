@@ -126,6 +126,57 @@ def test_supported_sdk_profiles_preserve_stable_binding_and_capture_mutations(ve
             setattr(old, field, previous)
 
 
+@pytest.mark.parametrize('version', VERSIONS)
+@pytest.mark.parametrize('name', ['SetField', 'ToggleField'])
+@pytest.mark.parametrize('strict', [True, False])
+def test_field_setters_recheck_the_dotted_owner_before_activation(version, name, strict):
+    p = bound_surface(version)
+    p.ns['vnf_player'].strict_action_bindings = strict
+    holder = NS(selected=NS(item=NS(used=False)))
+    action = p.widget.action = getattr(p.sdk, name)(holder, 'selected.item.used', True)
+    locator = p.ns['_vnf_button_locator'](p.widget, 'inventory')
+    holder.selected.item.used = True
+    assert p.ns['_vnf_assess_action_binding'](locator[13], action) == 'matched'
+    holder.selected.item = NS(used=True)
+    live = p.ns['_vnf_live_button_action'](action, 'inventory', locator)
+    if version == '6.99.12':
+        assert live is action  # This SDK treats a dotted name as one literal field.
+    else:
+        assert live is None
+        assert p.ns['_vnf_assess_action_binding'](locator[13], action) == 'changed'
+
+
+@pytest.mark.parametrize('storage', ['descriptor', 'hidden'])
+def test_hidden_instance_storage_cannot_prove_a_class_field_owner(storage):
+    class Holder:
+        selected = NS(used=False)
+
+        @property
+        def __dict__(self):
+            pytest.fail('must not inspect custom storage')
+
+        if storage == 'hidden':
+            __dict__ = None
+
+    p = bound_surface()
+    holder = Holder()
+    action = p.sdk.SetField(holder, 'selected.used', True)
+    record = p.ns['_vnf_capture_action_binding'](action)
+    holder.selected = NS(used=False)
+    assert p.ns['_vnf_assess_action_binding'](record, action) == 'unverified'
+
+
+def test_field_setter_does_not_evaluate_a_property_to_prove_its_owner():
+    class Holder:
+        @property
+        def selected(self):
+            pytest.fail('must not evaluate game code')
+    p = bound_surface()
+    action = p.sdk.SetField(Holder(), 'selected.used', True)
+    record = p.ns['_vnf_capture_action_binding'](action)
+    assert p.ns['_vnf_assess_action_binding'](record, action) == 'unverified'
+
+
 def test_opaque_compatibility_is_identity_continuity_not_state_snapshot():
     ns = shim()
     class Opaque:

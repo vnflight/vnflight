@@ -733,8 +733,10 @@ def _vnf_observation_ready():
         and _obs_now >= _vnf_request.obs_deadline)
 
     try:
-        # External mode: resolve immediately, no visual delays.
-        if _vnf_request.external_mode:
+        # Switching to instant submission cannot bypass a stalled edit's
+        # deadline. Let the input path below retire it before any write.
+        if _vnf_request.external_mode and not (
+                _deadline_reached and input_delivery and input_delivery.get("waiting_for_field")):
             return True
 
         if _vnf_request.is_input:
@@ -742,15 +744,36 @@ def _vnf_observation_ready():
             typing_speed = _vnf_bi_max(vnf_player.typing_speed, 1.0)
             typing_duration = len(target_text) / typing_speed
 
+            def show_prefix(text):
+                # Expire a stalled edit before retrying it, even if the
+                # field was re-enabled between ticks. A modal opened by
+                # the edit keeps its own hold instead.
+                if not (_deadline_reached and input_delivery.get("waiting_for_field")):
+                    if _vnf_show_input_text(text):
+                        input_delivery.pop("waiting_for_field", None)
+                        return True
+                    if (_vnf_request.input_delivery is not input_delivery
+                            or input_delivery.get("outcome_reported")
+                            or _vnf_input_blocked_by_modal()):
+                        return False
+                    if not _deadline_reached:
+                        input_delivery["waiting_for_field"] = True
+                        return False
+                _vnf_retire_faulted_input(_vnf_partial_input_reason(
+                    input_delivery, u"The field was unavailable at the input deadline.") or
+                    u"The field was unavailable at the input deadline. Nothing was entered. "
+                    u"Read state before answering again.")
+                return False
+
             # Reveal characters one-by-one based on elapsed time.
             chars_to_show = _vnf_bi_min(int(elapsed * typing_speed), len(target_text))
-            if not _vnf_show_input_text(target_text[:chars_to_show]):
+            if not show_prefix(target_text[:chars_to_show]):
                 return
 
             if (_deadline_reached
                     or elapsed >= typing_duration + vnf_player.post_typing_delay):
                 # Ensure the full text is shown before submitting.
-                if not _vnf_show_input_text(target_text):
+                if not show_prefix(target_text):
                     return
                 return True
         else:
@@ -1919,13 +1942,23 @@ def _vnf_prepare_observation():
                             u"the field and covers it, so Enter was not pressed and nothing "
                             u"was submitted. Dismiss it, then send the input again.".format(covering))
                     return
+                # An unchanged default never invoked the edit callback.
+                # Scan the form before Enter can expose a sibling's value
+                # in a blocked URL, even on a large form skipped while typing.
+                if not _vnf_input_mask_current(widget, input_delivery, typing=False):
+                    return
                 if not _vnf_input_callbacks_current(widget, input_delivery):
                     fail_and_reoffer(u"The field changed during typing. Enter was not pressed. "
                                      u"Read state before answering again.", masked_safe=True)
                     return
-                input_delivery["submit_started"] = True
-                # Descriptor access and truth tests during the SDK
-                # dispatch can themselves run game code.
+                # Game lookups can change the question without rebinding
+                # the field. Only count Enter once those lookups are done.
+                def begin_submit():
+                    if not _vnf_input_mask_current(widget, input_delivery, typing=False):
+                        return False
+                    input_delivery["submit_started"] = True
+                    return True
+
                 def submit_field():
                     # SDK Enter ignores a disabled field, including one disabled
                     # by changed above. Otherwise run action, then value.enter,
@@ -1944,11 +1977,14 @@ def _vnf_prepare_observation():
                                     "an external link and did not run. Read state before answering again.",
                                     masked_safe=True)
                                 return False, None
+                        if not begin_submit():
+                            return False, None
                         entered = _vnf_input_callback(input_delivery, renpy.display.behavior.run, action)
                     else:
                         value = getattr(widget, "value", None)
                         use_value = bool(value)
                         enter = value.enter if use_value else None
+                        has_changed = not use_value and bool(getattr(widget, "changed", None))
                         # Truth tests and descriptors can replace the
                         # destination. Never follow a second lookup.
                         if (value is not getattr(widget, "value", None)
@@ -1957,16 +1993,24 @@ def _vnf_prepare_observation():
                             fail_and_reoffer("The input field changed before Enter. "
                                 "Read state before answering again.", masked_safe=True)
                             return False, None
+                        if not begin_submit():
+                            return False, None
                         if use_value:
                             entered = _vnf_input_callback(input_delivery, enter)
-                        elif getattr(widget, "changed", None):
+                        elif has_changed:
                             entered = None
                         else:
                             entered = target
                     return True, entered
 
-                submitted, entered = _vnf_agent_callback(submit_field,
-                    input_delivery.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE()))
+                # Block reentrant delivery during truth tests and descriptor
+                # access, before the actual submit callback starts.
+                input_delivery["callback_in_flight"] = True
+                try:
+                    submitted, entered = _vnf_agent_callback(submit_field,
+                        input_delivery.setdefault("external_urls", _VNF_NATIVE_LIST_TYPE()))
+                finally:
+                    input_delivery["callback_in_flight"] = False
                 if not submitted:
                     return
                 input_delivery["submitted"] = True

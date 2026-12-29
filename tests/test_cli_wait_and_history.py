@@ -319,6 +319,35 @@ def test_raw_save_and_load_replies_read_as_the_named_tools():
     assert 'load(name="Before boss!")' in tool_text.render_tool_text(tool_text.answering_tool("command", save), save)
 
 
+@pytest.mark.parametrize("history", [[], [dict(type="narration", text="Earlier.", _seq=1)]])
+@pytest.mark.parametrize("json_output", [True, False])
+def test_poll_all_reports_a_failed_live_read_even_with_history(history, json_output, monkeypatch, capsys):
+    session = BridgeClient()
+    responses = iter([
+        (200, dict(instance_id="same", reset_generation=0, transcript=history)),
+        (503, dict(error="reservation_busy", reason="reservation_busy", retryable=True)),
+    ])
+    monkeypatch.setattr(session, "_get", lambda *a, **kw: next(responses))
+    monkeypatch.setattr(cli, "_make_session", lambda *_: session)
+    monkeypatch.setattr(cli, "_save_session", lambda *_: None)
+    args = cli.build_parser().parse_args((["--json"] if json_output else []) + ["poll", "--all"])
+    assert cli.cmd_poll(args, None) == 1
+    captured = capsys.readouterr()
+    assert session.cursor == 0 and not session._prefetched_events
+    if json_output:
+        reply = json.loads(captured.out)
+        assert reply["success"] is False and reply["http_status"] == 503
+        assert reply.get("events", []) == history
+        if history:
+            assert reply["reason"] == "history_read_incomplete"
+            assert reply["error_reason"] == "reservation_busy"
+    else:
+        assert ("Earlier." in captured.out) == bool(history)
+        assert "reservation_busy" in captured.out + captured.err
+        if history:
+            assert "incomplete" in captured.err
+
+
 @pytest.mark.parametrize("second_read", ["transcript_fails", "state_fails", "another_restart"])
 @pytest.mark.parametrize("json_output", [True, False])
 def test_a_restart_during_poll_all_without_its_history_is_reported_incomplete(
@@ -415,3 +444,185 @@ def test_cli_wait_at_title_prints_once_and_exits(game, monkeypatch):
         assert output.getvalue().count("title screen") == 1, output.getvalue()
     finally:
         vf.set_text_interface(prev)
+
+
+@pytest.mark.parametrize("entry", ["existing_client", "new_cli"])
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_load_between_cli_calls_keeps_act_without_replaying_input(
+    running_bridge, tmp_path, monkeypatch, entry, dispatched
+):  # noqa: F811
+    from argparse import Namespace
+    from credential_helpers import provision
+    from vnflight.lib import ClientState
+
+    client = provision(running_bridge, "owned-timeline-continuation")
+    game = running_bridge.slots.get(client.credential.binding.slot_id)
+    game.push_event(
+        {
+            "type": "game_state",
+            "interactions": [
+                {
+                    "id": "owned-control",
+                    "source": "button",
+                    "type": "other",
+                    "index": 1,
+                    "display_label": "Owned control",
+                    "screen": "owned",
+                    "binding_revision": 1,
+                }
+            ],
+        }
+    )
+    game.push_event({"type": "narration", "text": "Before the load"})
+    assert client.state()["instance_id"] == game.instance_id
+    accepted = client.act_transaction("owned-control", action_nonce="in-flight")
+    assert accepted["transaction_state"] == "accepted"
+    if dispatched:
+        assert game.consume_command()["nonce"] == "in-flight"
+    client.cursor = game.event_counter
+    client._hold_events([{"type": "narration", "text": "Abandoned held row", "_seq": client.cursor}])
+    client.last_request_id = "old-request"
+    client.presented_decision = {"request_id": "old-request"}
+    payload = dict(client._accepted_act_commands)
+    started = dict(client._action_nonce_started)
+    cli._save_session(client, Namespace(), ClientState(str(tmp_path / "continuation")))
+
+    boundary = game.push_event({"type": "game_resumed", "reason": "load", "restore_id": "restore-1"})
+    game.push_event(
+        {
+            "type": "load_ready",
+            "restore_id": "restore-1",
+            "command_nonce": None,
+            "screen_content": {"screens": ["story"], "texts": ["Loaded"], "buttons": []},
+            "game_state": {"interactions": []},
+            "pending_request": {"type": "choice_request", "id": "restored-menu", "choices": ["Continue", "Wait"]},
+        }
+    )
+    game.push_event({"type": "narration", "text": "After the load"})
+    if entry == "new_cli":
+        fresh = BridgeClient(client.bridge_url, credential=client.credential)
+        monkeypatch.setattr(cli, "_select_cli_session", lambda *args: fresh)
+        client = cli._make_session(Namespace(), ClientState(str(tmp_path / "continuation")))
+    else:
+        client.state()
+    assert client._active_action_nonces == ["in-flight"]
+    assert client._accepted_act_commands == payload
+    assert client._action_nonce_started == started
+    assert client.cursor == boundary - 1
+    assert not client._prefetched_events and client.presented_decision is None
+    assert client.last_request_id is None
+    nonce = client._next_auto_action_nonce()
+    assert nonce == "in-flight"
+    monkeypatch.setattr(client, "_post", lambda *a, **k: pytest.fail("Input resubmitted after load"))
+    assert nonce not in client._uncertain_act_commands
+    # The outcome is already final: one read with its usual request budget.
+    transaction = client._wait_action_transaction(nonce, timeout=0).transaction
+    assert transaction["transaction_state"] == "failed"
+    assert transaction["action_nonce"] == "in-flight" and transaction.get("error")
+
+
+@pytest.mark.parametrize("read_between", [False, True])
+def test_state_between_cli_calls_keeps_story_parked_before_rollback(
+    running_bridge, tmp_path, monkeypatch, read_between
+):  # noqa: F811
+    from argparse import Namespace
+    from credential_helpers import provision
+    from vnflight.client import preserve_prefetched_events
+    from vnflight.handlers import _latest_fresh_timeline_boundary, handle_tool
+    from vnflight.lib import ClientState
+
+    client = provision(running_bridge, "owned-rollback-parked")
+    game = running_bridge.slots.get(client.credential.binding.slot_id)
+    game.push_event({"type": "game_started", "game": "owned-rollback-parked"})
+
+    def _proc():
+        fresh = BridgeClient(client.bridge_url, credential=client.credential)
+        monkeypatch.setattr(cli, "_select_cli_session", lambda *args: fresh)
+        return cli._make_session(Namespace(), ClientState(str(tmp_path / "continuation")))
+
+    def _tool(session, name, params):
+        res = handle_tool(cli._cli_context(session, Namespace()), name, params)
+        cli._save_session(session, Namespace(), ClientState(str(tmp_path / "continuation")))
+        return res
+
+    _tool(_proc(), "wait", {"timeout": 1.5, "_min_wait": 0})
+    game.push_event({"type": "narration", "text": "Line shown before the rollback"})
+    game.push_event({"type": "game_resumed", "reason": "rollback"})
+    game.push_event({"type": "narration", "text": "Rollback landing line"})
+    session = _proc()
+    preserve_prefetched_events(session, session.poll(timeout=0))
+    cli._save_session(session, Namespace(), ClientState(str(tmp_path / "continuation")))
+    if read_between:
+        _tool(_proc(), "state", {})
+    session = _proc()
+    if read_between:
+        assert _latest_fresh_timeline_boundary(cli._cli_context(session), session._prefetched_events) is None
+    text = _tool(session, "wait", {"timeout": 1.5, "_min_wait": 0}).get("text", "")
+    assert text.count("Line shown before the rollback") == 1
+    assert text.count("Rollback landing line") == 1
+    assert text.index("Line shown before the rollback") < text.index("Rollback landing line")
+
+
+@pytest.mark.parametrize("selector", [True, False])
+def test_quiet_launch_then_first_wait_reads_opening_story_with_or_without_selector(
+    running_bridge, tmp_path, monkeypatch, selector
+):  # noqa: F811
+    from argparse import Namespace
+    from credential_helpers import provision
+    from vnflight.lib import ClientState
+
+    client = provision(running_bridge, "owned-launch-opening")
+    game = running_bridge.slots.get(client.credential.binding.slot_id)
+    slot = str(client.credential.binding.slot_id)
+    monkeypatch.setattr(cli, "_select_cli_session", lambda *args: BridgeClient(client.bridge_url, credential=client.credential))
+    monkeypatch.setattr(cli, "launch_game", lambda *a, **k: (True, "Launched", slot))
+    state = ClientState(str(tmp_path / "continuation"))
+    args = Namespace(
+        game="owned",
+        bridge=client.bridge_url,
+        games_dir=None,
+        fast_forward=False,
+        auto=False,
+        timeout=None,
+        save_slot=None,
+        quiet=True,
+        json=False,
+        wait=False,
+        target_slot=None,
+        token=None,
+        defer_default_profile=True,
+    )
+    assert cli.cmd_launch(args, state) == 0
+    game.push_event({"type": "game_started", "game": "owned-launch-opening"})
+    game.push_event({"type": "narration", "text": "Opening line one"})
+    game.push_event({"type": "dialogue", "character": "Mira", "text": "Opening line two"})
+    later = Namespace(target_slot=slot if selector else None)
+    session = cli._make_session(later, ClientState(str(tmp_path / "continuation")))
+    cli._mark_current_events_seen_for_explicit_wait(session, later)
+    texts = [event.get("text") for event in session.poll(timeout=0)]
+    assert "Opening line one" in texts and "Opening line two" in texts
+
+
+from session_fixtures import agent_sessions  # noqa: F401
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_missing_explicit_slot_refuses_mutating_act_without_queueing(
+    monkeypatch, tmp_path, capsys, json_mode, agent_sessions
+):  # noqa: F811
+    import sys
+
+    fixture = agent_sessions[0]
+    for key, value in fixture.environment.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(cli, "default_state_dir", lambda: str(tmp_path / "continuation"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["vnflight", "--slot", "missing"] + (["--json"] if json_mode else []) + ["act", "Start"],
+    )
+    assert cli.main() == 1
+    output = capsys.readouterr().out
+    message = json.loads(output)["error"] if json_mode else output
+    assert "No unique reservation in the selected session" in message
+    assert fixture.server.slots.get(fixture.client.credential.binding.slot_id).pending_command is None

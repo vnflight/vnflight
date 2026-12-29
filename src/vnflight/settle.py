@@ -30,7 +30,7 @@ from .format import (
     _is_suppressed_pending_choice, _normalize_label, categorize_buttons_indexed, get_category_meta,
     has_selectable_prompt_button, interaction_is_numbered_control, presented_controls,
 )
-from .presented_table import _pending_request_id, same_row
+from .presented_table import _pending_request_id, poll_unpublished, same_row
 
 _STORY_TRANSITION_DRAIN_CHUNK_SECONDS = 8.0
 _SUCCESSOR_DECISION_CATEGORIES = ("choices", "topics", "shop")
@@ -83,7 +83,7 @@ def restore_prefetched_events(client: Any, events: list[dict]) -> None:
 
 def poll_preserving_events(client: Any, *, timeout: float=0.0, include_prefetched: bool=True) -> list[dict]:
     """Poll a client without consuming events from the caller's next wait."""
-    events = client.poll(timeout=timeout, include_prefetched=include_prefetched)
+    events = poll_unpublished(client, timeout=timeout, include_prefetched=include_prefetched)
     restore_prefetched_events(client, events)
     return events
 

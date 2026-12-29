@@ -414,3 +414,14 @@ def test_native_interact_boundary_captures_pause_and_restores_nested_scope(posit
         if positional: wrapped(object(), True, False, False, 5)
         else: wrapped(object(), pause=5)
     assert p.runtime.native_dismiss_scope is p.scope
+
+
+def test_games_own_dismiss_veto_still_declines_and_keeps_pacing():
+    p = environment()
+    preferences = p.renpy.game.preferences
+    preferences.using_afm_enable = preferences.afm_enable = True
+    preferences.afm_after_click = False
+    p.widget.veto = True
+    row, = p.rows()
+    assert row['_action_obj']() is None
+    assert preferences.afm_enable is True and preferences.afm_after_click is False

@@ -771,12 +771,28 @@ def test_shim_launch_file_slice_is_py2_compatible(tmp_path):
 
 def test_explicit_screenshot_identity_survives_newer_automatic_frame():
     clock, client = _FakeClock(), _RecordingClient()
-    frames = iter([b"requested", b"newer"])
+    import base64
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==")
+    frames = iter([png + b"requested", png + b"newer"])
     ns, _ = _screenshot_namespace(clock, client, _screenshot_player(), lambda: next(frames))
     assert ns["_vnf_capture_screenshot"](force=True, capture_id="request") is True
     clock.now += 10
     ns["_vnf_capture_screenshot"]()
-    assert [e["capture_id"] for e in client.pushes] == ["request", "request"]
+    from vnflight.bridge import GameState
+
+    manual, automatic = client.pushes
+    assert manual["capture_id"] == "request"
+    assert automatic.get("capture_id") is None
+    # Delayed or missing manual upload. The automatic image is available,
+    # but must not be identified as the one the agent requested.
+    state = GameState()
+    state.push_event(automatic.copy())
+    assert state.get_screenshot_snapshot("request")["capture_id"] is None
+    state.push_event(manual.copy())
+    state.push_event(automatic.copy())
+    assert state.get_screenshot_snapshot("request") == {
+        "screenshot": manual["image"], "capture_id": "request"}
+    assert state.get_screenshot_snapshot()["screenshot"] == automatic["image"]
 
 
 def test_selected_menu_refusal_excludes_toggles_and_composite_actions():

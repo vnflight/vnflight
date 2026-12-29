@@ -103,7 +103,7 @@ from .slot_transactions import (
     transaction_pending, transaction_settle_grace, transaction_without_process_clocks,
 )
 from .slot_admission import (
-    ADMISSION_DEADLINE_UNSET, build_decision_binding, commit_act_admission,
+    ADMISSION_DEADLINE_UNSET, build_decision_binding, commit_act_admission, decision_timeline,
     decide_expired_queued_commands, expire_stale_head_acts, expire_stale_transactions,
     finalize_act_dispatch_locked, held_line_successor, is_act_decision_current, lease_head_command,
     observe_generic_command, observe_transaction_settle, preflight_act_admission,
@@ -2948,6 +2948,13 @@ class GameState:
                                   ("boundary_seq", "instance_id", "reset_generation")}
         if nonce:
             self.restoration.update((self._recent_command_nonces.get(nonce) or {}).get("load_identity", {}))
+        if nonce and not applied:
+            # A reset can be followed by the same native receipt before its
+            # matching begin. Only that begin can make this replay current.
+            replay = self._retained_command_result_locked(nonce)
+            if (replay and replay.get("command") == "load" and replay.get("success") is True
+                    and not replay.get("execution_pending") and replay.get("restore_id") == restore_id):
+                self._remember_load_receipt_locked(replay)
         if applied:
             self.restoration.update({key: receipt[key] for key in
                                      ("slot", "requested_slot", "name_derived", "other", "load_latest")
@@ -3002,8 +3009,6 @@ class GameState:
         if "snapshot_texts" in event["game_state"]:
             event["game_state"] = dict(event["game_state"])
             event["game_state"].pop("snapshot_texts")
-        self.current_inventory = list(state.get("inventory") or [])
-        self.inventory_version += 1
 
     def _apply_load_ready_locked(self, event: dict) -> None:
         """Commit all restored presentation fields under one state lock."""
@@ -3219,7 +3224,7 @@ class GameState:
             etype = event.get("type", "")
             source_id = event.get("_source_id")
             source_seq = event.get("_source_seq")
-            accepted, historical_frame, historical_back, source_key = decide_event_ingest_gate(
+            accepted, historical_frame, historical_command, source_key = decide_event_ingest_gate(
                 self, event,
             )
             if not accepted:
@@ -3232,12 +3237,12 @@ class GameState:
                 event["pending_request"] = self._public_input_request_locked(nested)
             superseded_frame = False
             if etype == "load_ready" or (etype == "command_result" and event.get("command") == "back"
-                                          and event.get("success") is True and not historical_back):
+                                          and event.get("success") is True and not historical_command):
                 superseded_frame = self._retire_nested_request_locked(event)
                 if superseded_frame:
                     # Even a sanitized snapshot would clear the newer request
                     # and restore the old interaction owner.
-                    historical_back = etype == "command_result"
+                    historical_command = etype == "command_result"
                     event = dict(event, presentation_ready=False, presentation_superseded=True)
                     for key in ("game_state", "screen_content", "pending_request", "context", "decision"):
                         event.pop(key, None)
@@ -3260,13 +3265,13 @@ class GameState:
             event["_seq"] = self.event_counter
             log_start = len(self._log_buffer)
             if (etype == "command_result" and event.get("command") == "back"
-                    and event.get("success") is True and not historical_back):
+                    and event.get("success") is True and not historical_command):
                 self._apply_back_presentation_locked(event)
                 event["decision"] = self._decision_binding_locked()
 
             # Track status from certain event types.
             superseded_snapshot = (
-                None if historical_back else self._supersede_active_transaction_for_command_locked(event)
+                None if historical_command else self._supersede_active_transaction_for_command_locked(event)
             )
             if superseded_snapshot is not None:
                 transaction_snapshot = superseded_snapshot
@@ -3366,7 +3371,8 @@ class GameState:
                 if etype in ('stats_update', 'inventory_update'):
                     self._capture_live_progress_locked(event)
                 self.transcript.append(event)
-                self._capture_rewind_landing_locked(event)
+                if not historical_command:
+                    self._capture_rewind_landing_locked(event)
 
             if etype in ("game_started", "game_resumed") and event.get("replay") is not True:
                 position = {k: event.get(k) for k in ("_source_id", "_source_seq")}
@@ -3587,9 +3593,10 @@ class GameState:
                             accepted.pop("execution_pending", None)
                             # Do not let reset or cache eviction revive the
                             # interruption this native completion corrected.
-                            if (not event.get("command_retired")
-                                    and (accepted.get("cancelled_result") or {}).get("outcome_unconfirmed")):
-                                accepted.pop("cancelled_result", None)
+                            if not event.get("command_retired"):
+                                accepted["completed"] = True
+                                if (accepted.get("cancelled_result") or {}).get("outcome_unconfirmed"):
+                                    accepted.pop("cancelled_result", None)
                     while (len(self._delivered_command_result_nonces)
                            > self._MAX_COMMAND_RESULT_NONCES):
                         self._delivered_command_result_nonces.popitem(last=False)
@@ -3810,12 +3817,17 @@ class GameState:
             self._log_event(retirement)
 
     def get_pending_request(self) -> dict | None:
+        return self.get_pending_response()["pending"]
+
+    def get_pending_response(self) -> dict:
+        """Read a prompt and its timeline together, even across a concurrent restore."""
         with self._lock:
-            if self._restoration_pending_locked():
-                return None
-            if self.pending_action is not None:
-                return None
-            return self.pending_request
+            if self._restoration_pending_locked() or self.pending_action is not None:
+                return {"pending": None}
+            request = self.pending_request
+            if request and request.get("type") == "input_request":
+                return {"pending": dict(request), "decision": decision_timeline(self)}
+            return {"pending": request}
 
     def _supersede_inputs_locked(self, reason: str) -> None:
         for record in self._input_results.values():

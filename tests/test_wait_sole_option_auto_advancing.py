@@ -4,6 +4,7 @@ That menu publishes no request: a wait sees only the game's own controls
 (Roadwarden's navigation bar) and used to hand them back as the decision
 while the shim was still about to take the option.
 """
+import inspect
 import sys
 import time
 
@@ -117,7 +118,7 @@ def test_a_menu_in_the_last_snapshot_is_returned_at_the_deadline(provisioned_bri
     def get(path, *args, **kwargs):
         reply = original_get(path, *args, **kwargs)
         # Only wait's own idle snapshot (not the pending check's read).
-        if (path == '/state' and sys._getframe(1).f_code is type(client).wait.__code__
+        if (path == '/state' and sys._getframe(1).f_code is inspect.unwrap(type(client).wait).__code__
                 and isinstance(reply[1], dict) and not clock[0]):
             # The menu arrives with the snapshot, and the call runs out.
             reply[1]['pending_request'] = dict(type='choice_request', id='late-menu',

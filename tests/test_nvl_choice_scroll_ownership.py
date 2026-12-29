@@ -429,3 +429,17 @@ def test_replacing_the_choice_cancels_its_running_setup_steps():
     assert not p.ns['_vnf_preresolve'].steps
     assert len(reports) == 1 and reports[0][0] is False
     assert reports[0][1].startswith('Choice setup failed')
+
+
+def test_choice_setup_resumes_same_attempt_but_new_act_starts_fresh():
+    p = pipeline()
+    arm(p)
+    first = p.ns['_vnf_request'].choice_attempt
+    first['setup_applied'] = True
+    p.clock[0] += 1
+    p.ns['_vnf_begin_observation'](5, resume=True)
+    assert p.ns['_vnf_request'].choice_attempt is first
+    assert p.ns['_vnf_request'].obs_deadline == first['deadline']
+    p.ns['_vnf_begin_observation'](5)
+    assert p.ns['_vnf_request'].choice_attempt is not first
+    assert p.ns['_vnf_request'].choice_attempt['setup_applied'] is False

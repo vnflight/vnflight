@@ -19,6 +19,65 @@ def dispatch(state, nonce="back"):
             "pending_request": {"type": "choice_request", "id": "story", "choices": ["Next"]}}
 
 
+@pytest.mark.parametrize("sample", ["missing", "title", "before_title", "restarting", "empty", "changed"])
+def test_back_uses_the_same_inventory_sample_as_ordinary_progress(sample):
+    state = GameState()
+    state.push_event(dict(type="game_state", inventory=["key"], interactions=[]))
+    version = state.inventory_version
+    if sample == "restarting":
+        state.push_event(dict(type="game_started"))
+    event = dispatch(state)
+    event["pending_request"] = None
+    if sample == "missing":
+        del event["game_state"]["inventory"]
+    elif sample != "changed":
+        event["game_state"]["inventory"] = []
+    if sample == "title":
+        state.push_event(dict(type="left_to_title"))
+    if sample in ("title", "before_title", "restarting"):
+        event["context"]["context"] = "main_menu"
+        event["screen_content"].update(screens=["main_menu"], main_menu=True)
+    state.push_event(event)
+    snapshot = state.get_state()
+    expected = {"empty": [], "changed": ["note"]}.get(sample, ["key"])
+    assert snapshot["game_state"]["inventory"] == expected
+    assert snapshot["inventory"] == {"current": expected, "version": version + (expected != ["key"])}
+    if sample in ("before_title", "restarting"):
+        assert state.current_game_state["inventory"] == []
+        assert "progress_frozen" not in snapshot["game_state"]
+        state.push_event(dict(type="left_to_title"))
+        assert state.get_game_state()["inventory"] == expected
+        assert state.inventory_version == version
+
+
+@pytest.mark.parametrize("sample", [None, [], ["note"]])
+def test_back_during_restart_keeps_inventory_until_gameplay_is_confirmed(sample):
+    state = GameState()
+    state.push_event(dict(type="game_state", inventory=["key"], interactions=[]))
+    version = state.inventory_version
+    state.push_event(dict(type="game_started"))
+    event = dispatch(state)
+    if sample is None:
+        del event["game_state"]["inventory"]
+        event["pending_request"] = None
+    else:
+        event["game_state"]["inventory"] = sample
+    state.push_event(event)
+
+    snapshot = state.get_state()
+    assert snapshot["context"]["context"] == "in_game"
+    assert snapshot["game_state"]["inventory"] == ["key"]
+    assert snapshot["inventory"] == {"current": ["key"], "version": version}
+    assert state.current_game_state.get("inventory") == sample
+    assert "progress_frozen" not in snapshot["game_state"]
+
+    state.push_event(dict(type="narration", text="A new run."))
+    state.push_event(dict(type="game_state", inventory=[], interactions=[]))
+    snapshot = state.get_state()
+    assert snapshot["game_state"]["inventory"] == []
+    assert snapshot["inventory"] == {"current": [], "version": version + 1}
+
+
 def test_back_receipt_and_complete_presentation_become_visible_atomically(monkeypatch):
     state = GameState()
     state.push_event({"type": "screen_content", "screens": ["preferences"]})

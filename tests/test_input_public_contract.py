@@ -160,8 +160,10 @@ def test_prompt_verification_marker_survives_public_state_and_wait(unverified, m
 
 def test_restarted_masked_input_uses_bridge_replay_without_a_local_password_verifier(monkeypatch):
     from vnflight.client import BridgeClient, input_continuation_metadata
+    from vnflight.client_decisions import live_input_prompt
     state = GameState()
     state.set_pending_request(dict(type='input_request', id='pin', prompt='PIN?', masked=True))
+    before_answer = live_input_prompt(state.get_state())
     client = BridgeClient()
     posts = []
     def get(path, params=None, **kwargs):
@@ -180,7 +182,9 @@ def test_restarted_masked_input_uses_bridge_replay_without_a_local_password_veri
     leased_action = dict(state.pending_action)
     saved = input_continuation_metadata(client._pending_input)
     assert set(saved) <= {'body', 'submitted', 'submission_unknown'}
-    assert set(saved['body']) == {'type', 'request_id', 'instance_id', 'reset_generation', 'attempt_id'}
+    assert set(saved['body']) == {'type', 'request_id', 'instance_id', 'reset_generation',
+                                 'attempt_id', 'input_prompt_fingerprint'}
+    assert saved['body']['input_prompt_fingerprint'] == before_answer['fingerprint']
     assert secret not in json.dumps(saved)
     # A new process has a random attempt identity, with no password verifier.
     client._pending_input = json.loads(json.dumps(saved))

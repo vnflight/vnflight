@@ -415,7 +415,8 @@ def test_native_wrapper_completion_follows_its_scope_after_rearm(boundary):
         assert ns['_vnf_request'].request_id is None
 
 
-def test_synthetic_rearm_requires_current_field_discovery_and_keeps_live_delivery():
+@pytest.mark.parametrize('accepted', [True, False])
+def test_synthetic_rearm_requires_current_field_discovery_and_keeps_live_delivery(accepted):
     from test_custom_input_screen import _NativeField
     ns, _, clock, events, *_ = fixture('input')
     add_production(ns, '_vnf_refresh_screen_inputs', '_vnf_input_screen_still_filled',
@@ -436,17 +437,23 @@ def test_synthetic_rearm_requires_current_field_discovery_and_keeps_live_deliver
             _input_widgets=[((0,), widget)])])
     scrape()
     old = runtime.request_poll_owner
-    ns['_vnf_accept_input_action']({'input_nonce': 'first', 'text': 'owned'})
+    if accepted:
+        ns['_vnf_accept_input_action']({'input_nonce': 'first', 'text': 'owned'})
     scrape()
     assert runtime.request_poll_owner is old
-    assert ns['_vnf_request'].input_delivery['input_nonce'] == 'first'
+    if accepted:
+        assert ns['_vnf_request'].input_delivery['input_nonce'] == 'first'
     runtime.poll_enabled_token = object()
     ns['_vnf_retire_request_poll']()
     scrape()
     assert runtime.request_poll_owner is not old
     assert not ns['_vnf_publish_polled_action'](old, {'text': 'stale'}, clock[0])
-    assert ns['_vnf_publish_polled_action'](runtime.request_poll_owner,
+    acquired = ns['_vnf_publish_polled_action'](runtime.request_poll_owner,
         {'text': 'current'}, clock[0])
+    if accepted:
+        assert not acquired and ns['_vnf_request'].input_delivery['input_nonce'] == 'first'
+    else:
+        assert acquired
 
 
 @pytest.mark.parametrize('stage', ['before_attach', 'connect', 'recv', 'before_publish'])

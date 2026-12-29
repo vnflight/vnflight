@@ -391,13 +391,13 @@ def _vnf_key_same_function(value, original):
     return (value is None and original == (None, None)) or (current[0] is not None
         and current[0] is original[0] and current[1] is original[1])
 
-def _vnf_key_class_attr(cls, name):
+def _vnf_key_class_attr(cls, name, missing=None):
     # Inspect descriptors without binding them or running a metaclass hook.
     for base in _vnf_bi_type.__getattribute__(cls, _vnf_bi_type(_vnf_bi_type.__name__)("__mro__")):
         raw = _vnf_bi_type.__getattribute__(base, _vnf_bi_type(_vnf_bi_type.__name__)("__dict__"))
         if name in raw:
             return raw[name]
-    return None
+    return missing
 
 def _vnf_key_sequence(value):
     if _vnf_bi_type(value) is getattr(_vnf_runtime, "keymap_list_type", None):

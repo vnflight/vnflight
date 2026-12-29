@@ -152,6 +152,22 @@ def supersede_for_command(slot: Any, event: Mapping[str, Any]) -> dict[str, Any]
         )
     ):
         return None
+    # A deferred adapter releases its lease before entering a nested
+    # interaction. Its completion must not settle that interaction's act.
+    nonce = event.get("nonce")
+    admission = slot._recent_command_nonces.get(nonce) if isinstance(nonce, str) else None
+    if admission is not None:
+        if admission.get("boundary_observed"):
+            return None
+        admission["boundary_observed"] = True
+    elif isinstance(nonce, str) and nonce:
+        # A long nested interaction can evict both admission and receipt
+        # caches while the transcript still contains the starting receipt.
+        started = slot._retained_command_result_locked(nonce)
+        if (started and started.get("command") == event["command"]
+                and started.get("success") is True and started.get("execution_pending")
+                and (event["command"] in SUPERSEDING_COMMANDS or started.get("causal_boundary") is True)):
+            return None
     active_nonce = slot._active_action_nonce
     record = slot._act_transactions.get(active_nonce) if active_nonce else None
     if record is None or record.get("transaction_state") != "applied":
@@ -843,6 +859,17 @@ def act_payload_signature(command: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
+def decision_timeline(slot: Any) -> dict[str, Any]:
+    """Timeline shared by presented decisions and fresh input admission."""
+    return {
+        "instance_id": slot.instance_id,
+        "reset_generation": slot.reset_generation,
+        "epoch": slot._back_epoch,
+        "timeline_serial": slot._shim_timeline_serial,
+        "shim_instance": slot._shim_transport.instance,
+    }
+
+
 def build_decision_binding(slot: Any) -> dict[str, Any]:
     """Build the canonical decision binding dictionary for ``slot``'s current surface."""
     fields = slot._ACTIONABLE_ITEM_FIELDS - BINDING_FIELDS
@@ -873,12 +900,8 @@ def build_decision_binding(slot: Any) -> dict[str, Any]:
         ),
     )
     return {
-        "instance_id": slot.instance_id,
-        "reset_generation": slot.reset_generation,
-        "epoch": slot._back_epoch,
+        **decision_timeline(slot),
         "request_id": request_decision_id(req_dict),
-        "timeline_serial": slot._shim_timeline_serial,
-        "shim_instance": slot._shim_transport.instance,
         "interaction_owner": slot._shim_interaction_owner,
         "target_occurrences": dict(slot._target_occurrences),
         "surface": hashlib.sha256(presentation.encode("utf-8", "backslashreplace")).hexdigest(),

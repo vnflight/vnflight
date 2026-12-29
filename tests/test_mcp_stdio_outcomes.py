@@ -128,6 +128,13 @@ def test_stdio_definite_refusals_are_errors_but_pending_and_uncertainty_are_not(
         refused, refused_body = call('load', {'slot': ''})
         disabled, disabled_body = call('owned_disabled_tool', {})
         assert shim(peer, 'POST', 'request', dict(type='input_request', id='name', prompt='Name?'))[0] == 200
+        denied, hidden = call('input_text', {'text': 'unseen', 'wait': False})
+        # A binding refusal is an ordinary MCP result, with no text submitted.
+        assert not denied['isError'] and hidden['reason'] == 'input_prompt_changed'
+        assert hidden['action_outcome'] == 'refused' and hidden['accepted'] is False
+        assert shim(peer, 'GET', 'action?request_id=name')[1]['action'] is None
+        _, shown = call('state', {})
+        assert shown['pending']['id'] == 'name'
         pending, pending_body = call('input_text', {'text': 'owned text', 'wait': False, 'timeout': .2})
         assert shim(peer, 'GET', 'action?request_id=name')[1]['action'] is not None
         retire(peer)

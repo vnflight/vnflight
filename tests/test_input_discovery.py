@@ -237,3 +237,75 @@ def test_a_numeric_meter_without_a_provider_keeps_its_label():
     ns['renpy'].display.layout.MultiBox = MultiBox
     data, rows = publish(ns, MultiBox(Text('Hull integrity'), Viewport(), Bar()))
     assert [(r['destination'], r['label']) for r in rows] == [('unknown', 'Hull integrity')]
+
+
+@pytest.mark.parametrize('sensitive', [False, True])
+def test_insensitive_drag_screen_records_insensitive_screen_read_only_reason(sensitive):
+    ns = environment()
+    ns['_vnf_runtime'].drag_actions = []
+    root = Container(Drag())
+    facts = {'roles': ('drag_source',)}
+    ns['_vnf_drag_initialize'] = lambda: True
+    ns['_vnf_drag_facts'] = lambda *args: (facts, None)
+    inspected = []
+    ns['_vnf_drag_live'] = lambda locator: (inspected.append(locator), None)
+    snapshot = ([('screens', 'owned_board', root, object(), sensitive, False)], {id(root)})
+    data = dict(texts=[], choices=[], value_map={}, buttons=[], _discover_inputs=True)
+    ns['_vnf_walk_screen'](root, data)
+    row, = ns['_vnf_publish_input_controls'](data, root, snapshot)
+    assert row['screen_sensitive'] is sensitive
+    assert bool(inspected) is sensitive and bool(ns['_vnf_runtime'].drag_actions) is sensitive
+    if sensitive:
+        assert row['operations'] == ['drag_source'] and row['availability'] == 'operable'
+    else:
+        assert row['operations'] == [] and row['read_only_reason'] == 'insensitive_screen'
+
+
+@pytest.mark.parametrize('current', [False, True])
+def test_key_route_change_records_key_configuration_changed_read_only_reason(tmp_path, monkeypatch, current):
+    from screen_snapshot_helpers import Return as SnapReturn, snapshot_pipeline
+
+    monkeypatch.chdir(tmp_path)
+    f = snapshot_pipeline()
+    row = dict(
+        id='input:key',
+        label='Key i',
+        screen='owned',
+        layer='screens',
+        kind='key',
+        routing='proven',
+        screen_sensitive=True,
+        availability='operable',
+        operations=['act'],
+    )
+    scans = []
+
+    def discover(data, root, snapshot, scan):
+        scans.append(scan)
+        f.ns['_vnf_runtime'].key_actions.append(
+            dict(
+                label='Key i',
+                screen='owned',
+                actions=['KeyBinding'],
+                action_strs=['KeyBinding i'],
+                _category='keys',
+                category='keys',
+                _interaction_type='key',
+                _displayable=root,
+                _action_obj=SnapReturn('key-result'),
+            )
+        )
+        return [dict(row)]
+
+    f.ns['_vnf_publish_input_controls'] = discover
+    f.ns['_vnf_key_scan_current'] = lambda scan: (scans and scan is scans[0]) and current
+    result = f.scrape('owned')
+    state = next(e for e in result['wire'] if e['type'] == 'game_state')
+    published, = state['input_controls']
+    assert bool(f.ns['_vnf_runtime'].key_actions) is current
+    if current:
+        assert published['operations'] == ['act'] and published['routing'] == 'proven'
+    else:
+        assert published['operations'] == [] and published['availability'] == 'discovery_only'
+        assert published['routing'] == 'unverified'
+        assert published['read_only_reason'] == 'key_configuration_changed'

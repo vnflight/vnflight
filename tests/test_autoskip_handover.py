@@ -221,6 +221,23 @@ def test_captured_choice_rechecks_native_sensitivity_before_execution():
     p.run(native)
 
 
+def test_auto_skip_disabled_by_native_sensitivity_check_hands_over():
+    p = pipeline()
+    p.ns['renpy'].exports.is_sensitive = lambda action: action.get_sensitive()
+    def native(items):
+        def sensitive():
+            p.ns['vnf_player'].auto_skip_single_choice = False
+            return True
+        p.action.get_sensitive = sensitive
+        p.env['now'] = 12
+        p.ns['_vnf_periodic_auto_resolve']()
+        assert not p.ns['vnf_player'].auto_skip_single_choice
+        assert not p.ends and p.ns['_vnf_request'].request_id == 'request-1'
+        return 0
+    p.ns['_vnf_original_display_menu'] = p.ns['_vnf_sdk_display_menu'] = native
+    p.run(native)
+
+
 @pytest.mark.parametrize('wrapper', ['single_list', 'native_audio', 'impostor_audio'])
 @pytest.mark.parametrize('strict', [False, True])
 def test_autoskip_classifies_wrapped_return_before_any_action_runs(wrapper, strict):
@@ -347,6 +364,47 @@ def test_late_handover_uses_one_native_call_and_real_scope_completion(outcome):
 
 
 @pytest.mark.parametrize('raw', [False, True])
+@pytest.mark.parametrize('when', ['pacing', 'covered', 'due'])
+def test_runtime_disable_hands_armed_menu_back_once(raw, when):
+    p = pipeline()
+    settings = load_shim_functions('_vnf_cmd_set', '_vnf_set_config_key',
+        '_vnf_validate_setting', '_vnf_setting_schema', namespace=p.ns)
+    def native(items):
+        state = p.ns['_vnf_autoskip']
+        if raw:
+            state.resolve_menu['frame']['called_screen'] = dict(screen='nvl', layer=None)
+        assert p.render()['pending']['auto_advancing']
+        p.ns['vnf_player'].scrape_screens_delay = 1.0
+        tick = p.ns['_vnf_periodic_auto_resolve']
+        tick()
+        p.env['now'] = 12 if when == 'due' else 10.1
+        if when == 'covered':
+            p.contexts.append(NS(current='history'))
+        settings['_vnf_cmd_set']('set', dict(key='auto_skip_single_choice', value=False, nonce='off'))
+        assert [e['success'] for e in p.events if e.get('nonce') == 'off'] == [True]
+        if when == 'covered':
+            tick()
+            assert state.resolve_value == 0 and not p.ns['_vnf_request'].request_id
+            p.contexts.pop()
+        tick()
+        request = p.ns['_vnf_request']
+        assert request.request_id == 'request-1' and state.resolve_value is None
+        assert not p.ends
+        # Turning it back on applies to future menus, leaving this request manual.
+        settings['_vnf_cmd_set']('set', dict(key='auto_skip_single_choice', value=True, nonce='on'))
+        p.env['now'] = 15
+        tick()
+        assert not p.ends
+        request.action_nonce, request.obs_target = 'explicit', 1
+        p.ns['_vnf_finish_observation']()
+        assert p.ends == [0]
+        return 0
+    assert p.run(native, raw=raw) == 0
+    assert [e['type'] for e in p.events if e['type'] in (
+        'choice_request', 'choice_resolved', 'auto_skipped')] == ['choice_request', 'choice_resolved']
+
+
+@pytest.mark.parametrize('raw', [False, True])
 def test_actual_wrapper_native_action_publication_then_auto_result_once(raw):
     p = pipeline()
     def native(items):
@@ -420,6 +478,40 @@ def test_auto_choice_keeps_native_owner_and_bookkeeping(layout, monkeypatch):
     # Every path that returns a picked option counts one choice made,
     # including the shim's own auto-skip pick.
     assert picks == [layout]
+
+
+def test_auto_choice_blocked_link_reports_prior_effects_and_hands_over_once():
+    from native_input_submission_helpers import load_shim
+
+    p = pipeline()
+    ns = p.ns
+    load_shim(['_vnf_guard_external_url', '_vnf_wrap_browser_opener', '_VNFExternalLinkReturned',
+               '_vnf_guard_hook', '_vnf_install_hook'], ns)
+    ns['vnf_player'].strict_action_bindings = False
+    ns['vnf_player'].external_links = 'return'
+    opened, effects = [], []
+    opener = ns['_vnf_wrap_browser_opener'](opened.append)
+    def action():
+        effects.append('start')
+        opener('https://example.invalid/private-value')
+
+    def native(items):
+        p.render()
+        p.screens['nvl'].children[0].action = [action, p.action]
+        ns['renpy'].run = lambda actions: [a() for a in actions][-1]
+        p.env['now'] = 12
+        run = ns['_vnf_install_hook'](ns['_vnf_periodic_auto_resolve'], kind='executor')
+        run()
+        run()
+        assert effects == ['start'] and opened == [] and p.ends == []
+        assert ns['_vnf_request'].request_id == 'request-1'
+        rows = [e for e in p.events if e['type'] in ('notification', 'choice_request')]
+        assert [e['type'] for e in rows] == ['notification', 'choice_request']
+        assert 'Earlier actions may have run' in rows[0]['text']
+        assert 'private-value' not in repr(p.events)
+        return 0
+    p.run(native)
+    assert not any(e['type'] == 'auto_skipped' for e in p.events)
 
 
 @pytest.mark.parametrize('failure', ['no_result', 'game_exception'])

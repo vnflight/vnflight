@@ -201,8 +201,8 @@ def test_legacy_dispatch_never_fetches_or_starves_pending_commands():
     assert workers == ['command', 'command']
 
 
-@pytest.mark.parametrize('blocking_overlay', [False, True])
-def test_native_wrapper_tracks_its_modal_screen_until_confirmed(blocking_overlay):
+@pytest.mark.parametrize('blocking_overlay,changed_question', [(False, False), (True, False), (False, True)])
+def test_native_wrapper_tracks_its_modal_screen_until_confirmed(blocking_overlay, changed_question):
     ns, request, widget, events, calls, _, End = fixture(synthetic=False)
     own_screen = NativeScreen(modal=True, tag='native_input_tag')
     screens = [('native_input_tag', own_screen)]
@@ -233,6 +233,13 @@ def test_native_wrapper_tracks_its_modal_screen_until_confirmed(blocking_overlay
             assert events[-1]['modal'] == 'log'
             assert not calls and not request.input_delivery.get('submitted')
             screens.pop()  # the same accepted input resumes when the overlay leaves
+        if changed_question:
+            draw(prompt, 'Password?', owner=own_screen, observe=False)
+            with pytest.raises(Ignore):
+                ns['_vnf_6x_input_event'](widget, event, 0, 0, 0)
+            assert events[-1]['success'] is False and 'prompt changed' in events[-1]['reason']
+            assert not calls and not request.input_delivery.get('submitted')
+            return 'refused'
         try:
             ns['_vnf_6x_input_event'](widget, event, 0, 0, 0)
         except End as result:
@@ -250,8 +257,13 @@ def test_native_wrapper_tracks_its_modal_screen_until_confirmed(blocking_overlay
     draw = install_prompt_draw(wrapper.__globals__)
     # This older fixture models native screens with SimpleNamespace; real
     # ScreenDisplayable exposes the audited object __dict__ descriptor.
-    wrapper.__globals__['_vnf_binding_instance_dict'] = vars
+    # The event handler reads the same fixture screen to recheck its question.
+    for function in (wrapper, ns['_vnf_6x_input_event']):
+        function.__globals__['_vnf_binding_instance_dict'] = vars
     request.request_id = None
+    if changed_question:
+        assert wrapper('Name?', screen='custom_input') == 'refused'
+        return
     assert wrapper('Name?', screen='custom_input') == 'Alex'
     outcomes = [event for event in events if event['type'] == 'input_resolved']
     assert len(outcomes) == 1

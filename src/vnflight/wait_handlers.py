@@ -545,6 +545,12 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
     if input_live is not None:
         # The input owner's live read is a composition read too (FR-32).
         _mark_closing_from_state(ctx, data, input_live)
+    if (foreign_action_boundary and not raw_stream_closed
+            and getattr(ctx.client, "_stream_closed_seen", False)
+            and getattr(ctx.client, "_prefetched_events", None)):
+        # A scoped receipt stopped before the final rows. The next wait
+        # drains them, even if the process exited before archival.
+        data["_closure_pending"] = True
     if getattr(ctx.client, "reservation_ended", False):
         _strip_live_surface(data)
         if raw_stream_closed:
@@ -823,7 +829,7 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             _with_act_receipt_number(out, number, "act")
         _ensure_transaction_recovery_guidance(out)
     _ensure_empty_scoped_wait_receipt(out, params)
-    if withheld_decision:
+    if withheld_decision and not data.get("_closure_pending"):
         _ensure_withheld_decision_hint(out)
     _present_read(ctx, out, screen, record_presentation=not params.get("_suppress_details", False))
     story_continues = False

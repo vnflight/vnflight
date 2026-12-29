@@ -109,6 +109,8 @@ def test_a_launch_that_saw_its_game_exit_finishes_the_cleanup(launch_fixture, mo
     that a later census may never confirm."""
     from vnflight import launch_execution
     fx = launch_fixture
+    # Both launches share this bridge: a slow first one must not end its idle life.
+    fx.server.shutdown_grace_seconds = 300
     fx.mode = 'no_claim'
     original = _crash_after_spawn(fx, monkeypatch)
     diagnostics = {}

@@ -41,6 +41,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+from .input_contract import input_prompt_identity
 
 
 # Rendered-reply readers: presented_table and handlers both use them.
@@ -130,6 +131,7 @@ class PresentedTable:
     closed_sections: Any = None
     delivered: Any = None
     stands: bool = False
+    input_prompt: dict | None = None
 
     def __bool__(self) -> bool:
         return self.stands
@@ -139,7 +141,7 @@ class PresentedTable:
         """The table a persisted record (``client.presented_decision``) holds."""
         if not isinstance(value, dict):
             return cls()
-        return cls(**{name: value.get(name) for name in _TABLE_FIELDS + ("closed_sections", "delivered")},
+        return cls(**{name: value.get(name) for name in _TABLE_FIELDS + ("closed_sections", "delivered", "input_prompt")},
                    stands=bool(value))
 
     def as_dict(self) -> dict:
@@ -150,6 +152,8 @@ class PresentedTable:
             value["closed_sections"] = self.closed_sections
         if self.delivered is not None:
             value["delivered"] = self.delivered
+        if self.input_prompt is not None:
+            value["input_prompt"] = self.input_prompt
         return value
 
     def fence(self):
@@ -264,6 +268,8 @@ def build_table(binding, rendered) -> PresentedTable | None:
     table = PresentedTable(
         request_id=request_id, choices=choices, snapshot=snapshot,
         decision=value["decision"],
+        input_prompt=input_prompt_identity(data.get("_pending_raw") or shown.get("_pending_raw"),
+                                           value["decision"]) if shown.get("pending") else None,
         # A request-only ordinal is not observed native binding evidence.
         interactions=[row for row in (interactions if shown_rows is None else shown_rows)
                       if not row.get("_request_only")],
@@ -579,7 +585,12 @@ def _publish_sections_table(ctx, result, epoch) -> None:
         built = build_table(binding, table) if binding is not None else None
     with ctx._presentation_owner_lock:
         if epoch == ctx._presentation_lane_epoch:
-            _set_table(ctx.client, built)
+            # Sections show buttons only. The private read can carry an
+            # unchanged question forward, but cannot publish an enrichment
+            # under the same request id and button layout.
+            if built is not None and built.input_prompt != presented_input_prompt(ctx.client):
+                built.input_prompt = None
+            _set_table(ctx.client, built, sections_only=True)
             if built is None:
                 # No table stands, and so no rendered decision.
                 clear_binding(ctx.client)
@@ -592,16 +603,28 @@ def _publish_sections_table(ctx, result, epoch) -> None:
 
 # --- Writers: the only code that sets what the reader was shown ----------------
 
-def _set_table(client, table) -> None:
+def _set_table(client, table, *, sections_only=False) -> None:
     """The published table (None: no table stands), and which action the
     reader had sent when it was shown: a later one may have answered it
     (client._decision_already_shown)."""
+    # A sections reply shows controls only. It cannot replace a raw
+    # question or turn a retry into an unbound first submission.
+    if not sections_only:
+        if table is None:
+            clear_table(client)
+        else:
+            client._direct_input_prompt = client._polled_input_prompt = None
     client.presented_decision = table.as_dict() if table is not None else None
     client._presented_action_serial = getattr(client, "_action_serial", 0)
 
 
 def clear_table(client) -> None:
     """No numbered table stands: numbers need a fresh presentation."""
+    # A reset invalidates a raw poll too. Keep the refusal on repeat calls.
+    if getattr(client, "_polled_input_prompt", None) is not None:
+        client._polled_input_prompt = {}
+    if getattr(client, "_direct_input_prompt", None) is not None:
+        client._direct_input_prompt = {}
     client.presented_decision = None
 
 
@@ -972,6 +995,50 @@ def read_table(client, *, frozen=None) -> PresentedTable:
     return PresentedTable.from_dict(frozen if isinstance(frozen, dict) else table_record(client))
 
 
+def poll_unpublished(client, **kwargs):
+    """Internal polls observe rows without presenting a raw input prompt."""
+    with private_read(None):
+        return client.poll(**kwargs)
+
+
+def publish_polled_input(client, events, state=None):
+    """Bind the raw row the reader saw, never the possibly enriched pending."""
+    if _reads_record_nothing() or _COMPOSING_PUBLIC_RESPONSE.get():
+        return
+    row = next((e for e in reversed(events) if e.get("type") == "input_request"), None)
+    if row:
+        state = state or getattr(client, "last_decision_state", None) or {}
+        client._direct_input_prompt = None
+        client._polled_input_prompt = input_prompt_identity(row, state.get("decision")) or {}
+
+
+def record_direct_input(client, pending, decision):
+    """Keep raw Python reads separate from rendered replies. A frontend
+    probing state during session restore cannot publish that prompt."""
+    if _reads_record_nothing() or _COMPOSING_PUBLIC_RESPONSE.get():
+        return
+    prompt = input_prompt_identity(pending, decision)
+    if prompt is not None:
+        client._direct_input_prompt = prompt
+
+
+def presented_input_prompt(client) -> dict | None:
+    """A delivered prompt, {} for an invalidated decision, None before any presentation."""
+    polled = getattr(client, "_polled_input_prompt", None)
+    if isinstance(polled, dict):
+        return polled
+    table = read_table(client)
+    if isinstance(table.input_prompt, dict) and table.request_id == table.input_prompt.get("id"):
+        return table.input_prompt
+    # A rebind clears the table but retains its epoch. Repeating a refusal
+    # after that reset must still require the replacement to be shown.
+    epoch = getattr(client, "last_rendered_epoch", None)
+    current = getattr(client, "instance_id", None), getattr(client, "_instance_reset_generation", None)
+    if table or getattr(client, "last_shown_decision", None) or (epoch and epoch != current):
+        return {}
+    return None
+
+
 def shown_fence(client):
     """The decision an exact label act is fenced against: the shown table's,
     narrowed to its delivered targets, else the last whole reply's (it
@@ -995,6 +1062,7 @@ def shown_decision_snapshot(client) -> dict:
         "presented_decision": getattr(client, "presented_decision", None),
         "last_shown_decision": getattr(client, "last_shown_decision", None),
         "rendered_epoch": list(epoch) if epoch else None,
+        "polled_input_prompt": getattr(client, "_polled_input_prompt", None),
     }
 
 
@@ -1004,6 +1072,7 @@ def check_shown_decision(saved) -> None:
         raise ValueError("Invalid shown decision checkpoint")
     epoch = saved.get("rendered_epoch")
     if (not isinstance(saved.get("presented_decision"), (dict, type(None)))
+            or not isinstance(saved.get("polled_input_prompt"), (dict, type(None)))
             or not isinstance(saved.get("last_shown_decision"), (dict, type(None)))
             or not (epoch is None or isinstance(epoch, (list, tuple)) and len(epoch) == 2)):
         raise ValueError("Invalid shown decision checkpoint")
@@ -1024,6 +1093,8 @@ def restore_shown_decision(client, saved, *, verified=True) -> None:
     presented = saved.get("presented_decision")
     shown = saved.get("last_shown_decision")
     epoch = saved.get("rendered_epoch")
+    client._direct_input_prompt = None
+    client._polled_input_prompt = saved.get("polled_input_prompt") if verified else None
     client.presented_decision = presented if verified else None
     client.last_shown_decision = shown
     instance = getattr(client, "instance_id", None)
@@ -1036,7 +1107,7 @@ def restore_shown_decision(client, saved, *, verified=True) -> None:
 
 def forget_shown_decision(client) -> None:
     """A new binding: nothing shown before it describes its decisions."""
-    client.presented_decision = None
+    clear_table(client)
     client.last_shown_decision = None
 
 

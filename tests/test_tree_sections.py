@@ -803,3 +803,18 @@ def test_missing_open_keeps_other_section_actions(other):
         assert "1: Alpha" in out["buttons"]
     else:
         assert "fold" in out["note"] and "LIST" in out["note"]
+
+
+def test_two_unbound_section_reads_both_expand_on_next_read():
+    ctx = session(
+        chooser(list_collapse="closed", group_collapse="closed"),
+        chooser("Weapons", list_collapse="closed", group_collapse="closed"),
+    )
+    act(ctx, "Weapons")
+    current = chooser("Lore", list_collapse="closed", group_collapse="closed")
+    current["pending_request"] = {"type": "choice", "id": "menu-2", "choices": ["Leave", "Stay"]}
+    moved_on(ctx, current)
+    assert sections(ctx, show="LIST").get("binding_guidance")
+    sections(ctx, show="GROUPS")
+    page = handle_tool(ctx, "state", {})
+    assert "Alpha" in page["buttons"] and "Faith" in page["buttons"], page["buttons"]

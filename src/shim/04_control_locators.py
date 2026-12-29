@@ -484,6 +484,64 @@ def _vnf_binding_instance_dict(value):
         pass
     return None
 
+def _vnf_stored_field(owner, name, missing=None):
+    """Inspect an input or action destination without running game getters."""
+    kind = _vnf_bi_type(owner)
+    if kind is _vnf_bi_type:
+        item = _vnf_key_class_attr(owner, name)
+        return item if _vnf_key_class_attr(_vnf_bi_type(item), "__get__") is None else missing
+    descriptor = _vnf_key_class_attr(kind, name)
+    if _vnf_bi_type(descriptor) is _vnf_types.MemberDescriptorType:
+        try:
+            return descriptor.__get__(owner, kind)
+        except AttributeError:
+            return missing
+    # A data descriptor wins over instance storage, but a normal method
+    # (including InputValue.enter) can be replaced on just this instance.
+    desc_type = _vnf_bi_type(descriptor)
+    binds = descriptor is not None and _vnf_key_class_attr(desc_type, "__get__") is not None
+    if binds and (_vnf_key_class_attr(desc_type, "__set__") is not None
+                  or _vnf_key_class_attr(desc_type, "__delete__") is not None):
+        return missing
+    # The SDK store may have a StoreDict subclass. Never trigger a
+    # dictionary lookup on a colliding game key or bind a custom __dict__.
+    absent = _VNF_NATIVE_LIST_TYPE()
+    storage = _vnf_key_class_attr(kind, "__dict__", absent)
+    if (_vnf_bi_type(storage) is _vnf_types.MemberDescriptorType
+            or _vnf_bi_type(storage) is _vnf_types.GetSetDescriptorType):
+        items = getattr(_VNF_NATIVE_DICT_TYPE, "iteritems", _VNF_NATIVE_DICT_TYPE.items)
+        try:
+            pairs = items(storage.__get__(owner, kind))
+        except (TypeError, AttributeError):
+            return missing
+        for key, item in pairs:
+            if (_vnf_bi_type(key) is _vnf_bi_type(u"") or _vnf_bi_type(key) is _vnf_bi_type(b"")) and key == name:
+                return item
+    elif storage is not absent:
+        return missing  # Custom __dict__ can hide an instance override.
+    return descriptor if descriptor is not None and not binds else missing
+
+def _vnf_dotted_owners(owner, field):
+    """Snapshot each intermediate owner, never the editable leaf."""
+    if _vnf_bi_type(field) is _vnf_bi_type(u""):
+        separator = u"."
+    elif _vnf_bi_type(field) is _vnf_bi_type(b""):
+        separator = b"."
+    else:
+        return None
+    if len(field) > 1024 or field.count(separator) > 16:
+        return None
+    owners = _VNF_NATIVE_LIST_TYPE()
+    for part in field.split(separator)[:-1]:
+        getter = _vnf_key_class_attr(_vnf_bi_type(owner), "__getattribute__")
+        if _vnf_bi_type(getter) is _vnf_types.FunctionType:
+            return None
+        owner = _vnf_stored_field(owner, part)
+        if owner is None:
+            return None
+        owners.append(owner)
+    return tuple(owners)
+
 def _vnf_binding_reduce(parts):
     return ("changed" if "changed" in parts else
             "unverified" if "unverified" in parts else "matched")
@@ -725,6 +783,11 @@ def _vnf_capture_action_binding(action, depth=0, budget=None):
         # earlier action used up recursive payload inspection. Never reset
         # the payload budget per member or grant opaque values new proof.
         headers_only = budget[0] < 0
+        # Older setters use literal setattr, even for names with dots.
+        # The SDKs with a field kind traverse the path on every invocation.
+        owners = ()
+        if ("field", "value") in fields and hasattr(action, "kind"):
+            owners = _vnf_dotted_owners(action.object, action.field)
         values = _VNF_NATIVE_LIST_TYPE()
         for name, mode in fields:
             value = getattr(action, name)
@@ -735,13 +798,13 @@ def _vnf_capture_action_binding(action, depth=0, budget=None):
                                                      budget=budget, atomic=True)
             values.append((name, evidence))
         if headers_only:
-            return ("sdk", action, _vnf_bi_type(action), tuple(values), ("unknown",))
+            return ("sdk", action, _vnf_bi_type(action), tuple(values), ("unknown",), owners)
         extras = _vnf_binding_instance_dict(action)
         ignored = ("hash",) if _vnf_binding_type_name(_vnf_bi_type(action)) == "Curry" else ()
         extras = (_VNF_NATIVE_DICT_TYPE((key, value) for key, value in _VNF_NATIVE_DICT_TYPE.items(extras)
                   if key not in tuple(name for name, mode in fields) + ignored) if extras is not None else {})
         return ("sdk", action, _vnf_bi_type(action), tuple(values),
-                _vnf_capture_binding_value(extras, "mapping", depth + 1, budget=budget))
+                _vnf_capture_binding_value(extras, "mapping", depth + 1, budget=budget), owners)
     except _VNF_CONTROL_EXCEPTIONS:
         raise
     except Exception:
@@ -903,6 +966,12 @@ def _vnf_compare_action_binding_records(before, after):
                      if name == new_name else "unverified")
     if len(before) > 4 and len(after) > 4:
         parts.append(_vnf_binding_value_assessment(before[4], after[4]))
+    if len(before) > 5 and len(after) > 5:
+        old, new = before[5], after[5]
+        if old is None or new is None:
+            parts.append("unverified")
+        elif len(old) != len(new) or _vnf_bi_any(a is not b for a, b in _vnf_bi_zip(old, new)):
+            return "changed"
     return _vnf_binding_reduce(parts)
 
 def _vnf_assess_action_binding(record, current):
@@ -921,8 +990,8 @@ def _vnf_assess_action_binding(record, current):
         except Exception:
             fields.append((name, ("unknown",)))
     fresh = _vnf_capture_action_binding(current)
-    extras = fresh[4] if fresh and fresh[0] == "sdk" else ("unknown",)
-    return _vnf_compare_action_binding_records(record, ("sdk", current, _vnf_bi_type(current), tuple(fields), extras))
+    tail = fresh[4:] if fresh and fresh[0] == "sdk" else (("unknown",), None)
+    return _vnf_compare_action_binding_records(record, ("sdk", current, _vnf_bi_type(current), tuple(fields)) + tail)
 
 def _vnf_binding_policy_refusal(assessment):
     if assessment == "changed":

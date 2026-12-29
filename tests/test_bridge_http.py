@@ -480,6 +480,28 @@ class TestReservedSlotGetGating:
         status, _, _ = provisioned_bridge.get(f"/{slot_id}/state", token="wrong-token")
         assert status == 403
 
+    def test_pending_input_includes_only_its_decision_timeline(self, provisioned_bridge):
+        from vnflight.decision import DECISION_TIMELINE_FIELDS
+
+        slot_id = _assign_slot(provisioned_bridge)
+        gs = provisioned_bridge.manager.get(slot_id)
+
+        def pending():
+            status, data, _ = provisioned_bridge.get(f"/{slot_id}/pending", token=SLOT_TOKEN)
+            assert status == 200
+            return data
+
+        assert pending() == {"pending": None}
+        assert gs.set_pending_request(dict(type="input_request", id="r1", prompt="Name?"))
+        current = gs.get_state()
+        assert pending() == {
+            "pending": current["pending_request"],
+            "decision": {key: current["decision"][key] for key in DECISION_TIMELINE_FIELDS},
+        }
+        assert gs.submit_action(dict(type="input", request_id="r1", text="Alex",
+                                     instance_id=gs.instance_id, reset_generation=gs.reset_generation))[0]
+        assert pending() == {"pending": None}
+
     def test_reserved_slot_input_not_exposed_without_token(self, provisioned_bridge):
         """Authentication protects the input lease without acknowledging it."""
         slot_id = _assign_slot(provisioned_bridge)
@@ -1338,3 +1360,408 @@ def test_http_act_nonce_conflict_returns_409_and_keeps_original_transaction(prov
     gs = provisioned_bridge.manager.get(slot)
     assert len(gs.pending_commands) == 1
     assert gs.get_action_transaction("same")["submitted_target"] == 1
+
+
+def _publish_shim_event(client, kind, **fields):
+    from credential_helpers import shim_request
+
+    client.fixture_source_sequence += 1
+    payload = dict(
+        type=kind,
+        _shim_instance=client.fixture_shim_instance,
+        _source_lane="story",
+        _source_seq=client.fixture_source_sequence,
+        **fields,
+    )
+    route = "/request" if kind == "choice_request" else "/event"
+    code, result = shim_request(client, "POST", client._url(route), payload)
+    assert code == 200, result
+    return payload
+
+
+@pytest.mark.parametrize("first", ["act", "save"])
+def test_http_nonce_cannot_cross_command_families(provisioned_bridge, first):
+    from credential_helpers import shim_request
+
+    client = provision(provisioned_bridge.server, f"owned-nonce-family-{first}")
+    _publish_shim_event(client, "choice_request", id="menu", choices=["Continue"])
+    snapshot = client.state()
+    commands = {
+        "act": {
+            "name": "act",
+            "nonce": "shared",
+            "reset_generation": snapshot["reset_generation"],
+            "args": {"index": 1, "decision": snapshot["decision"]},
+        },
+        "save": {"name": "save", "nonce": "shared", "args": {"slot": "owned-only"}},
+    }
+    second = "save" if first == "act" else "act"
+    code, accepted = client._post("/command", commands[first])
+    assert code == 200, accepted
+    code, rejected = client._post("/command", commands[second])
+    assert code == 409, rejected
+    assert rejected["reason"] == "nonce_family_mismatch"
+    assert rejected.get("command_result") is None
+    code, polled = shim_request(client, "GET", client._url("/command"))
+    assert code == 200 and polled["command"]["name"] == first
+    _publish_shim_event(client, "command_result", command=first, nonce="shared", success=True)
+    code, polled = shim_request(client, "GET", client._url("/command"))
+    assert code == 200 and polled["command"] is None
+    code, replay = client._post("/command", commands[first])
+    assert code == 200, replay
+
+
+def _complete_http_set_command(client, command):
+    from credential_helpers import shim_request
+
+    code, response = client._post("/command", command)
+    assert code == 200, response
+    code, response = shim_request(client, "GET", client._url("/command"))
+    assert code == 200 and response["command"]["nonce"] == command["nonce"]
+    return _publish_shim_event(
+        client,
+        "command_result",
+        command=command["name"],
+        nonce=command["nonce"],
+        success=True,
+        value=command["args"]["value"],
+    )
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_http_retained_receipt_checks_payload_after_signature_churn(provisioned_bridge, changed):
+    from credential_helpers import shim_request
+
+    client = provision(provisioned_bridge.server, f"owned-command-retry-{changed}")
+    state = provisioned_bridge.manager.get(client.credential.binding.slot_id)
+    original = {"name": "set", "nonce": "original", "args": {"key": "typing_speed", "value": 100}}
+    _complete_http_set_command(client, original)
+    for index in range(state._MAX_COMMAND_NONCES):
+        _complete_http_set_command(client, dict(original, nonce=f"other-{index}"))
+    assert original["nonce"] in state._delivered_command_result_nonces
+    retry = dict(original, args={"key": "typing_speed", "value": 999}) if changed else original
+    code, response = client._post("/command", retry)
+    if changed:
+        assert code == 400, response
+        assert "different command or argument" in response["error"]
+        assert "command_result" not in response
+    else:
+        assert code == 200, response
+        assert response["command_result"]["success"] is True
+        assert response["command_result"]["value"] == 100
+    code, response = shim_request(client, "GET", client._url("/command"))
+    assert code == 200 and response["command"] is None
+    rows = client.state()["transcript"]
+    assert len([row for row in rows if row.get("nonce") == original["nonce"]]) == 1
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_http_late_receipt_without_signature_refuses_reexecution(provisioned_bridge, changed):
+    from credential_helpers import shim_request
+
+    client = provision(provisioned_bridge.server, f"owned-late-receipt-{changed}")
+    state = provisioned_bridge.manager.get(client.credential.binding.slot_id)
+    state._MAX_COMMAND_NONCES = state._MAX_COMMAND_RESULT_NONCES = 1
+    original = {"name": "set", "nonce": "original", "args": {"key": "typing_speed", "value": 100}}
+    receipt = _complete_http_set_command(client, original)
+    for nonce in ("second", "third"):
+        _complete_http_set_command(client, dict(original, nonce=nonce))
+    assert "original" not in state._recent_command_nonces
+    assert "original" not in state._delivered_command_result_nonces
+    client.fixture_source_sequence += 1
+    code, response = shim_request(
+        client,
+        "POST",
+        client._url("/event"),
+        dict(receipt, _source_seq=client.fixture_source_sequence),
+    )
+    assert code == 200, response
+    retry = dict(original, args={"key": "typing_speed", "value": 999}) if changed else original
+    code, response = client._post("/command", retry)
+    assert code == 409, response
+    assert response["reason"] == "command_retry_identity_unavailable"
+    assert "cannot be verified" in response["error"]
+    assert "command_result" not in response
+    assert not state.pending_commands
+    assert "original" not in state._recent_command_nonces
+    assert "original" in state._delivered_command_result_nonces
+    code, response = shim_request(client, "GET", client._url("/command"))
+    assert code == 200 and response["command"] is None
+
+
+def _setup_title_load_peer(provisioned_bridge, monkeypatch, name):
+    import time
+    from types import SimpleNamespace
+    from credential_helpers import shim_request
+    from clock_helpers import BRIDGE_CLOCK_MODULES, install_clock
+
+    clock_val = [time.monotonic()]
+    install_clock(
+        monkeypatch,
+        SimpleNamespace(time=time.time, monotonic=lambda: clock_val[0], sleep=time.sleep),
+        BRIDGE_CLOCK_MODULES,
+    )
+    client = provision(provisioned_bridge.server, name)
+    game = provisioned_bridge.manager.get(client.credential.binding.slot_id)
+
+    def event(kind, **fields):
+        _publish_shim_event(client, kind, **fields)
+
+    def load(nonce="slow-load"):
+        command = {
+            "name": "load",
+            "nonce": nonce,
+            "args": {"slot": "1-owned"},
+            "instance_id": game.instance_id,
+            "reset_generation": game.reset_generation,
+        }
+        code, body = client._post("/command", command)
+        assert code == 200, body
+        code, body = shim_request(client, "GET", client._url("/command"))
+        assert code == 200 and body["command"] == command, body
+        return command
+
+    def restore(kind):
+        if kind == "story":
+            event("dialogue", character="Narrator", text="Restored story")
+        else:
+            _publish_shim_event(client, "choice_request", id="restored-choice", choices=["Continue"])
+        return client.state()
+
+    event("narration", text="Before loading")
+    event("left_to_title")
+    event("context", context="main_menu")
+    state = client.state()
+    assert state["status"] != "ended" and "game_terminal" not in state
+    assert game._title_hold is True
+    return SimpleNamespace(client=client, game=game, clock=clock_val, event=event, load=load, restore=restore)
+
+
+@pytest.mark.parametrize("kind", ["story", "choice"])
+@pytest.mark.parametrize("seconds", [0, 180])
+def test_restored_content_after_delivered_load_confirms_gameplay_without_time_window(
+    provisioned_bridge, monkeypatch, kind, seconds
+):
+    peer = _setup_title_load_peer(provisioned_bridge, monkeypatch, f"load-scope-{kind}-{seconds}")
+    peer.load()
+    peer.clock[0] += seconds
+    state = peer.restore(kind)
+    assert "game_terminal" not in state
+    assert state["status"] == ("running" if kind == "story" else "waiting_for_input")
+    assert state["end_reason"] is None
+    assert state["context"]["context"] == "in_game"
+    assert [row.get("type") for row in peer.client.state()["transcript"]].count("gameplay_confirmed") == 1
+    assert peer.game._title_hold is False
+
+
+@pytest.mark.parametrize("nonce", ["slow-load", "unrelated-load"])
+def test_load_failure_never_closes_stream_or_blocks_gameplay(provisioned_bridge, monkeypatch, nonce):
+    peer = _setup_title_load_peer(provisioned_bridge, monkeypatch, f"load-fail-{nonce}")
+    peer.load("slow-load")
+    peer.event("command_result", command="load", nonce=nonce, success=False, error="Owned load failure")
+    state = peer.restore("choice")
+    assert state["status"] == "waiting_for_input" and state["end_reason"] is None
+    assert [row.get("type") for row in peer.client.state()["transcript"]].count("gameplay_confirmed") == 1
+
+
+@pytest.mark.parametrize("boundary", ["new_game", "load_ready"])
+def test_each_title_return_opens_new_pending_start(provisioned_bridge, monkeypatch, boundary):
+    peer = _setup_title_load_peer(provisioned_bridge, monkeypatch, f"title-rearm-{boundary}")
+    command = peer.load()
+    if boundary == "new_game":
+        peer.event("game_started")
+    else:
+        peer.event("game_resumed", reason="load", restore_id="owned-restore", command_nonce=command["nonce"])
+        peer.event(
+            "command_result",
+            command="load",
+            nonce=command["nonce"],
+            success=True,
+            slot="1-owned",
+            restore_id="owned-restore",
+        )
+        peer.event(
+            "load_ready",
+            restore_id="owned-restore",
+            command_nonce=command["nonce"],
+            screen_content={"screens": [], "texts": ["Loaded"], "buttons": []},
+            game_state={},
+            pending_request=None,
+        )
+    peer.event("narration", text="A genuinely new playthrough")
+    assert peer.game._title_hold is False
+    confirmed = [row.get("type") for row in peer.client.state()["transcript"]].count("gameplay_confirmed")
+    peer.event("left_to_title")
+    assert peer.game._title_hold is True
+    state = peer.restore("choice")
+    assert state["status"] == "waiting_for_input" and state["end_reason"] is None
+    assert [row.get("type") for row in peer.client.state()["transcript"]].count("gameplay_confirmed") == confirmed + 1
+    assert peer.game._title_hold is False
+
+
+def test_external_load_retires_old_dispatch_and_rearms_title_hold(provisioned_bridge, monkeypatch):
+    from credential_helpers import shim_request
+
+    peer = _setup_title_load_peer(provisioned_bridge, monkeypatch, "external-load-retire")
+    command = peer.load()
+    peer.event("game_resumed", reason="load", restore_id="external-load")
+    peer.event(
+        "load_ready",
+        restore_id="external-load",
+        command_nonce=None,
+        screen_content={"screens": [], "texts": ["Player loaded"], "buttons": []},
+        game_state={},
+        pending_request=None,
+    )
+    assert peer.game.reset_generation != command["reset_generation"]
+    code, body = shim_request(peer.client, "GET", peer.client._url("/command"))
+    assert code == 200 and body["command"] is None, body
+    peer.event("narration", text="New timeline genuinely ends")
+    peer.event("left_to_title")
+    state = peer.client.state()
+    assert state["status"] != "ended" and peer.game._title_hold is True
+
+
+def _load_intent_restore(client, nonce, slot, *, receipt_first=False):
+    begin = dict(reason="load", restore_id="restore", command_nonce=nonce)
+    applied = dict(
+        command="load",
+        nonce=nonce,
+        success=True,
+        slot=slot,
+        restore_id="restore",
+        presentation_ready=False,
+    )
+    order = [("command_result", applied), ("game_resumed", begin)] if receipt_first else [("game_resumed", begin), ("command_result", applied)]
+    for kind, fields in order:
+        _publish_shim_event(client, kind, **fields)
+    _publish_shim_event(
+        client,
+        "load_ready",
+        restore_id="restore",
+        command_nonce=nonce,
+        screen_content={"screens": [], "texts": ["Camp"], "main_menu": False, "buttons": []},
+        game_state={},
+        pending_request=None,
+    )
+
+
+def _call_load_tool(client, *, budget=1.0, **params):
+    import time
+    from vnflight.handlers import HandlerContext, handle_tool
+
+    return handle_tool(HandlerContext(client), "load", dict(params, _transport_deadline=time.monotonic() + budget))
+
+
+@pytest.mark.parametrize("other", [False, True])
+def test_default_false_on_nonce_read_still_observes_admitted_load(provisioned_bridge, other):
+    from credential_helpers import shim_request
+    from vnflight.client import BridgeClient
+
+    physical = "1-vnfowned_named_camp"
+    client = provision(provisioned_bridge.server, f"load-intent-other-{other}")
+    game = provisioned_bridge.manager.get(client.credential.binding.slot_id)
+    first = _call_load_tool(client, budget=0.3, name="camp", other=other)
+    nonce = first["command_nonce"]
+    delivered = shim_request(client, "GET", client._url("/command"))[1]["command"]
+    assert delivered["args"].get("name_derived") is True
+    _load_intent_restore(client, nonce, physical)
+    fresh_client = BridgeClient(client.bridge_url, credential=client.credential)
+    for observer in (client, fresh_client):
+        result = _call_load_tool(observer, command_nonce=nonce, other=False)
+        assert result["confirmed"] and result["slot"] == physical, result
+    assert not game.pending_commands
+
+
+@pytest.mark.parametrize("receipt_first", [False, True])
+@pytest.mark.parametrize("superseded", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+def test_stateless_retry_checks_intent_and_reports_resolved_file_all_tuples(
+    provisioned_bridge, named, receipt_first, superseded
+):
+    from credential_helpers import shim_request
+    from vnflight.client import BridgeClient
+
+    physical = "1-vnfowned_named_camp"
+    literal = {"slot": "named-camp"}
+    client = provision(provisioned_bridge.server, f"load-intent-{named}-{receipt_first}-{superseded}")
+    game = provisioned_bridge.manager.get(client.credential.binding.slot_id)
+    original, changed = ({"name": "camp"}, literal) if named else (literal, {"name": "camp"})
+    nonce = _call_load_tool(client, budget=0.3, other=True, **original)["command_nonce"]
+    delivered = shim_request(client, "GET", client._url("/command"))[1]["command"]
+    slot = physical if delivered["args"].get("name_derived") else delivered["args"]["slot"]
+    assert slot == (physical if named else "named-camp")
+    _load_intent_restore(client, nonce, slot, receipt_first=receipt_first)
+    if superseded:
+        assert client.reset_bridge()
+    for wrong in (dict(changed, other=True), original, {"slot": physical, "other": True}):
+        observer = BridgeClient(client.bridge_url, credential=client.credential)
+        refused = _call_load_tool(observer, command_nonce=nonce, **wrong)
+        assert refused["reason"] == "load_retry_payload_mismatch", refused
+    for args in (dict(original, other=True), {}):
+        observer = BridgeClient(client.bridge_url, credential=client.credential)
+        answer = _call_load_tool(observer, command_nonce=nonce, **args)
+        assert answer["success"] and answer["slot"] == slot, answer
+    assert not game.pending_commands
+
+
+def test_bridge_replay_and_queued_observation_bind_selector_kind(provisioned_bridge):
+    from credential_helpers import shim_request
+    from vnflight.client import BridgeClient
+
+    named = {"slot": "named-camp", "name_derived": True, "display_name": "camp"}
+    literal = {"slot": "named-camp"}
+    client = provision(provisioned_bridge.server, "load-intent-queued")
+    state = client.state()
+    command = {
+        "name": "load",
+        "nonce": "camp",
+        "args": named,
+        "instance_id": state["instance_id"],
+        "reset_generation": state["reset_generation"],
+    }
+    assert client._post("/command", command)[0] == 200
+    for route in ("/command", "/command-result"):
+        assert client._post(route, command)[0] == 200
+        for args in (literal, dict(named, other=True), dict(named, display_name="other")):
+            code, result = client._post(route, dict(command, args=args))
+            assert code == (400 if route == "/command" else 409), result
+            assert result["reason"].endswith("retry_payload_mismatch"), result
+    observer = BridgeClient(client.bridge_url, credential=client.credential)
+    assert _call_load_tool(observer, budget=0.3, command_nonce="camp")["pending"]
+    assert _call_load_tool(observer, budget=0.3, command_nonce="camp", **literal)["reason"] == "load_in_progress"
+    assert shim_request(client, "GET", client._url("/command"))[1]["command"] == command
+
+
+def test_long_reader_session_does_not_silently_stop_images(provisioned_bridge):
+    from types import SimpleNamespace as NS
+    from test_visual_history import frame
+    from vnflight.visual_history import VisualDelivery
+
+    slot = _assign_slot(provisioned_bridge)
+    gs, client = provisioned_bridge.manager.get(slot), provisioned_bridge.clients[slot]
+    client.see_visuals = True
+    feed = VisualDelivery()
+    ctx = NS(client=client, hooks=NS(format_screenshot=None))
+    for n in range(1, 281):
+        anchor = "%032x" % n
+        gs.push_event(frame(n, after_story_id=anchor))
+        result = {
+            "text": "Owned line.",
+            "_story_render_sections": [
+                {"channel": "text", "text": "Owned line.", "_story_parts": [{"_story_id": anchor}]}
+            ],
+        }
+        delivered = feed.attach(ctx, result, feed.scope(client), {})
+        assert [f["capture_sequence"] for f in delivered["_visual_observations"]["visual_frames"]] == [n]
+
+
+def test_visual_history_body_validation_and_shim_token_rejection(provisioned_bridge):
+    first, second = _assign_slot(provisioned_bridge), _assign_slot(provisioned_bridge)
+    route = f"/{first}/visual-history"
+    code, result, _ = provisioned_bridge.post(route, {"extra": True})
+    assert code == 400 and result["error_reason"] == "invalid_payload"
+    assert provisioned_bridge.post(route, {}, token=None)[0] == 403
+    assert provisioned_bridge.post(route, {}, token=provisioned_bridge.clients[second].token)[0] == 403
+    assert provisioned_bridge.post(route, {}, token=provisioned_bridge.clients[first].fixture_shim_token, role="shim")[0] == 403
+    assert provisioned_bridge.post(route, {})[0] == 200

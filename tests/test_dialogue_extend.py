@@ -77,6 +77,68 @@ def test_legacy_nvl_suppressed_speaker_does_not_erase_the_extended_lines_speaker
     assert result[0]['text'] == 'Base plus end'
 
 
+@pytest.mark.parametrize("mode", ["adv", "nvl"])
+@pytest.mark.parametrize("base", ["", "skipped", "shown", "revised"])
+def test_extend_links_only_the_displayed_base_even_when_a_skipped_line_shares_its_prefix(mode, base):
+    from shim_spec_helpers import _character_callback_env
+
+    callback, rows, state = _character_callback_env(NS(), "Ada", "", mode=mode, return_state=True)
+    ns = callback.__globals__
+    context = NS(current=("script", 1))
+    renpy = ns["renpy"]
+    renpy.game.context = lambda: context
+    renpy.game.contexts = [context]
+    renpy.config = NS(skipping=None)
+    ns["_vnf_plain_text"] = lambda value, **kw: value
+    gaps = []
+    ns["_vnf_client"].note_fast_skipped_line = lambda: gaps.append(True)
+    wrappers = load_shim_functions("_vnf_wrap_extend", "_vnf_wrap_display_say", namespace=dict(ns))
+    wrappers["_vnf_flush_nvl_entries"] = lambda reason: None
+    wrappers["_vnf_nvl_fingerprint"] = lambda entries: entries
+    runtime = ns["_vnf_runtime"]
+    assert wrappers["_vnf_runtime"] is runtime
+    runtime.say_serial = 0
+
+    def engine(who, text, show_function):
+        if renpy.config.skipping != "fast":
+            callback("begin", interact=True, type="nvl" if mode == "nvl" else "say", what=text)
+            show_function(who, text)
+
+    display = wrappers["_vnf_wrap_display_say"](engine)
+    def say(text):
+        state.last_say_what = text
+        display("Ada", text, lambda *args: None)
+
+    extend = wrappers["_vnf_wrap_extend"](lambda suffix: say(state.last_say_what + suffix))
+    say("Earlier")
+    renpy.config.skipping = "fast" if base == "skipped" else None
+    say("Earlier part" if base else "")
+    renpy.config.skipping = None
+    if base == "shown":
+        extend("")  # A no-op extension must preserve the proven base.
+    if base == "revised":
+        # A change in the rendered prefix still refers to this displayed base.
+        state.last_say_what = "Reworded"
+    extend(" plus")
+    assert len(gaps) == int(base == "skipped")
+    assert all("_say_serial" not in row for row in rows)
+    last = rows[-1]
+    if base == "shown":
+        assert len(rows) == 3 and last["extends"] == rows[1]["story_id"]
+        assert last["append_text"] == " plus"
+    elif base == "revised":
+        assert last["extends"] == rows[1]["story_id"] and "append_text" not in last
+        assert "[revised] Reworded plus" in format_wait_text(build_wait_data([last]))["text"]
+    else:
+        assert "extends" not in last and "append_text" not in last
+        expected = "Earlier part plus" if base else " plus"
+        assert last["text"] == (expected.strip() if mode == "nvl" else expected)
+        for batch in (rows, [last]):
+            rendered = format_wait_text(build_wait_data(batch))["text"]
+            assert "[revised]" not in rendered and "[continued]" not in rendered
+            assert last["text"] in rendered
+
+
 def test_extend_scope_preserves_engine_metadata_and_never_crosses_context_or_exception():
     outer, child = object(), object()
     stack, pushed = [outer], []

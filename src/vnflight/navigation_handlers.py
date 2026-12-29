@@ -14,8 +14,9 @@ from .action_outcome import _session_ended_text
 from .action_surface import request_decision_id
 from .shim_schema import transport_health
 from .presentation import set_presentation
+from .client_decisions import live_input_prompt
 from .presented_table import (
-    private_read, publish,
+    presented_input_prompt, private_read, publish,
 )
 import functools
 import inspect
@@ -31,7 +32,7 @@ from .client import (
 )
 from .presentation import render_sections
 from .format import (
-    build_wait_data, tool_ref, format_wait_text, prompt_screens, format_state_text,
+    build_wait_data, names_tool, tool_ref, format_wait_text, prompt_screens, format_state_text,
 )
 from .overlay_presentation import (
     _SCREEN_TEXT_BEFORE_STORY_KEY, _STORY_RENDER_SECTIONS_KEY, _render_story_section_plan,
@@ -310,7 +311,11 @@ def render_tool_result_text(result: dict) -> str:
                 continuation = (tool_ref("wait", action_nonce=nonce, phrase=False)
                                 if isinstance(nonce, str) and nonce else tool_ref("wait", phrase=False))
                 if warning != _unconfirmed_submission_warning(nonce):
-                    sections.append('Action accepted; execution is not yet confirmed. Continue with ' + continuation + '.')
+                    accepted = 'Action accepted; execution is not yet confirmed.'
+                    if not (handback_note and names_tool(handback_note, "wait")):
+                        # The note after the story gives this step itself.
+                        accepted += ' Continue with ' + continuation + '.'
+                    sections.append(accepted)
     # The default operator policy is silent in text (driver view, Nov 2
     # 2026); JSON always carries it. Only a non-default choice the agent
     # must know about is named: strict bindings explain refusals, and
@@ -459,8 +464,8 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
     end = _reply_deadline(params)
     if end is not None:
         transport_deadline = min(end, transport_deadline) if transport_deadline is not None else end
-    withheld, seen_request_id = (_input_prompt_preflight(ctx, transport_deadline)
-                                 if request_id is None else (False, None))
+    withheld, prompt = (_input_prompt_preflight(ctx, transport_deadline)
+                        if request_id is None else (False, None))
     if withheld:
         # The current prompt is the one state() shows; while its lead-up is
         # unread, state withholds it, so typing must not answer it either.
@@ -489,10 +494,16 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
         input_kwargs["deadline"] = transport_deadline
     if request_id:
         input_kwargs["request_id"] = request_id
+        if "expected_prompt" in input_parameters:
+            # A retry may recover an old receipt. Naming an unseen live id
+            # does not turn the retry into a fresh submission.
+            input_kwargs["expected_prompt"] = presented_input_prompt(ctx.client) or {}
     if request_id is None and "expected_request_id" in input_parameters:
         # An empty expectation allows an existing pinned continuation to be
         # observed, but cannot authorize a fresh submission after a failed read.
-        input_kwargs["expected_request_id"] = seen_request_id or ""
+        input_kwargs["expected_request_id"] = (prompt or {}).get("id") or ""
+        if "expected_prompt" in input_parameters:
+            input_kwargs["expected_prompt"] = prompt
     if "wait" in input_parameters:
         # Native confirmation is distinct from reading subsequent story.
         input_kwargs["wait"] = do_wait or params.get("_confirm_input") is True
@@ -1701,13 +1712,14 @@ def _input_resolved_by_agent(result: dict) -> bool:
             and result.get("resolved_by") != "user" and not result.get("screen_open"))
 
 
-def _input_prompt_preflight(ctx: HandlerContext, deadline: Any) -> tuple[bool, str | None]:
-    """(withheld, seen_id) for the live prompt.
+def _input_prompt_preflight(ctx: HandlerContext, deadline: Any) -> tuple[bool, dict | None]:
+    """Return unread-story status and the verified prompt, {} if it changed.
 
-    ``withheld``: a prompt is live, but the story leading to it is not
-    delivered yet. ``seen_id``: the text prompt this check passed, so the
-    text goes to that prompt and never to one that replaced it meanwhile.
+    Freeze the reader's evidence before state() can invalidate it on rebind.
+    A failed read (None) or a mismatch can still observe a pinned attempt.
     """
+    client = ctx.client
+    shown = presented_input_prompt(client)
     timeout = 3.0
     if isinstance(deadline, (int, float)):
         timeout = max(0.0, min(timeout, deadline - time.monotonic()))
@@ -1718,10 +1730,13 @@ def _input_prompt_preflight(ctx: HandlerContext, deadline: Any) -> tuple[bool, s
         return False, None  # The input call reads the prompt itself and reports.
     if not isinstance(raw, dict) or not isinstance(raw.get("pending_request"), dict):
         return False, None
-    pending = raw["pending_request"]
-    seen_id = pending.get("id") if pending.get("type") == "input_request" else None
-    return (not _decision_prefix_delivered(ctx, raw),
-            seen_id if isinstance(seen_id, str) and seen_id else None)
+    current = live_input_prompt(raw)
+    if current:
+        # Only a published prompt authorizes a sequenced request. A cursor
+        # also advances on private reads and does not change on enrichment.
+        if (shown is not None or current["seq"] is not None) and current != shown:
+            current = {}
+    return not _decision_prefix_delivered(ctx, raw), current
 
 
 _BACK_ALL_MAX_STEPS = 8

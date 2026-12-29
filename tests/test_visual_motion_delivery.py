@@ -380,3 +380,26 @@ def test_prepared_reply_is_historical_when_recovered_after_cancellation(monkeypa
     if as_json:
         assert json.loads(replies[0].content[1].text)['surface_current'] is False
     assert sum(p.type == 'image' for p in replies[0].content) == 1
+
+
+@pytest.mark.parametrize("budget,expected", [("16 KiB", [[1, 2], [], [], [], []]), ("1350", [[1], [2], [], [], []])])
+def test_count_skips_survive_mcp_byte_deferral(monkeypatch, provisioned_mcp_runtime, budget, expected):
+    monkeypatch.setenv("VNFLIGHT_VISUAL_REPLY_BYTES", budget)
+    monkeypatch.setenv("VNFLIGHT_VISUAL_REPLY_IMAGES", "2")
+    history = VisualHistory()
+    for n in range(1, 7):
+        view = {"view_kind": "map", "view_stage": "settled", "view_anchor": "%032x" % n} if n <= 2 else {}
+        history.append(frame(n, before_story=True, **view))
+    initial = history.snapshot(automatic=True, eligibility={"anchors": [], "consumed": []})
+    assert [f["seq"] for f in initial["visual_frames"]] == [1, 2] and not initial["has_more"]
+    install_wait(monkeypatch, history)
+    pages = []
+
+    async def read(call):
+        for _ in range(5):
+            reply = await call("wait", {})
+            assert not reply.isError
+            pages.append([part.meta["vnflight/visual-sequence"] for part in reply.content if part.type == "image"])
+
+    run_mcp(monkeypatch, read)
+    assert pages == expected

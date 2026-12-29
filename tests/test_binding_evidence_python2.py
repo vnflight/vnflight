@@ -34,6 +34,7 @@ def test_binding_evidence_in_real_python2(tmp_path, version):
     names = {'_vnf_capture_sdk_action_types', '_vnf_capture_sdk_recovery_functions', '_vnf_binding_type_name', '_vnf_action_binding_fields',
              '_vnf_binding_container_kind', '_vnf_binding_instance_dict', '_vnf_binding_reduce',
              '_vnf_binding_uses_sdk_dict_equality', '_vnf_binding_scalar_key',
+             '_vnf_stored_field', '_vnf_dotted_owners', '_vnf_key_class_attr',
              '_vnf_capture_binding_value', '_vnf_capture_binding_header', '_vnf_capture_action_binding',
              '_vnf_binding_value_assessment', '_vnf_compare_action_binding_records',
              '_vnf_assess_action_binding', '_vnf_is_sequence', '_vnf_is_mapping', '_vnf_is_list'}
@@ -111,6 +112,12 @@ check(Function(use, Item('Potion')), Function(use, Item('Herb')), 'changed')
 check(Function(use, Item('Potion')), Function(use, Item('Potion')), 'unverified')
 obj = NS()
 check(SetField(obj, 'a', 1), SetField(obj, 'b', 1), 'changed')
+obj = NS(selected=NS(used=False))
+action = SetField(obj, 'selected.used', True)
+record = cap(action)
+assert assess(record, action) == 'matched'
+obj.selected = NS(used=False)
+assert assess(record, action) == ('changed' if hasattr(action, 'kind') else 'matched')
 check(functools.partial(use, 'Potion'), functools.partial(use, 'Herb'), 'changed')
 partial_item = 'Potion'
 check(functools.partial(use, partial_item), functools.partial(use, partial_item), 'matched')

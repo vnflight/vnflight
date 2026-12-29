@@ -334,6 +334,83 @@ def test_completed_fields_on_two_screens_remain_completed_but_new_destination_do
     assert ns["_vnf_input_screen_still_filled"]("other", key((0,), second))
 
 
+@pytest.mark.parametrize("closes", [False, True])
+def test_native_confirm_reopens_only_a_surviving_form_after_the_click_draws(closes):
+    from test_target_hover_activation import setup
+
+    click = setup()
+    ns, request, requests, events, owners = _field_environment()
+    owners["form"] = click.owner
+    widget = _field()
+    widget.content = "Al"
+    key = ns["_vnf_input_field_key"]((0,), widget)
+    ns["_vnf_filled_input_screen"][0] = {(None, "form"): (click.owner, [key], ["Al"])}
+    def confirm():
+        if closes:
+            click.e.layers["screens"].clear()
+        elif len(widget.content) < 3:
+            click.owner.scope["notice"] = "Too short"
+    click.owner.child.action = click.sdk.Function(confirm)
+
+    def scrape():
+        screens = [_screen(widget)] if click.e.layers["screens"] else []
+        ns["_vnf_refresh_screen_inputs"](screens, click_frame=click.ns["_vnf_click_render_ready"]())
+
+    click.queue()
+    click.ns["_vnf_execute_native_action_once"]()  # Hover only.
+    click.frame()
+    scrape()
+    click.ns["_vnf_execute_native_action_once"]()
+    assert click.ending()[0]["click_executed"]
+    scrape()
+    assert not requests
+    click.frame()
+    scrape()
+    scrape()
+    if closes:
+        assert not requests and request.request_id is None
+    else:
+        assert click.owner.scope["notice"] == "Too short"
+        assert len(requests) == 1 and requests[0]["default"] == "Al"
+        # A pending correction does not prevent another button activation.
+        active = click.ns["_vnf_request"]
+        active.request_id, active.is_input = request.request_id, True
+        click.ns["_vnf_runtime"]._vnf_synthetic_input_req = active.request_id
+        click.queue("another-click")
+        click.ns["_vnf_execute_native_action_once"]()
+        click.frame()
+        click.ns["_vnf_execute_native_action_once"]()
+        assert any(row.get("nonce") == "another-click" and row.get("click_executed")
+                   for row in click.e.p.events)
+
+
+def test_form_correction_offers_each_editable_field_once_without_looping():
+    ns, request, requests, events, owners = _field_environment()
+    fields = [_field(), _field("second"), _field("disabled", editable=False)]
+    widgets = [((i,), widget) for i, widget in enumerate(fields)]
+    keys = [ns["_vnf_input_field_key"](*row) for row in widgets]
+    filled = (owners["form"], list(keys), ["", "", ""])
+    ns["_vnf_filled_input_screen"][0] = {(None, "form"): filled}
+    def scrape(frame):
+        ns["_vnf_refresh_screen_inputs"]([dict(_tag="form", modal=True, texts=[],
+            _input_widgets=widgets)], click_frame=frame)
+
+    scrape(dict(owner=owners["other"]))
+    assert not requests
+    frame = dict(owner=owners["form"])
+    for index in (0, 1):
+        scrape(frame)
+        assert ns["_vnf_screen_input_widget"][0] is fields[index]
+        assert request.request_id == str(index + 1)
+        filled[1].append(keys[index])
+        filled[2].append("")
+        ns["_vnf_synthetic_input_req"] = request.request_id = None
+    fields[-1].editable = True
+    scrape(frame)
+    scrape(None)
+    assert len(requests) == 2 and request.request_id is None and not events
+
+
 def test_readonly_field_is_not_offered_until_its_input_value_is_enabled():
     ns, _, requests, _, _ = _field_environment()
     ns["_vnf_refresh_screen_inputs"]([_screen(_field(editable=False))])

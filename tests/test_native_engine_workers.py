@@ -20,6 +20,23 @@ def child_report(name):
                 failures=[], native_cache={'enabled': True, 'hits': 2, 'misses': 3})
 
 
+def test_two_workers_offered_the_same_port_do_not_share_it(tmp_path, monkeypatch):
+    offers = iter((50001, 50001, 50001, 50002))
+
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def bind(self, address): assert address == ('127.0.0.1', 0)
+        def getsockname(self): return '127.0.0.1', next(offers)
+
+    monkeypatch.setattr(engines, 'socket', SimpleNamespace(socket=Socket))
+    chosen = []
+    monkeypatch.setenv('VNFLIGHT_NATIVE_PORT_CLAIMS', str(tmp_path))
+    for _worker in range(2):
+        chosen.append(engines.reserve_port())
+    assert chosen == [50001, 50002]
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='Windows host load counters')
 def test_host_sampling_records_cpu_and_memory_without_affecting_verdict(tmp_path):
     import time
@@ -196,6 +213,7 @@ def worker_script(tmp_path):
 import argparse, ctypes, json, os, subprocess, sys, time
 from pathlib import Path
 from native_differential.desktop import verify_worker_desktop, current_desktop
+from native_differential.engines import reserve_port
 verify_worker_desktop()
 p=argparse.ArgumentParser()
 p.add_argument('--engines'); p.add_argument('--output'); p.add_argument('--engine-worker', action='store_true')
@@ -227,7 +245,7 @@ kernel=ctypes.WinDLL('kernel32')
 kernel.GetConsoleWindow.restype=ctypes.c_void_p
 report=dict(passed=True, engines={name:dict(profile=os.environ['APPDATA'], temp=os.environ['TEMP'],
             worker_timeout=os.environ.get('VNFLIGHT_NATIVE_WORKER_TIMEOUT'),
-            console_window=int(kernel.GetConsoleWindow() or 0))},
+            port=reserve_port(), console_window=int(kernel.GetConsoleWindow() or 0))},
             tested_content={'fixture':'exact'}, failures=[])
 if os.environ.get('VNFLIGHT_NATIVE_DESKTOP'):
     code='import sys;sys.path.insert(0,'+repr(sys.path[0])+');from native_differential.desktop import current_desktop;print(current_desktop())'
@@ -260,6 +278,9 @@ def test_real_workers_overlap_and_seal_the_same_child_evidence(worker_script, tm
     rows = report['engines']
     for field in ('profile', 'temp', 'desktop'):
         assert len({row[field] for row in rows.values()}) == workers
+    # Every worker claimed its own port in the one folder they all share.
+    ports = {str(row['port']) for row in rows.values()}
+    assert len(ports) == workers and ports == {p.name for p in (output/'ports').iterdir()}
     assert all(r['desktop'] == r['descendant_desktop'] for r in rows.values())
     assert all(r['console_window'] == 0 for r in rows.values())
     schedule = json.loads((output/'workers.json').read_text())

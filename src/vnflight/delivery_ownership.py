@@ -49,6 +49,12 @@ _PREFETCH_BOOKKEEPING_EVENT_TYPES = frozenset({
 })
 
 
+def stream_drained(client) -> bool:
+    """Observing a closed stream does not deliver rows parked for the next wait."""
+    return (getattr(client, "_stream_closed_seen", False) is True
+            and not getattr(client, "_prefetched_events", None))
+
+
 def row_shown_in_story_order(event) -> bool:
     """True for an undelivered row the reader would see (format's rule).
 

@@ -645,8 +645,11 @@ def _vnf_story_edit_metadata(event, fast_parent=None):
         scope["published_text"] = event["text"]
         parent = scope.get("parent")
         if parent is not None:
-            event["extends"] = parent["story_id"]
             delta = _vnf_extend_delta(event["text"], event.get("character"))
+            # Outside display_say there is no native occurrence evidence.
+            # Only a verified append can connect those callbacks.
+            if delta is not None or parent.get("_say_serial"):
+                event["extends"] = parent["story_id"]
             if delta is not None:
                 event["append_text"] = delta
 
@@ -659,13 +662,18 @@ def _vnf_publish_story_event(event, fast_parent=None):
     except Exception:
         event.pop("extends", None)
         event.pop("append_text", None)
+    serial = getattr(_vnf_runtime, "say_serial", None)
     if event.get("append_text") == "":
-        return  # A native empty extension adds no displayed text.
+        # No new story row, but a further extend still owns this base.
+        previous = getattr(_vnf_runtime, "last_story", None)
+        if previous and previous[1].get("story_id") == event.get("extends"):
+            previous[1]["_say_serial"] = serial
+        return
     _vnf_client.push_event(event)
     if event.get("story_id"):
         # This records what the player saw, not the mutable native history.
         # The formatter verifies both identity and text before replacing it.
-        _vnf_runtime.last_story = (_vnf_runtime.timeline_serial, _VNF_NATIVE_DICT_TYPE(event))
+        _vnf_runtime.last_story = (_vnf_runtime.timeline_serial, _VNF_NATIVE_DICT_TYPE(event, _say_serial=serial))
         # Visual order follows displayed lines across title boundaries.
         # A load explicitly clears this identity with its abandoned story.
         _vnf_client._visual_last_story_id = event["story_id"]
@@ -719,6 +727,12 @@ def _vnf_wrap_extend(original):
         timeline = _vnf_runtime.timeline_serial
         previous_story = getattr(_vnf_runtime, "last_story", None)
         parent = previous_story[1] if previous_story and previous_story[0] == timeline else None
+        # Fast skip can leave display_say before any callback. Empty NVL
+        # statements likewise have no row. Keep the visual anchor intact,
+        # but never attach their continuation to an earlier occurrence.
+        if parent is not None and (not parent.get("text") or
+                parent.get("_say_serial") != getattr(_vnf_runtime, "say_serial", None)):
+            parent = None
         state["previous"] = getattr(_vnf_runtime, "extend_scope", None)
         state["scope"] = _VNF_NATIVE_DICT_TYPE(context=context, timeline=timeline,
                                                parent=parent, consumed=False)

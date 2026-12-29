@@ -70,6 +70,8 @@ def synthetic_privacy_model(version, server, initial_mask):
             modal=False, texts=['Owned privacy form'], _input_widgets=[((1,), selected)])])
 
     def accept(text, request_id):
+        # The synthetic player first reads the field it is answering.
+        assert peer.pending()["id"] == request_id
         result = peer.input_text(text, request_id=request_id, wait=False, timeout=2)
         assert result['accepted'], result
         code, lease = shim_request(peer, 'GET', peer._url('/action') + '?request_id=' + request_id)
@@ -232,6 +234,59 @@ def test_input_callback_can_disable_enter_without_losing_text_receipt(
         assert m.ns['_vnf_request'].request_id is None
     assert m.writes == [text] and m.selected.content == text
     assert effects == ([] if disabled else ['submit'])
+
+
+@pytest.mark.parametrize('submitted,stage', [
+    ('changed', 'enter'), ('unchanged', 'enter'), ('changed', 'filter'),
+    ('changed', 'removed'), ('unchanged', 'removed'), ('changed', 'disappearing'),
+])
+@pytest.mark.parametrize('sibling_mask', [None, '*'])
+def test_enter_link_preserves_form_privacy_over_http(running_bridge, submitted, sibling_mask, stage):
+    from test_external_link_policy import RECORDS
+    from vnflight.shim_schema import shim_payload_error
+
+    m = synthetic_privacy_model('8.5.2', running_bridge, None)
+    native = dict(Action=type('Action', (), {}), DictEquality=type('DictEquality', (), {}), renpy=m.p.renpy)
+    row = RECORDS['8.5.2']
+    exec(compile(row['source'], row['path'], 'exec'), native)
+    m.p.renpy.store.OpenURL = native['OpenURL']
+    m.p.runtime.action_binding_types = m.ns['_vnf_capture_sdk_action_types']()
+    m.ns['vnf_player'].external_links = 'return'
+    m.p.renpy.exports.open_url = lambda url: pytest.fail('blocked link opened')
+    owner = m.p.current.scene_lists.screens['screens', 'form']
+    sibling = m.p.Input(dict(default='', editable=False, mask=sibling_mask))
+    sibling.update_text('sibling-marker', False)
+    url = 'https://example.invalid/' + sibling.content
+    m.selected.update_text('unchanged', True)
+    m.selected.action = native['OpenURL'](url)
+    m.refresh()
+    request_id = m.ns['_vnf_request'].request_id
+    m.accept(submitted, request_id)
+    # Even a sibling appearing after publication affects callback diagnostics.
+    owner.child.children.append(sibling)
+    owner.widgets['password'] = sibling
+    if stage in ('filter', 'disappearing'):
+        load_shim(['_vnf_guard_external_url'], m.ns)
+
+        class Filter:
+            def search(self, char):
+                if stage == 'disappearing':
+                    owner.child.children.remove(sibling)
+                    del owner.widgets['password']
+                m.ns['_vnf_guard_external_url'](url)
+        m.selected.allow = Filter()
+    if stage == 'removed':
+        m.refresh()
+        owner.child.children.remove(sibling)
+        del owner.widgets['password']
+    m.ns['_vnf_execute_observation']()
+    event, = [e for e in m.p.client.events if e['type'] == 'input_resolved']
+    assert shim_payload_error(event) is None
+    code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
+    assert code == 200 and not receipt['masked'] and not receipt['success']
+    assert event['urls'] == receipt['urls'] == (['[masked]'] if sibling_mask else [url])
+    if sibling_mask:
+        assert sibling.content not in repr((event, receipt))
 
 
 @pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))

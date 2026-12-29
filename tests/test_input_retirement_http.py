@@ -67,6 +67,7 @@ def input_peer(bridge, monkeypatch, *, masked=False):
     monkeypatch.setattr(game, 'submit_action', counted)
     assert shim(peer, 'POST', 'request', dict(type='input_request', id='name',
         prompt='Name?', masked=masked))[0] == 200
+    assert handlers.handle_tool(handlers.HandlerContext(peer, output_format='json'), 'state', {})['pending']['id'] == 'name'
     return peer, game, posts
 
 
@@ -218,14 +219,16 @@ def test_real_cli_resumes_masked_input_after_exit_then_retires_continuation(
                                                os.environ.get('PYTHONPATH', '')))
     environment['PYTHONDONTWRITEBYTECODE'] = '1'
 
-    def cli(text):
+    def cli(*args):
         process = subprocess.run([sys.executable, '-B', '-m', 'vnflight.cli',
-            '--debug-json', 'input', text, '--timeout', '1'], env=environment, cwd=tmp_path,
+            '--debug-json', *args], env=environment, cwd=tmp_path,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8',
             timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         return process.returncode, json.loads(process.stdout)
 
-    code, pending = cli('owned-private-value')
+    code, shown = cli('state')
+    assert code == 0 and shown['pending']['id'] == 'name'
+    code, pending = cli('input', 'owned-private-value', '--timeout', '1')
     assert code == 0 and pending['accepted'] is True and pending['confirmed'] is False
     from credential_helpers import cli_state_key_for
     state_key = cli_state_key_for(peer, environment)  # the subprocess CLI's own row
@@ -238,7 +241,7 @@ def test_real_cli_resumes_masked_input_after_exit_then_retires_continuation(
         bridge.slots._MAX_TRANSACTION_ARCHIVES = 0
         bridge.slots._prune_transaction_archives()
 
-    code, answer = cli('different retry text')
+    code, answer = cli('input', 'different retry text', '--timeout', '1')
     saved = ClientState(str(directory)).data[state_key]
     assert saved['pending_input'] is None
     assert 'owned-private-value' not in json.dumps(answer)
@@ -250,7 +253,7 @@ def test_real_cli_resumes_masked_input_after_exit_then_retires_continuation(
         assert code == 3 and answer['reason'] == 'input_confirmation_unavailable'
         assert answer['input_pending'] is False and answer['retry_safe'] is False
         assert answer['outcome_unconfirmed'] is True and answer['success'] is False
-    code, again = cli('another retry text')
+    code, again = cli('input', 'another retry text', '--timeout', '1')
     assert not again.get('input_pending')
     if retained:
         # The saved continuation was already resolved. A new CLI invocation

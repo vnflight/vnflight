@@ -20,7 +20,8 @@ from .action_surface import request_decision_id
 from .admission_outcome import SlotLifecycle
 from .decision import decision_target_key
 from .diagnostics import diagnostic
-from .input_contract import public_input_record
+from .input_contract import INPUT_PROMPT_CHANGED, input_prompt_identity, public_input_record
+from .slot_admission import decision_timeline
 from .overlay import align_row_provenance, passive_rows_delta
 from .reservations import ReservationError
 from .shim_schema import TRANSPORT_HEALTH, drag_result_error, shim_payload_error
@@ -787,7 +788,7 @@ def decide_retained_command_result(slot: Any, nonce: Any, *, include_cancellatio
 def decide_event_ingest_gate(slot: Any, event: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
     """Evaluate pre-sequence dedup, ordering, lateness, and fence rules on ``slot`` and ``event``.
 
-    Returns ``(accepted, historical_frame, historical_back, source_key)``.
+    Returns ``(accepted, historical_frame, historical_command, source_key)``.
     """
     etype = event.get("type", "")
     if etype in ("context", "screen_content"):
@@ -808,7 +809,7 @@ def decide_event_ingest_gate(slot: Any, event: Mapping[str, Any]) -> tuple[Any, 
         ):
             return False, False, False, None
 
-    historical_back = (
+    historical_command = (
         etype == "command_result"
         and event.get("command") == "back"
         and not back_presentation_is_current(slot, event)
@@ -866,9 +867,6 @@ def decide_event_ingest_gate(slot: Any, event: Mapping[str, Any]) -> tuple[Any, 
     ):
         event["late_delivery"] = "restart" if late_delivery_hint == "restart" else "connection"
 
-    if etype not in ("game_state", "screenshot") and type(event.get("timeline_serial")) is int:
-        slot._shim_timeline_serial = max(slot._shim_timeline_serial or 0, event["timeline_serial"])
-
     if etype in ("choice_resolved", "choice_withdrawn", "input_resolved"):
         record = slot.requests_by_id.get(str(event.get("request_id") or ""))
         prior_resolution = record.get("resolution") if record is not None else None
@@ -878,8 +876,17 @@ def decide_event_ingest_gate(slot: Any, event: Mapping[str, Any]) -> tuple[Any, 
     if etype == "command_result" and event.get("command") != "act":
         result_nonce = event.get("nonce")
         if isinstance(result_nonce, str) and result_nonce:
+            # A reset clears receipt and source deduplication, but a replay
+            # of a completed admission can only repopulate its history.
+            if (slot._recent_command_nonces.get(result_nonce) or {}).get("completed"):
+                if event.get("execution_pending"):
+                    return False, False, False, None
+                historical_command = True
+            # A second reset can clear the transcript and fast cache while
+            # the admission still remembers the cancellation. Ignore that
+            # copy only when publishing the cancellation itself.
             prior_result = decide_retained_command_result(
-                slot, result_nonce, include_cancellation=False,
+                slot, result_nonce, include_cancellation=not event.get("command_retired"),
             )
             completing = (
                 isinstance(prior_result, dict)
@@ -906,6 +913,15 @@ def decide_event_ingest_gate(slot: Any, event: Mapping[str, Any]) -> tuple[Any, 
                     )
                 )
             )
+            # Correct the original outcome without creating a fresh command
+            # boundary for an act on the replacement timeline. Loads record
+            # their boundary separately, sometimes before their receipt.
+            if correcting or (event.get("command") == "load" and (
+                (slot.restoration or {}).get("command_nonce") == result_nonce
+                or any(row.get("command_nonce") == result_nonce
+                       for row in slot._restoration_invalidations.values())
+            )):
+                historical_command = True
             if prior_result is not None and not (completing or correcting):
                 slot._delivered_command_result_nonces[result_nonce] = dict(prior_result)
                 slot._delivered_command_result_nonces.move_to_end(result_nonce)
@@ -945,7 +961,10 @@ def decide_event_ingest_gate(slot: Any, event: Mapping[str, Any]) -> tuple[Any, 
         )
         return False, False, False, None
 
-    return True, historical_frame, historical_back, source_key
+    if (not historical_command and etype not in ("game_state", "screenshot")
+            and type(event.get("timeline_serial")) is int):
+        slot._shim_timeline_serial = max(slot._shim_timeline_serial or 0, event["timeline_serial"])
+    return True, historical_frame, historical_command, source_key
 
 
 # ---------------------------------------------------------------------------
@@ -1019,23 +1038,29 @@ def project_effective_game_state(slot: Any) -> dict[str, Any] | None:
     current_game_state = slot.current_game_state
     if current_game_state is None:
         return None
+    held_progress = (slot._live_progress or {}) if (
+        slot._live_progress_current or slot._progress_capture_suspended
+    ) else {}
     if not slot._title_hold:
         at_menu = at_menu_screen(slot.current_context, slot.current_screen)
-        progress = (
-            (slot._live_progress or {})
-            if (slot._live_progress_current and not slot._progress_capture_suspended and not at_menu)
-            else {}
-        )
-        missing = {key: value for key, value in progress.items() if key not in current_game_state}
+        overrides = {}
+        if at_menu or slot._progress_capture_suspended:
+            # Back can see the reset store before either the menu context
+            # or left_to_title arrives. Until gameplay resumes, keep the
+            # same inventory as /inventory without latching the title.
+            if "inventory" in held_progress:
+                overrides["inventory"] = held_progress["inventory"]
+        else:
+            overrides = {key: value for key, value in held_progress.items() if key not in current_game_state}
         # Explicit unavailable values stop legacy transcript fallbacks
         # from reviving progress belonging to a previous timeline.
         for key in ("stats", "inventory"):
-            if key not in current_game_state and key not in missing:
-                missing[key] = None
-        return dict(current_game_state, **missing) if missing else current_game_state
+            if key not in current_game_state:
+                overrides.setdefault(key, None)
+        return dict(current_game_state, **overrides) if overrides else current_game_state
     gs = dict(current_game_state)
-    if slot._live_progress and (slot._live_progress_current or slot._progress_capture_suspended):
-        gs.update(slot._live_progress)
+    if held_progress:
+        gs.update(held_progress)
         gs["progress_frozen"] = True
     for key in ("stats", "inventory"):
         gs.setdefault(key, None)
@@ -1472,6 +1497,10 @@ def remember_load_receipt(slot: Any, event: Mapping[str, Any]) -> None:
         slot._restoration_invalidations[restore_id] = interrupted
         return
 
+    # A replay can confirm the matching restoration above. It cannot
+    # create a fresh application boundary on a different timeline.
+    if (slot._recent_command_nonces.get(nonce) or {}).get("completed"):
+        return
     if restore_id not in slot._load_applied_receipts:
         slot._load_applied_receipts[restore_id] = receipt
         while len(slot._load_applied_receipts) > slot._MAX_COMMAND_RESULT_NONCES:
@@ -1693,6 +1722,12 @@ def submit_input(slot: Any, action: Mapping[str, Any], *, minted_nonce: str, now
         or pending_request.get("type") != "input_request"
     ):
         return False, "No matching pending input request."
+    # Enrichment can change a question under the same id after the reader's
+    # final state check. Compare under the admission lock, after replay lookup.
+    if "input_prompt_fingerprint" in action:
+        live = input_prompt_identity(pending_request, decision_timeline(slot))
+        if not live or action["input_prompt_fingerprint"] != live["fingerprint"]:
+            return False, INPUT_PROMPT_CHANGED
     attempt_id = action.get("attempt_id")
     if pending_request.get("masked") and (
         not isinstance(attempt_id, str)

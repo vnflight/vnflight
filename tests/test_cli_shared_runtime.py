@@ -474,6 +474,9 @@ def test_operator_exit_requires_newest_file_and_reader_agreement(tmp_path, monke
     assert cli._offline_stream_end(opts, state) is None
     opts.slot_token_file = None
     latest = data[next(reversed(data))]
+    latest["deferred_events"] = [{"type": "ending", "_seq": 7}]
+    assert cli._offline_stream_end(opts, state) is None
+    latest.pop("deferred_events")
     latest["active_actions"] = [["action", 1]]
     assert cli._offline_stream_end(opts, state) is None
     latest.clear()

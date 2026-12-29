@@ -703,19 +703,20 @@ def _vnf_input_field_key(path, widget):
     value = getattr(widget, "value", None)
     target = None
     if value is not None:
-        identity = getattr(value, "identity_fields", ())
-        equality = getattr(value, "equality_fields", ())
+        absent = _VNF_NATIVE_LIST_TYPE()
+        identity = _vnf_stored_field(value, "identity_fields", ())
+        equality = _vnf_stored_field(value, "equality_fields", ())
         if identity or equality:
             target = (_vnf_bi_type(value),
-                tuple((name, _vnf_bi_id(getattr(value, name, None))) for name in identity),
-                tuple((name, getattr(value, name, None)) for name in equality))
+                tuple((name, _vnf_bi_id(_vnf_stored_field(value, name, None))) for name in identity),
+                tuple((name, _vnf_stored_field(value, name, None)) for name in equality))
         else:
             # Common custom values can still expose their destination.
             target = (_vnf_bi_type(value),
-                tuple((name, getattr(value, name)) for name in
-                      ("variable", "field", "key") if hasattr(value, name)),
-                tuple((name, _vnf_bi_id(getattr(value, name))) for name in
-                      ("object", "dict", "screen") if hasattr(value, name)))
+                tuple((name, _vnf_stored_field(value, name)) for name in
+                      ("variable", "field", "key") if _vnf_stored_field(value, name, absent) is not absent),
+                tuple((name, _vnf_bi_id(_vnf_stored_field(value, name))) for name in
+                      ("object", "dict", "screen") if _vnf_stored_field(value, name, absent) is not absent))
     changed = getattr(widget, "changed", None) if value is None else None
     return (getattr(widget, "_location", None) or path, target, changed,
             getattr(widget, "action", None), 0)
@@ -776,7 +777,7 @@ def _vnf_screen_input_eligible(screen, called_owner, kind):
             return False
     return False
 
-def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
+def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True, click_frame=None):
     """Bind one editable field; retain it until filled or it disappears.
 
     Unknown observations do not retire an occurrence. Parent contexts keep
@@ -851,38 +852,6 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
     scalar_types = (_vnf_bi_type(u""), _vnf_bi_type(b""), _vnf_bi_type(0), _vnf_bi_type(2 ** 64),
         _vnf_bi_type(0.0), _vnf_bi_type(True), _vnf_bi_type(None))
 
-    def same_target(left, right, depth=0):
-        """Whether two InputValue fields point at the same place.
-
-        A screen update rebuilds the value, so a field can be a new bound
-        method or a new tuple naming the same objects. Builtin scalars
-        compare by value, bound methods by their object and function,
-        short tuples element-wise. A list, dict, set or any other
-        mutable container is likely the destination itself, so it and
-        anything else compare by identity. A game's own comparison or
-        container code never runs.
-        """
-        kind = _vnf_bi_type(left)
-        if left is right:
-            return True
-        if kind is not _vnf_bi_type(right):
-            return False
-        if kind in scalar_types:
-            return left == right
-        if kind is _vnf_types.MethodType:
-            return (getattr(left, "__self__", None) is getattr(right, "__self__", None)
-                    and getattr(left, "__func__", None) is getattr(right, "__func__", None))
-        if kind is _vnf_types.BuiltinMethodType:
-            return (getattr(left, "__self__", None) is getattr(right, "__self__", None)
-                    and getattr(left, "__name__", None) == getattr(right, "__name__", None))
-        tuple_type = _vnf_bi_type(())
-        if isinstance(left, tuple_type) and depth < 4:
-            size = tuple_type.__len__(left)
-            return (size <= 32 and size == tuple_type.__len__(right)
-                    and _vnf_bi_all(same_target(tuple_type.__getitem__(left, index),
-                        tuple_type.__getitem__(right, index), depth + 1) for index in range(size)))
-        return False
-
     unset = _VNF_NATIVE_OBJECT_TYPE()
 
     def value_fields(value):
@@ -940,24 +909,25 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
         value = getattr(widget, "value", None)
         if value is None:
             return None
-        identity = getattr(value, "identity_fields", ())
+        absent = _VNF_NATIVE_LIST_TYPE()
+        identity = _vnf_stored_field(value, "identity_fields", ())
         if not identity and _vnf_input_type(value) == "VariableInputValue":
             # In 7.x this exact SDK class writes globals()[variable].
             # In 8.x it uses the usual FieldInputValue owner below.
-            name = getattr(value, "variable", None)
+            name = _vnf_stored_field(value, "variable", None)
             if _vnf_bi_type(name) is _vnf_bi_type(u"") or _vnf_bi_type(name) is _vnf_bi_type(b""):
                 return (_vnf_bi_type(value), (renpy.store,), (name,))
         if identity:
-            owners = tuple(getattr(value, name, None) for name in identity)
-            names = tuple(getattr(value, name, None)
-                          for name in getattr(value, "equality_fields", ()))
+            owners = tuple(_vnf_stored_field(value, name, None) for name in identity)
+            names = tuple(_vnf_stored_field(value, name, None)
+                          for name in _vnf_stored_field(value, "equality_fields", ()))
         else:
             pairs = [(owner, name) for owner, name in (("object", "field"), ("dict", "key"),
-                                                       ("screen", "variable")) if hasattr(value, owner)]
-            if not pairs or not _vnf_bi_all(hasattr(value, name) for owner, name in pairs):
+                                                       ("screen", "variable")) if _vnf_stored_field(value, owner, absent) is not absent]
+            if not pairs or not _vnf_bi_all(_vnf_stored_field(value, name, absent) is not absent for owner, name in pairs):
                 return None
-            owners = tuple(getattr(value, owner) for owner, name in pairs)
-            names = tuple(getattr(value, name) for owner, name in pairs)
+            owners = tuple(_vnf_stored_field(value, owner) for owner, name in pairs)
+            names = tuple(_vnf_stored_field(value, name) for owner, name in pairs)
             if not _vnf_bi_all(_vnf_bi_type(name) in scalar_types and name is not None for name in names):
                 return None
         if not owners or not _vnf_bi_all(owner is not None for owner in owners):
@@ -968,7 +938,7 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
         return (left is not None and right is not None and left[0] is right[0]
                 and len(left[1]) == len(right[1]) and len(left[2]) == len(right[2])
                 and _vnf_bi_all(a is b for a, b in _vnf_bi_zip(left[1], right[1]))
-                and _vnf_bi_all(same_target(a, b) for a, b in _vnf_bi_zip(left[2], right[2])))
+                and _vnf_bi_all(_vnf_same_input_target(a, b) for a, b in _vnf_bi_zip(left[2], right[2])))
 
     def field_evidence(row):
         """What the question was asked about, captured when it is published.
@@ -1051,7 +1021,7 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
             if not partial:
                 return True
             changed = getattr(widget, "changed", None)
-            return (same_target(changed, evidence["changed"])
+            return (_vnf_same_input_target(changed, evidence["changed"])
                     and (changed is not None or widget is prior_widget))
         destination, prior_destination = destination_identity(widget), evidence["destination"]
         if destination is not None or prior_destination is not None:
@@ -1065,7 +1035,7 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
         current, prior = value_fields(value), value_fields(prior_value)
         if current is None or prior is None or _vnf_bi_sorted(current) != _vnf_bi_sorted(prior):
             return False
-        return _vnf_bi_all(same_target(item, prior[name]) for name, item in current.items())
+        return _vnf_bi_all(_vnf_same_input_target(item, prior[name]) for name, item in current.items())
 
     live_contexts = getattr(renpy.game, "contexts", [context])
     publications = _VNF_NATIVE_LIST_TYPE(row for row in (getattr(_vnf_runtime, "synthetic_input_publications", None) or [])
@@ -1077,6 +1047,12 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
             del _vnf_filled_input_screen[0][binding]
     current = None
     if _vnf_runtime._vnf_synthetic_input_req is not None:
+        evidence = getattr(_vnf_runtime, "input_field_evidence", None)
+        if (not _vnf_request.input_delivery and evidence and evidence["request_id"] == _vnf_request.request_id
+                and _vnf_request.request_id == _vnf_runtime._vnf_synthetic_input_req):
+            # A polling restart must retain the original mask, nonce, layer
+            # and any edits already observed by game callbacks.
+            _vnf_request.input_delivery = evidence["delivery"]
         current = _vnf_bi_next((row for row in candidates
                         if row[0].get("_tag") == _vnf_screen_input_tag[0]
                         and row[0].get("_layer") == _vnf_request.input_delivery.get("screen_layer")
@@ -1089,7 +1065,6 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
                 current = None
         except Exception:
             current = None
-        evidence = getattr(_vnf_runtime, "input_field_evidence", None)
         reason = "Input field is no longer editable."
         if current is not None and not proven_field(current, evidence):
             declaration = current[1][:-1]
@@ -1144,6 +1119,24 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
     if current is None:
         current = _vnf_bi_next((row for row in candidates if not
                         _vnf_input_screen_still_filled(row[0].get("_tag"), row[1], row[0].get("_layer"), row[2])), None)
+    # A validator can leave the rejected text untouched. Once the clicked
+    # form actually redraws, offer one correction pass over its editable
+    # fields. Prefer any outstanding/unfilled field. A retried render
+    # receipt must not start another pass after the correction was typed.
+    if click_frame is not None and not click_frame.get("input_checked"):
+        click_frame["input_checked"] = True
+        if current is None and _vnf_request.request_id is None:
+            for row, occurrence in _vnf_bi_zip(candidates, occurrences):
+                owner = occurrence[5]
+                if owner is None or owner is not click_frame["owner"]:
+                    continue
+                filled = (_vnf_filled_input_screen[0] or {}).get(occurrence[2:4])
+                if filled and filled[0] is owner and row[1] in filled[1]:
+                    index = filled[1].index(row[1])
+                    del filled[1][index]
+                    del filled[2][index]
+                    if current is None:
+                        current = row
     if current is not None:
         screen, path, widget = current
         occurrence = occurrences[candidates.index(current)]
@@ -1165,7 +1158,7 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
             # Discovery just revalidated the same editable field and screen
             # instance. A disabled/timeline-retired acquisition can restart
             # here; an old delayed event still has its obsolete local token.
-            _vnf_set_active_input_request(_vnf_runtime._vnf_synthetic_input_req)
+            _vnf_arm_request_poll()
         if _vnf_runtime._vnf_synthetic_input_req is None and _vnf_request.request_id is None:
             if publication[1].publication_refused:
                 return has_input
@@ -1173,8 +1166,13 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
             if len(candidates) > 1:
                 prompt += u" (field {} of {})".format(candidates.index(current) + 1, len(candidates))
             prompt = _vnf_transform_input_prompt(prompt)
-            privacy = {"masked": False}
-            published_masked = _vnf_capture_input_privacy(privacy, widget=widget)
+            # Freeze the same writable owners, setter and Enter action as
+            # native input before publishing. The first edit can be much
+            # later, even on a widget that never left the screen.
+            contract = _VNF_NATIVE_DICT_TYPE(masked=False, privacy_owner=screen_owner)
+            _vnf_input_callbacks_current(widget, contract)
+            published_masked = _vnf_capture_input_privacy(contract, widget=widget, owner=screen_owner)
+            contract["published_masked"] = published_masked
             request_id = publication[1].publish(
                 prompt=prompt, masked=published_masked,
                 default=("" if published_masked else
@@ -1185,8 +1183,8 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
             # This request's own evidence, from the rows shown with it now.
             _vnf_runtime.input_field_evidence = field_evidence(current)
             _vnf_set_active_input_request(request_id)
-            _vnf_request.input_delivery.update(
-                masked=published_masked, published_masked=published_masked)
+            _vnf_request.input_delivery.update(contract)
+            _vnf_runtime.input_field_evidence["delivery"] = _vnf_request.input_delivery
             _vnf_log(u"Synthetic input request {}: '{}'".format(request_id, prompt))
         if (_vnf_runtime._vnf_synthetic_input_req is not None
                 and _vnf_request.request_id == _vnf_runtime._vnf_synthetic_input_req):
@@ -1195,7 +1193,7 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True):
             delivery["screen_layer"] = screen.get("_layer")
             # A later scrape cannot redefine the contract already sent
             # to the bridge, or declassify an accepted masked answer.
-            _vnf_capture_input_privacy(delivery, widget=widget)
+            _vnf_capture_input_privacy(delivery, widget=widget, owner=screen_owner)
             if not delivery.get("callback_in_flight"):
                 _vnf_input_mask_current(widget, delivery)
     return has_input

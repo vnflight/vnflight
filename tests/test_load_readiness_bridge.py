@@ -67,9 +67,16 @@ def test_late_matching_receipt_after_ready_updates_application_only():
     begin(state)
     state.push_event(ready())
     ready_seq = state.restoration["ready_seq"]
+    command = dict(name="act", nonce="after-load", reset_generation=state.reset_generation,
+                   args={"index": 1, "decision": state.get_state()["decision"]})
+    assert state.submit_command_with_ack(command)[0]
+    assert state.consume_command()["nonce"] == "after-load"
+    state.push_event(dict(type="command_result", command="act", nonce="after-load",
+                          success=True, resolved_as="choice", label="Continue"))
     applied(state)
     assert state.restoration["applied"] is True
     assert state.restoration["ready_seq"] == ready_seq
+    assert state.get_action_transaction("after-load")["transaction_state"] == "applied"
 
 
 def test_partial_scrapes_and_requests_are_not_exposed_or_actionable():

@@ -206,6 +206,8 @@ def test_new_mask_retires_accepted_contract_before_callbacks_and_reoffers_over_h
             {'text': 'stale-answer', 'input_nonce': old_delivery['input_nonce']}, 0)
         p.ns['_vnf_periodic_action_poll']()
         assert not p.ns['_vnf_request'].input_delivery.get('accepted')
+        fresh = client.pending()
+        assert fresh["id"] == p.client.requests[1]["id"] and fresh["masked"]
         p.answer('second-private-answer')
         assert p.deliveries[-1]['input_nonce'] != old_delivery['input_nonce']
         # Removing the visual mask cannot declassify this accepted answer.

@@ -43,6 +43,7 @@ from .admission_outcome import (
 )
 from .reset_outcomes import summarize_reset
 from .action_outcome import DELIVERY_NOT_SENT
+from .input_contract import INPUT_PROMPT_CHANGED, input_prompt_changed_refusal
 from .slot_ingest import project_archived_state_response
 
 
@@ -1041,11 +1042,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                                     reservation_ended=archived))
 
         elif route == "/pending":
-            req = None if archived else gs.get_pending_request()
-            if req is None:
-                self._respond_json({"pending": None})
-            else:
-                self._respond_json({"pending": req})
+            self._respond_json({"pending": None} if archived else gs.get_pending_response())
 
         elif route == "/transcript":
             last_n = query.get("last")
@@ -1516,6 +1513,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             elif message == _UNSUPPORTED_LEGACY_ACTION:
                 self._respond_json({"error": message, "success": False,
                                     "reason": "unsupported_legacy_action"}, status=400, error_reason="unsupported_legacy_action")
+            elif message == INPUT_PROMPT_CHANGED:
+                self._respond_json(input_prompt_changed_refusal(), status=409, error_reason="input_conflict")
             else:
                 self._respond_error(409, 'input_conflict', message)
 

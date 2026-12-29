@@ -9,7 +9,6 @@
 _vnf_screenshot_last_push = _VNF_NATIVE_LIST_TYPE([None])
 #   [0] = md5 hexdigest of the last pushed frame's bytes
 _vnf_screenshot_last_hash = _VNF_NATIVE_LIST_TYPE([None])
-_vnf_screenshot_capture_id = _VNF_NATIVE_LIST_TYPE([None])
 
 def _vnf_frame_dims(native, box):
     """Frame size: inside the screenshot_size box with the frame's own
@@ -270,12 +269,8 @@ def _vnf_capture_screenshot(size=None, hide_gui=False, force=False, capture_id=N
                 _vnf_screenshot_last_push[0] = _vnf_clock()
                 return
             b64 = _vnf_base64_module.b64encode(raw_bytes).decode("ascii")
-            if capture_id is not None:
-                _vnf_screenshot_capture_id[0] = capture_id
-            # The bridge keeps the first image for this capture id so
-            # automatic frames cannot replace its decision marks.
-            event = dict(type="screenshot", image=b64,
-                capture_id=_vnf_screenshot_capture_id[0])
+            # A later automatic frame must not satisfy a lost manual upload.
+            event = dict(type="screenshot", image=b64, capture_id=capture_id)
             if force:
                 # The outbox never evicts this frame for automatic ones.
                 event["_explicit_capture"] = True

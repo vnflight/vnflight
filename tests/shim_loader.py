@@ -271,6 +271,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_action_binding_fields", "_vnf_binding_type_name", "_vnf_capture_binding_value",
         "_vnf_capture_binding_header",
         "_vnf_binding_container_kind", "_vnf_binding_instance_dict", "_vnf_binding_reduce",
+        "_vnf_stored_field", "_vnf_dotted_owners", "_vnf_same_input_target",
         "_vnf_binding_uses_sdk_dict_equality", "_vnf_binding_scalar_key",
         "_vnf_compare_action_binding_records",
         "_vnf_capture_action_binding", "_vnf_capture_sdk_action_types",
@@ -643,7 +644,7 @@ def install_fixture_menu_owner(ns):
         ns["_vnf_runtime"].timeline_serial, game.context(), len(game.contexts))
 
 SHOWN_INPUT_HELPERS = ('_vnf_type_input_text', '_vnf_input_type', '_vnf_retire_synthetic_input', '_vnf_input_binding_owned',
-                       '_vnf_input_callbacks_current', '_vnf_key_class_attr',
+                       '_vnf_input_callbacks_current', '_vnf_same_input_target', '_vnf_key_class_attr', '_vnf_stored_field', '_vnf_dotted_owners',
                        '_vnf_same_return_value', '_vnf_is_plain_value',
                        '_vnf_input_binding_lost', '_vnf_note_input_write',
                        '_vnf_partial_input_reason', '_vnf_agent_callback', '_vnf_input_link_evidence',

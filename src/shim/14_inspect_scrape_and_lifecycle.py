@@ -1635,7 +1635,8 @@ def _vnf_scrape_visible_screens(force=False, verify_option=None):
     _vnf_engine_entry(_vnf_observe_notification)
     _vnf_engine_entry(_vnf_observe_transient_text)
     _vnf_retire_target_hover_claim()
-    if _vnf_click_render_ready() is not None:
+    click_frame = _vnf_click_render_ready()
+    if click_frame is not None:
         force = True
     if getattr(_vnf_runtime, "drag_render_pending", None) is not None:
         # As for clicks: a stable scrape hash must not suppress the push
@@ -1755,7 +1756,8 @@ def _vnf_scrape_visible_screens(force=False, verify_option=None):
     # renpy.input().  Detect this and push an input_request so
     # the agent can use input_text().
     # -----------------------------------------------------------
-    _has_screen_input = _vnf_refresh_screen_inputs(per_screen, snapshot_available=_snapshot_available)
+    _has_screen_input = _vnf_refresh_screen_inputs(per_screen, snapshot_available=_snapshot_available,
+                                                   click_frame=click_frame)
     # If the Input screen went away but we still have a pending
     # synthetic request, cancel it (e.g. user dismissed the screen).
     # On 6.x, the tree walker may miss Input widgets that aren't on the
@@ -2762,7 +2764,6 @@ def _vnf_state_lifetimes():
             "_vnf_screen_input_context": ("timeline", None),
             "_vnf_screen_input_tag": ("timeline", None),
             "_vnf_screen_input_widget": ("timeline", None),
-            "_vnf_screenshot_capture_id": ("process", None),
             "_vnf_screenshot_last_hash": ("process", None),
             "_vnf_screenshot_last_push": ("process", None),
             "_vnf_shim_resolved_flag": ("timeline", False),

@@ -4907,3 +4907,106 @@ def test_vo_final_reply_stays_rereadable_until_acknowledged(
         assert _vo_archived_kept_seqs(transport, client) == [2]
     finally:
         transport.close()
+
+
+def test_visual_reply_byte_cap_reports_omissions_and_counts_compressed_bytes() -> None:
+    import base64
+    from vnflight.visual_history import VisualHistory
+
+    history = VisualHistory(max_bytes=12000, max_response_bytes=4500)
+    raw = b"x" * 3000
+    for n in range(1, 4):
+        history.append(_frame(n, base64.b64encode(raw).decode("ascii")))
+    assert history._bytes <= 12000
+    assert history._frames[-1][0]["image"] == raw
+    page = history.snapshot(automatic=True)
+    assert len(page["visual_frames"]) == 1
+    assert page["omitted_frames"] > 0
+    assert page["visual_frames"][0]["seq"] == history._frames[0][0]["seq"]
+    assert page["has_more"]
+
+
+@pytest.mark.parametrize("value,size", [("512 MiB", 512 * 1024**2), ("1.5 GiB", 1536 * 1024**2), ("2GB", 2_000_000_000)])
+def test_operator_byte_units_construct_visual_history_without_allocating_budget(
+    monkeypatch: pytest.MonkeyPatch, value: str, size: int
+) -> None:
+    from vnflight.visual_history import VisualHistory
+
+    monkeypatch.setenv("VNFLIGHT_VISUAL_BUFFER_BYTES", value)
+    history = VisualHistory()
+    assert history.max_bytes == size and history._bytes == 0
+
+
+def test_mcp_byte_guard_without_count_sampling_leaves_cursor_in_charge() -> None:
+    from vnflight.visual_motion import defer_reply_frames
+
+    page = {
+        "visual_frames": [{"seq": 5}, {"seq": 6}],
+        "next_cursor": "e:6",
+        "consumed_sequences": [],
+        "_previous_consumed": [],
+        "_previous_deferred": [],
+    }
+    defer_reply_frames(page, {5})
+    assert page["next_cursor"] == "e:5" and "deferred_sequences" not in page
+
+
+@pytest.mark.parametrize(
+    "sample,budget,count,expected",
+    [
+        ("all", "4 KiB", 1, [([1], False), ([], False)]),
+        ("1", "128 KiB", 1, [([1], False), ([], False)]),
+        ("1", "4 KiB", 1, [([1], False), ([], False)]),
+        ("2", "48 KiB", 2, [([1], True), ([2], False), ([], False)]),
+    ],
+)
+def test_sampled_stills_wait_for_next_reply_all_combinations(
+    monkeypatch: pytest.MonkeyPatch, sample: str, budget: str, count: int, expected: list[Any]
+) -> None:
+    import base64
+    import io
+    import random
+    from PIL import Image
+    from vnflight.bridge import GameState
+
+    def _png(seed: int) -> str:
+        pixels = random.Random(seed).randbytes(96 * 96 * 3)
+        stream = io.BytesIO()
+        Image.frombytes("RGB", (96, 96), pixels).save(stream, format="PNG")
+        return base64.b64encode(stream.getvalue()).decode("ascii")
+
+    anchors = ["%032x" % n for n in range(1, count + 1)]
+    monkeypatch.setenv("VNFLIGHT_VISUAL_REPLY_IMAGES", sample)
+    monkeypatch.setenv("VNFLIGHT_VISUAL_REPLY_BYTES", budget)
+    monkeypatch.setenv("VNFLIGHT_VISUAL_BUFFER_BYTES", "1536 MiB")
+    slot = GameState()
+    try:
+        slot.push_event({"type": "game_state", "interactions": [], "see_visuals": True})
+        for seq, anchor in enumerate(anchors, 1):
+            slot.push_event(
+                {
+                    "type": "screenshot",
+                    "image": _png(41 + seq),
+                    "_source_id": "owned-test-fixture",
+                    "visual": {
+                        "sequence": seq,
+                        "before_story": True,
+                        "view_anchor": anchor,
+                        "view_kind": "map",
+                        "view_stage": "settled",
+                        "triggers": ["selected_view"],
+                    },
+                }
+            )
+        eligibility: dict[str, Any] = {"anchors": ["view:" + a for a in anchors], "current_view": anchors[-1], "consumed": []}
+        cursor = None
+        pages = []
+        for _ in range(count + 1):
+            page = slot.get_visual_history(after=cursor, automatic=True, eligibility=eligibility)
+            cursor = page["next_cursor"]
+            eligibility["consumed"] = page["consumed_sequences"]
+            pages.append(([f["seq"] for f in page["visual_frames"] if f.get("image")], page["has_more"]))
+        assert pages == expected
+    finally:
+        slot._durability.close()
+        slot._close_log()

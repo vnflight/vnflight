@@ -30,6 +30,7 @@ from .decision import (
 from .delivery_ownership import (_VISIBLE_STORY_EVENT_TYPES, _event_seq)
 from .game_ids import game_selector_key
 from .lifecycle import classify_lifecycle, item_is_disabled
+from .input_contract import input_prompt_changed_refusal, input_prompt_identity
 from .presented_table import clear_table
 from .save_names import load_retry_args
 from .shim_schema import (
@@ -126,7 +127,8 @@ def input_continuation_metadata(continuation: Any) -> Any:
         {key: continuation[key] for key in ("submitted", "submission_unknown") if key in continuation},
         body={
             key: body[key]
-            for key in ("type", "request_id", "instance_id", "reset_generation", "attempt_id")
+            for key in ("type", "request_id", "instance_id", "reset_generation", "attempt_id",
+                        "input_prompt_fingerprint")
             if key in body
         },
     )
@@ -1839,7 +1841,20 @@ def build_masked_input_observation(outcome: dict[str, Any], replayed: bool=False
     )
 
 
-def decide_new_input_preflight(raw_state: dict[str, Any], *, is_outage: bool, request_id: str | None, expected_request_id: str | None, wanted_text: str, attempt_id: str, act_tool_name: str, wait_tool_name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def live_input_prompt(raw_state: dict) -> dict | None:
+    decision = dict(raw_state.get("decision") or {})
+    for key in ("instance_id", "reset_generation"):
+        if key in decision and decision[key] != raw_state.get(key):
+            return None
+        decision[key] = raw_state.get(key)
+    return input_prompt_identity(raw_state.get("pending_request"), decision)
+
+
+def decide_new_input_preflight(
+    raw_state: dict[str, Any], *, is_outage: bool, request_id: str | None,
+    expected_request_id: str | None, wanted_text: str, attempt_id: str, act_tool_name: str,
+    wait_tool_name: str, expected_prompt: dict | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Validate preflight ``/state`` for a fresh ``input_text`` call."""
     if is_outage:
         return bridge_outage_refusal(confirmed=False, accepted=False, retry_safe=True), None
@@ -1859,12 +1874,15 @@ def decide_new_input_preflight(raw_state: dict[str, Any], *, is_outage: bool, re
             refusal("input_not_requested", msg, confirmed=False, accepted=False, retry_safe=False),
             None,
         )
-    if request_id is None and expected_request_id is not None and submitted_id != expected_request_id:
+    if request_id is None and (
+        (expected_request_id is not None and submitted_id != expected_request_id)
+        or (expected_prompt is not None and live_input_prompt(raw_state) != expected_prompt)
+    ):
         # The bridge binds the text to the request_id sent; this read
         # must not swap in a prompt the caller never presented.
         reason, detail = (
             ("input_prompt_changed", "the text prompt changed before the text was sent")
-            if expected_request_id
+            if expected_request_id or expected_prompt is not None
             else ("input_identity_unavailable", "the text prompt could not be confirmed")
         )
         return (
@@ -1887,6 +1905,16 @@ def decide_new_input_preflight(raw_state: dict[str, Any], *, is_outage: bool, re
         "instance_id": raw_state["instance_id"], "reset_generation": raw_state["reset_generation"],
         "attempt_id": attempt_id,
     }
+    if expected_prompt is None and (request_id or pending.get("_seq") is not None):
+        # A direct initial submission may use its own preflight. If only
+        # looking up an old id, the later result cannot authorize a POST.
+        expected_prompt = live_input_prompt(raw_state) or {}
+    if expected_prompt is not None:
+        # A historical lookup can outlive that record. Even if it becomes
+        # available again, an unbound lookup must never be admitted as new.
+        body["input_prompt_fingerprint"] = (expected_prompt.get("fingerprint")
+            if expected_prompt.get("id") == submitted_id and expected_prompt == live_input_prompt(raw_state)
+            else None)
     return None, body
 
 
@@ -2042,6 +2070,9 @@ def decide_input_poll_outcome(client: Any, outcome: dict[str, Any], *, continuat
             "input_pending": continuation_submitted,
         }
 
+    if last_status == "available" and "input_prompt_fingerprint" in body and not body["input_prompt_fingerprint"]:
+        retire_unsent()
+        return "return", input_prompt_changed_refusal()
     return ("available" if last_status == "available" else "continue_pending"), None
 
 
