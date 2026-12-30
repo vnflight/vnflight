@@ -30,7 +30,7 @@ from .reservations import Busy, ReservationError
 from .save_names import load_retry_args
 from .slot_transactions import (
     ACTION_EVENT_TYPES, ACTION_OUTCOME_EVENT_TYPES, ACTION_TRAILING_EVENT_TYPES, SUPERSEDING_COMMANDS,
-    act_receipt_mode, admission_hold_expiry, bridge_expiry_deadline, build_transaction_view,
+    act_receipt_mode, adjustment_awaits_frame, admission_hold_expiry, bridge_expiry_deadline, build_transaction_view,
     check_post_settle_attribution, command_replay_args, command_replay_signature, retire_act_record,
     revoke_released_admission_record, sanitize_act_invocation, touch_transaction,
     transaction_holds_admission,
@@ -134,6 +134,7 @@ def record_transaction_event(slot: Any, event: Mapping[str, Any], *, now_mono: f
             not record.get("settle_observed")
             and record.get("transaction_state") == "applied"
             and record.get("operation") != "drag"
+            and not adjustment_awaits_frame(record)
         ):
             record["settle_observed"] = True
             record["settle_observed_by"] = "attributed_state_change"
@@ -233,7 +234,9 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
     record = slot._act_transactions.get(nonce) if nonce else None
     if not record or record.get("operation") == "drag":
         return None
-    if not ended and record.get("transaction_state") != "applied":
+    if not ended and (record.get("transaction_state") != "applied" or adjustment_awaits_frame(record)):
+        # Unrelated screens and pending requests do not identify the rebuilt
+        # slider. apply_frame_readback clears the flag on the matching frame.
         return None
     render_floor = record.get("click_render_floor") or record.get("choice_render_floor")
     if screen is not None and render_floor is not None:

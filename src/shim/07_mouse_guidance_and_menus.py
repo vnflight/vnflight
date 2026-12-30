@@ -256,7 +256,15 @@ def _vnf_publish_command_result(nonce, event, deliver=None, retried=False):
         deliver = _vnf_client.push_event_sync
     item = deliver(event)
     if retried and item is not None:
-        _vnf_remember_command_result(event.get("nonce"), event)
+        if _vnf_is_mapping(item) and _vnf_is_mapping(item.get("data")):
+            # Replay the accepted wire payload (including encoding refusals),
+            # never the caller's mutable draft or the item's source stamp.
+            with _vnf_runtime.command_result_lock:
+                accepted = dict((k, v) for k, v in item["data"].items()
+                                if not _vnf_text(k).startswith("_"))
+                _vnf_remember_command_result(event.get("nonce"), accepted)
+        else:
+            _vnf_remember_command_result(event.get("nonce"), event)
     return item
 
 _vnf_runtime._vnf_native_action_queue = None
@@ -491,7 +499,7 @@ def _vnf_publish_back_result(success, error=None, snapshot=None, ready=None, rea
     # The outbox may refuse the item; the watchdog republishes the same
     # final event until it is accepted.
     item = _vnf_publish_command_result(state["nonce"], event,
-        lambda event: _vnf_client._queue_post("/event", event, wait=False, return_item=True),
+        lambda event: _vnf_client.push_event(event, return_item=True),
         retried=True)
     if item is not None:
         _vnf_runtime._vnf_back_pending = None
@@ -954,7 +962,7 @@ def _vnf_wrap_open_url_action(action_type):
 def _vnf_install_external_url_guards():
     if callable(getattr(renpy.exports, "open_url", None)):
         original = _vnf_save_original("open_url", renpy.exports, "open_url")
-        public = _VNFPublicCallable(_vnf_open_url_wrapper, "renpy.open_url", original)
+        public = _VNFPublicCallable(_vnf_open_url_wrapper, "renpy.open_url", original, guard_agent=True)
         renpy.open_url = renpy.exports.open_url = public
     action_type = getattr(renpy.store, "OpenURL", None)
     if action_type is not None:
@@ -963,7 +971,7 @@ def _vnf_install_external_url_guards():
     for name in ("open", "open_new", "open_new_tab"):
         original = _vnf_save_original("webbrowser." + name, webbrowser, name)
         wrapper = _VNFPublicCallable(_vnf_wrap_browser_opener(original),
-            "__import__('webbrowser')." + name, original)
+            "__import__('webbrowser')." + name, original, guard_agent=True)
         setattr(webbrowser, name, wrapper)
 
 _vnf_install_external_url_guards()
@@ -2630,6 +2638,11 @@ def _vnf_raw_poll_get(worker, path, params=None, request_owner=None):
     clock = _vnf_time_monotonic
     deadline = clock() + float(getattr(client, "command_poll_timeout", 2.0))
     url = _vnf_urlsplit(_vnf_native_str(bridge_url))
+    scheme = url.scheme.lower()
+    if slot is None:
+        raise ValueError("Polling requires a registered slot")
+    if scheme not in ("http", "https") or not _vnf_is_loopback_host((url.hostname or "").lower()):
+        raise ValueError("The shim bridge must be a loopback HTTP endpoint")
     route = url.path.rstrip("/") + u"/{0}{1}".format(slot, path)
     if params:
         route += "?" + _vnf_urllib_parse.urlencode(params)
@@ -2669,7 +2682,7 @@ def _vnf_raw_poll_get(worker, path, params=None, request_owner=None):
         # DNS is the platform resolver's boundary. Runtime acceptance uses
         # numeric loopback; no claim of interrupting a blocked DNS resolver.
         addresses = poll_socket.getaddrinfo(url.hostname,
-            url.port or (443 if url.scheme == "https" else 80),
+            url.port or (443 if scheme == "https" else 80),
             0, poll_socket.SOCK_STREAM)
         last_error = None
         for family, kind, protocol, canonical, address in addresses:
@@ -2689,7 +2702,7 @@ def _vnf_raw_poll_get(worker, path, params=None, request_owner=None):
                 connection = None
         if connection is None:
             raise last_error or IOError("No poll address")
-        if url.scheme == "https":
+        if scheme == "https":
             import ssl as poll_ssl
             connection.settimeout(remaining())
             connection = poll_ssl.create_default_context().wrap_socket(
@@ -2963,7 +2976,7 @@ def _vnf_poll_worker(worker=None):
     shutdown, client = worker["shutdown"], worker["client"]
     while _vnf_poll_worker_current(worker):
         owner = _vnf_runtime.request_poll_owner
-        if (vnf_player.enabled and _vnf_request_poll_current(owner)
+        if (vnf_player.enabled and client.slot_id is not None and _vnf_request_poll_current(owner)
                 and not owner["acquired"]):
             try:
                 status, data = _vnf_raw_poll_get(worker, "/action",
@@ -4001,10 +4014,12 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
 
         def update(offered, check_size=True):
             previous = widget.content
+            old_caret = widget.old_caret_pos
+            size_checked = check_size and bool(getattr(widget, "pixel_width", None))
             # A game-supplied filter may have rebound the destination
             # while checking the characters for this very edit.
             if not still_current() or not _vnf_input_mask_current(widget, delivery):
-                return False
+                return None
             _vnf_input_callback(delivery, widget.update_text, offered, widget.editable,
                                 check_size=check_size)
             if not still_current():
@@ -4015,8 +4030,15 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
                     delivery["written_uncertain"] = True
                     _vnf_retire_faulted_input(_vnf_partial_input_reason(
                         delivery, u"The field changed during typing."))
-                return False
+                return None
             _vnf_note_input_write(delivery, widget, offered, previous)
+            # SDK Input.update_text rolls the caret back on width refusal,
+            # before assigning content or calling changed. A validator can
+            # restore the previous text itself. Do not replay that edit.
+            if (size_checked and widget.content == previous and offered != previous
+                    and widget.caret_pos == old_caret
+                    and (len(offered) != old_caret or getattr(widget, "changed", None) is None)):
+                return False
             return True
 
         def type_event(chars):
@@ -4047,11 +4069,7 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
             widget.caret_pos = len(candidate)
             # Native input_next_line inserts a newline without the
             # pixel-width check; typed text keeps it.
-            if not update(candidate, check_size=chars != "\n"):
-                return None  # Ownership lost. A width refusal is False.
-            # A refused event leaves the content; a changed callback may
-            # rewrite an accepted one (e.g. upper-case it).
-            return widget.content != previous
+            return update(candidate, check_size=chars != "\n")
         def initial_prefix():
             # Keep an existing default when it prefixes the filtered
             # answer. Consume just those raw keys, so later filters can
@@ -4075,12 +4093,12 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
             # Replace other content: one event with the whole value, as
             # before; a refused one clears the field once and types.
             shown = _vnf_constrain_input_text(text, widget)
-            before = widget.content
             widget.old_caret_pos = getattr(widget, "caret_pos", 0)
             widget.caret_pos = len(shown)
-            if not update(shown):
+            replaced = update(shown)
+            if replaced is None:
                 return False
-            if widget.content != before or shown == before:
+            if replaced:
                 offered = text  # Accepted or already equal after filtering.
             else:
                 if not may_edit():
@@ -4166,7 +4184,8 @@ def _vnf_6x_input_event(widget, event, x, y, st):
 if _vnf_is_renpy6:
     _vnf_original_6x_input_event = _vnf_save_original(
         "input_event", renpy.display.behavior.Input, "event")
-    renpy.display.behavior.Input.event = _vnf_6x_input_event
+    renpy.display.behavior.Input.event = _vnf_reload_delegate(
+        _vnf_6x_input_event, _vnf_original_6x_input_event)
 
 def _vnf_find_choice_scrollbar():
     """

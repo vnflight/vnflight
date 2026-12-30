@@ -880,3 +880,119 @@ def test_every_single_option_path_counts_a_picked_option(blocked, override, nati
     p.ns['_vnf_original_display_menu'] = p.ns['_vnf_sdk_display_menu'] = native
     p.ns['_vnf_make_menu_wrapper'](native)([('Continue', p.action)])
     assert len(picks) == counted
+
+
+@pytest.mark.parametrize("variant,block", [
+    ("plain", False), ("disabled", False), ("quick_menu", False), ("navigation", False),
+    ("other", True), ("modal", True), ("alternate", True), ("filtered", True),
+])
+def test_native_choice_controls_count_even_when_omitted_from_scrape(variant, block):
+    p = pipeline()
+
+    def native(items):
+        p.render()
+        screen = p.screens["choice"] = p.screens.pop("nvl")
+        if variant == "alternate":
+            screen.children[0].alternate = Return(1)
+        elif variant == "quick_menu":
+            p.screens["quick_menu"] = Container(Button("Help", type("Help", (), {})()))
+        elif variant == "navigation":
+            screen.children.append(Button("Skip", type("Skip", (), {})()))
+        elif variant != "plain":
+            screen.modal = variant == "modal"
+            screen.children.append(Button("Other", Return(1), sensitive=variant != "disabled"))
+            if variant == "filtered":
+                p.ns["vnf_player"].scrape_visible_list = ["nvl"]
+        for now in (12.1, 13.2):
+            p.env["now"] = now
+            p.ns["_vnf_periodic_auto_resolve"]()
+        assert p.ends == ([] if block else [0])
+        assert sum(e["type"] == "choice_request" for e in p.events) == int(block)
+        return 0
+
+    p.run(native)
+
+
+@pytest.mark.parametrize("kind", ["drag", "editable", "readonly"])
+def test_screen_rebuild_preserves_native_input_veto(kind):
+    from test_input_discovery import Drag
+    p = pipeline()
+    p.ns["_vnf_runtime"].input_discovery_types = {id(Drag): (Drag, "Drag")}
+
+    def rebuild(screens):
+        return [{k: s[k] for k in ("_tag", "texts", "choices", "buttons", "value_map")}
+                for s in screens]
+
+    p.ns["_vnf_screen_transforms"].append((75, rebuild))
+
+    def native(items):
+        p.render()
+        field = type("Input", (), {"editable": kind == "editable"})()
+        p.screens["nvl"].children.append(Drag() if kind == "drag" else field)
+        for now in (12.1, 13.2):
+            p.env["now"] = now
+            p.ns["_vnf_periodic_auto_resolve"]()
+        assert p.ends == ([0] if kind == "readonly" else [])
+        assert sum(e["type"] == "choice_request" for e in p.events) == int(kind != "readonly")
+        return 0
+
+    p.run(native)
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_incomplete_choice_walk_recovers_or_hands_over_once(recovers):
+    from shim_spec_helpers import Text
+
+    class CustomText(Text):
+        @property
+        def mask(self):
+            raise ValueError("unavailable custom property")
+
+    p = pipeline()
+
+    def native(items):
+        p.render(extra=Return(1))
+        p.screens["extra"].children.append(CustomText("Another option"))
+        for now in (12.1, 12.9):
+            p.env["now"] = now
+            p.ns["_vnf_periodic_auto_resolve"]()
+            assert "incomplete_screen_walk" in p.ns["_vnf_autoskip"].pause_reasons
+            assert not p.ends and not any(e["type"] == "choice_request" for e in p.events)
+        if recovers:
+            del p.screens["extra"]
+        for now in (13.2, 15.0):
+            p.env["now"] = now
+            p.ns["_vnf_periodic_auto_resolve"]()
+        assert p.ends == ([0] if recovers else [])
+        assert sum(e["type"] == "choice_request" for e in p.events) == int(not recovers)
+        assert p.ns["_vnf_autoskip"].resolve_value is None
+        return 0
+
+    p.run(native)
+
+
+@pytest.mark.parametrize('where', ['interact', 'menu', 'publish'])
+def test_observers_propagate_native_control_transfers(where):
+    class Transfer(Exception):
+        pass
+
+    def transfer(*args, **kwargs):
+        raise Transfer()
+
+    p = pipeline()
+    if where == 'interact':
+        ns = load_shim_functions('_vnf_visible_scrape_interact_callback', namespace=p.ns)
+        ns.update(_vnf_observe_rollback_resume=lambda: None, _vnf_resume_parent_menu=lambda: None,
+                  _vnf_scrape_visible_screens=transfer, _VNF_CONTROL_EXCEPTIONS=(Transfer,))
+        with pytest.raises(Transfer):
+            ns['_vnf_visible_scrape_interact_callback']()
+    elif where == 'menu':
+        ns = p.ns['_vnf_make_menu_wrapper'].__globals__
+        ns.update(_vnf_scrape_visible_screens=transfer, _VNF_CONTROL_EXCEPTIONS=(Transfer,))
+        with pytest.raises(Transfer):
+            p.run(lambda items: pytest.fail('menu resumed after control transfer'))
+    else:
+        ns = p.ns['_vnf_push_game_state'].__globals__
+        ns.update(_vnf_timed_metadata=transfer, _VNF_CONTROL_EXCEPTIONS=(Transfer,))
+        with pytest.raises(Transfer):
+            p.render()

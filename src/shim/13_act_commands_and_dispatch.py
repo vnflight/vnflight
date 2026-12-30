@@ -1252,6 +1252,8 @@ def _vnf_execute_pending_command():
                     deliver = _old_push_event_sync
                     if _delivery.get("return_item") or not callable(deliver):
                         deliver = lambda event: _old_push_event(event, **_delivery)
+                    if _delivery.get("return_item"):
+                        return _vnf_publish_command_result(_cmd_nonce, _event, deliver, retried=True)
                     return _vnf_publish_command_result(_cmd_nonce, _event, deliver)
                 return push
             if callable(_old_push_event):

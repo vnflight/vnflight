@@ -1278,6 +1278,8 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
                     # current screen state alongside the skip.
                     try:
                         _vnf_scrape_visible_screens()
+                    except _VNF_CONTROL_EXCEPTIONS:
+                        raise
                     except Exception:
                         pass
                 # Invoke mod cleanup callback (e.g. nvl_clear).
@@ -1919,7 +1921,17 @@ def _vnf_input_wrapper(*args, **kwargs):
                                      and rv == delivery.get("submitted_value") else "user"))
                     outcome.pop("reason", None)
             except _VNF_CONTROL_EXCEPTIONS as _ce:
-                raise _ce
+                # A native Enter callback can leave the interaction without
+                # returning a string. Only the executor can attest to submit.
+                delivery = request_scope.input_delivery
+                if (delivery.get("submitted") and delivery.get("submit_started")
+                        and _vnf_bi_type(_ce).__name__ in ("JumpException", "CallException")):
+                    # No string comes back through renpy.input. The bridge
+                    # requires the actual entered text for a public success.
+                    outcome.update(success=True, resolved_by="external",
+                                   value=delivery["entered_text"])
+                    outcome.pop("reason", None)
+                raise
         finally:
             delivery = request_scope.input_delivery
             _vnf_capture_input_privacy(delivery, request_scope)

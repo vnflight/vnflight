@@ -1058,7 +1058,7 @@ def back_readiness_env():
     screens = {}
     accepted = [True]
 
-    def post(path, event, **_kw):
+    def post(event, **_kw):
         if not accepted[0]:
             return None
         events.append(dict(event))
@@ -1072,7 +1072,7 @@ def back_readiness_env():
         "_vnf_finish_back_capture",
         namespace={
             "_vnf_native_action_queue": None,
-            "_vnf_client": types.SimpleNamespace(_queue_post=post, push_event=events.append),
+            "_vnf_client": types.SimpleNamespace(push_event=post),
             "_vnf_remember_command_result": lambda nonce, event: cache.update({nonce: event}),
             "_vnf_time": types.SimpleNamespace(time=lambda: clock[0]),
             "_vnf_elapsed_time": lambda: clock[0],

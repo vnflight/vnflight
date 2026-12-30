@@ -251,11 +251,14 @@ class SlotManager:
             self.slots[slot_id] = gs
             self.slot_to_game[slot_id] = game_id
             self._refresh_game_mapping_locked(game_id)
-        result = self.authority.claim(headers, game_launch_id=identity, game_id=game_id,
-            game_pid=pid, effect=publish)
+        # publish() runs under the authority's lock and edits the slot maps.
+        # Take the manager's lock first, the order every other path uses.
+        with self._lock:
+            result = self.authority.claim(headers, game_launch_id=identity, game_id=game_id,
+                game_pid=pid, effect=publish)
+            gs = self.slots[result["slot_id"]]
         # A reload claims the same reservation without replacing its transcript or
         # retained commands. Its fresh poller must not inherit a suspended outbox.
-        gs = self.slots[result["slot_id"]]
         with gs._lock:
             if gs._shim_transport.claim(shim_instance, body.get("replaces")):
                 gs._shim_timeline_serial = None

@@ -117,3 +117,35 @@ def _modal_panel_screen():
         ] + _MODAL_PANEL_ROWS,
         "buttons": [{"label": "CLOSE", "screen": "evidence_screen"}],
     }
+
+
+# ---------------------------------------------------------------------------
+# Passive overlay scrollback (Echoes of Tomorrow's live terminal)
+#
+# The shim reports mod-registered overlay screens' text in overlay_texts for
+# passive (blocking=False) registrations too, but build_state_data() only
+# reads that field when overlay_active is set -- which the shim raises for
+# BLOCKING overlays only.  A passive scrollback panel therefore reached the
+# agent through no channel at all, and wait() at Echoes' ECHO-7 terminal
+# returned the stats line and the question list with none of the questions'
+# context, in a recorded Echoes run.
+# ---------------------------------------------------------------------------
+
+ECHO_TERMINAL_ROWS = [
+    "AETHON TERMINAL // LIVE FEED",
+    "ECHO-7>",
+    "ELARA. I DETECT STORM INTERFERENCE ON THE ARRAY.",
+    "OUR TIME IS LIMITED. CHOOSE YOUR QUESTIONS CAREFULLY.",
+    "QUESTION WINDOW - 16 MIN // CARRIER LOSS: 2%",
+]
+
+
+def _passive_terminal_screen():
+    """A screen_content snapshot shaped like Echoes' live terminal."""
+    return {
+        "type": "screen_content",
+        "texts": ["QUESTION WINDOW - 16 MIN // CARRIER LOSS: 2%"],
+        "screens": ["crt_overlay", "echo_terminal_live"],
+        "overlay_texts": list(ECHO_TERMINAL_ROWS),
+        # No overlay_active: echo_terminal_live is registered blocking=False.
+    }

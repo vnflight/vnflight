@@ -236,3 +236,18 @@ def test_quick_write_does_not_adopt_a_sync_during_rotation(tmp_path):
     result = ns['_vnf_cmd_save']('save', {})
     assert not result['success'] and 'authorization' in result['native_error']
     assert target.read_bytes() == b'player'
+
+
+def test_save_admission_propagates_control_transfers_from_the_store():
+    class Transfer(Exception):
+        pass
+
+    def transfer():
+        raise Transfer()
+
+    ns = load_shim_functions('_vnf_cmd_save', namespace=dict(
+        renpy=NS(store=NS(), config=NS(), loadsave=NS(location=None, list_slots=transfer)),
+        _VNF_CONTROL_EXCEPTIONS=(Transfer,)))
+    ns['_vnf_shared_save_tag'] = lambda: None
+    with pytest.raises(Transfer):
+        ns['_vnf_cmd_save']('save', {'slot': 'owned'})

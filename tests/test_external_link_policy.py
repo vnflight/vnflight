@@ -260,3 +260,20 @@ def test_invalid_return_evidence_is_refused_before_storage(change):
                   urls=[URL], opened=False)
     fields.update(change)
     assert shim_payload_error(fields)
+
+
+@pytest.mark.parametrize('route', ['open_url', 'open', 'open_new', 'open_new_tab'])
+def test_disable_during_owned_callback_keeps_url_guard(monkeypatch, route):
+    import webbrowser
+    p = prepare(monkeypatch)
+    opener = p.ns['renpy'].open_url if route == 'open_url' else getattr(webbrowser, route)
+
+    def callback():
+        p.ns['vnf_player'].enabled = False
+        opener(URL)
+
+    with pytest.raises(p.ns['_VNFExternalLinkReturned']):
+        p.ns['_vnf_run_agent_action'](callback)
+    assert not p.opened
+    opener(URL)
+    assert p.opened == [URL]

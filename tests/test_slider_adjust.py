@@ -323,6 +323,7 @@ def test_execution_revalidates_scope_binding_render_and_player_grab(mutation, re
     ns['renpy'].game = NS(context=lambda: context)
     focus = NS(focus_list=[NS(widget=target)], get_grab=lambda: None)
     ns['renpy'].display = NS(focus=focus)
+    ns['renpy'].config = NS(screen_width=800, screen_height=600)
     ns['_vnf_screen_input_snapshot'] = lambda: ([('screens', 'probe', root, owner, True, False)], {id(root)})
     ns['_vnf_locator_reachable'] = lambda *args: True
     ns['_vnf_focus_snapshot_is_current'] = lambda: True

@@ -253,7 +253,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_menu_pointer_verdict", "_vnf_menu_pointer_targets",
         "_vnf_story_extension_delta", "_vnf_story_decoration",
         "_vnf_prepare_menu_choice", "_vnf_plan_choice", "_vnf_choice_action_parts", "_vnf_decide_auto_resolve",
-        "_vnf_autoskip_other_controls", "_vnf_button_is_decision_control", "_vnf_categorize_action",
+        "_vnf_competing_input", "_vnf_autoskip_other_controls", "_vnf_button_is_decision_control", "_vnf_categorize_action",
         "_vnf_run_menu_choice", "_vnf_reveal_menu_choice", "_vnf_mark_focus_snapshot_stale",
         "_vnf_choice_setup_apply", "_vnf_finish_choice_attempt", "_vnf_match_menu_rows", "_vnf_menu_label_forms",
         "_vnf_promote_choice", "_vnf_control_flow_end", "_vnf_choice_action_facts", "_vnf_choice_action_kinds", "_vnf_record_menu_completion", "_vnf_record_menu_click",
@@ -353,7 +353,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_poll_binding",
         "_vnf_poll_worker_current",
         "_vnf_close_poll_socket", "_vnf_cancel_request_poll_io",
-        "_vnf_raw_poll_get",
+        "_vnf_raw_poll_get", "_vnf_is_loopback_host",
         "_vnf_new_poll_worker",
         "_vnf_start_poll_worker",
         "_vnf_wait_poll_worker",
@@ -532,7 +532,7 @@ def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None, *, _sou
     loaded.setdefault("_vnf_has_modal_overlay", lambda *a, **kw: None)
     loaded.setdefault("_vnf_has_transient_custom_screen", lambda: None)
     loaded.setdefault("_vnf_is_generic_game_menu_showing", lambda **kw: False)
-    loaded.setdefault("_vnf_get_showing_screens", lambda explicit_list=None, strict=False: [])
+    loaded.setdefault("_vnf_get_showing_screens", lambda explicit_list=None, strict=False, input_snapshot=None: [])
     loaded.setdefault("_vnf_overlay_screens", set())
     loaded.setdefault("_vnf_passive_overlay_screens", set())
     loaded.setdefault("json", json)

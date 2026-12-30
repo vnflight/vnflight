@@ -579,7 +579,9 @@ def _load_config_with_error(
                 return None, f"{config_path}: {error}"
             return config, None
         except (ValueError, OSError) as exc:
-            return None, f"{config_path}: {exc}"
+            hint = (". In Windows paths write / or \\\\, not a single \\"
+                    if isinstance(exc, json.JSONDecodeError) and "escape" in exc.msg else "")
+            return None, f"{config_path}: {exc}{hint}"
     return None, None
 
 

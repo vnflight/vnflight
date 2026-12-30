@@ -566,3 +566,14 @@ def test_actual_plain_text_terminal_response_retires_captured_worker(kind, statu
         poll_thread.join(3)
         server_thread.join(3)
     assert not poll_thread.is_alive() and not server_thread.is_alive()
+
+
+@pytest.mark.parametrize('slot,url', [
+    (None, 'http://127.0.0.1'), (1, 'http://example.invalid'), (1, 'ftp://localhost')])
+def test_raw_poll_rejects_invalid_binding_before_resolution(monkeypatch, slot, url):
+    ns, *_ = fixture()
+    worker = ns['_vnf_new_poll_worker']('action')
+    worker['binding'] = slot, url, 'test'
+    monkeypatch.setattr('socket.getaddrinfo', lambda *args: pytest.fail('unexpected resolution'))
+    with pytest.raises(ValueError):
+        ns['_vnf_raw_poll_get'](worker, '/action')

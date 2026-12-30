@@ -1268,3 +1268,58 @@ def test_dotted_input_rejects_callable_getattribute():
         sub = object()
 
     assert ns["_vnf_dotted_owners"](Owner(), "sub.answer") is None
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("default", ["", "Z", "abcdef"])
+@pytest.mark.parametrize("limited", [False, True])
+def test_callback_restoring_prior_text_does_not_trigger_width_replay(version, default, limited):
+    def compare(shim):
+        p = scenario(version, kind="changed", shim=shim, default=default)
+        show = p.sdk_ns["show_screen"]
+
+        def validating_screen(*args, **kwargs):
+            show(*args, **kwargs)
+            widget = p.widgets["owned"]
+            if limited:
+                widget.pixel_width = 100
+                widget.size = lambda: (10, 1)
+
+            def validate(text):
+                p.changed.append(text)
+                if text != default:
+                    widget.update_text(default, True)
+
+            widget.changed = validate
+
+        p.sdk_ns["show_screen"] = p.renpy.exports.show_screen = validating_screen
+        p.run()
+        return p.changed, p.widgets["owned"].content
+
+    assert compare(True) == compare(False) == (["abc123", default], default)
+
+
+@pytest.mark.parametrize('transfer', ['JumpException', 'CallException'])
+@pytest.mark.parametrize('masked', [True, False])
+def test_native_submit_transfer_reports_the_external_answer_once(transfer, masked):
+    from collections import OrderedDict
+    from vnflight.slot_ingest import record_input_outcome
+
+    signal = type(transfer, (Exception,), {})
+    error = signal()
+    p = scenario(kind='action', result=error, masked=masked)
+    p.ns['_VNF_CONTROL_EXCEPTIONS'] += (signal,)
+    with pytest.raises(signal) as caught:
+        p.run()
+    assert caught.value is error and p.calls == ['submit']
+    outcome, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    assert outcome['success'] and outcome['resolved_by'] == 'external'
+    assert outcome['input_nonce'] == 'once' and 'reason' not in outcome
+    if masked:
+        assert outcome['masked'] and 'abc123' not in repr(outcome)
+
+    request_id = outcome['request_id']
+    slot = N(_input_results=OrderedDict([(request_id, dict(status='pending', input_nonce='once', masked=masked))]),
+             pending_request=None)
+    assert record_input_outcome(slot, dict(outcome))
+    assert slot._input_results[request_id]['value'] == (None if masked else 'abc123')

@@ -624,5 +624,5 @@ def test_missing_explicit_slot_refuses_mutating_act_without_queueing(
     assert cli.main() == 1
     output = capsys.readouterr().out
     message = json.loads(output)["error"] if json_mode else output
-    assert "No unique reservation in the selected session" in message
+    assert "is not running in this session" in message
     assert fixture.server.slots.get(fixture.client.credential.binding.slot_id).pending_command is None

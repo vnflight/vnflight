@@ -172,11 +172,28 @@ def _replace_installed_script(source: Path, target: Path, *, always_on=False) ->
             pass  # Keep the original installation error; never mask it.
 
 
+def _launch_path_problem(entry, games_dir) -> Optional[str]:
+    """A launch command that names a missing executable, as launch reports it."""
+    from .credentials import CredentialError
+    from .game_discovery import _parse_launch_cmd
+    command = entry.get("launch") if isinstance(entry, dict) else None
+    parts = _parse_launch_cmd(command) if isinstance(command, str) else []
+    if not parts or not re.search(r"[\\/]", parts[0]) or re.match(r"[A-Za-z][A-Za-z0-9+.-]+:", parts[0]):
+        return None
+    path = (Path(games_dir) if games_dir else _find_project_root()) / parts[0]
+    if path.exists():
+        return None
+    return (f"Launch executable not found: '{path}'. Check the launch path in {CONFIG_FILENAME}, "
+            "and quote a path that contains spaces.")
+
+
 def _install_script_set(replacements, obsolete, *, generated=()) -> None:
     """Prepare all files first; roll back changes on errors or interruption.
 
     This is not a crash-atomic directory transaction. Keep backups if rollback
     itself fails, and name them in the error rather than claiming success.
+    Obsolete adapters may be the player's own files: a successful install
+    keeps their copies and prints where they are.
     """
     temporary, backups, prepared, changed = set(), {}, [], []
 
@@ -246,18 +263,14 @@ def _install_script_set(replacements, obsolete, *, generated=()) -> None:
             except OSError:
                 pass  # Preserve the primary error and leave recoverable staging.
         if retained is not None:
-            if committed:
-                for backup in backups.values():
-                    if backup is not None and backup.parent == retained:
-                        try:
-                            _discard_install_temporary(backup)
-                        except OSError:
-                            pass  # Keep and report anything we could not remove.
             # Nonrecursive: never remove recovery files, even after a failed install.
             try:
                 retained.rmdir()
             except OSError:
-                print("  Adapter recovery backups retained at: {}".format(retained), file=sys.stderr)
+                if committed:
+                    print("  Moved obsolete adapters to: {}".format(retained))
+                else:
+                    print("  Adapter recovery backups retained at: {}".format(retained), file=sys.stderr)
 
 
 def cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> int:
@@ -339,6 +352,8 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
                        f'Add it under "games" in {CONFIG_FILENAME} (see docs/USER.md, The config '
                        "file), or pass the game's project directory.")
         elif not problem:
+            problem = _launch_path_problem(config["games"][game_id], games_dir)
+        if not problem:
             problem = (f"Could not locate the installation of '{game_id}'. Set "
                        '"game_dir": "<the folder that contains game/>" for '
                        f"'{game_id}' in {CONFIG_FILENAME}.")
@@ -601,7 +616,7 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
                 print(f"  [mod]   {mod_target_name}  ({status})  <-- {mod_label}")
 
         for obsolete in obsolete_adapters:
-            print(f"  [remove] {obsolete.name} (adapter no longer configured)")
+            print(f"  [remove] {obsolete.name} (adapter no longer configured; a backup is kept beside game/)")
 
         if always_on:
             print(_dim("\n  The shim will be patched to always-on mode."))
@@ -680,7 +695,12 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
             (target_game_dir / INSTALL_RECEIPT_NAME,
              receipt_bytes)])
     except Exception as exc:
-        print(_red(f"Installation failed: {exc}"))
+        if isinstance(exc, PermissionError):
+            print(_red(f"Installation failed: cannot replace {exc.filename2 or exc.filename or target_game_dir}. "
+                       "Close the game (and anything else using it), check that you may write there, "
+                       f"then run install-shim {display_id} again."))
+        else:
+            print(_red(f"Installation failed: {exc}"))
         return 1
     if not shim_up_to_date:
         print(_green(f"  + Installed vnflight.rpy"))
@@ -702,7 +722,7 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
         print(_dim("\nNote: The shim is only active when VNFLIGHT_ENABLED=1 is set."))
         print(
             _dim(
-                "  For GOG or platforms without env-var support, re-run with --always-on."
+                "  For games that Steam, GOG Galaxy or another launcher starts, re-run with --always-on."
             )
         )
 

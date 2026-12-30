@@ -666,7 +666,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._durability_ticket = getattr(ticket, 'predecessor', None)
 
     def _credential_dispatch(self, method):
-        for field in ("_authorized_slot_snapshot", "_credential_response", "_credential_body", "_reading_archive", "_after_operation", "_durability_ticket", "_dispatch_lease", "_dispatch_handoff"):
+        for field in ("_access", "_authorized_slot_snapshot", "_credential_response", "_credential_body", "_reading_archive", "_after_operation", "_durability_ticket", "_dispatch_lease", "_dispatch_handoff"):
             self.__dict__.pop(field, None)
         if not self._request_allowed():
             return
@@ -842,7 +842,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             logging.getLogger(__name__).exception("Bridge credential dispatch failed")
             # An internal error does not mean the bridge vanished, nor prove
             # that a write was rejected. Keep clients on the nonce lookup path.
-            route, current, _ = self._resolve_slot()
+            # Before authorization there is no slot to look up.
+            route, current, _ = (self._resolve_slot() if hasattr(self, "_access")
+                                 else (self._route, None, None))
             if current is not None and current.lifecycle == SlotLifecycle.FAULTED:
                 outcome = AdmissionOutcome.for_exception(
                     current.request_kind(route, getattr(self, '_credential_body', None)),
@@ -1210,14 +1212,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
             # stop --bridge-only closes admission atomically with its final
             # emptiness check (the idle shutdown's rule), and reopens it if
             # the stop then fails.
-            if body not in ({"operation": "close"}, {"operation": "reopen"}):
+            # ``stop_id`` names the stop: a repeated close is the same close,
+            # and a failed stop never undoes another's.
+            stop_id = body.get("stop_id")
+            if (set(body) - {"operation", "stop_id"} or body.get("operation") not in ("close", "reopen")
+                    or not (stop_id is None or (isinstance(stop_id, str) and 0 < len(stop_id) <= 64))):
                 self._respond_error(400, 'invalid_payload', "operation must be close or reopen")
                 return
             if body["operation"] == "close":
                 with self.server.slots._lock:
-                    closed = self.server.slots.is_empty() and authority.close_if_empty()
+                    closed = self.server.slots.is_empty() and authority.close_if_empty(stop_id)
             else:
-                authority.reopen()
+                authority.reopen(stop_id)
                 closed = False
             self._respond_json({"closed": bool(closed)})
             return

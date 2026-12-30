@@ -57,7 +57,7 @@ for _stream in (sys.stdout, sys.stderr):
 from .client import BridgeClient, normalize_bridge_url, preserve_prefetched_events, input_continuation_metadata, command_continuation_metadata, command_receipt_watches
 
 
-from .client import PERSISTED_ACTION_RETIREMENTS, unclaimed_reservation_error, client_notice, transcript_gap
+from .client import ENDED_GAME_MESSAGE, PERSISTED_ACTION_RETIREMENTS, unclaimed_reservation_error, client_notice, transcript_gap
 
 
 from .reset_outcomes import reset_lines, summarize_reset
@@ -657,7 +657,7 @@ def _access_denied_error(args: argparse.Namespace, session: Any) -> int:
     detail = getattr(session, "last_http_error", None)
     detail_part = f" Bridge said: {detail}" if detail else ""
     ended = getattr(session, "last_http_status", None) == 410
-    msg = (f"Reservation ended for {slot_part}; use its owner session for cleanup."
+    msg = (f"The game in {slot_part}{ENDED_GAME_MESSAGE}"
            if ended else f"Access denied for {slot_part}; use a provisioned --session-file for this reservation.")
     msg += detail_part
     _output(
@@ -701,7 +701,7 @@ def _config_warnings(config: Optional[dict], games_dir: Optional[str]) -> list:
             warnings.append(
                 f"{MODS_MANIFEST_KEY}: '{raw}' does not exist; point it at an "
                 "adapter manifest.json (fetch-mods downloads one) or remove "
-                "the key. See docs/USER.md, Adapters."
+                "the key. See docs/REFERENCE.md, Adapters."
             )
     return warnings
 
@@ -2008,7 +2008,8 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
     if (result.get("_data") or {}).get("_state_unavailable") and not _bridge_is_up(session):
         return _bridge_unreachable_error(args, session)
     visible = {key: value for key, value in result.items()
-               if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason"}}
+               if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason",
+                          "timed_choice", "timer_guidance", "pacing_guidance", "binding_guidance"}}
     if result.get("stream_closed"):
         # Keep state's terminal wording or its instruction to drain final lines.
         visible = result
@@ -2317,7 +2318,7 @@ def cmd_cmd(args: argparse.Namespace, client_state: ClientState) -> int:
             "command": name})
     values = _parse_cmd_args(args.command_args, command=name) if args.command_args else {}
     if name == "inventory_modify" and "action" in values:
-        values = {"changes": [{"action": values.pop("action"), "item": values.pop("item", "")}]}
+        values = {"changes": [dict(values, item=values.get("item", ""))]}
     if name == "stats_modify" and "changes" not in values:
         values = {"changes": values}
     params = {"name": name, "args": values}

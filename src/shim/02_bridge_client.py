@@ -1302,8 +1302,16 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
                         sent_receipt = item["data"]
         if sent_receipt is not None:
             try:
-                _vnf_command_result_cache.pop(sent_receipt.get("nonce"), None)
-                _vnf_remember_command_result(sent_receipt.get("nonce"), sent_receipt)
+                nonce = sent_receipt.get("nonce")
+                def public(row):
+                    return dict((key, value) for key, value in row.items()
+                                if not _vnf_text(key).startswith("_"))
+                # The worker may already have substituted a refusal, or a
+                # later phase may have completed while this item was in flight.
+                with _vnf_runtime.command_result_lock:
+                    cached = _vnf_command_result_cache.get(nonce)
+                    if cached is None or public(cached) == public(payload):
+                        _vnf_remember_command_result(nonce, sent_receipt)
             except Exception:
                 pass
         if story_overflow or lifecycle_overflow:
@@ -1641,7 +1649,7 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
 
         return event
 
-    def _prepare_event(self, event):
+    def _prepare_event(self, event, cache_receipt=True):
         try:
             # Freeze before queueing or caching: a mod can return mutable,
             # non-JSON values. Local encoding errors are not bridge faults.
@@ -1687,7 +1695,7 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
         with self._outbox_condition:
             event = self._dedup_event(event)
         remember = globals().get("_vnf_remember_command_result")
-        if callable(remember):
+        if cache_receipt and callable(remember):
             remember(event.get("nonce"), event)
         return event
 
@@ -1700,13 +1708,15 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
         """Push a game event to the bridge (async, non-blocking)."""
         if not self._cfg.enabled:
             return
-        event = self._prepare_event(event)
         item = None
         if return_item:
+            # The retrying publisher advances its cache only on admission.
+            event = self._prepare_event(event, cache_receipt=False)
             item = self._queue_post("/event", event, wait=False, return_item=True)
             if item is None:
                 return None
         else:
+            event = self._prepare_event(event)
             self._post_async("/event", event)
         note = globals().get("_vnf_note_story_mark")  # Rewind landings.
         if _vnf_threading_module.current_thread() is self._engine_thread:

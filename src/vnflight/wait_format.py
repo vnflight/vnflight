@@ -872,11 +872,15 @@ def _format_wait_text_core(data: dict, fmt: str = "text", surface=None) -> dict:
         render_sections = []
         skip_screen_text_story = bool(
             data.get("_overlay_active") and data.get("_screen_texts"))
+        panel_lines = {line.strip() for text in data.get("_screen_texts") or () for line in str(text).splitlines()}
         for item in story:
             if (
                 skip_screen_text_story
                 and item.get("source") == "screen_text"
                 and not item.get("passive_overlay_snapshot")
+                # A closed page's text is not in the open panel.
+                and (not item.get("_screen_tags")
+                     or all(line.strip() in panel_lines for line in str(item.get("text") or "").splitlines()))
             ):
                 continue
             if _prompt_echo(item, pending):

@@ -650,8 +650,26 @@ def reset_read_position(gap_cursor: int | None, held_min_seq: int | None=None) -
     return gap_cursor if gap_cursor > 0 else None
 
 
-def _timeline_history_row(event: dict[str, Any]) -> bool:
-    """Endings and lifecycle facts are history, kept across the agent's load."""
+def _watched_outcome(event: dict[str, Any], watches: dict[str, str]) -> str | None:
+    """Classify without consuming a watch. A load success needs its own ready frame."""
+    if event.get("type") != "command_result":
+        return None
+    nonce = event.get("nonce")
+    watch = watches.get(nonce) if isinstance(nonce, str) else None
+    if (not isinstance(watch, str) or watch.partition(_RECEIPT_SHOWN)[0] != event.get("command")
+            or (event.get("command") == "load" and event.get("success") is True)):
+        return None
+    if action_verdict(event).kind not in {"pending", "unconfirmed"}:
+        return "final"
+    if _receipt_final_unconfirmed(event) and not watch.endswith(_RECEIPT_SHOWN):
+        return "provisional"
+    return None
+
+
+def _timeline_history_row(event: dict[str, Any], watches: dict[str, str] | None = None) -> bool:
+    """Preserve history and outstanding command outcomes across same-stream loads."""
+    if watches and _watched_outcome(event, watches):
+        return True  # A foreign action may park it. Tag only at delivery.
     from .format import ENDING_ROW_TYPE, LIFECYCLE_ROW_TYPES
     return event.get("type") == ENDING_ROW_TYPE or event.get("type") in LIFECYCLE_ROW_TYPES
 
@@ -982,7 +1000,7 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
                 int(e.get("_seq", 0) or 0)
                 for e in prefetched_events
                 if 0 < int(e.get("_seq", 0) or 0) < boundary
-                and not _timeline_history_row(e)
+                and not _timeline_history_row(e, saved_watches)
                 and not e.get("late_command_result")
                 and not client._abandoned_row_was_delivered(e)
             }
@@ -1016,7 +1034,7 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
             restored_held = [
                 e for e in prefetched_events
                 if 0 < int(e.get("_seq", 0) or 0) < boundary
-                and (_timeline_history_row(e) or e.get("late_command_result") or e.get("event_gap"))
+                and (_timeline_history_row(e, saved_watches) or e.get("late_command_result") or e.get("event_gap"))
             ]
             delivered_keys = [key for key in delivered_action_events if key[1] < boundary]
             # Story fetched but parked for the next wait is unread too;
@@ -2194,22 +2212,15 @@ def compute_late_command_receipt_tags(events: Iterable[dict[str, Any]], *, pendi
             restored = event.get("command_nonce")
             if isinstance(restored, str) and updated_watches.get(restored) == "load":
                 updated_watches.pop(restored, None)
-        watch = updated_watches.get(nonce) if isinstance(nonce, str) else None
-        if (
-            event.get("type") == "command_result"
-            and isinstance(watch, str)
-            and not (event.get("command") == "load" and event.get("success") is True)
-            and watch.partition(_RECEIPT_SHOWN)[0] == event.get("command")
-        ):
-            if action_verdict(event).kind not in {"pending", "unconfirmed"}:
-                event = dict(event, late_command_result=True)
+        outcome = _watched_outcome(event, updated_watches)
+        if outcome:
+            event = dict(event, late_command_result=True)
+            if outcome == "final":
                 updated_watches.pop(nonce, None)
-            elif _receipt_final_unconfirmed(event) and not watch.endswith(_RECEIPT_SHOWN):
-                # A retired receipt whose outcome stays unknown (a partial
-                # save with recovery files) is reported once; the bridge
-                # may still accept a definitive correction, so keep watching.
-                event = dict(event, late_command_result=True)
-                updated_watches[nonce] = watch + _RECEIPT_SHOWN
+            else:
+                # A retired partial save is reported once. The bridge
+                # may still accept a definitive correction.
+                updated_watches[nonce] += _RECEIPT_SHOWN
         tagged.append(event)
     return tagged, clear_pending_load, updated_watches
 

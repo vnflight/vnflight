@@ -1528,7 +1528,7 @@ def test_cs_closing_bridge_refusal_and_bridge_stop_reopen(
                 mp_s.setattr(sr, "terminate_owned_process", lambda p: (sent_l.append(p), terminated)[1])
                 mp_s.setattr(sr, "owned_process_state", lambda p: "alive" if not sent_l else (chk_l.append(p), next(states_iter))[1])
                 mp_s.setattr(sr, "prune_operator_sessions", lambda *a: cln_l.append(a))
-                mp_s.setattr(BridgeClient, "_request", lambda self_c, m, u, b=None, *a, **k: ((200, {"closed": False}) if reopen_ok else (0, {"error": "connection_failed"})) if b == {"operation": "reopen"} else _mem_request(self_c, m, u, b, *a, **k))
+                mp_s.setattr(BridgeClient, "_request", lambda self_c, m, u, b=None, *a, **k: ((200, {"closed": False}) if reopen_ok else (0, {"error": "connection_failed"})) if (b or {}).get("operation") == "reopen" else _mem_request(self_c, m, u, b, *a, **k))
                 sr.stop_session_bridge(rt)
             return sent_l, chk_l, cln_l
 

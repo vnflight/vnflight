@@ -527,10 +527,10 @@ class _VNFPublicCallable(_VNF_NATIVE_OBJECT_TYPE):
     fail, or require the shim forever. Resolve the public callable at load
     time instead, whether the shim is still installed or has been removed.
     """
-    def __init__(self, callback, public_name, fallback=None):
+    def __init__(self, callback, public_name, fallback=None, guard_agent=False):
         self._vnf_callback = callback
         self._vnf_original = fallback
-        self._vnf_call = (_vnf_guard_hook(callback, fallback)
+        self._vnf_call = (_vnf_guard_hook(callback, fallback, guard_agent)
                           if fallback is not None else callback)
         self._vnf_public_name = public_name
         self.__name__ = getattr(callback, "__name__", public_name)
@@ -1056,12 +1056,13 @@ def _vnf_snapshot_config_defaults():
         defaults[name] = _vnf_json_module.loads(_vnf_encode_wire(checked))
     return defaults
 
-def _vnf_guard_hook(callback, fallback=None):
+def _vnf_guard_hook(callback, fallback=None, guard_agent=False):
     """Check enablement when an installed hook runs, not when it is built."""
     if fallback is None and getattr(callback, "_vnf_enabled_guard", False):
         return callback
     def _vnf_guarded(*args, **kwargs):
-        if not getattr(globals().get("vnf_player"), "enabled", False):
+        if (not getattr(globals().get("vnf_player"), "enabled", False)
+                and not (guard_agent and getattr(globals().get("_vnf_runtime"), "agent_action_depth", 0))):
             if fallback is not None:
                 return fallback(*args, **kwargs)
             return None

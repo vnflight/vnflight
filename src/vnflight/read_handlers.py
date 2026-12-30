@@ -13,6 +13,7 @@ from .act_settle import note_wait_again
 from .action_outcome import _session_ended_text, refusal
 from .call_scope import cancellation_requested
 from .client import (
+    ENDED_GAME_MESSAGE,
     _command_observation_unavailable,
     _save_preflight_refusal,
     actionable_state_snapshot,
@@ -828,7 +829,7 @@ def _read_raw_state(ctx: HandlerContext, timeout: float):
         return None, dict(_unclaimed_reservation_result(ctx.client), _state_unavailable=True)
     if not raw and refused in (401, 403, 410):
         ended = refused == 410
-        message = ("This reservation has ended; use its owner session for cleanup." if ended else
+        message = ("This game" + ENDED_GAME_MESSAGE if ended else
                    "This session is not authorized for the reservation. Provision the correct session.")
         return None, {"ok": False, "error": message, "text": message,
                       "reason": "reservation_ended" if ended else "access_denied", "http_status": refused,

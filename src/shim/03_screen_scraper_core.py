@@ -2002,7 +2002,7 @@ def _vnf_drag_native_event(widget, event, x, y, st):
         if isinstance(active_error, _VNFExternalLinkReturned):
             _vnf_drag_finish(operation, "drag_external_link_returned", retained=True)
         elif event.type == pg.MOUSEBUTTONUP:
-            reason = ("drag_control_flow" if isinstance(active_error, _VNF_CONTROL_EXCEPTIONS)
+            reason = ("drag_control_flow" if _vnf_native_exit_ran(active_error)
                       else "drag_callback_exception") if failed else None
             _vnf_drag_finish(operation, reason,
                              retained=not failed)

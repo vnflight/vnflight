@@ -923,6 +923,8 @@ def _vnf_push_game_state(all_data, per_screen, modal_screens,
             _vnf_diag_note_decision(_gs, _interactions)
         if vnf_player.debug:
             _vnf_log("Pushed game_state with %d interactions" % len(_interactions))
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
     except Exception:
         pass
 
@@ -2406,6 +2408,8 @@ def _vnf_scrape_visible_screens(force=False, verify_option=None):
                 _vnf_log("Orphan choice detected — auto-resync")
                 try:
                     _vnf_cmd_resync("resync", None)
+                except _VNF_CONTROL_EXCEPTIONS:
+                    raise
                 except Exception as _oe:
                     _vnf_log("Auto-resync failed: %s" % (
                         _vnf_text(_oe),))
@@ -2428,6 +2432,8 @@ def _vnf_visible_scrape_interact_callback():
         _vnf_engine_entry(_vnf_observe_rollback_resume)
         _vnf_resume_parent_menu()
         _vnf_scrape_visible_screens()
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
     except Exception:
         if vnf_player.debug:
             _vnf_tb_module.print_exc()

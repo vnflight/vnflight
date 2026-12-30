@@ -1623,8 +1623,12 @@ def _vnf_wrap_timer_event(original):
             if value is not None:
                 tick = (_vnf_bi_id(timer.state), writer, value)
         urls = []
+        masked = False
         try:
             if due and timed is not None and timed["released"]:
+                # A timer can close its own form before returning a URL.
+                frame = getattr(_vnf_runtime, "key_event_frame", None)
+                masked = _vnf_masked_form((frame[0],) if frame else (), bounded=True)
                 # Release is agent intent even though native time runs out
                 # after the act receipt. Let the SDK schedule/consume the
                 # timer and scope URL guards to this native callback only.
@@ -1643,6 +1647,8 @@ def _vnf_wrap_timer_event(original):
             raise
         finally:
             if urls:
+                if masked or _vnf_visual_input_masked():
+                    urls = ["[masked]"]
                 _vnf_client.push_event(dict(type="notification", source="released_timer",
                     timer_id=timed["id"] if timed is not None else None, external_link_returned=True, urls=urls,
                     opened=False, outcome_unconfirmed=True,
@@ -1909,6 +1915,14 @@ def _vnf_pointer_target_verdict(widget, snapshot):
         if not _vnf_bi_all(_vnf_slider_number(value) for value in rect) or _vnf_bi_min(rect[2:]) <= 0:
             continue
         x, y, w, h = rect
+        # A miss outside the virtual screen says nothing about a modal
+        # covering the on-screen portion of this focus.
+        right = _vnf_bi_min(renpy.config.screen_width, x + w)
+        bottom = _vnf_bi_min(renpy.config.screen_height, y + h)
+        x, y = _vnf_bi_max(0, x), _vnf_bi_max(0, y)
+        if right <= x or bottom <= y:
+            continue
+        w, h = right - x, bottom - y
         for px, py in ((.5, .5), (.1, .1), (.9, .1), (.1, .9), (.9, .9)):
             # The module wrapper turns both transparent space and Modal
             # into None. Keep the native sentinel so focus masks do not

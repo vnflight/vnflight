@@ -2008,3 +2008,117 @@ def _assert_private_dacl(path: Path) -> None:
     control, revision = wintypes.WORD(), wintypes.DWORD()
     assert api.GetSecurityDescriptorControl(buffer, ctypes.byref(control), ctypes.byref(revision))
     assert control.value & 0x1000  # SE_DACL_PROTECTED
+
+# --- Shared act_resolution spec wrappers ---
+from types import SimpleNamespace as _ArSimpleNamespace
+from vnflight import act_resolution as _ar_mod
+from vnflight.presented_table import PresentedTable as _ArPresentedTable
+
+def _mk_call(**kw: Any) -> Any:
+    defaults: dict[str, Any] = dict(
+        params={},
+        target="",
+        target_str="",
+        is_numeric=False,
+        by="auto",
+        idx=None,
+        operation="act",
+        do_wait=True,
+        starts_timeline=False,
+        target_is_interaction_id=False,
+        table=_ArPresentedTable(),
+        pre_data={},
+        pre_state_result=None,
+        read_request_id=None,
+        pre_pending_id=None,
+        read_choices=None,
+        read_actionable_snapshot=None,
+        pre_actionable_snapshot=None,
+        expected_decision=None,
+        expected_snapshot=None,
+        expected_interaction=None,
+        drag_target=None,
+        expected_target_interaction=None,
+        expected_epoch=None,
+        seen_mode=False,
+        seen_number=None,
+    )
+    if "raw_target" in kw and "target" not in kw:
+        kw["target"] = kw.pop("raw_target")
+    else:
+        kw.pop("raw_target", None)
+    if "presented" in kw and "table" not in kw:
+        kw["table"] = kw.pop("presented")
+    defaults.update(kw)
+    return _ArSimpleNamespace(**defaults)
+
+
+def _parse_initial(**kw: Any) -> Any:
+    default_wait = kw.pop("default_wait")
+    instance_id = kw.pop("instance_id")
+    reset_generation = kw.pop("reset_generation")
+    last_rendered_epoch = kw.pop("last_rendered_epoch")
+    call = _mk_call(**kw)
+    return _ar_mod.parse_initial_act_selector(
+        call,
+        default_wait=default_wait,
+        instance_id=instance_id,
+        reset_generation=reset_generation,
+        last_rendered_epoch=last_rendered_epoch,
+    )
+
+
+def _validate_pre_act(**kw: Any) -> dict[str, Any] | None:
+    last_rendered_epoch = kw.pop("last_rendered_epoch")
+    current_epoch = kw.pop("current_epoch")
+    return _ar_mod.validate_pre_act_state_read(
+        _mk_call(**kw),
+        last_rendered_epoch=last_rendered_epoch,
+        current_epoch=current_epoch,
+    )
+
+
+def _detect_start(**kw: Any) -> bool:
+    return _ar_mod.detect_timeline_start_action(_mk_call(**kw))
+
+
+def _resolve_drag(**kw: Any) -> tuple[Any, dict[str, Any] | None]:
+    current_epoch = kw.pop("current_epoch")
+    call = _mk_call(**kw)
+    err = _ar_mod.resolve_drag_endpoints(call, current_epoch=current_epoch)
+    return (None if err is not None else call), err
+
+
+def _resolve_numeric(**kw: Any) -> tuple[Any, dict[str, Any] | None, bool]:
+    current_epoch = kw.pop("current_epoch")
+    seen_follow_result = kw.pop("seen_follow_result")
+    call = _mk_call(**kw)
+    err, empty = _ar_mod.resolve_numeric_act_target(
+        call, current_epoch=current_epoch, seen_follow_result=seen_follow_result
+    )
+    return (None if (err is not None or empty) else call), err, empty
+
+
+def _resolve_label(**kw: Any) -> tuple[Any, dict[str, Any] | None, dict[str, Any] | None]:
+    current_epoch = kw.pop("current_epoch")
+    live_state = kw.pop("live_state")
+    shown_fence_record = kw.pop("shown_fence_record")
+    last_shown_decision = kw.pop("last_shown_decision")
+    decision_prefix_delivered = kw.pop("decision_prefix_delivered")
+    retry_box: dict[str, Any] = {}
+    params = dict(kw.pop("params", None) or {}, _retry_match=retry_box)
+    call = _mk_call(params=params, **kw)
+    call.retry_match_updates = retry_box
+    err = _ar_mod.resolve_label_act_target(
+        call,
+        current_epoch=current_epoch,
+        live_state=live_state,
+        shown_fence_record=shown_fence_record,
+        last_shown_decision=last_shown_decision,
+        decision_prefix_delivered=decision_prefix_delivered,
+    )
+    return (None if err is not None else call), err, (dict(retry_box) if retry_box else None)
+
+
+def _decide_binding(**kw: Any) -> tuple[dict[str, Any] | None, bool]:
+    return _ar_mod.decide_numeric_act_binding(_mk_call(**kw))

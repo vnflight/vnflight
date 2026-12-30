@@ -543,6 +543,10 @@ _HANDLERS: dict[str, Callable[[HandlerContext, dict], dict]] = {
 }
 
 
+_STREAM_REPLY_TOOLS = frozenset({"wait", "act", "state", "advance", "input_text", "recover_transport"})
+_MENU_PAGE_TOOLS = frozenset({"act", "wait", "advance", "back", "back_all", "load"})
+
+
 def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check=None) -> dict:
     """Dispatch one public tool call under a presentation ownership scope."""
     from .action_outcome import finalize_action_result
@@ -560,8 +564,10 @@ def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check
         if "format" in params or normalized != fmt:
             params = dict(params, format=normalized)
     result = _dispatch_tool(ctx, name, params, admission_check=admission_check)
-    if name in ("act", "wait", "advance", "back", "back_all", "load"):
+    if name in _MENU_PAGE_TOOLS:
         _name_menu_page_controls(ctx, result)
+    if isinstance(result, dict):
+        result.pop("_menu_page_checked", None)
     return finalize_action_result(result)
 
 
@@ -581,12 +587,14 @@ def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
         return
     hint = act_story_handback_hint()
     warning = result.get("warning") if isinstance(result.get("warning"), str) else ""
-    if hint not in warning:
+    if hint not in warning or result.get("_menu_page_checked"):
         return
     rows = (result.get("_data") or {}).get("buttons") or ()
     if not any(isinstance(row, dict) and str(row.get("screen") or "") in _GAME_MENU_PAGE_SCREENS
                for row in rows):
         return
+    # One answer per reply: pictures may already be prepared with it.
+    result["_menu_page_checked"] = True
     try:
         code, raw = ctx.client._get("/context", timeout=1.0)
     except Exception:
@@ -692,7 +700,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
                 return refused
         # The tools that return story release images. A raw save/load command
         # runs the named tool's handler, so it releases what that tool does.
-        routed = arguments['name'] if name == 'command' and (arguments or {}).get('name') in {'save', 'load'} else name
+        routed = arguments['name'] if name == 'command' and (arguments or {}).get('name') in {'save', 'load', 'rewind'} else name
         visual = getattr(context, 'visual_delivery', None) if routed in {
             'act', 'wait', 'state', 'input_text', 'advance', 'back', 'back_all',
             'load', 'rewind', 'replay', 'drag', 'adjust'} else None
@@ -775,6 +783,11 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
                     # Outage/recovery wording is finalized below, after the lane exits.
                     # Leave optional images unread rather than cache an earlier verdict.
                     return final
+                # The prepared reply is sent as is: finish its wording first.
+                if name in _STREAM_REPLY_TOOLS:
+                    _finish_stream_reply(context, final)
+                if name in _MENU_PAGE_TOOLS:
+                    _name_menu_page_controls(context, final)
                 return visual.attach(context, final, visual_scope, arguments, boundary=visual_boundary,
                                      tool_name=name, save=save)
             from .presentation_lane import after_public_flush
@@ -802,7 +815,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         nonce = result.get("action_nonce") or (result.get("transaction") or {}).get("action_nonce")
         result["warning"] = bridge_outage_message(ctx, refused=False) + (
             " Then continue with {}.".format(_wait_ref(nonce)) if nonce else "")
-    if name in ("wait", "act", "state", "advance", "input_text", "recover_transport"):
+    if name in _STREAM_REPLY_TOOLS:
         _finish_stream_reply(ctx, result)
     return result
 

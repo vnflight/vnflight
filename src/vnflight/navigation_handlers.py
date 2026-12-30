@@ -541,6 +541,7 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
         idle_after_input = wait_result.pop("_input_idle", False)
         result["wait"] = wait_result
         _clear_input_confirm_alarm_after_progress(result, wait_result)
+        own_warning = result.get("warning")
         _merge_newer_render(result, wait_result, keep_story=False)
         if (wait_result.get("_outage_reported")
                 or wait_result.get("transaction_state") == "read_unavailable"
@@ -551,7 +552,7 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
                       "The bridge could not finish reading the story. ")
             note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
                 detail, tool_ref("wait", verb="Call"))
-            result["warning"] = " ".join(filter(None, (result.get("warning"), note)))
+            result["warning"] = " ".join(filter(None, (own_warning, note)))
             result["_outage_reported"] = True
         elif not wait_result.get("_interrupted"):
             if (_input_resolved_by_agent(result)

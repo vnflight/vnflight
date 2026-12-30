@@ -184,3 +184,19 @@ def test_unrelated_return_with_same_value_cannot_uncover_an_owned_menu():
     install_layout(e.ns, Render(children=[Render(target, focus=True),
         Render(modal='default', children=[Render(unrelated, focus=True)])]))
     assert e.ns['_vnf_menu_pointer_verdict'](17) == 'covered'
+
+
+@pytest.mark.parametrize('rect', [(-70, 5, 90, 20), (730, 5, 100, 20), (100, 601, 25, 30)])
+def test_modal_samples_only_the_visible_portion_of_a_focus(rect):
+    e = engine()
+    lower = e.add('lower')
+    target = lower.child
+    e.ns['renpy'].config.screen_width, e.ns['renpy'].config.screen_height = 800, 600
+    root = Render(children=[Render(lower, children=[Render(target, focus=True, rect=rect)]),
+                            Render(modal='default')])
+    hit = root.focus_at_point
+    root.focus_at_point = lambda x, y, s: hit(x, y, s) if 0 <= x < 800 and 0 <= y < 600 else None
+    install_layout(e.ns, root)
+    e.ns['_vnf_focus_snapshot_is_current'] = lambda: True
+    snapshot = e.ns['_vnf_screen_input_snapshot']()
+    assert e.ns['_vnf_pointer_target_verdict'](target, snapshot) == 'covered'

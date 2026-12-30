@@ -625,10 +625,15 @@ def _scripted_server(monkeypatch, calls, results, *, cancelled=(0,), capabilitie
     return [json.loads(reply.content[0].text) for reply in replies]
 
 
+def _stop_names_the_bound_game(ctx, name):
+    receipt = {'game_launch_id': ctx.client.credential.binding.game_launch_id} if name == 'stop' else {}
+    return {'ok': True, 'success': True, 'tool': name, **receipt}
+
+
 def test_stop_after_a_cancelled_call_owes_no_further_state_read(monkeypatch, provisioned_mcp_runtime):
     calls = [('set_format', {'format': 'json'}), ('wait', {}), ('stop', {}),
              ('act', {'target': '1'}), ('act', {'target': '1'})]
-    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'success': True, 'tool': name},
+    replies = _scripted_server(monkeypatch, calls, _stop_names_the_bound_game,
                                cancelled=(1,), capabilities='play,lifecycle')
     # The recovered reply is still delivered, once; the stop already replaced
     # what it described, so the next call runs.
@@ -648,7 +653,7 @@ def test_recovered_reply_names_the_refresh_step_this_server_offers(monkeypatch, 
 
 def test_recovered_reply_after_stop_owes_no_refresh(monkeypatch, provisioned_mcp_runtime):
     calls = [('set_format', {'format': 'json'}), ('wait', {}), ('stop', {}), ('act', {'target': '1'})]
-    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'success': True, 'tool': name},
+    replies = _scripted_server(monkeypatch, calls, _stop_names_the_bound_game,
                                cancelled=(1,), capabilities='play,lifecycle')
     recovered = replies[3]
     assert recovered['reason'] == 'cancelled_call_recovered'
@@ -699,7 +704,7 @@ def test_an_empty_brief_state_still_carries_its_controls(fmt):
 def test_stop_while_a_cancelled_call_is_finishing_owes_no_state_read(monkeypatch, provisioned_mcp_runtime):
     calls = [('set_format', {'format': 'json'}), ('wait', {}), ('stop', {}),
              ('act', {'target': '1'}), ('act', {'target': '1'})]
-    replies = _scripted_server(monkeypatch, calls, lambda name: {'ok': True, 'success': True, 'tool': name},
+    replies = _scripted_server(monkeypatch, calls, _stop_names_the_bound_game,
                                cancelled=(1,), capabilities='play,lifecycle', finish_before=3)
     assert replies[3]['reason'] == 'cancelled_call_recovered'
     assert replies[4].get('reason') is None and replies[4]['tool'] == 'act', replies[4]

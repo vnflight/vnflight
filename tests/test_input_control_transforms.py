@@ -118,3 +118,20 @@ def test_buttons_carry_the_same_locator_in_screen_transforms():
     locator = ns['_vnf_control_locator'](root, (0, 1), 'hud', 'screens')
     assert locator == {'screen': 'hud', 'layer': 'screens', 'path': [0, 1],
                        'widget_id': 'inventory', 'style': 'inventory_button'}
+
+
+def test_rebuilt_rows_keep_the_original_locator_for_the_next_adapter():
+    seen = []
+
+    def rebuild(rows):
+        for row in rows:
+            row['_locator']['path'].clear()
+            row['_locator']['value_source']['variable'] = 'edited'
+        return [{'id': row['id'], 'label': 'Changed'} for row in reversed(rows)]
+
+    ns, failures = environment(rebuild, lambda rows: seen.extend(rows) or rows)
+    _, result = publish(ns, skills('Charm', 'Lore'))
+    assert not failures
+    assert [row['label'] for row in result] == ['Changed', 'Changed']
+    assert [row['_locator']['path'] for row in seen] == [[1, 1], [0, 1]]
+    assert [row['_locator']['value_source']['variable'] for row in seen] == ['skill_lore', 'skill_charm']

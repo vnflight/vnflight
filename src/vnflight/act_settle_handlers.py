@@ -92,6 +92,7 @@ from .wait_handlers import (
 )
 from .wait_reconcile import (
     _SCRIPT_STORY_MARKER,
+    _carries_once_sent_story,
     _TRANSACTION_RESULT_RECOVERY_KEYS,
     _TRANSACTION_VIEW_DROPPED_KEYS,
     _apply_transaction_to_output,
@@ -165,7 +166,7 @@ def _adopt_settle_render(result: dict, newer: dict, *, stale_scrape_risk: bool) 
     result["wait"] = newer
     _merge_newer_render(result, newer, keep_story=keep_story)
     result[_SCRIPT_STORY_MARKER] = bool(
-        _rendered_has_script_story(newer)
+        _carries_once_sent_story(newer)
         or (keep_story and previous_is_script_story)
     )
 

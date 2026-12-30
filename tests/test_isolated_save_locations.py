@@ -508,3 +508,24 @@ def test_full_project_uses_planned_directory_even_after_store_replacement(tmp_pa
     assert save()["success"]
     assert snapshot(tmp_path / "B") == before
     assert (root / "quick-2.save").read_text() == "new"
+
+
+def test_legacy_encoded_secondary_location_keeps_native_directory(tmp_path):
+    _, ns, _, a, _, _, _ = isolated('7.5.2', tmp_path)
+    give_sdk_constructor('7.5.2', ns, type(a))
+    outside = tmp_path / "caf\u00e9"
+    directory = str(outside).encode("latin1", "backslashreplace")
+    ns["renpy"].exports = NS(fsdecode=lambda s: str(outside) if s == directory else s)
+    secondary = type(a)(directory)
+    assert secondary.directory == directory
+    assert secondary.persistent == str(outside / "persistent")
+    assert not outside.exists()
+
+
+def test_legacy_encoded_shared_checkpoint_uses_same_directory():
+    renpy = NS(config=NS(savedir=b'caf\xe9'), loadsave=NS(location=None),
+               exports=NS(fsdecode=lambda s: s.decode('cp1252')), savegame_suffix='.save')
+    ns = load_shim_functions('_vnf_debug_paths', '_vnf_save_root', namespace={'renpy': renpy})
+    archive, primary = ns['_vnf_debug_paths']('_vnf_dbg_1')
+    assert archive == os.path.join('caf\u00e9', 'vnflight', '_debug', '_vnf_dbg_1.save')
+    assert primary == os.path.join('caf\u00e9', '_vnf_dbg_1.save')

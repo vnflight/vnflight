@@ -389,7 +389,9 @@ def _expected_fingerprints(source: Path, always_on: bool) -> set:
         return set()
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     out = {hashlib.sha256(norm.encode("utf-8")).hexdigest()}
-    if always_on and _ALWAYS_ON_FROM in norm:
+    if always_on:
+        if _ALWAYS_ON_FROM not in norm:
+            return set()  # No file can be the patched form of this source.
         patched = norm.replace(_ALWAYS_ON_FROM, _ALWAYS_ON_TO, 1)
         out = {hashlib.sha256(patched.encode("utf-8")).hexdigest()}
     return out

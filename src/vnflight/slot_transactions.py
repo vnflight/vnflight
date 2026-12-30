@@ -419,6 +419,11 @@ def act_receipt_mode(record: dict[str, Any] | None, event: dict[str, Any], *, re
     return None
 
 
+def adjustment_awaits_frame(record: Mapping[str, Any]) -> bool:
+    """Only the nonce-owned frame can finish an executed slider's readback."""
+    return record.get("operation") == "adjust" and record.get("click_render_pending") is True
+
+
 def click_render_unconfirmed(record: dict[str, Any]) -> bool:
     """A button click ran and its rendered result is still unobserved."""
     return (
@@ -668,7 +673,8 @@ def decide_act_receipt(record: Mapping[str, Any], event: Mapping[str, Any], *, l
         updated["transaction_state"] = (
             "accepted" if receipt_event.get("execution_pending") else "applied"
         )
-        if not receipt_event.get("execution_pending") and had_pending_receipt:
+        if (not receipt_event.get("execution_pending") and had_pending_receipt
+                and not adjustment_awaits_frame(receipt_event)):
             if any(e.get("type") in ACTION_OUTCOME_EVENT_TYPES for e in updated.get("events", [])):
                 updated["settle_observed"] = True
                 updated["settle_observed_by"] = "execution_completed_after_output"
@@ -822,10 +828,10 @@ def release_idle_admission_record(record: dict[str, Any], *, now_mono: float, no
 
 
 def settle_transaction_record(record: dict[str, Any]) -> bool:
-    """Move *record* to ``settled`` (or fail an incomplete drag observation).
-
-    Returns True when *record* settled, False when drag observation failed.
-    """
+    """Settle a record, or fail observation of a superseded control."""
+    if adjustment_awaits_frame(record):
+        fail_click_observation_record(record, "completion_observation_superseded")
+        return False
     if record.get("operation") == "drag":
         if (
             record.get("drag_render_pending") is not False
@@ -873,7 +879,7 @@ def finalize_transaction_if_quiet(record: dict[str, Any], *, now_mono: float, no
         settled_at = observed_at + grace
         if settle_transaction_record(record):
             return True, "settled", settled_at
-        return True, "failed_drag", None
+        return True, "failed_click" if record.get("operation") == "adjust" else "failed_drag", None
     if record.get("gate_released"):
         return False, None, None
     alive = shim_heartbeat_alive(shim_seen_at, now_mono=now_mono, idle_ttl=idle_ttl)

@@ -104,10 +104,20 @@ def _vnf_apply_input_control_transforms(rows, root, owner):
         except Exception:
             view["_locator"] = {}
         views.append(view)
-    known = set(control_id for raw, control_id in rows)
+    # Locators describe the native controls, not adapter output. Rebuild
+    # their mutable parts for every pass, including after a row replacement.
+    known = dict((view["id"], view["_locator"]) for view in views)
+    def fresh_locator(control_id):
+        locator = _VNF_NATIVE_DICT_TYPE(known[control_id])
+        if "path" in locator:
+            locator["path"] = _VNF_NATIVE_LIST_TYPE(locator["path"])
+        if "value_source" in locator:
+            locator["value_source"] = _VNF_NATIVE_DICT_TYPE(locator["value_source"])
+        return locator
+
     for _prio, fn in _vnf_input_control_transforms:
         try:
-            candidate = [dict(view, _locator=_VNF_NATIVE_DICT_TYPE(view["_locator"])) for view in views]
+            candidate = [dict(view, _locator=fresh_locator(view["id"])) for view in views]
             transformed = fn(candidate)
             if (not _vnf_is_list(transformed)
                     or not _vnf_bi_all(_vnf_is_mapping(view) and view.get("id") in known

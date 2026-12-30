@@ -2042,6 +2042,15 @@ def _vnf_button_is_decision_control(button, screen=""):
     row = dict(button, source="button", screen=button.get("screen") or screen)
     return _vnf_categorize_action(row) not in ("nav", "info", "key")
 
+def _vnf_competing_input(screen):
+    """Native input that requires a choice even if a transform rebuilds the row."""
+    return (_vnf_bi_any(getattr(widget, "editable", True)
+                        for path, widget in screen.get("_input_widgets", ()))
+            or _vnf_bi_any(row.get("kind") != "key" and row.get("_player_usable", True)
+                and not (row.get("kind") == "bar"
+                         and row.get("destination") in ("scroll", "preference", "volume"))
+                for row in screen.get("_input_controls", ())))
+
 def _vnf_autoskip_other_controls(screens, choice_values, menu_input, taking_choice=True):
     """Only automatic selection needs proof that no other interaction exists."""
     for screen in screens:
@@ -2058,13 +2067,7 @@ def _vnf_autoskip_other_controls(screens, choice_values, menu_input, taking_choi
                 return True  # Even the lone choice widget has another player decision.
     buttons = [button for screen in screens for button in screen.get("buttons", ())
                if _vnf_button_is_decision_control(button, screen.get("_tag", ""))]
-    if _vnf_bi_any(getattr(widget, "editable", True)
-           for screen in screens for path, widget in screen.get("_input_widgets", ())):
-        return True
-    if _vnf_bi_any(row.get("kind") != "key" and row.get("_player_usable", True)
-           and not (row.get("kind") == "bar"
-                    and row.get("destination") in ("scroll", "preference", "volume"))
-           for screen in screens for row in screen.get("_input_controls", ())):
+    if _vnf_bi_any(_vnf_competing_input(screen) for screen in screens):
         return True
     if not buttons:
         return False
@@ -2180,6 +2183,16 @@ def _vnf_walk_action_screens(showing, input_snapshot=None, discover_inputs=False
                 if locate:
                     button["_native_locator"] = _vnf_button_locator(
                         button["_displayable"], tag, root, button.get("_path"), input_snapshot)
+            # Record the veto before private widget lists are consumed or
+            # lost on a retained row. Never copy widget bindings across tags.
+            if discover_inputs:
+                try:
+                    if _vnf_competing_input(data):
+                        data["_other_interactive"] = True
+                except _VNF_CONTROL_EXCEPTIONS:
+                    raise
+                except Exception:
+                    data["_other_interactive"] = True  # Preserve the rest of the screen.
             if decorate is not None:
                 decorate(tag, root, data)
             per_screen.append(data)
@@ -2218,15 +2231,29 @@ def _vnf_refresh_transform_pause_reasons(choice_values=None, menu_input=None, sc
     ``screens_out``, so the same tick's claim check reuses it.
     """
     try:
+        # Scrape filters hide the native choice screen to avoid publishing
+        # the menu twice. Its other buttons and alternate actions still
+        # compete with the choice. Keep this check out of adapter output.
+        snapshot = _vnf_screen_input_snapshot() if choice_values is not None else None
         _pause_showing = _vnf_get_showing_screens(
-            vnf_player.scrape_visible_list, strict=True)
+            vnf_player.scrape_visible_list, strict=True, input_snapshot=snapshot)
         _vnf_autoskip.pause_reasons[:] = []
         _pause_per = []
+        if snapshot is not None:
+            visible = set(_vnf_bi_id(root) for tag, root in _pause_showing)
+            omitted = [(tag, root) for layer, tag, root, screen, sensitive, modal in snapshot[0]
+                       if tag == "choice" and _vnf_bi_id(root) not in visible]
+            if omitted:
+                native, complete = _vnf_walk_action_screens(omitted, snapshot, discover_inputs=True)
+                if not complete or _vnf_autoskip_other_controls(native, choice_values, menu_input):
+                    _vnf_autoskip.pause_reasons.append("other_live_controls")
         if _pause_showing:
-            # A screen that cannot be walked is left out, as before; only
-            # unavailable discovery fails closed.
-            _pause_per = _vnf_walk_action_screens(
-                _pause_showing, discover_inputs=choice_values is not None)[0]
+            _pause_per, complete = _vnf_walk_action_screens(
+                _pause_showing, snapshot, discover_inputs=choice_values is not None)
+            if choice_values is not None and not complete:
+                # The resolver's ordinary blocked timer hands this menu
+                # back to the agent if a fresh walk still cannot prove it.
+                _vnf_autoskip.pause_reasons.append("incomplete_screen_walk")
         if _pause_per:
             _pause_per = _vnf_apply_screen_transforms(_pause_per)
             if (choice_values is not None

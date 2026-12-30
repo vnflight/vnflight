@@ -2049,7 +2049,10 @@ def _vnf_verified_save(slot, name, overwrite, backend_checked=False, approved=No
 def _vnf_debug_paths(slot):
     """Use the same native filename for admission, archival and load staging."""
     import os
-    root = os.path.join(_vnf_save_root(), "vnflight", "_debug")
+    save_root = _vnf_save_root()
+    if isinstance(save_root, bytes) and not isinstance(save_root, _vnf_bi_type(u"")):
+        save_root = renpy.exports.fsdecode(save_root)
+    root = os.path.join(save_root, "vnflight", "_debug")
     location = getattr(renpy.loadsave, "location", None)
     native = _vnf_file_save_locations(location) if location is not None else None
     if native:
@@ -2060,7 +2063,7 @@ def _vnf_debug_paths(slot):
         if suffix is None:
             suffix = "-LT1.save" if os.path.exists(os.path.join(root, slot + "-LT1.save")) else ".save"
         name = slot + suffix
-        destination = os.path.join(_vnf_save_root(), name)
+        destination = os.path.join(save_root, name)
     if not name or os.path.basename(name) != name or name in (".", ".."):
         raise IOError("Invalid debug checkpoint filename")
     return os.path.join(root, name), destination
@@ -2303,6 +2306,8 @@ def _vnf_cmd_save(cmd_name, cmd_args):
             return _vnf_refusal(slot=slot, reason="save_path_too_long",
                 mutation_may_have_applied=False, retry_safe=True,
                 error="A native save destination or its .new temporary path exceeds the Windows path budget. Choose a shorter slot or a shorter configured save directory. Nothing was saved.")
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
     except Exception as _collision_e:
         return _vnf_refusal(reason="existing_saves_unverifiable",
             error=u"Could not verify existing saves: {}".format(_vnf_text(_collision_e)))

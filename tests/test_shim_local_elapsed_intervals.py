@@ -200,3 +200,21 @@ def test_screenshot_throttle_survives_clock_adjustment(wall_jump):
     clock.now = 1.01
     tick()
     assert calls == [0.0, 1.01]
+
+
+@pytest.mark.parametrize('kind,field,observer', [
+    ('_vnf_6x_scrape_tick', '_vnf_6x_scrape_last', '_vnf_scrape_visible_screens'),
+    ('_vnf_6x_context_tick', '_vnf_6x_ctx_last', '_vnf_detect_context'),
+])
+def test_legacy_observers_preserve_native_control_flow(kind, field, observer):
+    class Jump(Exception):
+        pass
+
+    def transfer():
+        raise Jump()
+
+    ns = load_shim_functions(kind, '_vnf_observer_hook', namespace={
+        'vnf_player': NS(enabled=True), '_VNF_CONTROL_EXCEPTIONS': (Jump,),
+        field: [None], observer: transfer})
+    with pytest.raises(Jump):
+        ns['_vnf_observer_hook'](ns[kind])()

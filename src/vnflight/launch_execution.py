@@ -94,6 +94,10 @@ def _native_state(claim):
     return 'alive' if 'alive' in states else ('dead' if all(s == 'dead' for s in states) else 'unknown')
 
 
+# How long the last processes of a game that exited by itself may take to close.
+_EXITING_CHILD_WAIT_S = 2.0
+
+
 _CLAIM_REQUIREMENTS = {
     'prepared': ('creator', 'launcher'),
     'spawning': ('creator', 'launcher', 'runtime'),
@@ -255,7 +259,7 @@ def release_dead_plan(runtime, identity, *, stopped_process=None):
     return _dead_plan(runtime, identity, stopped_process=stopped_process, release=True)
 
 
-def release_stopped_plan(runtime, identity, *, stopped_process=None):
+def release_stopped_plan(runtime, identity, *, stopped_process=None, gone_before_stop=False):
     """Stop's release: only through _dead_plan's compare-and-swap.
 
     Stop used to follow a True from release_dead_plan (or a stale record with
@@ -265,19 +269,25 @@ def release_stopped_plan(runtime, identity, *, stopped_process=None):
     record = runtime.refresh()['reservations'][identity]
     if not (record.get('launch_resources') or {}).get('claim'):
         return True
+    if gone_before_stop and stopped_plan_cleanup_uncertain(
+            runtime, identity, stopped_process=stopped_process, gone_before_stop=True):
+        return False
     if not _dead_plan(runtime, identity, stopped_process=stopped_process, release=True):
         return False
     runtime.mutate(lambda doc: doc['reservations'][identity]['launch_resources'].update(claim=None))
     return True
 
 
-def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, blockers=None):
+def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, blockers=None,
+                                   gone_before_stop=False):
     """Would stop's claim release leave a possibly running game?
 
     Asked before stop releases its reservation, so the uncertainty becomes a
     shared bridge obligation; found only after the release, it stayed local
     and a non-keep-alive bridge could shut down while the game still ran.
     A launch never admitted to spawn has no game to outlive the bridge.
+    ``gone_before_stop``: the registered game exited by itself, before this
+    stop's signal. It may have restarted itself, and its copy still runs.
     """
     record = runtime.refresh()['reservations'][identity]
     path = (record.get('launch_resources') or {}).get('claim')
@@ -289,7 +299,18 @@ def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, b
         return False
     if (stopped_process and claim.get('game')
             and _owned_identity_state(claim['game'], stopped_process) == 'alive'):
-        return False
+        if not gone_before_stop:
+            return False
+        deadline = time.monotonic() + _EXITING_CHILD_WAIT_S
+        while _native_state(claim) == 'alive':
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.2)  # A helper of the exited game may be closing.
+        else:
+            return False
+        if blockers is not None:
+            blockers['runtime'] = 'alive'
+        return True
     decision = claim_recovery(claim, owner_cleanup=True)
     if blockers is not None:
         blockers.update(decision['blockers'])

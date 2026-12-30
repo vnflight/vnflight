@@ -1325,8 +1325,10 @@ def run_server(
         except ImportError:
             CallToolRequest = None
     except ImportError:
-        print("Error: 'mcp' package required. Install with: pip install mcp",
-              file=sys.stderr)
+        Server = None
+    if not hasattr(Server, "list_tools"):  # Absent, or a 2.x release.
+        print("Error: MCP mode needs the 'mcp' package, version 1.x. Install it with: "
+              'python -m pip install "mcp>=1.26,<2"', file=sys.stderr)
         sys.exit(1)
 
     import atexit
@@ -1357,7 +1359,12 @@ def run_server(
     if bridge_url is None and session_file is None:
         runtime, owned_client, owned_bridge, owned_process_record = create_private_runtime(_find_free_port())
     else:
-        runtime = open_session(bridge_url=bridge_url, session_file=session_file, principal="agent")
+        try:
+            runtime = open_session(bridge_url=bridge_url, session_file=session_file, principal="agent")
+        except FileNotFoundError:
+            raise CredentialError("Session file not found: {}. Create one with `delegate <game> "
+                                  "--out-session-file <path>` and check VNFLIGHT_SESSION_ENVELOPE.".format(
+                                      session_file or os.environ.get("VNFLIGHT_SESSION_ENVELOPE"))) from None
     bridge_url = runtime.binding.bridge_url
     try:
         if slot is not None:
@@ -1403,8 +1410,11 @@ def run_server(
                 return False
         inventory = _owned_client_ref[0].list_slots()
         if inventory is None:
-            from .session_runtime import probe_bridge
-            status = probe_bridge(_owned_client_ref[0].bridge_url)
+            from .session_runtime import BridgeUnanswered, _probe_patiently
+            try:
+                status = _probe_patiently(_owned_client_ref[0].bridge_url)
+            except BridgeUnanswered:
+                status = None  # Private to this session, which has no game left on it.
             if status is None or status["bridge_launch_id"] != _owned_client_ref[0].credential.binding.bridge_launch_id:
                 inventory = []  # Games were cleaned above; signal only the old owned process.
         if inventory is None or inventory:
@@ -1612,6 +1622,13 @@ def run_server(
                            not_applied=True, retry_safe=True, message=message)
         return None
 
+    def _stop_left_game_bound(result):
+        """A game is still bound: the receipt names another, or its own end is unconfirmed."""
+        bound = getattr(getattr(client.credential, "binding", None), "game_launch_id", None)
+        stopped = result.get("game_launch_id")
+        return bool(client.slot_prefix and bound
+                    and (stopped != bound or result.get("cleanup_unconfirmed") is True))
+
     def _cancelled_refresh_step():
         """What clears the barrier with the tools this server offers."""
         if "state" in active_tool_names:
@@ -1639,13 +1656,13 @@ def run_server(
                 owned = _ctx_ref[0].client.session_runtime
                 if os.path.abspath(session) == os.fspath(owned.path):
                     from .credentials import credential_bridge_url
-                    from .session_runtime import probe_bridge
+                    from .session_runtime import _probe_or_none
                     # The ambient envelope is still the session at server
                     # startup. Validate the runtime we already own instead.
                     owned.refresh()
                     if args.get("url") and credential_bridge_url(args["url"]) != owned.binding.bridge_url:
                         raise ValueError("Bridge target conflicts with the selected session")
-                    status = probe_bridge(owned.binding.bridge_url)
+                    status = _probe_or_none(owned.binding.bridge_url)
                     if not status or status["bridge_launch_id"] != owned.binding.bridge_launch_id:
                         raise ValueError("The private bridge is unavailable or has changed.")
                     return {"ok": True, "bridge_url": owned.binding.bridge_url, "bridge_up": True,
@@ -1677,9 +1694,14 @@ def run_server(
                     else:
                         rows = peer.list_slots()
                     if rows is None and peer is _owned_client_ref[0] and _owned_process_ref[0] is not None:
-                        from .session_runtime import probe_bridge
-                        status = probe_bridge(peer.bridge_url)
-                        if status is None or status["bridge_launch_id"] != peer.credential.binding.bridge_launch_id:
+                        from .session_runtime import BridgeUnanswered, _probe_patiently
+                        try:
+                            status = _probe_patiently(peer.bridge_url)
+                            gone = (status is None or status["bridge_launch_id"]
+                                    != peer.credential.binding.bridge_launch_id)
+                        except BridgeUnanswered:
+                            gone = False  # Silent is not gone: refused below.
+                        if gone:
                             # Our private bridge disappeared. Its session still
                             # owns any games it started: require explicit stop
                             # for those, but allow an empty session to recover.
@@ -1926,7 +1948,7 @@ def run_server(
                     _state["game"] = arguments.get("game_id")
                 with _cancelled_replies_lock:
                     _cancelled_replies.append(dict(
-                        tool=name, source=source, result=public.model_dump(mode="json"),
+                        tool=name, source=source, result=public.model_dump(mode="json", by_alias=True, exclude_none=True),
                         format=call_format(name, arguments, output_format)))
             finally:
                 with _cancelled_replies_lock:
@@ -1952,9 +1974,11 @@ def run_server(
         # A bridge_connect that changed nothing (including our own session) is
         # not lifecycle recovery and must not skip the fresh state read. A
         # launch binds a new game: the old game's barrier does not carry over.
+        # Nor does a stop that detached it; a stop of another game keeps it.
         recovered_binding = (
             isinstance(result, dict) and result.get("ok") is True
-            and (name in ("stop", "launch") or (name == "bridge_connect"
+            and (name == "launch" or (name == "stop" and not _stop_left_game_bound(result))
+                 or (name == "bridge_connect"
                  and not result.pop("_binding_preserved", False) and any(
                 (arguments or {}).get(key) for key in ("start", "url", "session_file")))))
         # A terminal state reply is the current state too: no surface is left
@@ -2160,9 +2184,10 @@ def run_server(
                     # Keep the recovered blocks in their order, so each
                     # picture stays next to the lines it belongs to.
                     content = [ImageContent(**part) if part.get("type") == "image"
-                               else TextContent(type="text", text=part.get("text", ""))
+                               else TextContent(**part)
                                for part in prior_content]
-                    if content and content[0].type == "text":
+                    # A caption's own mark must not cover the header.
+                    if content and content[0].type == "text" and not content[0].meta:
                         content[0] = TextContent(type="text", text=header + "\n" + content[0].text)
                     else:
                         content.insert(0, TextContent(type="text", text=header + "\n"))

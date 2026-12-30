@@ -265,7 +265,7 @@ def test_story_metadata_failure_still_delivers_the_spoken_line():
     pushed = []
     ns = load_shim_functions('_vnf_publish_story_event', namespace={
         '_vnf_runtime': NS(timeline_serial=1), '_vnf_client': NS(push_event=pushed.append)})
-    ns['_vnf_story_edit_metadata'] = lambda event: (_ for _ in ()).throw(ValueError('metadata'))
+    ns['_vnf_story_edit_metadata'] = lambda event, parent, allow_edit: (_ for _ in ()).throw(ValueError('metadata'))
     ns['_vnf_publish_story_event'](dict(type='narration', text='Still spoken'))
     assert pushed == [dict(type='narration', text='Still spoken')]
 
@@ -458,3 +458,23 @@ def test_queued_nvl_row_is_owned_only_by_the_next_matching_say():
     serials = [receipt["serial"] for receipt in ns["_vnf_runtime"].nvl_row_says]
     ns["_vnf_wrap_display_say"](lambda *a, **k: None)("Nia", "Base", interact=False)
     assert serials == [None] == [r["serial"] for r in ns["_vnf_runtime"].nvl_row_says]
+
+
+@pytest.mark.parametrize("extra", ["Base", "Log", "Base in passing"])
+def test_custom_page_row_before_replacement_say_cannot_consume_extend(extra):
+    ns, rows, store, nvl_say, _ = _nvl_extend_scene()
+    nvl_say("Base")
+
+    def extend(suffix):
+        store.nvl_list.pop()
+        store.nvl_list.append((None, extra, {}))
+        nvl_say("Base" + suffix)
+
+    ns["_vnf_wrap_extend"](extend)(" plus")
+    assert [row["text"] for row in rows] == ["Base", extra, "Base plus"]
+    assert rows[1]["type"] == "narration"
+    assert "extends" not in rows[1] and "append_text" not in rows[1]
+    assert rows[2]["extends"] == rows[0]["story_id"]
+    assert rows[2]["append_text"] == " plus"
+    rendered = format_wait_text(build_wait_data(rows))["text"]
+    assert rendered.splitlines() == ["[Nia] Base", extra, "[Nia] [continued] plus"]

@@ -33,6 +33,19 @@ def boot_identity():
         return None
 
 
+def boot_started_at():
+    """Approximate wall-clock seconds of this boot, or None. Never identity."""
+    try:
+        if os.name == 'nt':
+            uptime = ctypes.WinDLL('kernel32').GetTickCount64
+            uptime.restype = ctypes.c_ulonglong
+            return time.time() - uptime() / 1000.0
+        return float(next(row.split()[1] for row in Path('/proc/stat').read_text().splitlines()
+                          if row.startswith('btime ')))
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
 # A process that is just starting or exiting can briefly deny its exe link.
 _CENSUS_REREADS = 5
 _CENSUS_REREAD_S = 0.02
@@ -697,6 +710,14 @@ def capture_spawned_process(process):
     return read_owned_process(process.pid)
 
 
+def _started_before(process, other):
+    """Compare Linux start ticks of one boot; the wall clock can be corrected."""
+    if (process.get('linux_boot_id') and process.get('linux_boot_id') == other.get('linux_boot_id')
+            and 'linux_start_ticks' in process and 'linux_start_ticks' in other):
+        return process['linux_start_ticks'] < other['linux_start_ticks']
+    return process['created_at'] < other['created_at']
+
+
 def adopt_spawned_process(spawned, reported_pid):
     """Accept only the captured spawn or its proven, still-owned direct child.
 
@@ -720,7 +741,7 @@ def adopt_spawned_process(spawned, reported_pid):
         else:
             parent = int(subprocess.check_output(['ps', '-p', str(reported_pid), '-o', 'ppid='],
                                                  text=True, timeout=5).strip())
-        if (parent == spawned['pid'] and child['created_at'] >= spawned['created_at']
+        if (parent == spawned['pid'] and not _started_before(child, spawned)
                 and owned_process_state(spawned) == 'alive'
                 and owned_process_state(child) == 'alive'):
             return child
@@ -814,7 +835,7 @@ def capture_launched_children(launcher, *, handle_held=True):
                     continue
                 if 'ticks' in row and identity.get('linux_start_ticks') != row.get('ticks'):
                     continue  # Not the process the census listed under this parent.
-            if (not _valid_owned_record(identity) or identity['created_at'] < parent['created_at']
+            if (not _valid_owned_record(identity) or _started_before(identity, parent)
                     or (taken is not None and identity['created_at'] > taken)):
                 continue
             seen.add(row['pid'])

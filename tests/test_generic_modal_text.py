@@ -47,7 +47,7 @@ def test_unregistered_modal_question_survives_scrape_bridge_state_and_wait(scrap
     next_data = build_state_data(e.p.bridge.get_state())
     assert question not in str(format_state_text(next_data))
     _clear_stale_screen_text_for_current_decision(waiting, next_data)
-    assert question not in str(format_wait_text(waiting))
+    assert question in str(format_wait_text(waiting))  # This read is its only delivery.
 
 
 @pytest.mark.parametrize("value", [[], {"popup": "not a list"}, {"popup": [1]}, {"popup": ["Question?"]}])

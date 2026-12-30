@@ -46,6 +46,7 @@ def mouse_pipeline(monkeypatch, initial=(False, False, False)):
                     display=NS(focus=NS(change_focus=lambda *a, **kw: None)),
                     config=NS(screen_width=800, screen_height=600),
                     exports=NS(end_interaction=lambda value: None))})
+    ns['_vnf_screen_input_snapshot'] = lambda: ([], [])
     ns['_vnf_hidden_menu_indices'] = lambda menu: []
     ns['_vnf_runtime'].active_menu_serial = 1
     ns['_vnf_highlight_choice'] = lambda index, **kw: ns['_vnf_apply_visual_highlight'](NS(widget=object(), x=0,y=0,w=10,h=10), 'Continue', **kw)

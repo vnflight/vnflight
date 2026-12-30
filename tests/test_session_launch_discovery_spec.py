@@ -143,7 +143,7 @@ def test_cs_chdir_cli_command_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 assert cli.main() == 1
                 out_e = capsys.readouterr().out
                 msg_e = json.loads(out_e)["error"] if json_m else out_e
-                assert "No unique reservation in the selected session" in msg_e
+                assert "is not running in this session" in msg_e
 
         # Unresolved slot when reservations={} stops before get_cursor
         runtime.mutate(lambda d: d.update(active_reservation=None, reservations={}))
@@ -151,7 +151,7 @@ def test_cs_chdir_cli_command_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         with monkeypatch.context() as mp:
             mp.setattr(st_u, "get_cursor", lambda *_a: pytest.fail("Unscoped session used"))
             for hint in ("missing", None):
-                with pytest.raises(ValueError, match="reservation"):
+                with pytest.raises(ValueError, match="is not running" if hint else "No active reservation"):
                     cli._make_session(Namespace(bridge=runtime.binding.bridge_url, target_slot=hint, _credential_runtime=runtime), st_u)
     finally:
         gs._durability.close()
@@ -824,7 +824,10 @@ def test_cs_stale_adapter_cleanup_and_manifest_version_guards(
         assert (g1 / "vnf_old.rpyc").exists() and "vnf_old.rpyc" in capsys.readouterr().out
     assert cli.cmd_install_shim(args1, FakeClientState()) == 0
     assert all(not (g1 / nm).exists() for nm in ("vnf_old.rpy", "vnf_old.rpyc", "vnf_orphan.rpyc"))
-    assert not list(inst1.glob(".vnflight-adapter-backup-*")) and (g1 / "player_script.rpy").read_text(encoding="utf-8") == "player content" and lib.shim_status("mygame", str(root1))["ok"]
+    retained, = inst1.glob(".vnflight-adapter-backup-*")
+    assert {p.name for p in retained.iterdir()} == {"vnf_old.rpy", "vnf_old.rpyc", "vnf_orphan.rpyc"}
+    assert all(p.read_text(encoding="utf-8") == "old adapter" for p in retained.iterdir())
+    assert (g1 / "player_script.rpy").read_text(encoding="utf-8") == "player content" and lib.shim_status("mygame", str(root1))["ok"]
     (g1 / "vnf_locked.rpyc").write_bytes(b"compiled")
     orig_ul = Path.unlink
     with monkeypatch.context() as mp:

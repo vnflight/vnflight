@@ -21,6 +21,8 @@ Copy `vnflight.default.json` to `vnflight.json` in the project root. Add an entr
 }
 ```
 
+In Windows paths use `/` or `\\`; a single backslash is not valid JSON.
+
 Replace the paths with your SDK and project paths. A packaged game can use its own executable. For a store launch follow the [Steam and GOG instructions](../README.md#steam-and-gog). See [all settings](REFERENCE.md#the-config-file) or the [NixOS setup](REFERENCE.md#nixos).
 
 ## Installing the shim

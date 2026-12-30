@@ -324,6 +324,11 @@ def _record_wait_input(method):
     return wait_for_reply
 
 
+# The bridge answers 410 both for a finished game and for a launch that expired unclaimed.
+ENDED_GAME_MESSAGE = (" has ended, or never connected and its launch expired. To play on, close any "
+                      "window it left open and launch it again, or ask the session that launched it.")
+
+
 class BridgeClient(ActionDeliveryOwnership):
     """Stateful HTTP client for the vnflight bridge.
 
@@ -857,7 +862,8 @@ class BridgeClient(ActionDeliveryOwnership):
     def _retain_after_load_boundary(self, boundary: int) -> None:
         """Keep held rows a load does not abandon; count the unread ones it does."""
         def keep(e):
-            return bool(e.get("late_command_result") or _timeline_history_row(e) or e.get("event_gap")
+            return bool(e.get("late_command_result") or e.get("event_gap")
+                        or _timeline_history_row(e, self._command_receipt_watches)
                         or (int(e.get("_seq", 0) or 0) >= boundary and not e.get("restored_snapshot")))
         self._note_abandoned_unread([e for e in self._prefetched_events if not keep(e)])
         self.retain_held_events(keep)
@@ -1209,6 +1215,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     failure["request_not_sent"] = True
             elif not getattr(req, "_vnflight_connected", False) and isinstance(exc.reason, OSError):
                 failure["reason"] = "bridge_unreachable"
+            elif isinstance(exc.reason, ConnectionError):
+                failure["reply_dropped"] = True
             return 0, failure
         except Exception as exc:
             if observation_superseded():
@@ -1226,6 +1234,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     failure["request_not_sent"] = True
             elif not getattr(req, "_vnflight_connected", False) and isinstance(exc, OSError):
                 failure["reason"] = "bridge_unreachable"
+            elif isinstance(exc, (ConnectionError, http.client.HTTPException)):
+                failure["reply_dropped"] = True  # Connected, then closed without a whole reply.
             return 0, failure
 
     def _mark_up(self) -> None:
@@ -1639,7 +1649,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     # not dropped silently: the reader is told how many it
                     # did not get and where they are.
                     kept = [e for e in events if e.get("event_gap")
-                            or int(e.get("_seq", 0) or 0) >= floor or _timeline_history_row(e)]
+                            or int(e.get("_seq", 0) or 0) >= floor
+                            or _timeline_history_row(e, self._command_receipt_watches)]
                     kept_ids = {id(e) for e in kept}
                     # Truly skipped: unread story rows, never one an action's
                     # scoped read already showed; plus story parked for the
@@ -2785,7 +2796,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 return WaitResult(events=all_events, transaction={
                     "transaction_state": "read_unavailable", "recovery_required": False,
                     "reason": "reservation_ended" if ended else "access_denied",
-                    "error": ("This reservation has ended; use its owner session for cleanup."
+                    "error": ("This game" + ENDED_GAME_MESSAGE
                               if ended else "This session is not authorized for the reservation. Provision the correct session."),
                     "http_status": self.last_http_status, "retry_safe": False})
             if transport_health(getattr(self, "_transport_status", {}))["aborts_inflight_waits"]:
@@ -4387,6 +4398,19 @@ class BridgeClient(ActionDeliveryOwnership):
                 ACTION_SUBMISSION.reset(token)
         if binding != (self.bridge_url, self.slot_prefix, self.credential):
             return result
+        # A recovery poll can have parked an interruption just before
+        # finding the definitive result. The caller gets the result now,
+        # so a later wait must not announce the superseded uncertainty.
+        if (self._prefetched_events and isinstance(result, dict)
+                and result.get("type") == "command_result" and result.get("nonce")
+                and result.get("command") == cmd_name):
+            from .action_outcome import action_verdict
+            if action_verdict(result).kind not in {"pending", "unconfirmed"}:
+                self.retain_held_events(lambda row: not (
+                    row.get("late_command_result") and row.get("type") == "command_result"
+                    and row.get("command") == cmd_name and row.get("nonce") == result["nonce"]
+                    and _event_seq(row) <= _event_seq(result)
+                    and action_verdict(row).kind == "unconfirmed"))
         self._command_receipt_watches = update_command_receipt_watches(
             self._command_receipt_watches, cmd_name=cmd_name, args=args, result=result,
         )

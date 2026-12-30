@@ -895,30 +895,9 @@ def _clear_stale_screen_text_for_current_decision(data: dict[str, Any], state_da
     """
     if modal_panel_open:
         return
-    # Native popup text has an owner independently of adapter overlay
-    # registration. Drop a closed popup's rows, never its still-live question.
-    live_prompts = state_data.get("_live_prompt_screens")
-    story = data.get("story")
-    if (
-        live_prompts is not None
-        and isinstance(story, list)
-        and (state_data.get("pending") or state_data.get("buttons"))
-    ):
-        story = [
-            item
-            for item in story
-            if not (
-                isinstance(item, dict)
-                and item.get("source") == "screen_text"
-                and item.get("_screen_tags")
-                and not item.get("passive_overlay_snapshot")
-                and not set(item["_screen_tags"]).intersection(live_prompts)
-            )
-        ]
-        if story:
-            data["story"] = story
-        else:
-            data.pop("story", None)
+    # A row that names its screen is story the shim sent once. Its screen may
+    # open and close before this decision, and no later read delivers the row
+    # again, so only unowned scrape text is stale here.
     if state_data.get("_overlay_active") or state_data.get("_screen_texts"):
         return
     if not (state_data.get("pending") or state_data.get("buttons")):
@@ -933,7 +912,7 @@ def _clear_stale_screen_text_for_current_decision(data: dict[str, Any], state_da
             isinstance(item, dict)
             and item.get("source") == "screen_text"
             and not item.get("passive_overlay_snapshot")
-            and not set(item.get("_screen_tags") or []).intersection(live_prompts or [])
+            and not item.get("_screen_tags")
         )
     ]
     if filtered:
@@ -1095,6 +1074,15 @@ _SCRIPT_STORY_MARKER = "_carries_script_story"
 
 def _result_carries_script_story(result: dict[str, Any]) -> bool:
     return bool(result.get(_SCRIPT_STORY_MARKER)) or _rendered_has_script_story(result)
+
+
+def _carries_once_sent_story(result: dict[str, Any]) -> bool:
+    """Script story, or a row that names its screen: that is sent once too, and
+    the screen may have closed, so no newer render repeats it."""
+    story = (result.get("_data") or {}).get("story")
+    return _result_carries_script_story(result) or any(
+        isinstance(row, dict) and row.get("_screen_tags") and str(row.get("text") or "").strip()
+        for row in (story if isinstance(story, list) else ()))
 
 
 def _merged_delivery_gaps(result: dict[str, Any], wait_result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1454,28 +1442,15 @@ def _is_co_terminal_older_story_snapshot(previous_text: str, previous_sections: 
     """
     if not previous_text or not new_text:
         return False
-    # Identity evidence beats the text heuristic when the new story is made
-    # of individual story events: a looping scene replaying its closing
-    # lines arrives as new per-line occurrences, and withholding it lost the
-    # lines for good (the cursor had already moved past them). A
-    # reconstructed history snapshot arrives as one multi-line block, and
-    # its transport stamp can be newer than the delivered story, so it is
-    # still judged by the text heuristic below.
-    new_ids = set()
-    per_line_events = True
-    for section in new_sections or []:
-        if section.get("channel", "text") == "text":
-            new_ids |= section_identities(section)
-            if (
-                len([line for line in str(section.get("text") or "").splitlines() if line.strip()])
-                > 1
-            ):
-                per_line_events = False
-    if new_ids and per_line_events:
-        previous_ids = set()
-        for section in previous_sections or []:
-            previous_ids |= section_identities(section)
-        if not (new_ids & previous_ids):
+    # Reconstructed history may carry a new transport stamp, but arrives
+    # as a single multiline block. A multiline clue followed by separate
+    # occurrences is still a batch of events. Let the normal occurrence
+    # merger keep new rows and suppress only identities it already saw.
+    text_sections = [s for s in new_sections or [] if s.get("channel", "text") == "text"]
+    if len(text_sections) > 1 and any(section_identities(s) for s in text_sections):
+        return False
+    if len(text_sections) == 1 and section_identities(text_sections[0]):
+        if sum(bool(line.strip()) for line in str(text_sections[0].get("text") or "").splitlines()) <= 1:
             return False
 
     previous_lines = previous_text.splitlines()
@@ -1488,6 +1463,28 @@ def _is_co_terminal_older_story_snapshot(previous_text: str, previous_sections: 
     if overlap < 3 or overlap == len(new_lines):
         return False
     return sum(len(line.strip()) for line in new_lines[-overlap:]) >= 120
+
+
+def _carry_outage_note(result: dict[str, Any], newer: dict[str, Any]) -> None:
+    """Say that the newest read broke off; drop it once a later read worked."""
+    old, note = result.get("_outage_note"), newer.get("_outage_note")
+    if old and not note and (newer.get("ok") is False or newer.get("recovery_required")
+                             or newer.get("_state_unavailable")
+                             or (newer.get("_data") or {}).get("_state_unavailable")):
+        return  # That read failed too.
+    result.pop("_outage_note", None)
+    if old:
+        result.pop("_outage_reported", None)
+    warning = str(result.get("warning") or "")
+    if old and old in warning:
+        warning = " ".join(warning.replace(old, "").split())
+    if note:
+        result.update(_outage_reported=True, _outage_note=note)
+        warning = " ".join(filter(None, (warning, note)))
+    if warning:
+        result["warning"] = warning
+    elif old:
+        result.pop("warning", None)
 
 
 def _adopt_render(result: dict[str, Any], wait_result: dict[str, Any], *, merge_status: bool=True) -> None:
@@ -1533,6 +1530,7 @@ def _adopt_render(result: dict[str, Any], wait_result: dict[str, Any], *, merge_
         for record in carried
     ]
     wait_sections = _complete_story_sections(wait_result)
+    _carry_outage_note(result, wait_result)
     copy_presentation(result, wait_result)
     carried_as_list = isinstance(result.get("screen_text"), list)
     for key in keys:
@@ -1655,6 +1653,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
     carries current state; the game's own say/narration lines are occurrences
     and are never droppable.
     """
+    _carry_outage_note(result, wait_result)
     previous_consumed = _consumed_status(result)
     if wait_result.get("status"):
         result["status"] = _merge_status_output(result.get("status"), wait_result["status"])
@@ -1663,7 +1662,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
     # sequence) and consumed corrections travel like story.
     _carry_delivery_gaps(result, wait_result)
     _set_command_results(result, _merged_command_results(result, wait_result))
-    if not _rendered_has_script_story(wait_result):
+    if not _carries_once_sent_story(wait_result):
         return
     # JSON has structured story rows and no text section. They have already
     # been consumed/claimed just like rendered prose, so retain them too.
@@ -1673,7 +1672,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
             for row in wait_result.get("_story_rows", wait_result["story"])
             if isinstance(row, dict)
             and row.get("type") in ("dialogue", "narration", "say")
-            and row.get("source") != "screen_text"
+            and (row.get("source") != "screen_text" or row.get("_screen_tags"))
         ]
         if new_story:
             result["_story_rows"] = merge_story_rows(
@@ -1704,7 +1703,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
 def decide_settle_render_story_retention(result: dict[str, Any], newer: dict[str, Any], *, stale_scrape_risk: bool) -> tuple[bool, bool]:
     """Return ``(keep_story, previous_is_script_story)`` for ``_adopt_settle_render``."""
     has_previous_story = bool(str(result.get("text") or "").strip() or result.get("story"))
-    previous_is_script_story = _result_carries_script_story(result)
+    previous_is_script_story = _carries_once_sent_story(result)
     keep_story = has_previous_story and (
         previous_is_script_story
         or (not stale_scrape_risk and not _rendered_has_story_text(newer))

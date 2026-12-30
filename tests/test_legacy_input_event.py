@@ -287,3 +287,18 @@ def test_native_input_widget_lookup_works_without_a_focus_entry(api):
     ns['_vnf_input_observation_current'] = lambda: True
     assert ns['_vnf_find_input_widget']() is widget
     assert calls == [('custom_input', 'input')]
+
+
+def test_legacy_input_install_survives_reload_with_cleared_store():
+    import ast
+    from shim_loader import parse_shim_python
+
+    input_type = NS(event=lambda *args: 'native')
+    ns = load_shim_functions('_vnf_6x_input_event', '_vnf_reload_delegate', namespace=dict(
+        renpy=NS(display=NS(behavior=NS(Input=input_type)))))
+    ns['_vnf_original_6x_input_event'] = input_type.event
+    install, = [node for node in ast.walk(parse_shim_python()) if isinstance(node, ast.Assign)
+                and ast.unparse(node.targets[0]) == 'renpy.display.behavior.Input.event']
+    exec(compile(ast.Module(body=[install], type_ignores=[]), '<install>', 'exec'), ns)
+    ns.clear()
+    assert input_type.event(object(), NS(), 0, 0, 0) == 'native'

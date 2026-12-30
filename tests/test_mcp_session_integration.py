@@ -316,7 +316,7 @@ def test_mcp_stop_of_a_game_not_held_gives_mcp_advice(tmp_path):
     try:
         asyncio.run(asyncio.wait_for(exercise(), timeout=60))
         error = replies["stop"].get("error") or ""
-        assert "No unique reservation" in error, replies["stop"]
+        assert "is not running in this session" in error, replies["stop"]
         assert "--slot" not in error and "with game" in error, error
     finally:
         from vnflight.process_ownership import terminate_owned_process

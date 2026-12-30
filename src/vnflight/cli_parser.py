@@ -333,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--always-on",
         action=argparse.BooleanOptionalAction, default=None,
-        help="Patch the shim to be always enabled (for GOG/platforms without env-var support)",
+        help="Patch the shim to be always enabled (for games that Steam, GOG Galaxy or another launcher starts)",
     )
     p_install.add_argument(
         "--no-mods",

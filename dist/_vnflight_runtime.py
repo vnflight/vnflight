@@ -2147,6 +2147,19 @@ def boot_identity():
         return None
 
 
+def boot_started_at():
+    """Approximate wall-clock seconds of this boot, or None. Never identity."""
+    try:
+        if os.name == 'nt':
+            uptime = ctypes.WinDLL('kernel32').GetTickCount64
+            uptime.restype = ctypes.c_ulonglong
+            return time.time() - uptime() / 1000.0
+        return float(next(row.split()[1] for row in Path('/proc/stat').read_text().splitlines()
+                          if row.startswith('btime ')))
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
 # A process that is just starting or exiting can briefly deny its exe link.
 _CENSUS_REREADS = 5
 _CENSUS_REREAD_S = 0.02
@@ -2812,6 +2825,14 @@ def capture_spawned_process(process):
     return read_owned_process(process.pid)
 
 
+def _started_before(process, other):
+    """Compare Linux start ticks of one boot; the wall clock can be corrected."""
+    if (process.get('linux_boot_id') and process.get('linux_boot_id') == other.get('linux_boot_id')
+            and 'linux_start_ticks' in process and 'linux_start_ticks' in other):
+        return process['linux_start_ticks'] < other['linux_start_ticks']
+    return process['created_at'] < other['created_at']
+
+
 def adopt_spawned_process(spawned, reported_pid):
     """Accept only the captured spawn or its proven, still-owned direct child.
 
@@ -2835,7 +2856,7 @@ def adopt_spawned_process(spawned, reported_pid):
         else:
             parent = int(subprocess.check_output(['ps', '-p', str(reported_pid), '-o', 'ppid='],
                                                  text=True, timeout=5).strip())
-        if (parent == spawned['pid'] and child['created_at'] >= spawned['created_at']
+        if (parent == spawned['pid'] and not _started_before(child, spawned)
                 and owned_process_state(spawned) == 'alive'
                 and owned_process_state(child) == 'alive'):
             return child
@@ -2929,7 +2950,7 @@ def capture_launched_children(launcher, *, handle_held=True):
                     continue
                 if 'ticks' in row and identity.get('linux_start_ticks') != row.get('ticks'):
                     continue  # Not the process the census listed under this parent.
-            if (not _valid_owned_record(identity) or identity['created_at'] < parent['created_at']
+            if (not _valid_owned_record(identity) or _started_before(identity, parent)
                     or (taken is not None and identity['created_at'] > taken)):
                 continue
             seen.add(row['pid'])
@@ -3221,6 +3242,10 @@ def _native_state(claim):
     return 'alive' if 'alive' in states else ('dead' if all(s == 'dead' for s in states) else 'unknown')
 
 
+# How long the last processes of a game that exited by itself may take to close.
+_EXITING_CHILD_WAIT_S = 2.0
+
+
 _CLAIM_REQUIREMENTS = {
     'prepared': ('creator', 'launcher'),
     'spawning': ('creator', 'launcher', 'runtime'),
@@ -3382,7 +3407,7 @@ def release_dead_plan(runtime, identity, *, stopped_process=None):
     return _dead_plan(runtime, identity, stopped_process=stopped_process, release=True)
 
 
-def release_stopped_plan(runtime, identity, *, stopped_process=None):
+def release_stopped_plan(runtime, identity, *, stopped_process=None, gone_before_stop=False):
     """Stop's release: only through _dead_plan's compare-and-swap.
 
     Stop used to follow a True from release_dead_plan (or a stale record with
@@ -3392,19 +3417,25 @@ def release_stopped_plan(runtime, identity, *, stopped_process=None):
     record = runtime.refresh()['reservations'][identity]
     if not (record.get('launch_resources') or {}).get('claim'):
         return True
+    if gone_before_stop and stopped_plan_cleanup_uncertain(
+            runtime, identity, stopped_process=stopped_process, gone_before_stop=True):
+        return False
     if not _dead_plan(runtime, identity, stopped_process=stopped_process, release=True):
         return False
     runtime.mutate(lambda doc: doc['reservations'][identity]['launch_resources'].update(claim=None))
     return True
 
 
-def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, blockers=None):
+def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, blockers=None,
+                                   gone_before_stop=False):
     """Would stop's claim release leave a possibly running game?
 
     Asked before stop releases its reservation, so the uncertainty becomes a
     shared bridge obligation; found only after the release, it stayed local
     and a non-keep-alive bridge could shut down while the game still ran.
     A launch never admitted to spawn has no game to outlive the bridge.
+    ``gone_before_stop``: the registered game exited by itself, before this
+    stop's signal. It may have restarted itself, and its copy still runs.
     """
     record = runtime.refresh()['reservations'][identity]
     path = (record.get('launch_resources') or {}).get('claim')
@@ -3416,7 +3447,18 @@ def stopped_plan_cleanup_uncertain(runtime, identity, *, stopped_process=None, b
         return False
     if (stopped_process and claim.get('game')
             and _owned_identity_state(claim['game'], stopped_process) == 'alive'):
-        return False
+        if not gone_before_stop:
+            return False
+        deadline = time.monotonic() + _EXITING_CHILD_WAIT_S
+        while _native_state(claim) == 'alive':
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.2)  # A helper of the exited game may be closing.
+        else:
+            return False
+        if blockers is not None:
+            blockers['runtime'] = 'alive'
+        return True
     decision = claim_recovery(claim, owner_cleanup=True)
     if blockers is not None:
         blockers.update(decision['blockers'])
@@ -4410,10 +4452,20 @@ class BridgeBusy(CredentialError):
     """A vnflight bridge answered, but is starting or busy; retry shortly."""
 
 
+class BridgeUnanswered(BridgeBusy):
+    """Something accepted the connection and sent no reply: not proof of absence."""
+
+
 def _busy_port_message(url):
     parts = urlsplit(url)
     return ("The vnflight bridge on port {} of {} is starting or busy; retry in a moment.".format(
         parts.port, parts.hostname))
+
+
+def _silent_port_message(url):
+    parts = urlsplit(url)
+    return ("The process on port {} of {} is not answering; retry in a moment. If it stays silent, "
+            "end it yourself, then retry.".format(parts.port, parts.hostname))
 
 
 def _status_reply_is_not_json(url, timeout):
@@ -4467,15 +4519,80 @@ def _port_accepts_connections(url):
         return False
 
 
+def _port_refuses(url, timeout):
+    """True only when nothing listens; Windows takes about two seconds to say so."""
+    import socket
+    parts = urlsplit(url)
+    try:
+        with socket.create_connection((parts.hostname, parts.port), timeout=max(.01, timeout)):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
+def _probe_or_none(url, **options):
+    """probe_bridge for callers that go on without a bridge that never replies."""
+    try:
+        return probe_bridge(url, **options)
+    except BridgeUnanswered:
+        return None
+
+
+def _probe_patiently(url, attempts=3):
+    """probe_bridge before ending something: one slow or dropped reply proves nothing.
+
+    A bridge that is closing refuses connections on the next try. One that
+    stays silent raises BridgeUnanswered.
+    """
+    unanswered = None
+    for attempt in range(attempts):
+        try:
+            status = probe_bridge(url)
+        except BridgeUnanswered as exc:
+            unanswered = exc
+            if attempt == attempts - 1:
+                raise
+            time.sleep(.3)
+            continue
+        if status is None and unanswered is not None and not _port_refuses(url, 3):
+            raise unanswered  # It listened a moment ago, and a slow connection does not mean it left.
+        return status
+
+
 def probe_bridge(url, timeout=3):
     # (intra-package import stripped by build)
     pass
     client = BridgeClient(url)
-    code, status = client._request("GET", client.bridge_url + "/status", timeout=timeout,
-                                   connect_probe=True)
+    deadline = time.monotonic() + timeout
+    remaining, dropped = timeout, False
+    for wait in (.2, .4, None):
+        code, status = client._request("GET", client.bridge_url + "/status", timeout=remaining,
+                                       connect_probe=True)
+        if not (code == 0 and isinstance(status, dict) and status.get("reply_dropped")):
+            break
+        # A passing listener or a closing bridge drops one connection, then is
+        # gone. Only a refusal shows that; a slow connection does not.
+        dropped = True
+        if wait is None or deadline - time.monotonic() <= wait:
+            break
+        time.sleep(wait)
+        if _port_refuses(url, deadline - time.monotonic()):
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
     # Nothing listening is no bridge; once reply headers arrived something is
     # listening, even if the body could not be read, and it is identified below.
     if code == 0 and not (isinstance(status, dict) and status.get("reply_started")):
+        reason = status.get("reason") if isinstance(status, dict) else None
+        if dropped:
+            # "Unreachable" also covers local errors, such as too many open files.
+            if reason != "bridge_unreachable" or not _port_refuses(url, deadline - time.monotonic()):
+                raise BridgeUnanswered(_silent_port_message(url))
+        elif reason == "request_timeout" and not status.get("request_not_sent"):
+            raise BridgeUnanswered(_silent_port_message(url))
         return None
     if code != 200 or not isinstance(status, dict) or status.get("credential_model") != 1:
         vnflight_shaped = isinstance(status, dict) and (status.get("name") == "vnflight bridge" or any(
@@ -4538,6 +4655,10 @@ def _session_selection(document, selector):
             matches = matches[-1:]
         if len(matches) == 1:
             return matches[0]
+    if selector is not None and not matches:
+        named = str(selector)
+        raise CredentialError("'{}' is not running in this session; {}".format(
+            named[len("latest:"):] if named.startswith("latest:") else named, _selection_hint()))
     raise CredentialError("No unique reservation in the selected session; " + _selection_hint())
 
 
@@ -4638,7 +4759,7 @@ def start_session_bridge(url, data_dir, *, private=False, creator_process=_PRIVA
         deadline = time.monotonic() + BRIDGE_READINESS_TIMEOUT_S
         while time.monotonic() < deadline:
             try:
-                status = probe_bridge(url, timeout=min(2, max(.1, deadline - time.monotonic())))
+                status = _probe_or_none(url, timeout=min(2, max(.1, deadline - time.monotonic())))
             except BridgeBusy:
                 status = None  # Our own bridge may answer 503 while it starts.
             except CredentialError as exc:
@@ -5002,10 +5123,11 @@ def open_session(*, bridge_url=None, session_file=None, principal=None, selector
     url = credential_bridge_url(bridge_url or (document["bridge"]["url"] if document else "http://127.0.0.1:8385"))
     if document is not None and url != document["bridge"]["url"]:
         raise CredentialError("Bridge target conflicts with the selected session")
-    status = probe_bridge(url)
+    # Offline cleanup goes on without a silent bridge; nothing may start beside one.
+    status = _probe_or_none(url) if allow_offline and supplied else probe_bridge(url)
     if status is None and create and principal == Principal.OPERATOR and not supplied:
         start_session_bridge(url, data_dir)
-        status = probe_bridge(url)
+        status = _probe_or_none(url)
     if status is None and not (allow_offline and supplied):
         if principal == Principal.AGENT:
             raise BridgeOffline("Bridge unavailable. Ask the operator to restore the bridge for this session.")
@@ -5239,6 +5361,15 @@ def prune_private_runtimes(data_dir):
     return removed
 
 
+def _bridge_may_answer(binding):
+    """False only when nothing listens there or another bridge does."""
+    try:
+        status = probe_bridge(binding.bridge_url)
+    except CredentialError:  # Busy, or a reply that identifies nothing.
+        return True
+    return status is not None and status.get("bridge_launch_id") == binding.bridge_launch_id
+
+
 def _reservation_terminal(code, response):
     """Terminal evidence from the authenticated, matching bridge only."""
     if not isinstance(response, dict):
@@ -5360,7 +5491,7 @@ def _classify_post_capture_reservation(runtime, identity, *, status_reader=None,
     """
     for attempt in range(retries + 1):
         try:
-            current = probe_bridge(runtime.binding.bridge_url)
+            current = _probe_or_none(runtime.binding.bridge_url)
         except BridgeBusy:
             if attempt < retries:
                 time.sleep(0.05)
@@ -5502,7 +5633,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             diagnostic(message)
         return record['slot_id']
     process_state = owned_process_state(owned) if owned else None
-    status = probe_bridge(runtime.binding.bridge_url)
+    status = _probe_or_none(runtime.binding.bridge_url)
     matching = status is not None and status["bridge_launch_id"] == runtime.binding.bridge_launch_id
     terminal = record["status"] in ("ended", "cancelled", "expired")
     if (not matching and record["slot_id"] is None and not owned
@@ -5593,7 +5724,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             if shared and shared.get('pending') is False:
                 pending_seen = False  # Verified or abandoned just now.
         elif code in (401, 403) and process_state != "dead":
-            recheck = probe_bridge(runtime.binding.bridge_url)
+            recheck = _probe_or_none(runtime.binding.bridge_url)
             if recheck is None or recheck["bridge_launch_id"] == runtime.binding.bridge_launch_id:
                 raise CredentialError("Stop refused by the live binding; no local signal sent")
             matching = False
@@ -5684,7 +5815,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 progress["signalled"] = False
             if slot_client.last_http_status in (401, 403):
                 progress["signalled"] = False  # The bridge refused it: nothing reached the game.
-                recheck = probe_bridge(runtime.binding.bridge_url)
+                recheck = _probe_or_none(runtime.binding.bridge_url)
                 if recheck is None or recheck["bridge_launch_id"] == runtime.binding.bridge_launch_id:
                     raise CredentialError("Quit refused by the live binding; no local signal sent")
                 matching = False
@@ -5714,6 +5845,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # The reservation is authoritatively ended. Retire stale cleanup metadata
         # without signalling the process that no longer matches it.
         owned = None
+    gone_before_stop = bool(owned) and owned_process_state(owned) == 'dead'
     if owned and process_state == 'unknown':
         cleanup_problem = 'Owned process identity is unavailable; no local signal was sent.'
     if (not cleanup_problem and not matching and terminal and not owned and record.get('cleanup_pending')
@@ -6075,7 +6207,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 raise CredentialError("No proven-dead launch claim or owned process record for offline cleanup")
     # Recheck before freeing: never send control to a replacement bridge.
     try:
-        current = probe_bridge(runtime.binding.bridge_url)
+        current = _probe_patiently(runtime.binding.bridge_url)
     except BridgeBusy:
         current = None
         if not (provisional_children or census_unresolved or cleanup_problem):
@@ -6094,7 +6226,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         try:
             uncertain = (pending_census if pending_census is not None else
                          stopped_plan_cleanup_uncertain(runtime, identity, stopped_process=owned,
-                                                        blockers=blockers))
+                                                        blockers=blockers, gone_before_stop=gone_before_stop))
         except (CredentialError, OSError):
             uncertain = True
         if uncertain:
@@ -6145,6 +6277,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         installation_basis = installation_basis or (
             isinstance(retained, dict) and retained.get('basis') == 'installation')
     if matching and slot_client is not None:
+        free_tried = False
         for attempt in range(4):
             # A background journal retry may already have retired this exact
             # reservation. Never retry against a slot number without its token.
@@ -6153,7 +6286,12 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 reservation_released = True
                 break
             if code != 200:
-                if attempt or process_state != "dead":
+                unanswered = not isinstance(code, int) or code == 0 or code >= 500
+                if unanswered and attempt < 3 and _bridge_may_answer(runtime.binding):
+                    time.sleep(.1 * (2 ** attempt))
+                    continue
+                if (free_tried or process_state != "dead"
+                        or (unanswered and _bridge_may_answer(runtime.binding))):
                     raise CredentialError("Could not confirm ended reservation; record retained")
                 break
             if (final.get("state") == "claimed" and isinstance(live_status, dict)
@@ -6162,6 +6300,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                     _session_io(progress, runtime.mutate,
                                 lambda doc: doc['reservations'][identity].update(was_claimed=True))
                 raise CredentialError("Game registered just before release; reservation retained. Retry stop.")
+            free_tried = True
             ok, response = slot_client.free_slot(record["slot_id"])
             if ok:
                 reservation_released = True
@@ -6209,7 +6348,9 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # (intra-package import stripped by build)
         pass
         try:
-            released = release_stopped_plan(runtime, identity, stopped_process=owned)
+            # With the bridge, the census above already answered this.
+            released = release_stopped_plan(runtime, identity, stopped_process=owned,
+                                            gone_before_stop=gone_before_stop and not matching)
         except (CredentialError, OSError):
             released = False
         if not released:
@@ -6270,7 +6411,7 @@ def abandon_unverified_cleanup(runtime, selector, outcome=None):
     # (intra-package import stripped by build)
     pass
     abandon_plan(runtime, identity, validate_only=True)
-    status = probe_bridge(runtime.binding.bridge_url)
+    status = _probe_patiently(runtime.binding.bridge_url)
     matching = status is not None and status['bridge_launch_id'] == runtime.binding.bridge_launch_id
     if matching:
         code, reservation = runtime.reservation_status(identity)
@@ -6444,7 +6585,14 @@ def stop_session_bridge(runtime):
     if (document.get("version"), document.get("bridge_url"), document.get("bridge_launch_id")) != (
             1, runtime.binding.bridge_url, runtime.binding.bridge_launch_id):
         raise CredentialError("Bridge ownership record does not match session")
-    status = probe_bridge(runtime.binding.bridge_url)
+    try:
+        status = _probe_patiently(runtime.binding.bridge_url)
+    except BridgeUnanswered:
+        # Another session may have a game on a shared bridge. A private one
+        # serves this session only, whose games are checked below.
+        if document.get("private") is not True:
+            raise
+        status = None
     matching = status is not None and status["bridge_launch_id"] == runtime.binding.bridge_launch_id
     if matching:
         if runtime.credentials.admin is not None:
@@ -6476,12 +6624,26 @@ def stop_session_bridge(runtime):
         # reservation admitted before the termination would lose its bridge
         # A stop that then fails reopens it.
         admission = runtime.client('admin')
-        code, closed = admission._request('POST', runtime.binding.bridge_url + '/admission',
-                                          {'operation': 'close'})
-        if code != 200 or not isinstance(closed, dict) or closed.get('closed') is not True:
+        stop_id = secrets.token_hex(8)
+
+        def set_admission(operation):
+            # Repeating it is safe: a lost reply must not leave it closed.
+            for attempt in range(3):
+                code, reply = admission._request('POST', runtime.binding.bridge_url + '/admission',
+                                                 {'operation': operation, 'stop_id': stop_id})
+                if code not in (0, None) and code < 500:
+                    break
+                time.sleep(.1 * (2 ** attempt))
+            return code, reply
+        code, closed = set_admission('close')
+        if code != 200:
+            set_admission('reopen')
+            raise CredentialError('The bridge did not confirm that it closed to new launches; nothing stopped. '
+                                  'Retry the bridge stop')
+        if not isinstance(closed, dict) or closed.get('closed') is not True:
             raise CredentialError('Bridge is not empty or has unverified cleanup obligations; clean them up first')
     elif matching:
-        status = probe_bridge(runtime.binding.bridge_url)
+        status = _probe_or_none(runtime.binding.bridge_url)
         if status is None or status.get('reservations_empty') is not True:
             raise CredentialError('Bridge has unverified cleanup obligations; clean them up first')
     terminated = terminate_owned_process(document["process"])
@@ -6492,7 +6654,7 @@ def stop_session_bridge(runtime):
                      else "Bridge process identity is uncertain; nothing stopped")
         stopped = False
         if admission is not None:
-            code, _ = admission._request('POST', runtime.binding.bridge_url + '/admission', {'operation': 'reopen'})
+            code, _ = set_admission('reopen')
             if code != 200:
                 # A bridge that cannot answer its reopen may be mid-exit.
                 # Only its exact identity's death makes this a stop.
@@ -6530,7 +6692,9 @@ def prepare_session_launch(game_id, games_dir, connect_timeout=None, *, isolated
     if stale:
         raise CredentialError(stale)
     if game is None:
-        raise CredentialError("Game not found: " + game_id)
+        raise CredentialError(
+            "Game not found: {}. Add it under \"games\" in vnflight.json (see docs/USER.md, The config "
+            "file), or list the configured ones with `games`.".format(game_id))
     if not command:
         raise CredentialError("Game has no configured launch command")
     if isolated:
@@ -6619,17 +6783,26 @@ def check_install_handoff(runtime, install_root, *, writing_launch_id=None):
             raise CredentialError("Existing launch process cannot be identified; nothing replaced") from None
         # (intra-package import stripped by build)
         pass
+        claimed_at = payload.get('claimed_at')
+        try:
+            if type(claimed_at) not in (int, float) or not math.isfinite(claimed_at):
+                claimed_at = None
+        except OverflowError:
+            claimed_at = None
         try:
             process = read_owned_process(pid)
-            claimed_at = payload.get('claimed_at')
-            if (type(claimed_at) in (int, float) and math.isfinite(claimed_at)
-                    and process_started_at(process) > claimed_at):
+            if claimed_at is not None and process_started_at(process) > claimed_at:
                 return  # PID was reused after the file was claimed. Never signal it.
         except ProcessLookupError:
             return
         except (OSError, ValueError, OverflowError):
-            pass
-        raise CredentialError("This installation has another running or unverified launch in " + str(path) + "; ask its owner to stop it")
+            # An unreadable process cannot be the claimant if the claim is
+            # older than this boot (a minute allows for clock changes).
+            booted_at = boot_started_at()
+            if claimed_at is not None and booted_at is not None and claimed_at < booted_at - 60:
+                return
+        raise CredentialError("This installation has another running or unverified launch in " + str(path) + "; ask its owner to stop it. "
+                              "If the game is not running, delete that file and launch again")
     elif _launch_file_awaiting_claim(path):
         raise CredentialError("This installation has an unclaimed launch; wait for its owner to finish or clean it up")
 
@@ -6710,7 +6883,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
     # creating an intent. Capacity remains an atomic reserve-time decision.
     env, parts, effective_debug = prepare_launch_options(prepared,
         runtime.binding.bridge_url, save_slot=save_slot, debug=debug, isolation_root=runtime.data_dir)
-    current = probe_bridge(runtime.binding.bridge_url)
+    current = _probe_or_none(runtime.binding.bridge_url)
     if current is None or current["bridge_launch_id"] != runtime.binding.bridge_launch_id:
         raise CredentialError("Bridge binding changed; use explicit owned cleanup before launching")
     if current.get("shim_protocol_version") != SHIM_PROTOCOL_VERSION:
@@ -6996,7 +7169,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
     claimed = False
     registered = None
     launcher_exit_seen = False
-    exited_after_claim = ('The game registered, then exited before sending its first state. Inspect its '
+    exited_after_claim = ('The game registered, then exited before it was ready. Inspect its '
                           'game log and ' + str(log) + '; use stop to finish the recorded cleanup.')
     while time.monotonic() < deadline:
         check_receipt()
@@ -7017,6 +7190,8 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
                 continue
             live = client.state(timeout=min(3, remaining))
             check_receipt()
+            if live and (live.get("reservation_ended") or live.get("process") in ("exiting", "gone")):
+                return False, exited_after_claim, slot_id
             if live and (live.get("event_counter", 0) > 0 or live.get("context")):
                 break
         elif code == 200 and status["state"] in ("ended", "cancelled", "expired"):
@@ -9059,7 +9234,8 @@ class ReservationAuthority:
         self._shim_hashes = {}
         self._historical = {}
         self._operation_locks = {}
-        self._closing = False
+        self._closers = set()
+        self._reopened = deque(maxlen=256)
 
     def operation_lock(self, slot_id):
         """Only call for a known live/historical slot; never wait under _lock."""
@@ -9321,18 +9497,33 @@ class ReservationAuthority:
             self._expire()
             return not any(r.state in ("pending", "claimed") for r in self._records.values())
 
-    def close_if_empty(self):
-        """Stop admission atomically with the final empty-reservation check."""
+    @property
+    def _closing(self):
+        return bool(self._closers)
+
+    def close_if_empty(self, closer=None):
+        """Stop admission atomically with the final empty-reservation check.
+
+        Overlapping stops each close it under their own ``closer``. One that
+        already reopened is over: its delayed close must not apply.
+        """
         with self._lock:
             if not self.is_empty() or getattr(self, 'cleanup_pending', lambda: False)():
                 return False
-            self._closing = True
+            if closer is not None and closer in self._reopened:
+                return False
+            self._closers.add(closer)
             return True
 
-    def reopen(self):
-        """Undo close_if_empty when the stop that asked for it did not stop."""
+    def reopen(self, closer=None):
+        """Undo ``closer``'s close_if_empty when its stop did not stop.
+
+        Admission stays closed while another stop still holds it.
+        """
         with self._lock:
-            self._closing = False
+            self._closers.discard(closer)
+            if closer is not None:
+                self._reopened.append(closer)
 
     def restore_archive_authority(self, *, bridge_launch_id, game_launch_id, slot_id, token_hash):
         """Trusted archive loader only; old bindings never enter the live token index."""
@@ -9802,7 +9993,7 @@ RESET_FIELDS = {
     """.split()),
     'rewrite': frozenset("""
         _act_transactions _recent_command_nonces _input_results pending_commands
-        _restoration_invalidations _load_applied_receipts
+        _restoration_invalidations _load_applied_receipts _rewind_landings
     """.split()),
     'replace': frozenset("""
         _active_action_nonce _last_settled_action_nonce _last_settled_at _post_settle_events
@@ -9836,7 +10027,7 @@ RESET_FIELDS = {
         _event_ingest_lock _shim_delivery_lock _last_shim_command_poll_at
         _generation_fence _generation_fence_lock auto_advance auto_advance_delay
         infer_endings _staged_closure _closure_published _log_write_lock _published_inventory
-        _last_lease_stamp _rewind_landings
+        _last_lease_stamp
     """.split()),
 }
 
@@ -16931,6 +17122,11 @@ def act_receipt_mode(record: dict[str, Any] | None, event: dict[str, Any], *, re
     return None
 
 
+def adjustment_awaits_frame(record: Mapping[str, Any]) -> bool:
+    """Only the nonce-owned frame can finish an executed slider's readback."""
+    return record.get("operation") == "adjust" and record.get("click_render_pending") is True
+
+
 def click_render_unconfirmed(record: dict[str, Any]) -> bool:
     """A button click ran and its rendered result is still unobserved."""
     return (
@@ -17180,7 +17376,8 @@ def decide_act_receipt(record: Mapping[str, Any], event: Mapping[str, Any], *, l
         updated["transaction_state"] = (
             "accepted" if receipt_event.get("execution_pending") else "applied"
         )
-        if not receipt_event.get("execution_pending") and had_pending_receipt:
+        if (not receipt_event.get("execution_pending") and had_pending_receipt
+                and not adjustment_awaits_frame(receipt_event)):
             if any(e.get("type") in ACTION_OUTCOME_EVENT_TYPES for e in updated.get("events", [])):
                 updated["settle_observed"] = True
                 updated["settle_observed_by"] = "execution_completed_after_output"
@@ -17334,10 +17531,10 @@ def release_idle_admission_record(record: dict[str, Any], *, now_mono: float, no
 
 
 def settle_transaction_record(record: dict[str, Any]) -> bool:
-    """Move *record* to ``settled`` (or fail an incomplete drag observation).
-
-    Returns True when *record* settled, False when drag observation failed.
-    """
+    """Settle a record, or fail observation of a superseded control."""
+    if adjustment_awaits_frame(record):
+        fail_click_observation_record(record, "completion_observation_superseded")
+        return False
     if record.get("operation") == "drag":
         if (
             record.get("drag_render_pending") is not False
@@ -17385,7 +17582,7 @@ def finalize_transaction_if_quiet(record: dict[str, Any], *, now_mono: float, no
         settled_at = observed_at + grace
         if settle_transaction_record(record):
             return True, "settled", settled_at
-        return True, "failed_drag", None
+        return True, "failed_click" if record.get("operation") == "adjust" else "failed_drag", None
     if record.get("gate_released"):
         return False, None, None
     alive = shim_heartbeat_alive(shim_seen_at, now_mono=now_mono, idle_ttl=idle_ttl)
@@ -17612,6 +17809,7 @@ def record_transaction_event(slot: Any, event: Mapping[str, Any], *, now_mono: f
             not record.get("settle_observed")
             and record.get("transaction_state") == "applied"
             and record.get("operation") != "drag"
+            and not adjustment_awaits_frame(record)
         ):
             record["settle_observed"] = True
             record["settle_observed_by"] = "attributed_state_change"
@@ -17711,7 +17909,9 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
     record = slot._act_transactions.get(nonce) if nonce else None
     if not record or record.get("operation") == "drag":
         return None
-    if not ended and record.get("transaction_state") != "applied":
+    if not ended and (record.get("transaction_state") != "applied" or adjustment_awaits_frame(record)):
+        # Unrelated screens and pending requests do not identify the rebuilt
+        # slider. apply_frame_readback clears the flag on the matching frame.
         return None
     render_floor = record.get("click_render_floor") or record.get("choice_render_floor")
     if screen is not None and render_floor is not None:
@@ -21390,8 +21590,26 @@ def reset_read_position(gap_cursor: int | None, held_min_seq: int | None=None) -
     return gap_cursor if gap_cursor > 0 else None
 
 
-def _timeline_history_row(event: dict[str, Any]) -> bool:
-    """Endings and lifecycle facts are history, kept across the agent's load."""
+def _watched_outcome(event: dict[str, Any], watches: dict[str, str]) -> str | None:
+    """Classify without consuming a watch. A load success needs its own ready frame."""
+    if event.get("type") != "command_result":
+        return None
+    nonce = event.get("nonce")
+    watch = watches.get(nonce) if isinstance(nonce, str) else None
+    if (not isinstance(watch, str) or watch.partition(_RECEIPT_SHOWN)[0] != event.get("command")
+            or (event.get("command") == "load" and event.get("success") is True)):
+        return None
+    if action_verdict(event).kind not in {"pending", "unconfirmed"}:
+        return "final"
+    if _receipt_final_unconfirmed(event) and not watch.endswith(_RECEIPT_SHOWN):
+        return "provisional"
+    return None
+
+
+def _timeline_history_row(event: dict[str, Any], watches: dict[str, str] | None = None) -> bool:
+    """Preserve history and outstanding command outcomes across same-stream loads."""
+    if watches and _watched_outcome(event, watches):
+        return True  # A foreign action may park it. Tag only at delivery.
     # (intra-package import stripped by build)
     pass
     return event.get("type") == ENDING_ROW_TYPE or event.get("type") in LIFECYCLE_ROW_TYPES
@@ -21723,7 +21941,7 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
                 int(e.get("_seq", 0) or 0)
                 for e in prefetched_events
                 if 0 < int(e.get("_seq", 0) or 0) < boundary
-                and not _timeline_history_row(e)
+                and not _timeline_history_row(e, saved_watches)
                 and not e.get("late_command_result")
                 and not client._abandoned_row_was_delivered(e)
             }
@@ -21757,7 +21975,7 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
             restored_held = [
                 e for e in prefetched_events
                 if 0 < int(e.get("_seq", 0) or 0) < boundary
-                and (_timeline_history_row(e) or e.get("late_command_result") or e.get("event_gap"))
+                and (_timeline_history_row(e, saved_watches) or e.get("late_command_result") or e.get("event_gap"))
             ]
             delivered_keys = [key for key in delivered_action_events if key[1] < boundary]
             # Story fetched but parked for the next wait is unread too;
@@ -22935,22 +23153,15 @@ def compute_late_command_receipt_tags(events: Iterable[dict[str, Any]], *, pendi
             restored = event.get("command_nonce")
             if isinstance(restored, str) and updated_watches.get(restored) == "load":
                 updated_watches.pop(restored, None)
-        watch = updated_watches.get(nonce) if isinstance(nonce, str) else None
-        if (
-            event.get("type") == "command_result"
-            and isinstance(watch, str)
-            and not (event.get("command") == "load" and event.get("success") is True)
-            and watch.partition(_RECEIPT_SHOWN)[0] == event.get("command")
-        ):
-            if action_verdict(event).kind not in {"pending", "unconfirmed"}:
-                event = dict(event, late_command_result=True)
+        outcome = _watched_outcome(event, updated_watches)
+        if outcome:
+            event = dict(event, late_command_result=True)
+            if outcome == "final":
                 updated_watches.pop(nonce, None)
-            elif _receipt_final_unconfirmed(event) and not watch.endswith(_RECEIPT_SHOWN):
-                # A retired receipt whose outcome stays unknown (a partial
-                # save with recovery files) is reported once; the bridge
-                # may still accept a definitive correction, so keep watching.
-                event = dict(event, late_command_result=True)
-                updated_watches[nonce] = watch + _RECEIPT_SHOWN
+            else:
+                # A retired partial save is reported once. The bridge
+                # may still accept a definitive correction.
+                updated_watches[nonce] += _RECEIPT_SHOWN
         tagged.append(event)
     return tagged, clear_pending_load, updated_watches
 
@@ -23463,6 +23674,11 @@ def _record_wait_input(method):
                 record_direct_input(self, pending, decision)
         return reply
     return wait_for_reply
+
+
+# The bridge answers 410 both for a finished game and for a launch that expired unclaimed.
+ENDED_GAME_MESSAGE = (" has ended, or never connected and its launch expired. To play on, close any "
+                      "window it left open and launch it again, or ask the session that launched it.")
 
 
 class BridgeClient(ActionDeliveryOwnership):
@@ -24003,7 +24219,8 @@ class BridgeClient(ActionDeliveryOwnership):
     def _retain_after_load_boundary(self, boundary: int) -> None:
         """Keep held rows a load does not abandon; count the unread ones it does."""
         def keep(e):
-            return bool(e.get("late_command_result") or _timeline_history_row(e) or e.get("event_gap")
+            return bool(e.get("late_command_result") or e.get("event_gap")
+                        or _timeline_history_row(e, self._command_receipt_watches)
                         or (int(e.get("_seq", 0) or 0) >= boundary and not e.get("restored_snapshot")))
         self._note_abandoned_unread([e for e in self._prefetched_events if not keep(e)])
         self.retain_held_events(keep)
@@ -24356,6 +24573,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     failure["request_not_sent"] = True
             elif not getattr(req, "_vnflight_connected", False) and isinstance(exc.reason, OSError):
                 failure["reason"] = "bridge_unreachable"
+            elif isinstance(exc.reason, ConnectionError):
+                failure["reply_dropped"] = True
             return 0, failure
         except Exception as exc:
             if observation_superseded():
@@ -24373,6 +24592,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     failure["request_not_sent"] = True
             elif not getattr(req, "_vnflight_connected", False) and isinstance(exc, OSError):
                 failure["reason"] = "bridge_unreachable"
+            elif isinstance(exc, (ConnectionError, http.client.HTTPException)):
+                failure["reply_dropped"] = True  # Connected, then closed without a whole reply.
             return 0, failure
 
     def _mark_up(self) -> None:
@@ -24788,7 +25009,8 @@ class BridgeClient(ActionDeliveryOwnership):
                     # not dropped silently: the reader is told how many it
                     # did not get and where they are.
                     kept = [e for e in events if e.get("event_gap")
-                            or int(e.get("_seq", 0) or 0) >= floor or _timeline_history_row(e)]
+                            or int(e.get("_seq", 0) or 0) >= floor
+                            or _timeline_history_row(e, self._command_receipt_watches)]
                     kept_ids = {id(e) for e in kept}
                     # Truly skipped: unread story rows, never one an action's
                     # scoped read already showed; plus story parked for the
@@ -25934,7 +26156,7 @@ class BridgeClient(ActionDeliveryOwnership):
                 return WaitResult(events=all_events, transaction={
                     "transaction_state": "read_unavailable", "recovery_required": False,
                     "reason": "reservation_ended" if ended else "access_denied",
-                    "error": ("This reservation has ended; use its owner session for cleanup."
+                    "error": ("This game" + ENDED_GAME_MESSAGE
                               if ended else "This session is not authorized for the reservation. Provision the correct session."),
                     "http_status": self.last_http_status, "retry_safe": False})
             if transport_health(getattr(self, "_transport_status", {}))["aborts_inflight_waits"]:
@@ -27540,6 +27762,20 @@ class BridgeClient(ActionDeliveryOwnership):
                 ACTION_SUBMISSION.reset(token)
         if binding != (self.bridge_url, self.slot_prefix, self.credential):
             return result
+        # A recovery poll can have parked an interruption just before
+        # finding the definitive result. The caller gets the result now,
+        # so a later wait must not announce the superseded uncertainty.
+        if (self._prefetched_events and isinstance(result, dict)
+                and result.get("type") == "command_result" and result.get("nonce")
+                and result.get("command") == cmd_name):
+            # (intra-package import stripped by build)
+            pass
+            if action_verdict(result).kind not in {"pending", "unconfirmed"}:
+                self.retain_held_events(lambda row: not (
+                    row.get("late_command_result") and row.get("type") == "command_result"
+                    and row.get("command") == cmd_name and row.get("nonce") == result["nonce"]
+                    and _event_seq(row) <= _event_seq(result)
+                    and action_verdict(row).kind == "unconfirmed"))
         self._command_receipt_watches = update_command_receipt_watches(
             self._command_receipt_watches, cmd_name=cmd_name, args=args, result=result,
         )
@@ -29843,7 +30079,9 @@ def _load_config_with_error(
                 return None, f"{config_path}: {error}"
             return config, None
         except (ValueError, OSError) as exc:
-            return None, f"{config_path}: {exc}"
+            hint = (". In Windows paths write / or \\\\, not a single \\"
+                    if isinstance(exc, json.JSONDecodeError) and "escape" in exc.msg else "")
+            return None, f"{config_path}: {exc}{hint}"
     return None, None
 
 
@@ -30745,7 +30983,9 @@ def _expected_fingerprints(source: Path, always_on: bool) -> set:
         return set()
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     out = {hashlib.sha256(norm.encode("utf-8")).hexdigest()}
-    if always_on and _ALWAYS_ON_FROM in norm:
+    if always_on:
+        if _ALWAYS_ON_FROM not in norm:
+            return set()  # No file can be the patched form of this source.
         patched = norm.replace(_ALWAYS_ON_FROM, _ALWAYS_ON_TO, 1)
         out = {hashlib.sha256(patched.encode("utf-8")).hexdigest()}
     return out
@@ -36082,13 +36322,17 @@ def _pending_owns_story_interaction(pending: Any) -> bool:
     )
 
 
+def _annotation_suffix(row: dict) -> str:
+    return " \u2014 {}".format(row["annotation"]) if row.get("annotation") else ""
+
+
 def _json_button_summary(by_category: dict) -> dict:
     """JSON's per-category button summary: each row worded as text shows it."""
     summary = {}
     for category, rows in by_category.items():
         labels = []
         for row in rows:
-            label = row['label'] + _control_description_suffix(row)
+            label = row['label'] + _annotation_suffix(row) + _control_description_suffix(row)
             # INFO rows are information, never controls; text marks none.
             labels.append(_mark_disabled(label) if row.get('disabled') and category != 'info' else label)
         summary[category] = labels
@@ -36129,7 +36373,7 @@ def _format_pending_action_groups(
         if compact:
             parts = []
             for action in entries:
-                label = action.get("label", "?") + _control_description_suffix(action)
+                label = action.get("label", "?") + _annotation_suffix(action) + _control_description_suffix(action)
                 if item_is_disabled(action):
                     parts.append(_mark_disabled(label))
                 else:
@@ -37858,11 +38102,15 @@ def _format_wait_text_core(data: dict, fmt: str = "text", surface=None) -> dict:
         render_sections = []
         skip_screen_text_story = bool(
             data.get("_overlay_active") and data.get("_screen_texts"))
+        panel_lines = {line.strip() for text in data.get("_screen_texts") or () for line in str(text).splitlines()}
         for item in story:
             if (
                 skip_screen_text_story
                 and item.get("source") == "screen_text"
                 and not item.get("passive_overlay_snapshot")
+                # A closed page's text is not in the open panel.
+                and (not item.get("_screen_tags")
+                     or all(line.strip() in panel_lines for line in str(item.get("text") or "").splitlines()))
             ):
                 continue
             if _prompt_echo(item, pending):
@@ -46362,7 +46610,7 @@ def _run_public_tool_in_lane(ctx, name, params, handler):
             if (
                 isinstance(result, dict)
                 and (name in _OVERLAY_PRESENTATION_RESULT_TOOLS
-                     or (name in ("advance", "command") and isinstance(result.get("wait"), dict)))
+                     or (name in ("advance", "command", "rewind") and isinstance(result.get("wait"), dict)))
                 and result.get("requested_tool_was_run") is not False
             ):
                 # Nested waits may book rows, but the serialized composed
@@ -47243,30 +47491,9 @@ def _clear_stale_screen_text_for_current_decision(data: dict[str, Any], state_da
     """
     if modal_panel_open:
         return
-    # Native popup text has an owner independently of adapter overlay
-    # registration. Drop a closed popup's rows, never its still-live question.
-    live_prompts = state_data.get("_live_prompt_screens")
-    story = data.get("story")
-    if (
-        live_prompts is not None
-        and isinstance(story, list)
-        and (state_data.get("pending") or state_data.get("buttons"))
-    ):
-        story = [
-            item
-            for item in story
-            if not (
-                isinstance(item, dict)
-                and item.get("source") == "screen_text"
-                and item.get("_screen_tags")
-                and not item.get("passive_overlay_snapshot")
-                and not set(item["_screen_tags"]).intersection(live_prompts)
-            )
-        ]
-        if story:
-            data["story"] = story
-        else:
-            data.pop("story", None)
+    # A row that names its screen is story the shim sent once. Its screen may
+    # open and close before this decision, and no later read delivers the row
+    # again, so only unowned scrape text is stale here.
     if state_data.get("_overlay_active") or state_data.get("_screen_texts"):
         return
     if not (state_data.get("pending") or state_data.get("buttons")):
@@ -47281,7 +47508,7 @@ def _clear_stale_screen_text_for_current_decision(data: dict[str, Any], state_da
             isinstance(item, dict)
             and item.get("source") == "screen_text"
             and not item.get("passive_overlay_snapshot")
-            and not set(item.get("_screen_tags") or []).intersection(live_prompts or [])
+            and not item.get("_screen_tags")
         )
     ]
     if filtered:
@@ -47443,6 +47670,15 @@ _SCRIPT_STORY_MARKER = "_carries_script_story"
 
 def _result_carries_script_story(result: dict[str, Any]) -> bool:
     return bool(result.get(_SCRIPT_STORY_MARKER)) or _rendered_has_script_story(result)
+
+
+def _carries_once_sent_story(result: dict[str, Any]) -> bool:
+    """Script story, or a row that names its screen: that is sent once too, and
+    the screen may have closed, so no newer render repeats it."""
+    story = (result.get("_data") or {}).get("story")
+    return _result_carries_script_story(result) or any(
+        isinstance(row, dict) and row.get("_screen_tags") and str(row.get("text") or "").strip()
+        for row in (story if isinstance(story, list) else ()))
 
 
 def _merged_delivery_gaps(result: dict[str, Any], wait_result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -47802,28 +48038,15 @@ def _is_co_terminal_older_story_snapshot(previous_text: str, previous_sections: 
     """
     if not previous_text or not new_text:
         return False
-    # Identity evidence beats the text heuristic when the new story is made
-    # of individual story events: a looping scene replaying its closing
-    # lines arrives as new per-line occurrences, and withholding it lost the
-    # lines for good (the cursor had already moved past them). A
-    # reconstructed history snapshot arrives as one multi-line block, and
-    # its transport stamp can be newer than the delivered story, so it is
-    # still judged by the text heuristic below.
-    new_ids = set()
-    per_line_events = True
-    for section in new_sections or []:
-        if section.get("channel", "text") == "text":
-            new_ids |= section_identities(section)
-            if (
-                len([line for line in str(section.get("text") or "").splitlines() if line.strip()])
-                > 1
-            ):
-                per_line_events = False
-    if new_ids and per_line_events:
-        previous_ids = set()
-        for section in previous_sections or []:
-            previous_ids |= section_identities(section)
-        if not (new_ids & previous_ids):
+    # Reconstructed history may carry a new transport stamp, but arrives
+    # as a single multiline block. A multiline clue followed by separate
+    # occurrences is still a batch of events. Let the normal occurrence
+    # merger keep new rows and suppress only identities it already saw.
+    text_sections = [s for s in new_sections or [] if s.get("channel", "text") == "text"]
+    if len(text_sections) > 1 and any(section_identities(s) for s in text_sections):
+        return False
+    if len(text_sections) == 1 and section_identities(text_sections[0]):
+        if sum(bool(line.strip()) for line in str(text_sections[0].get("text") or "").splitlines()) <= 1:
             return False
 
     previous_lines = previous_text.splitlines()
@@ -47836,6 +48059,28 @@ def _is_co_terminal_older_story_snapshot(previous_text: str, previous_sections: 
     if overlap < 3 or overlap == len(new_lines):
         return False
     return sum(len(line.strip()) for line in new_lines[-overlap:]) >= 120
+
+
+def _carry_outage_note(result: dict[str, Any], newer: dict[str, Any]) -> None:
+    """Say that the newest read broke off; drop it once a later read worked."""
+    old, note = result.get("_outage_note"), newer.get("_outage_note")
+    if old and not note and (newer.get("ok") is False or newer.get("recovery_required")
+                             or newer.get("_state_unavailable")
+                             or (newer.get("_data") or {}).get("_state_unavailable")):
+        return  # That read failed too.
+    result.pop("_outage_note", None)
+    if old:
+        result.pop("_outage_reported", None)
+    warning = str(result.get("warning") or "")
+    if old and old in warning:
+        warning = " ".join(warning.replace(old, "").split())
+    if note:
+        result.update(_outage_reported=True, _outage_note=note)
+        warning = " ".join(filter(None, (warning, note)))
+    if warning:
+        result["warning"] = warning
+    elif old:
+        result.pop("warning", None)
 
 
 def _adopt_render(result: dict[str, Any], wait_result: dict[str, Any], *, merge_status: bool=True) -> None:
@@ -47881,6 +48126,7 @@ def _adopt_render(result: dict[str, Any], wait_result: dict[str, Any], *, merge_
         for record in carried
     ]
     wait_sections = _complete_story_sections(wait_result)
+    _carry_outage_note(result, wait_result)
     copy_presentation(result, wait_result)
     carried_as_list = isinstance(result.get("screen_text"), list)
     for key in keys:
@@ -48003,6 +48249,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
     carries current state; the game's own say/narration lines are occurrences
     and are never droppable.
     """
+    _carry_outage_note(result, wait_result)
     previous_consumed = _consumed_status(result)
     if wait_result.get("status"):
         result["status"] = _merge_status_output(result.get("status"), wait_result["status"])
@@ -48011,7 +48258,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
     # sequence) and consumed corrections travel like story.
     _carry_delivery_gaps(result, wait_result)
     _set_command_results(result, _merged_command_results(result, wait_result))
-    if not _rendered_has_script_story(wait_result):
+    if not _carries_once_sent_story(wait_result):
         return
     # JSON has structured story rows and no text section. They have already
     # been consumed/claimed just like rendered prose, so retain them too.
@@ -48021,7 +48268,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
             for row in wait_result.get("_story_rows", wait_result["story"])
             if isinstance(row, dict)
             and row.get("type") in ("dialogue", "narration", "say")
-            and row.get("source") != "screen_text"
+            and (row.get("source") != "screen_text" or row.get("_screen_tags"))
         ]
         if new_story:
             result["_story_rows"] = merge_story_rows(
@@ -48052,7 +48299,7 @@ def _keep_rejected_render_occurrences(result: dict[str, Any], wait_result: dict[
 def decide_settle_render_story_retention(result: dict[str, Any], newer: dict[str, Any], *, stale_scrape_risk: bool) -> tuple[bool, bool]:
     """Return ``(keep_story, previous_is_script_story)`` for ``_adopt_settle_render``."""
     has_previous_story = bool(str(result.get("text") or "").strip() or result.get("story"))
-    previous_is_script_story = _result_carries_script_story(result)
+    previous_is_script_story = _carries_once_sent_story(result)
     keep_story = has_previous_story and (
         previous_is_script_story
         or (not stale_scrape_risk and not _rendered_has_story_text(newer))
@@ -49491,7 +49738,7 @@ def _read_raw_state(ctx: HandlerContext, timeout: float):
         return None, dict(_unclaimed_reservation_result(ctx.client), _state_unavailable=True)
     if not raw and refused in (401, 403, 410):
         ended = refused == 410
-        message = ("This reservation has ended; use its owner session for cleanup." if ended else
+        message = ("This game" + ENDED_GAME_MESSAGE if ended else
                    "This session is not authorized for the reservation. Provision the correct session.")
         return None, {"ok": False, "error": message, "text": message,
                       "reason": "reservation_ended" if ended else "access_denied", "http_status": refused,
@@ -50662,7 +50909,13 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")
             and not out.get("error") and params.get("action_nonce") is None):
-        _add_title_guidance(out, data, screen.get("buttons"), drawn=screen.get("title_showing"))
+        if "wait" in out:
+            # The tail drain read a newer screen; describe that one.
+            shown = out.get("_data") if isinstance(out.get("_data"), dict) else {}
+            controls = shown.get("_title_controls")
+            _add_title_guidance(out, shown, controls, drawn=bool(controls))
+        elif isinstance(screen, dict):
+            _add_title_guidance(out, data, screen.get("buttons"), drawn=screen.get("title_showing"))
     if read_stopped_by:
         out["_wait_stop_reason"] = getattr(result, "stop_detail", None) or read_stopped_by
     if "_ended_by" not in out:
@@ -50707,6 +50960,12 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
                   bridge_outage_message(ctx, lead="The story above was read; then the bridge"))
         out["warning"] = (out["warning"] + " " + outage) if out.get("warning") else outage
         out["_outage_reported"] = True
+        out["_outage_note"] = outage
+    if (public and "_ended_by" not in out and not out.get("_title_boundary")
+            and not any(out.get(key) for key in ("warning", "pacing_guidance", "closure_note", "_interrupted"))
+            and not observation_unavailable):
+        # A settling action's own read ran out of time or met another action.
+        _mark_story_continuation(out, wait_deadline=True)
     _surface_transport_suspension(out, getattr(ctx.client, "_transport_status", None))
     if params.get("_include_events"):
         out["_diagnostic_events"] = list(result.events)
@@ -51279,6 +51538,9 @@ def _mark_rendered_receipt(ctx, result) -> None:
     nonce = transaction.get("action_nonce") or result.get("action_nonce")
     if not isinstance(nonce, str) or not nonce:
         return
+    label = transaction.get("resolved_label") or transaction.get("label")
+    if not (isinstance(label, str) and label):
+        return  # Nothing was printed: a later receipt may still name the choice.
     shown = getattr(ctx.client, "rendered_receipts", None)
     if not isinstance(shown, list):
         shown = []
@@ -52900,7 +53162,7 @@ def _adopt_settle_render(result: dict, newer: dict, *, stale_scrape_risk: bool) 
     result["wait"] = newer
     _merge_newer_render(result, newer, keep_story=keep_story)
     result[_SCRIPT_STORY_MARKER] = bool(
-        _rendered_has_script_story(newer)
+        _carries_once_sent_story(newer)
         or (keep_story and previous_is_script_story)
     )
 
@@ -57667,6 +57929,7 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
         idle_after_input = wait_result.pop("_input_idle", False)
         result["wait"] = wait_result
         _clear_input_confirm_alarm_after_progress(result, wait_result)
+        own_warning = result.get("warning")
         _merge_newer_render(result, wait_result, keep_story=False)
         if (wait_result.get("_outage_reported")
                 or wait_result.get("transaction_state") == "read_unavailable"
@@ -57677,7 +57940,7 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
                       "The bridge could not finish reading the story. ")
             note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
                 detail, tool_ref("wait", verb="Call"))
-            result["warning"] = " ".join(filter(None, (result.get("warning"), note)))
+            result["warning"] = " ".join(filter(None, (own_warning, note)))
             result["_outage_reported"] = True
         elif not wait_result.get("_interrupted"):
             if (_input_resolved_by_agent(result)
@@ -59117,6 +59380,10 @@ _HANDLERS: dict[str, Callable[[HandlerContext, dict], dict]] = {
 }
 
 
+_STREAM_REPLY_TOOLS = frozenset({"wait", "act", "state", "advance", "input_text", "recover_transport"})
+_MENU_PAGE_TOOLS = frozenset({"act", "wait", "advance", "back", "back_all", "load"})
+
+
 def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check=None) -> dict:
     """Dispatch one public tool call under a presentation ownership scope."""
     # (intra-package import stripped by build)
@@ -59136,8 +59403,10 @@ def handle_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check
         if "format" in params or normalized != fmt:
             params = dict(params, format=normalized)
     result = _dispatch_tool(ctx, name, params, admission_check=admission_check)
-    if name in ("act", "wait", "advance", "back", "back_all", "load"):
+    if name in _MENU_PAGE_TOOLS:
         _name_menu_page_controls(ctx, result)
+    if isinstance(result, dict):
+        result.pop("_menu_page_checked", None)
     return finalize_action_result(result)
 
 
@@ -59158,12 +59427,14 @@ def _name_menu_page_controls(ctx: HandlerContext, result: object) -> None:
         return
     hint = act_story_handback_hint()
     warning = result.get("warning") if isinstance(result.get("warning"), str) else ""
-    if hint not in warning:
+    if hint not in warning or result.get("_menu_page_checked"):
         return
     rows = (result.get("_data") or {}).get("buttons") or ()
     if not any(isinstance(row, dict) and str(row.get("screen") or "") in _GAME_MENU_PAGE_SCREENS
                for row in rows):
         return
+    # One answer per reply: pictures may already be prepared with it.
+    result["_menu_page_checked"] = True
     try:
         code, raw = ctx.client._get("/context", timeout=1.0)
     except Exception:
@@ -59272,7 +59543,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
                 return refused
         # The tools that return story release images. A raw save/load command
         # runs the named tool's handler, so it releases what that tool does.
-        routed = arguments['name'] if name == 'command' and (arguments or {}).get('name') in {'save', 'load'} else name
+        routed = arguments['name'] if name == 'command' and (arguments or {}).get('name') in {'save', 'load', 'rewind'} else name
         visual = getattr(context, 'visual_delivery', None) if routed in {
             'act', 'wait', 'state', 'input_text', 'advance', 'back', 'back_all',
             'load', 'rewind', 'replay', 'drag', 'adjust'} else None
@@ -59355,6 +59626,11 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
                     # Outage/recovery wording is finalized below, after the lane exits.
                     # Leave optional images unread rather than cache an earlier verdict.
                     return final
+                # The prepared reply is sent as is: finish its wording first.
+                if name in _STREAM_REPLY_TOOLS:
+                    _finish_stream_reply(context, final)
+                if name in _MENU_PAGE_TOOLS:
+                    _name_menu_page_controls(context, final)
                 return visual.attach(context, final, visual_scope, arguments, boundary=visual_boundary,
                                      tool_name=name, save=save)
             # (intra-package import stripped by build)
@@ -59387,7 +59663,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         nonce = result.get("action_nonce") or (result.get("transaction") or {}).get("action_nonce")
         result["warning"] = bridge_outage_message(ctx, refused=False) + (
             " Then continue with {}.".format(_wait_ref(nonce)) if nonce else "")
-    if name in ("wait", "act", "state", "advance", "input_text", "recover_transport"):
+    if name in _STREAM_REPLY_TOOLS:
         _finish_stream_reply(ctx, result)
     return result
 
@@ -61887,8 +62163,10 @@ def run_server(
         except ImportError:
             CallToolRequest = None
     except ImportError:
-        print("Error: 'mcp' package required. Install with: pip install mcp",
-              file=sys.stderr)
+        Server = None
+    if not hasattr(Server, "list_tools"):  # Absent, or a 2.x release.
+        print("Error: MCP mode needs the 'mcp' package, version 1.x. Install it with: "
+              'python -m pip install "mcp>=1.26,<2"', file=sys.stderr)
         sys.exit(1)
 
     import atexit
@@ -61919,7 +62197,12 @@ def run_server(
     if bridge_url is None and session_file is None:
         runtime, owned_client, owned_bridge, owned_process_record = create_private_runtime(_find_free_port())
     else:
-        runtime = open_session(bridge_url=bridge_url, session_file=session_file, principal="agent")
+        try:
+            runtime = open_session(bridge_url=bridge_url, session_file=session_file, principal="agent")
+        except FileNotFoundError:
+            raise CredentialError("Session file not found: {}. Create one with `delegate <game> "
+                                  "--out-session-file <path>` and check VNFLIGHT_SESSION_ENVELOPE.".format(
+                                      session_file or os.environ.get("VNFLIGHT_SESSION_ENVELOPE"))) from None
     bridge_url = runtime.binding.bridge_url
     try:
         if slot is not None:
@@ -61968,7 +62251,10 @@ def run_server(
         if inventory is None:
             # (intra-package import stripped by build)
             pass
-            status = probe_bridge(_owned_client_ref[0].bridge_url)
+            try:
+                status = _probe_patiently(_owned_client_ref[0].bridge_url)
+            except BridgeUnanswered:
+                status = None  # Private to this session, which has no game left on it.
             if status is None or status["bridge_launch_id"] != _owned_client_ref[0].credential.binding.bridge_launch_id:
                 inventory = []  # Games were cleaned above; signal only the old owned process.
         if inventory is None or inventory:
@@ -62184,6 +62470,13 @@ def run_server(
                            not_applied=True, retry_safe=True, message=message)
         return None
 
+    def _stop_left_game_bound(result):
+        """A game is still bound: the receipt names another, or its own end is unconfirmed."""
+        bound = getattr(getattr(client.credential, "binding", None), "game_launch_id", None)
+        stopped = result.get("game_launch_id")
+        return bool(client.slot_prefix and bound
+                    and (stopped != bound or result.get("cleanup_unconfirmed") is True))
+
     def _cancelled_refresh_step():
         """What clears the barrier with the tools this server offers."""
         if "state" in active_tool_names:
@@ -62220,7 +62513,7 @@ def run_server(
                     owned.refresh()
                     if args.get("url") and credential_bridge_url(args["url"]) != owned.binding.bridge_url:
                         raise ValueError("Bridge target conflicts with the selected session")
-                    status = probe_bridge(owned.binding.bridge_url)
+                    status = _probe_or_none(owned.binding.bridge_url)
                     if not status or status["bridge_launch_id"] != owned.binding.bridge_launch_id:
                         raise ValueError("The private bridge is unavailable or has changed.")
                     return {"ok": True, "bridge_url": owned.binding.bridge_url, "bridge_up": True,
@@ -62254,8 +62547,13 @@ def run_server(
                     if rows is None and peer is _owned_client_ref[0] and _owned_process_ref[0] is not None:
                         # (intra-package import stripped by build)
                         pass
-                        status = probe_bridge(peer.bridge_url)
-                        if status is None or status["bridge_launch_id"] != peer.credential.binding.bridge_launch_id:
+                        try:
+                            status = _probe_patiently(peer.bridge_url)
+                            gone = (status is None or status["bridge_launch_id"]
+                                    != peer.credential.binding.bridge_launch_id)
+                        except BridgeUnanswered:
+                            gone = False  # Silent is not gone: refused below.
+                        if gone:
                             # Our private bridge disappeared. Its session still
                             # owns any games it started: require explicit stop
                             # for those, but allow an empty session to recover.
@@ -62517,7 +62815,7 @@ def run_server(
                     _state["game"] = arguments.get("game_id")
                 with _cancelled_replies_lock:
                     _cancelled_replies.append(dict(
-                        tool=name, source=source, result=public.model_dump(mode="json"),
+                        tool=name, source=source, result=public.model_dump(mode="json", by_alias=True, exclude_none=True),
                         format=call_format(name, arguments, output_format)))
             finally:
                 with _cancelled_replies_lock:
@@ -62543,9 +62841,11 @@ def run_server(
         # A bridge_connect that changed nothing (including our own session) is
         # not lifecycle recovery and must not skip the fresh state read. A
         # launch binds a new game: the old game's barrier does not carry over.
+        # Nor does a stop that detached it; a stop of another game keeps it.
         recovered_binding = (
             isinstance(result, dict) and result.get("ok") is True
-            and (name in ("stop", "launch") or (name == "bridge_connect"
+            and (name == "launch" or (name == "stop" and not _stop_left_game_bound(result))
+                 or (name == "bridge_connect"
                  and not result.pop("_binding_preserved", False) and any(
                 (arguments or {}).get(key) for key in ("start", "url", "session_file")))))
         # A terminal state reply is the current state too: no surface is left
@@ -62754,9 +63054,10 @@ def run_server(
                     # Keep the recovered blocks in their order, so each
                     # picture stays next to the lines it belongs to.
                     content = [ImageContent(**part) if part.get("type") == "image"
-                               else TextContent(type="text", text=part.get("text", ""))
+                               else TextContent(**part)
                                for part in prior_content]
-                    if content and content[0].type == "text":
+                    # A caption's own mark must not cover the header.
+                    if content and content[0].type == "text" and not content[0].meta:
                         content[0] = TextContent(type="text", text=header + "\n" + content[0].text)
                     else:
                         content.insert(0, TextContent(type="text", text=header + "\n"))
@@ -68089,11 +68390,14 @@ class SlotManager:
             self.slots[slot_id] = gs
             self.slot_to_game[slot_id] = game_id
             self._refresh_game_mapping_locked(game_id)
-        result = self.authority.claim(headers, game_launch_id=identity, game_id=game_id,
-            game_pid=pid, effect=publish)
+        # publish() runs under the authority's lock and edits the slot maps.
+        # Take the manager's lock first, the order every other path uses.
+        with self._lock:
+            result = self.authority.claim(headers, game_launch_id=identity, game_id=game_id,
+                game_pid=pid, effect=publish)
+            gs = self.slots[result["slot_id"]]
         # A reload claims the same reservation without replacing its transcript or
         # retained commands. Its fresh poller must not inherit a suspended outbox.
-        gs = self.slots[result["slot_id"]]
         with gs._lock:
             if gs._shim_transport.claim(shim_instance, body.get("replaces")):
                 gs._shim_timeline_serial = None
@@ -69955,7 +70259,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._durability_ticket = getattr(ticket, 'predecessor', None)
 
     def _credential_dispatch(self, method):
-        for field in ("_authorized_slot_snapshot", "_credential_response", "_credential_body", "_reading_archive", "_after_operation", "_durability_ticket", "_dispatch_lease", "_dispatch_handoff"):
+        for field in ("_access", "_authorized_slot_snapshot", "_credential_response", "_credential_body", "_reading_archive", "_after_operation", "_durability_ticket", "_dispatch_lease", "_dispatch_handoff"):
             self.__dict__.pop(field, None)
         if not self._request_allowed():
             return
@@ -70131,7 +70435,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             logging.getLogger(__name__).exception("Bridge credential dispatch failed")
             # An internal error does not mean the bridge vanished, nor prove
             # that a write was rejected. Keep clients on the nonce lookup path.
-            route, current, _ = self._resolve_slot()
+            # Before authorization there is no slot to look up.
+            route, current, _ = (self._resolve_slot() if hasattr(self, "_access")
+                                 else (self._route, None, None))
             if current is not None and current.lifecycle == SlotLifecycle.FAULTED:
                 outcome = AdmissionOutcome.for_exception(
                     current.request_kind(route, getattr(self, '_credential_body', None)),
@@ -70499,14 +70805,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
             # stop --bridge-only closes admission atomically with its final
             # emptiness check (the idle shutdown's rule), and reopens it if
             # the stop then fails.
-            if body not in ({"operation": "close"}, {"operation": "reopen"}):
+            # ``stop_id`` names the stop: a repeated close is the same close,
+            # and a failed stop never undoes another's.
+            stop_id = body.get("stop_id")
+            if (set(body) - {"operation", "stop_id"} or body.get("operation") not in ("close", "reopen")
+                    or not (stop_id is None or (isinstance(stop_id, str) and 0 < len(stop_id) <= 64))):
                 self._respond_error(400, 'invalid_payload', "operation must be close or reopen")
                 return
             if body["operation"] == "close":
                 with self.server.slots._lock:
-                    closed = self.server.slots.is_empty() and authority.close_if_empty()
+                    closed = self.server.slots.is_empty() and authority.close_if_empty(stop_id)
             else:
-                authority.reopen()
+                authority.reopen(stop_id)
                 closed = False
             self._respond_json({"closed": bool(closed)})
             return
@@ -71475,11 +71785,30 @@ def _replace_installed_script(source: Path, target: Path, *, always_on=False) ->
             pass  # Keep the original installation error; never mask it.
 
 
+def _launch_path_problem(entry, games_dir) -> Optional[str]:
+    """A launch command that names a missing executable, as launch reports it."""
+    # (intra-package import stripped by build)
+    pass
+    # (intra-package import stripped by build)
+    pass
+    command = entry.get("launch") if isinstance(entry, dict) else None
+    parts = _parse_launch_cmd(command) if isinstance(command, str) else []
+    if not parts or not re.search(r"[\\/]", parts[0]) or re.match(r"[A-Za-z][A-Za-z0-9+.-]+:", parts[0]):
+        return None
+    path = (Path(games_dir) if games_dir else _find_project_root()) / parts[0]
+    if path.exists():
+        return None
+    return (f"Launch executable not found: '{path}'. Check the launch path in {CONFIG_FILENAME}, "
+            "and quote a path that contains spaces.")
+
+
 def _install_script_set(replacements, obsolete, *, generated=()) -> None:
     """Prepare all files first; roll back changes on errors or interruption.
 
     This is not a crash-atomic directory transaction. Keep backups if rollback
     itself fails, and name them in the error rather than claiming success.
+    Obsolete adapters may be the player's own files: a successful install
+    keeps their copies and prints where they are.
     """
     temporary, backups, prepared, changed = set(), {}, [], []
 
@@ -71549,18 +71878,14 @@ def _install_script_set(replacements, obsolete, *, generated=()) -> None:
             except OSError:
                 pass  # Preserve the primary error and leave recoverable staging.
         if retained is not None:
-            if committed:
-                for backup in backups.values():
-                    if backup is not None and backup.parent == retained:
-                        try:
-                            _discard_install_temporary(backup)
-                        except OSError:
-                            pass  # Keep and report anything we could not remove.
             # Nonrecursive: never remove recovery files, even after a failed install.
             try:
                 retained.rmdir()
             except OSError:
-                print("  Adapter recovery backups retained at: {}".format(retained), file=sys.stderr)
+                if committed:
+                    print("  Moved obsolete adapters to: {}".format(retained))
+                else:
+                    print("  Adapter recovery backups retained at: {}".format(retained), file=sys.stderr)
 
 
 def cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> int:
@@ -71642,6 +71967,8 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
                        f'Add it under "games" in {CONFIG_FILENAME} (see docs/USER.md, The config '
                        "file), or pass the game's project directory.")
         elif not problem:
+            problem = _launch_path_problem(config["games"][game_id], games_dir)
+        if not problem:
             problem = (f"Could not locate the installation of '{game_id}'. Set "
                        '"game_dir": "<the folder that contains game/>" for '
                        f"'{game_id}' in {CONFIG_FILENAME}.")
@@ -71904,7 +72231,7 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
                 print(f"  [mod]   {mod_target_name}  ({status})  <-- {mod_label}")
 
         for obsolete in obsolete_adapters:
-            print(f"  [remove] {obsolete.name} (adapter no longer configured)")
+            print(f"  [remove] {obsolete.name} (adapter no longer configured; a backup is kept beside game/)")
 
         if always_on:
             print(_dim("\n  The shim will be patched to always-on mode."))
@@ -71983,7 +72310,12 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
             (target_game_dir / INSTALL_RECEIPT_NAME,
              receipt_bytes)])
     except Exception as exc:
-        print(_red(f"Installation failed: {exc}"))
+        if isinstance(exc, PermissionError):
+            print(_red(f"Installation failed: cannot replace {exc.filename2 or exc.filename or target_game_dir}. "
+                       "Close the game (and anything else using it), check that you may write there, "
+                       f"then run install-shim {display_id} again."))
+        else:
+            print(_red(f"Installation failed: {exc}"))
         return 1
     if not shim_up_to_date:
         print(_green(f"  + Installed vnflight.rpy"))
@@ -72005,7 +72337,7 @@ def _cmd_install_shim(args: argparse.Namespace, client_state: ClientState) -> in
         print(_dim("\nNote: The shim is only active when VNFLIGHT_ENABLED=1 is set."))
         print(
             _dim(
-                "  For GOG or platforms without env-var support, re-run with --always-on."
+                "  For games that Steam, GOG Galaxy or another launcher starts, re-run with --always-on."
             )
         )
 
@@ -72370,7 +72702,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--always-on",
         action=argparse.BooleanOptionalAction, default=None,
-        help="Patch the shim to be always enabled (for GOG/platforms without env-var support)",
+        help="Patch the shim to be always enabled (for games that Steam, GOG Galaxy or another launcher starts)",
     )
     p_install.add_argument(
         "--no-mods",
@@ -73367,7 +73699,7 @@ def _access_denied_error(args: argparse.Namespace, session: Any) -> int:
     detail = getattr(session, "last_http_error", None)
     detail_part = f" Bridge said: {detail}" if detail else ""
     ended = getattr(session, "last_http_status", None) == 410
-    msg = (f"Reservation ended for {slot_part}; use its owner session for cleanup."
+    msg = (f"The game in {slot_part}{ENDED_GAME_MESSAGE}"
            if ended else f"Access denied for {slot_part}; use a provisioned --session-file for this reservation.")
     msg += detail_part
     _output(
@@ -73411,7 +73743,7 @@ def _config_warnings(config: Optional[dict], games_dir: Optional[str]) -> list:
             warnings.append(
                 f"{MODS_MANIFEST_KEY}: '{raw}' does not exist; point it at an "
                 "adapter manifest.json (fetch-mods downloads one) or remove "
-                "the key. See docs/USER.md, Adapters."
+                "the key. See docs/REFERENCE.md, Adapters."
             )
     return warnings
 
@@ -74731,7 +75063,8 @@ def cmd_choices(args: argparse.Namespace, client_state: ClientState) -> int:
     if (result.get("_data") or {}).get("_state_unavailable") and not _bridge_is_up(session):
         return _bridge_unreachable_error(args, session)
     visible = {key: value for key, value in result.items()
-               if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason"}}
+               if key in {"pending", "buttons", "controls", "closed_sections", "overlay_note", "error", "reason",
+                          "timed_choice", "timer_guidance", "pacing_guidance", "binding_guidance"}}
     if result.get("stream_closed"):
         # Keep state's terminal wording or its instruction to drain final lines.
         visible = result
@@ -75040,7 +75373,7 @@ def cmd_cmd(args: argparse.Namespace, client_state: ClientState) -> int:
             "command": name})
     values = _parse_cmd_args(args.command_args, command=name) if args.command_args else {}
     if name == "inventory_modify" and "action" in values:
-        values = {"changes": [{"action": values.pop("action"), "item": values.pop("item", "")}]}
+        values = {"changes": [dict(values, item=values.get("item", ""))]}
     if name == "stats_modify" and "changes" not in values:
         values = {"changes": values}
     params = {"name": name, "args": values}

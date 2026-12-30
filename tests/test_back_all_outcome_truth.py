@@ -219,11 +219,11 @@ def test_real_executed_back_failure_preserves_execution_truth_and_recovery():
     state = dict(phase="executed", instance_id="game", reset_generation=0,
                  action=action, nonce="executed-close")
     runtime = NS(_vnf_back_pending=state, _vnf_native_action_queue=action)
-    def enqueue(path, event, **kwargs):
+    def enqueue(event, **kwargs):
         events.append(dict(event))
         return object()
     ns = load_shim_functions("_vnf_publish_back_result", namespace={
-        "_vnf_runtime": runtime, "_vnf_client": NS(_queue_post=enqueue),
+        "_vnf_runtime": runtime, "_vnf_client": NS(push_event=enqueue),
         "_vnf_remember_command_result": lambda *a: None,
     })
     ns["_vnf_publish_back_result"](False, "Successor frame did not settle")

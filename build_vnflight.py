@@ -773,15 +773,20 @@ def sync_shim_target_matching() -> None:
 
 
 def check_artifacts(output: Path = DEFAULT_OUTPUT, shim_output: Path = SHIM_OUTPUT,
-                    *, single_file: bool = False) -> list[str]:
+                    *, single_file: bool = False, check_shim: bool = True,
+                    check_dist: bool = True) -> list[str]:
     """Read-only staleness check for vnflight.rpy and dist/ artifacts."""
     stale: list[str] = []
-    expected_shim_bytes = assemble_shim(SHIM_DIR).encode("utf-8")
-    if not shim_output.is_file():
+    expected_shim_bytes = assemble_shim(SHIM_DIR).encode("utf-8") if check_shim else b""
+    if not check_shim:
+        pass
+    elif not shim_output.is_file():
         stale.append(f"{shim_output} (missing)")
     elif shim_output.read_bytes() != expected_shim_bytes:
         stale.append(f"{shim_output} (out of date with src/shim/ or src/vnflight/target_matching.py)")
 
+    if not check_dist:
+        return stale
     runtime_bytes, entry_bytes = _build_artifact_bytes()
     if single_file:
         if not output.is_file() or output.read_bytes() != runtime_bytes:
@@ -824,8 +829,15 @@ def main() -> None:
     output = Path(args.output)
     shim_output = Path(args.shim_output) if args.shim_output else SHIM_OUTPUT
 
+    # Only update root vnflight.rpy on default builds or when --shim-output is explicitly requested,
+    # so test invocations like `--output <tmp>/vnflight_check.py` stay read-only on the checkout.
+    builds_shim = bool(args.shim_only or args.shim_output
+                       or (not args.single_file and output.resolve() == DEFAULT_OUTPUT.resolve()))
+
     if args.check:
-        stale = check_artifacts(output, shim_output, single_file=args.single_file)
+        # Check what the same command without --check would write.
+        stale = check_artifacts(output, shim_output, single_file=args.single_file,
+                                check_shim=builds_shim, check_dist=not args.shim_only)
         if stale:
             print("Stale generated artifact(s):", file=sys.stderr)
             for item in stale:
@@ -840,9 +852,7 @@ def main() -> None:
         print(f"Built shim {shim_output}.", file=sys.stderr)
         return
 
-    # Only update root vnflight.rpy on default builds or when --shim-output is explicitly requested,
-    # so test invocations like `--output <tmp>/vnflight_check.py` stay read-only on the checkout.
-    if args.shim_output or (not args.single_file and output.resolve() == DEFAULT_OUTPUT.resolve()):
+    if builds_shim:
         shim_output.parent.mkdir(parents=True, exist_ok=True)
         build_shim(shim_output)
 

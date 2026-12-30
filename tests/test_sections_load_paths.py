@@ -4,7 +4,7 @@ import sys
 import time
 
 import pytest
-from credential_helpers import provision
+from credential_helpers import provision, publish_shim_event
 from test_command_eviction_http import cli_environment
 from test_handlers import _scraped_button_state
 from test_input_retirement_http import bridge, shim
@@ -37,7 +37,7 @@ def complete_load(peer, game):
              screen_content=dict(screens=["chooser"], texts=[], buttons=game["screen_buttons"]),
              game_state=game, pending_request=None),
     ]:
-        assert shim(peer, "POST", "event", event)[0] == 200
+        publish_shim_event(peer, event)
 
 
 @pytest.mark.parametrize("fmt", ["text", "json"])
@@ -70,7 +70,7 @@ def test_load_wait_compares_to_the_screen_just_delivered(bridge, tmp_path, rebin
     peer = provision(bridge, "synthetic-game")
     environment = cli_environment(peer, tmp_path / "agent")
     before = frame()
-    assert shim(peer, "POST", "event", dict(before, type="game_state"))[0] == 200
+    publish_shim_event(peer, dict(before, type="game_state"))
     code, before_page = run(environment, tmp_path, "state")
     assert code == 0 and "LIST (closed)" in before_page
     # Hold the CLI at a real scheduling boundary after printing and saving
@@ -109,7 +109,7 @@ raise SystemExit(cli.main())
                 if row["label"] == "Gamma":
                     row.update(id="replacement", actions=["Jump"])
             after = _scraped_button_state(changed)["game_state"]
-        assert shim(peer, "POST", "event", dict(after, type="game_state"))[0] == 200
+        publish_shim_event(peer, dict(after, type="game_state"))
         (tmp_path/"continue").touch()
         out, err = proc.communicate(timeout=10)
         assert proc.returncode == 0, out + err

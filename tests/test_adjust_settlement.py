@@ -97,3 +97,50 @@ def test_render_timeout_finishes_readback_as_unavailable_without_denial_of_execu
 def test_readback_schema_rejects_invalid_or_execution_metadata(change):
     assert shim_payload_error(dict(adjustment_readback=readback())) is None
     assert shim_payload_error(dict(adjustment_readback=readback(**change)))
+
+
+@pytest.mark.parametrize("activity", ["before", "after", "screen", "pending"])
+@pytest.mark.parametrize("frame", [True, False])
+def test_adjustment_waits_for_its_readback_despite_other_activity(monkeypatch, activity, frame):
+    now = fake_clock(monkeypatch)
+    p = scenario()
+    p.admit()
+    if activity == "before":
+        p.event("notification", text="Power changed")
+    p.final(click_render_pending=True, operation="adjust", interaction_type="adjust",
+            control_id="input:power", units="adjustment_position", requested_value=60,
+            applied_value=60, readback_status="pending")
+    if activity == "after":
+        p.event("notification", text="Power changed")
+    elif activity == "screen":
+        p.screen(4, interaction_serial=42)
+    elif activity == "pending":
+        p.game.set_pending_request(dict(type="choice_request", id="next", choices=["Continue"]))
+    now[0] += 6
+    tx = p.game.get_action_transaction("one")
+    assert tx["transaction_state"] == "applied"
+    assert tx["click_render_pending"] and tx["readback_status"] == "pending"
+    if frame:
+        p.screen(click_completed_nonce="one", adjustment_readback=readback(observed_value=55))
+    now[0] += 9
+    tx = p.game.get_action_transaction("one")
+    assert not tx["click_render_pending"]
+    assert tx["requested_value"] == tx["applied_value"] == 60
+    if frame:
+        assert tx["transaction_state"] == "settled"
+        assert tx["observed_value"] == 55 and tx["readback_status"] == "observed"
+    else:
+        assert tx["transaction_state"] == "failed"
+        assert tx["reason"] == "click_render_unconfirmed" and tx["observation_unconfirmed"]
+        assert tx["readback_status"] == "unavailable" and "observed_value" not in tx
+        assert tx["execution_applied"] and not tx["retry_safe"]
+
+
+def test_load_superseding_pending_adjustment_preserves_uncertain_readback(monkeypatch):
+    fake_clock(monkeypatch)
+    p = begin()
+    p.game.push_event(dict(type="game_resumed", reason="load", restore_id="restore"))
+    tx = p.game.get_action_transaction("one")
+    assert tx["transaction_state"] == "failed"
+    assert tx["readback_status"] == "unavailable" and not tx["click_render_pending"]
+    assert tx["execution_applied"] and tx["applied_value"] == 60 and not tx["retry_safe"]

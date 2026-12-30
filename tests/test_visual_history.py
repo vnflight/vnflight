@@ -65,7 +65,7 @@ def test_title_capture_follows_published_narration_across_timeline_reset(new_sto
     runtime = NS(timeline_serial=1, last_story=None)
     ns.update(_VNF_NATIVE_DICT_TYPE=dict, _vnf_runtime=runtime,
               _vnf_presented_say=lambda: None, _VNF_CONTROL_EXCEPTIONS=(),
-              _vnf_story_edit_metadata=lambda event, parent: None)
+              _vnf_story_edit_metadata=lambda event, parent, allow_edit: None)
     publisher = next(n for n in parse_shim_python().body
                      if isinstance(n, ast.FunctionDef) and n.name == '_vnf_publish_story_event')
     exec_shim_nodes([publisher], ns)

@@ -276,10 +276,12 @@ def _vnf_rendered_text_tokens(widget):
         return getattr(widget, "tokens", None)
     return None
 
-def _vnf_text_tokens_markup(tokens):
+def _vnf_text_tokens_markup(tokens, icon_labels=False):
     """Preserve TEXT as literal text and TAG as markup; never stringify images."""
     support = renpy.text.textsupport
     pieces = []
+    displayable = getattr(support, "DISPLAYABLE", None)
+    after_image = False
     for kind, text in tokens:
         if kind == support.TEXT:
             pieces.append(_vnf_text(text).replace(u"{", u"{{"))
@@ -288,7 +290,12 @@ def _vnf_text_tokens_markup(tokens):
         elif kind == support.TAG:
             if text == "_end":
                 break  # The native layout hides everything after this cut.
+            if after_image and text == "alt":
+                # Text.get_displayables replaced the image tag. Restore
+                # only its position for the adjacent icon label below.
+                pieces.append(u"{image=}")
             pieces.append(u"{" + _vnf_text(text) + u"}")
+        after_image = icon_labels and displayable is not None and kind == displayable
     return u"".join(pieces)
 
 def _vnf_apply_custom_text_tags(tokens):
@@ -307,7 +314,7 @@ def _vnf_apply_custom_text_tags(tokens):
 def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, transforms=True):
     value = _vnf_text(value)
     if tokens is not None:
-        value = _vnf_text_tokens_markup(tokens)
+        value = _vnf_text_tokens_markup(tokens, icon_labels=not dialogue)
     else:
         if dialogue and "{done" in value:
             # Dialogue pauses/cuts are processed before custom text tags.
@@ -324,7 +331,7 @@ def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, 
                 if not (safe or bool(getattr(config, "safe_text", False))):
                     raise
                 raw_tokens = [(support.TEXT, value)]
-            value = _vnf_text_tokens_markup(_vnf_apply_custom_text_tags(raw_tokens))
+            value = _vnf_text_tokens_markup(_vnf_apply_custom_text_tags(raw_tokens), icon_labels=not dialogue)
     if safe or bool(getattr(getattr(renpy, "config", None), "safe_text", False)):
         # Native safe text draws an unknown tag's CONTENT as literal text
         # (without braces). Use the engine's own tag registry/tokenizer,
@@ -360,7 +367,7 @@ def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, 
                 return "{{"
             if _vnf_alt_re.sub(r"\{[^{}]*\}", "", match.group(3)).strip():
                 return match.group(3)
-            return match.group(2)
+            return u"" if match.group(2) == u"{image=}" else match.group(2)
         value = _vnf_alt_re.sub(r"(\{\{)|(\{image=[^{}]*\})\{alt\}(.*?)\{/alt\}", _alt_label, value)
     if _vnf_bi_any("{" + tag in value for tag in ("alt", "rt", "art")):
         # Use native tokens: escaped braces are literal text, and hidden
@@ -404,6 +411,9 @@ def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, 
                         alpha = alphas[-1] * float(arg[1:])
                     else:
                         alpha = float(arg)
+                    # Color.replace_opacity clamps, then truncates to a
+                    # byte. Nested tags start from that stored opacity.
+                    alpha = int(_vnf_bi_min(_vnf_bi_max(alpha, 0.0), 1.0) * 255) / 255.0
                 except ValueError:
                     alpha = alphas[-1]
                 alphas.append(alpha)
@@ -631,12 +641,16 @@ def _vnf_fast_continuation_parent(raw, text, speaker, mode):
         return None
     return parent
 
-def _vnf_story_edit_metadata(event, fast_parent=None):
+def _vnf_story_edit_metadata(event, fast_parent=None, allow_edit=True):
     """An identity and an optional proven edit for one native occurrence."""
     event["story_id"] = _vnf_uuid_module.uuid4().hex
     prefix, suffix = _vnf_story_decoration(event["text"])
     if prefix or suffix:
         event.update(text_prefix=prefix, text_suffix=suffix)
+    if not allow_edit:
+        # A custom page row can drain between do_extend and the
+        # replacement say. It owns a story ID but cannot edit the base.
+        return
     scope = _vnf_extend_scope()
     if scope is None and fast_parent is not None:
         delta = _vnf_story_extension_delta(fast_parent["text"], event["text"], prefix, suffix)
@@ -658,19 +672,19 @@ def _vnf_story_edit_metadata(event, fast_parent=None):
 
 def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None):
     """Metadata failure may lose an edit hint, never the spoken line."""
-    try:
-        _vnf_story_edit_metadata(event, fast_parent)
-    except _VNF_CONTROL_EXCEPTIONS:
-        raise
-    except Exception:
-        event.pop("extends", None)
-        event.pop("append_text", None)
     if nvl_entry is None:
         serial = (getattr(_vnf_runtime, "say_owner", None) or {}).get("serial")
     else:
         # A watcher can drain an unowned page row during an unrelated
         # display_say. A missing receipt must stay unowned in that case.
         serial = _vnf_nvl_row_say_serial(nvl_entry)
+    try:
+        _vnf_story_edit_metadata(event, fast_parent, allow_edit=nvl_entry is None or serial is not None)
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
+    except Exception:
+        event.pop("extends", None)
+        event.pop("append_text", None)
     if event.get("append_text") == "":
         # No new story row, but a further extend still owns this base.
         previous = getattr(_vnf_runtime, "last_story", None)

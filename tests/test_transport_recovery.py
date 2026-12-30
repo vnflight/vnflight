@@ -454,3 +454,93 @@ def test_lost_http_receipt_responses_recover_without_duplicate_bridge_events(shi
     assert sum(e.get("nonce") == "executed-once" for e in game.transcript) == 1
     assert game.transport_status()["state"] == "healthy"
     assert not game.pending_commands
+
+
+def receipt_environment(client):
+    ns = client.push_event.__globals__
+    exec_shim_nodes(shim_nodes('_vnf_remember_command_result', '_vnf_publish_command_result',
+                               '_vnf_publish_back_result', '_vnf_finish_quit'), ns)
+    ns['_vnf_client'] = client
+    ns['_vnf_runtime'].timeline_serial = 12
+    return ns, ns['_vnf_command_result_cache']
+
+
+def test_duplicate_in_flight_pending_cannot_downgrade_cached_terminal(shim_client):
+    ns, cache = receipt_environment(shim_client)
+    started, release = threading.Event(), threading.Event()
+
+    def post(path, data, timeout=2):
+        if path != '/event':
+            return {'ok': True}
+        started.set()
+        release.wait(5)
+        return {'ok': True}
+
+    shim_client._post = post
+    pending = dict(type='command_result', command='act', nonce='one', execution_pending=True)
+    try:
+        shim_client.push_event(pending)
+        assert started.wait(5)
+        shim_client.push_event(dict(pending, execution_pending=False, success=True))
+        assert cache['one']['success']
+        shim_client.push_event(pending)
+        assert cache['one']['execution_pending'] is False
+    finally:
+        release.set()
+
+
+def test_retrying_receipt_only_advances_cache_after_outbox_admission(shim_client):
+    ns, cache = receipt_environment(shim_client)
+    shim_client._post = lambda *a, **kw: {'ok': True}
+    receipt = dict(type='command_result', command='act', nonce='one', execution_pending=False,
+                   success=False, observation_unconfirmed=True, click_executed=True)
+    ns['_vnf_remember_command_result']('one', dict(receipt, execution_pending=True))
+
+    def publish():
+        return ns['_vnf_publish_command_result']('one', receipt,
+            lambda event: shim_client.push_event(event, return_item=True), retried=True)
+
+    shim_client._critical_event_limit = 0
+    assert publish() is None
+    assert cache['one']['execution_pending'] is True
+    shim_client._critical_event_limit = 8
+    assert publish() is not None
+    assert cache['one']['execution_pending'] is False
+
+
+def test_retried_back_uses_event_pipeline_after_enablement(shim_client):
+    ns, cache = receipt_environment(shim_client)
+    runtime = ns['_vnf_runtime']
+    state = dict(phase='executed', instance_id='game', reset_generation=0,
+                 action=object(), nonce='back-1')
+    runtime._vnf_back_pending = state
+    sent = []
+    delivered = threading.Event()
+
+    def post(path, data, timeout=2):
+        if path == '/event':
+            sent.append(data)
+            delivered.set()
+        return {'ok': True}
+
+    shim_client._post = post
+    shim_client._cfg.enabled = False
+    ns['_vnf_publish_back_result'](False, 'cancelled')
+    assert runtime._vnf_back_pending is state and not cache
+    shim_client._cfg.enabled = True
+    ns['_vnf_publish_back_result'](False, 'cancelled')
+    assert runtime._vnf_back_pending is None
+    assert delivered.wait(5), sent
+    assert sent[0]['timeline_serial'] == 12 and sent[0]['nonce'] == 'back-1'
+    assert cache['back-1']['reason'] == 'back_not_completed'
+
+
+def test_quit_cancellation_is_cached_even_when_delivery_is_lost(shim_client):
+    ns, cache = receipt_environment(shim_client)
+    shim_client._queue_post = lambda *a, **kw: None
+    ns['_vnf_runtime'].quit_nonce = 'q'
+    shim_client.push_event_sync(dict(type='command_result', command='quit',
+        nonce='q', success=True, execution_pending=True, reason='quit_requested'))
+    assert cache['q']['execution_pending']
+    ns['_vnf_finish_quit'](False, 'quit_cancelled')
+    assert cache['q']['reason'] == 'quit_cancelled' and not cache['q']['execution_pending']

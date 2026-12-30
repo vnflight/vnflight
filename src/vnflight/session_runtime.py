@@ -348,10 +348,20 @@ class BridgeBusy(CredentialError):
     """A vnflight bridge answered, but is starting or busy; retry shortly."""
 
 
+class BridgeUnanswered(BridgeBusy):
+    """Something accepted the connection and sent no reply: not proof of absence."""
+
+
 def _busy_port_message(url):
     parts = urlsplit(url)
     return ("The vnflight bridge on port {} of {} is starting or busy; retry in a moment.".format(
         parts.port, parts.hostname))
+
+
+def _silent_port_message(url):
+    parts = urlsplit(url)
+    return ("The process on port {} of {} is not answering; retry in a moment. If it stays silent, "
+            "end it yourself, then retry.".format(parts.port, parts.hostname))
 
 
 def _status_reply_is_not_json(url, timeout):
@@ -405,14 +415,79 @@ def _port_accepts_connections(url):
         return False
 
 
+def _port_refuses(url, timeout):
+    """True only when nothing listens; Windows takes about two seconds to say so."""
+    import socket
+    parts = urlsplit(url)
+    try:
+        with socket.create_connection((parts.hostname, parts.port), timeout=max(.01, timeout)):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
+def _probe_or_none(url, **options):
+    """probe_bridge for callers that go on without a bridge that never replies."""
+    try:
+        return probe_bridge(url, **options)
+    except BridgeUnanswered:
+        return None
+
+
+def _probe_patiently(url, attempts=3):
+    """probe_bridge before ending something: one slow or dropped reply proves nothing.
+
+    A bridge that is closing refuses connections on the next try. One that
+    stays silent raises BridgeUnanswered.
+    """
+    unanswered = None
+    for attempt in range(attempts):
+        try:
+            status = probe_bridge(url)
+        except BridgeUnanswered as exc:
+            unanswered = exc
+            if attempt == attempts - 1:
+                raise
+            time.sleep(.3)
+            continue
+        if status is None and unanswered is not None and not _port_refuses(url, 3):
+            raise unanswered  # It listened a moment ago, and a slow connection does not mean it left.
+        return status
+
+
 def probe_bridge(url, timeout=3):
     from .client import BridgeClient
     client = BridgeClient(url)
-    code, status = client._request("GET", client.bridge_url + "/status", timeout=timeout,
-                                   connect_probe=True)
+    deadline = time.monotonic() + timeout
+    remaining, dropped = timeout, False
+    for wait in (.2, .4, None):
+        code, status = client._request("GET", client.bridge_url + "/status", timeout=remaining,
+                                       connect_probe=True)
+        if not (code == 0 and isinstance(status, dict) and status.get("reply_dropped")):
+            break
+        # A passing listener or a closing bridge drops one connection, then is
+        # gone. Only a refusal shows that; a slow connection does not.
+        dropped = True
+        if wait is None or deadline - time.monotonic() <= wait:
+            break
+        time.sleep(wait)
+        if _port_refuses(url, deadline - time.monotonic()):
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
     # Nothing listening is no bridge; once reply headers arrived something is
     # listening, even if the body could not be read, and it is identified below.
     if code == 0 and not (isinstance(status, dict) and status.get("reply_started")):
+        reason = status.get("reason") if isinstance(status, dict) else None
+        if dropped:
+            # "Unreachable" also covers local errors, such as too many open files.
+            if reason != "bridge_unreachable" or not _port_refuses(url, deadline - time.monotonic()):
+                raise BridgeUnanswered(_silent_port_message(url))
+        elif reason == "request_timeout" and not status.get("request_not_sent"):
+            raise BridgeUnanswered(_silent_port_message(url))
         return None
     if code != 200 or not isinstance(status, dict) or status.get("credential_model") != 1:
         vnflight_shaped = isinstance(status, dict) and (status.get("name") == "vnflight bridge" or any(
@@ -475,6 +550,10 @@ def _session_selection(document, selector):
             matches = matches[-1:]
         if len(matches) == 1:
             return matches[0]
+    if selector is not None and not matches:
+        named = str(selector)
+        raise CredentialError("'{}' is not running in this session; {}".format(
+            named[len("latest:"):] if named.startswith("latest:") else named, _selection_hint()))
     raise CredentialError("No unique reservation in the selected session; " + _selection_hint())
 
 
@@ -570,7 +649,7 @@ def start_session_bridge(url, data_dir, *, private=False, creator_process=_PRIVA
         deadline = time.monotonic() + BRIDGE_READINESS_TIMEOUT_S
         while time.monotonic() < deadline:
             try:
-                status = probe_bridge(url, timeout=min(2, max(.1, deadline - time.monotonic())))
+                status = _probe_or_none(url, timeout=min(2, max(.1, deadline - time.monotonic())))
             except BridgeBusy:
                 status = None  # Our own bridge may answer 503 while it starts.
             except CredentialError as exc:
@@ -930,10 +1009,11 @@ def open_session(*, bridge_url=None, session_file=None, principal=None, selector
     url = credential_bridge_url(bridge_url or (document["bridge"]["url"] if document else "http://127.0.0.1:8385"))
     if document is not None and url != document["bridge"]["url"]:
         raise CredentialError("Bridge target conflicts with the selected session")
-    status = probe_bridge(url)
+    # Offline cleanup goes on without a silent bridge; nothing may start beside one.
+    status = _probe_or_none(url) if allow_offline and supplied else probe_bridge(url)
     if status is None and create and principal == Principal.OPERATOR and not supplied:
         start_session_bridge(url, data_dir)
-        status = probe_bridge(url)
+        status = _probe_or_none(url)
     if status is None and not (allow_offline and supplied):
         if principal == Principal.AGENT:
             raise BridgeOffline("Bridge unavailable. Ask the operator to restore the bridge for this session.")
@@ -1162,6 +1242,15 @@ def prune_private_runtimes(data_dir):
     return removed
 
 
+def _bridge_may_answer(binding):
+    """False only when nothing listens there or another bridge does."""
+    try:
+        status = probe_bridge(binding.bridge_url)
+    except CredentialError:  # Busy, or a reply that identifies nothing.
+        return True
+    return status is not None and status.get("bridge_launch_id") == binding.bridge_launch_id
+
+
 def _reservation_terminal(code, response):
     """Terminal evidence from the authenticated, matching bridge only."""
     if not isinstance(response, dict):
@@ -1282,7 +1371,7 @@ def _classify_post_capture_reservation(runtime, identity, *, status_reader=None,
     """
     for attempt in range(retries + 1):
         try:
-            current = probe_bridge(runtime.binding.bridge_url)
+            current = _probe_or_none(runtime.binding.bridge_url)
         except BridgeBusy:
             if attempt < retries:
                 time.sleep(0.05)
@@ -1422,7 +1511,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             diagnostic(message)
         return record['slot_id']
     process_state = owned_process_state(owned) if owned else None
-    status = probe_bridge(runtime.binding.bridge_url)
+    status = _probe_or_none(runtime.binding.bridge_url)
     matching = status is not None and status["bridge_launch_id"] == runtime.binding.bridge_launch_id
     terminal = record["status"] in ("ended", "cancelled", "expired")
     if (not matching and record["slot_id"] is None and not owned
@@ -1513,7 +1602,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
             if shared and shared.get('pending') is False:
                 pending_seen = False  # Verified or abandoned just now.
         elif code in (401, 403) and process_state != "dead":
-            recheck = probe_bridge(runtime.binding.bridge_url)
+            recheck = _probe_or_none(runtime.binding.bridge_url)
             if recheck is None or recheck["bridge_launch_id"] == runtime.binding.bridge_launch_id:
                 raise CredentialError("Stop refused by the live binding; no local signal sent")
             matching = False
@@ -1602,7 +1691,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 progress["signalled"] = False
             if slot_client.last_http_status in (401, 403):
                 progress["signalled"] = False  # The bridge refused it: nothing reached the game.
-                recheck = probe_bridge(runtime.binding.bridge_url)
+                recheck = _probe_or_none(runtime.binding.bridge_url)
                 if recheck is None or recheck["bridge_launch_id"] == runtime.binding.bridge_launch_id:
                     raise CredentialError("Quit refused by the live binding; no local signal sent")
                 matching = False
@@ -1632,6 +1721,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         # The reservation is authoritatively ended. Retire stale cleanup metadata
         # without signalling the process that no longer matches it.
         owned = None
+    gone_before_stop = bool(owned) and owned_process_state(owned) == 'dead'
     if owned and process_state == 'unknown':
         cleanup_problem = 'Owned process identity is unavailable; no local signal was sent.'
     if (not cleanup_problem and not matching and terminal and not owned and record.get('cleanup_pending')
@@ -1990,7 +2080,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 raise CredentialError("No proven-dead launch claim or owned process record for offline cleanup")
     # Recheck before freeing: never send control to a replacement bridge.
     try:
-        current = probe_bridge(runtime.binding.bridge_url)
+        current = _probe_patiently(runtime.binding.bridge_url)
     except BridgeBusy:
         current = None
         if not (provisional_children or census_unresolved or cleanup_problem):
@@ -2008,7 +2098,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         try:
             uncertain = (pending_census if pending_census is not None else
                          stopped_plan_cleanup_uncertain(runtime, identity, stopped_process=owned,
-                                                        blockers=blockers))
+                                                        blockers=blockers, gone_before_stop=gone_before_stop))
         except (CredentialError, OSError):
             uncertain = True
         if uncertain:
@@ -2059,6 +2149,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
         installation_basis = installation_basis or (
             isinstance(retained, dict) and retained.get('basis') == 'installation')
     if matching and slot_client is not None:
+        free_tried = False
         for attempt in range(4):
             # A background journal retry may already have retired this exact
             # reservation. Never retry against a slot number without its token.
@@ -2067,7 +2158,12 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                 reservation_released = True
                 break
             if code != 200:
-                if attempt or process_state != "dead":
+                unanswered = not isinstance(code, int) or code == 0 or code >= 500
+                if unanswered and attempt < 3 and _bridge_may_answer(runtime.binding):
+                    time.sleep(.1 * (2 ** attempt))
+                    continue
+                if (free_tried or process_state != "dead"
+                        or (unanswered and _bridge_may_answer(runtime.binding))):
                     raise CredentialError("Could not confirm ended reservation; record retained")
                 break
             if (final.get("state") == "claimed" and isinstance(live_status, dict)
@@ -2076,6 +2172,7 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
                     _session_io(progress, runtime.mutate,
                                 lambda doc: doc['reservations'][identity].update(was_claimed=True))
                 raise CredentialError("Game registered just before release; reservation retained. Retry stop.")
+            free_tried = True
             ok, response = slot_client.free_slot(record["slot_id"])
             if ok:
                 reservation_released = True
@@ -2122,7 +2219,9 @@ def _stop_reservation(runtime, selector, *, quit_wait, release_install, warnings
     if release_install:
         from .launch_execution import release_stopped_plan
         try:
-            released = release_stopped_plan(runtime, identity, stopped_process=owned)
+            # With the bridge, the census above already answered this.
+            released = release_stopped_plan(runtime, identity, stopped_process=owned,
+                                            gone_before_stop=gone_before_stop and not matching)
         except (CredentialError, OSError):
             released = False
         if not released:
@@ -2182,7 +2281,7 @@ def abandon_unverified_cleanup(runtime, selector, outcome=None):
             raise CredentialError('A matching game process is alive; cleanup cannot be abandoned')
     from .launch_execution import abandon_plan
     abandon_plan(runtime, identity, validate_only=True)
-    status = probe_bridge(runtime.binding.bridge_url)
+    status = _probe_patiently(runtime.binding.bridge_url)
     matching = status is not None and status['bridge_launch_id'] == runtime.binding.bridge_launch_id
     if matching:
         code, reservation = runtime.reservation_status(identity)
@@ -2353,7 +2452,14 @@ def stop_session_bridge(runtime):
     if (document.get("version"), document.get("bridge_url"), document.get("bridge_launch_id")) != (
             1, runtime.binding.bridge_url, runtime.binding.bridge_launch_id):
         raise CredentialError("Bridge ownership record does not match session")
-    status = probe_bridge(runtime.binding.bridge_url)
+    try:
+        status = _probe_patiently(runtime.binding.bridge_url)
+    except BridgeUnanswered:
+        # Another session may have a game on a shared bridge. A private one
+        # serves this session only, whose games are checked below.
+        if document.get("private") is not True:
+            raise
+        status = None
     matching = status is not None and status["bridge_launch_id"] == runtime.binding.bridge_launch_id
     if matching:
         if runtime.credentials.admin is not None:
@@ -2385,12 +2491,26 @@ def stop_session_bridge(runtime):
         # reservation admitted before the termination would lose its bridge
         # A stop that then fails reopens it.
         admission = runtime.client('admin')
-        code, closed = admission._request('POST', runtime.binding.bridge_url + '/admission',
-                                          {'operation': 'close'})
-        if code != 200 or not isinstance(closed, dict) or closed.get('closed') is not True:
+        stop_id = secrets.token_hex(8)
+
+        def set_admission(operation):
+            # Repeating it is safe: a lost reply must not leave it closed.
+            for attempt in range(3):
+                code, reply = admission._request('POST', runtime.binding.bridge_url + '/admission',
+                                                 {'operation': operation, 'stop_id': stop_id})
+                if code not in (0, None) and code < 500:
+                    break
+                time.sleep(.1 * (2 ** attempt))
+            return code, reply
+        code, closed = set_admission('close')
+        if code != 200:
+            set_admission('reopen')
+            raise CredentialError('The bridge did not confirm that it closed to new launches; nothing stopped. '
+                                  'Retry the bridge stop')
+        if not isinstance(closed, dict) or closed.get('closed') is not True:
             raise CredentialError('Bridge is not empty or has unverified cleanup obligations; clean them up first')
     elif matching:
-        status = probe_bridge(runtime.binding.bridge_url)
+        status = _probe_or_none(runtime.binding.bridge_url)
         if status is None or status.get('reservations_empty') is not True:
             raise CredentialError('Bridge has unverified cleanup obligations; clean them up first')
     terminated = terminate_owned_process(document["process"])
@@ -2401,7 +2521,7 @@ def stop_session_bridge(runtime):
                      else "Bridge process identity is uncertain; nothing stopped")
         stopped = False
         if admission is not None:
-            code, _ = admission._request('POST', runtime.binding.bridge_url + '/admission', {'operation': 'reopen'})
+            code, _ = set_admission('reopen')
             if code != 200:
                 # A bridge that cannot answer its reopen may be mid-exit.
                 # Only its exact identity's death makes this a stop.
@@ -2441,7 +2561,9 @@ def prepare_session_launch(game_id, games_dir, connect_timeout=None, *, isolated
     if stale:
         raise CredentialError(stale)
     if game is None:
-        raise CredentialError("Game not found: " + game_id)
+        raise CredentialError(
+            "Game not found: {}. Add it under \"games\" in vnflight.json (see docs/USER.md, The config "
+            "file), or list the configured ones with `games`.".format(game_id))
     if not command:
         raise CredentialError("Game has no configured launch command")
     if isolated:
@@ -2526,18 +2648,27 @@ def check_install_handoff(runtime, install_root, *, writing_launch_id=None):
             pid = int(claimed)
         except (ValueError, TypeError, OverflowError):
             raise CredentialError("Existing launch process cannot be identified; nothing replaced") from None
-        from .process_ownership import process_started_at
+        from .process_ownership import boot_started_at, process_started_at
+        claimed_at = payload.get('claimed_at')
+        try:
+            if type(claimed_at) not in (int, float) or not math.isfinite(claimed_at):
+                claimed_at = None
+        except OverflowError:
+            claimed_at = None
         try:
             process = read_owned_process(pid)
-            claimed_at = payload.get('claimed_at')
-            if (type(claimed_at) in (int, float) and math.isfinite(claimed_at)
-                    and process_started_at(process) > claimed_at):
+            if claimed_at is not None and process_started_at(process) > claimed_at:
                 return  # PID was reused after the file was claimed. Never signal it.
         except ProcessLookupError:
             return
         except (OSError, ValueError, OverflowError):
-            pass
-        raise CredentialError("This installation has another running or unverified launch in " + str(path) + "; ask its owner to stop it")
+            # An unreadable process cannot be the claimant if the claim is
+            # older than this boot (a minute allows for clock changes).
+            booted_at = boot_started_at()
+            if claimed_at is not None and booted_at is not None and claimed_at < booted_at - 60:
+                return
+        raise CredentialError("This installation has another running or unverified launch in " + str(path) + "; ask its owner to stop it. "
+                              "If the game is not running, delete that file and launch again")
     elif _launch_file_awaiting_claim(path):
         raise CredentialError("This installation has an unclaimed launch; wait for its owner to finish or clean it up")
 
@@ -2616,7 +2747,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
     # creating an intent. Capacity remains an atomic reserve-time decision.
     env, parts, effective_debug = prepare_launch_options(prepared,
         runtime.binding.bridge_url, save_slot=save_slot, debug=debug, isolation_root=runtime.data_dir)
-    current = probe_bridge(runtime.binding.bridge_url)
+    current = _probe_or_none(runtime.binding.bridge_url)
     if current is None or current["bridge_launch_id"] != runtime.binding.bridge_launch_id:
         raise CredentialError("Bridge binding changed; use explicit owned cleanup before launching")
     if current.get("shim_protocol_version") != SHIM_PROTOCOL_VERSION:
@@ -2902,7 +3033,7 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
     claimed = False
     registered = None
     launcher_exit_seen = False
-    exited_after_claim = ('The game registered, then exited before sending its first state. Inspect its '
+    exited_after_claim = ('The game registered, then exited before it was ready. Inspect its '
                           'game log and ' + str(log) + '; use stop to finish the recorded cleanup.')
     while time.monotonic() < deadline:
         check_receipt()
@@ -2923,6 +3054,8 @@ def launch_in_session(runtime, game_id, games_dir, client_state, *, fast_forward
                 continue
             live = client.state(timeout=min(3, remaining))
             check_receipt()
+            if live and (live.get("reservation_ended") or live.get("process") in ("exiting", "gone")):
+                return False, exited_after_claim, slot_id
             if live and (live.get("event_counter", 0) > 0 or live.get("context")):
                 break
         elif code == 200 and status["state"] in ("ended", "cancelled", "expired"):

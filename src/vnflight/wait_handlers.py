@@ -901,7 +901,13 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")
             and not out.get("error") and params.get("action_nonce") is None):
-        _add_title_guidance(out, data, screen.get("buttons"), drawn=screen.get("title_showing"))
+        if "wait" in out:
+            # The tail drain read a newer screen; describe that one.
+            shown = out.get("_data") if isinstance(out.get("_data"), dict) else {}
+            controls = shown.get("_title_controls")
+            _add_title_guidance(out, shown, controls, drawn=bool(controls))
+        elif isinstance(screen, dict):
+            _add_title_guidance(out, data, screen.get("buttons"), drawn=screen.get("title_showing"))
     if read_stopped_by:
         out["_wait_stop_reason"] = getattr(result, "stop_detail", None) or read_stopped_by
     if "_ended_by" not in out:
@@ -944,6 +950,12 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
                   bridge_outage_message(ctx, lead="The story above was read; then the bridge"))
         out["warning"] = (out["warning"] + " " + outage) if out.get("warning") else outage
         out["_outage_reported"] = True
+        out["_outage_note"] = outage
+    if (public and "_ended_by" not in out and not out.get("_title_boundary")
+            and not any(out.get(key) for key in ("warning", "pacing_guidance", "closure_note", "_interrupted"))
+            and not observation_unavailable):
+        # A settling action's own read ran out of time or met another action.
+        _mark_story_continuation(out, wait_deadline=True)
     _surface_transport_suspension(out, getattr(ctx.client, "_transport_status", None))
     if params.get("_include_events"):
         out["_diagnostic_events"] = list(result.events)
@@ -1515,6 +1527,9 @@ def _mark_rendered_receipt(ctx, result) -> None:
     nonce = transaction.get("action_nonce") or result.get("action_nonce")
     if not isinstance(nonce, str) or not nonce:
         return
+    label = transaction.get("resolved_label") or transaction.get("label")
+    if not (isinstance(label, str) and label):
+        return  # Nothing was printed: a later receipt may still name the choice.
     shown = getattr(ctx.client, "rendered_receipts", None)
     if not isinstance(shown, list):
         shown = []

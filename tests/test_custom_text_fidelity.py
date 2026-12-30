@@ -184,3 +184,51 @@ def test_accessibility_alternatives_do_not_receive_a_visual_replacement_twice():
     renpy.substitutions = N(substitute=lambda value, **kw: (value, False))
     ns = load_shim_functions('_vnf_author_text_string', namespace=dict(renpy=renpy))
     assert ns['_vnf_author_text_string']('Author {b}alternative{/b}') == 'Author alternative'
+
+
+@pytest.mark.parametrize("version", RENDERED_SDK)
+@pytest.mark.parametrize("suffix,expected", [
+    ("{alt}Map{/alt}", "Map"),
+    ("{alt}coins{/alt} Buy bread", "coins Buy bread"),
+    ("{alt}{/alt} Buy bread", "Buy bread"),
+    (" Buy bread{alt}hidden{/alt}", "Buy bread"),
+])
+def test_rendered_displayable_preserves_adjacent_icon_name(version, suffix, expected):
+    renpy, widget, ns = screen_engine(version)
+    support = renpy.text.textsupport
+
+    class Icon:
+        def __str__(self):
+            pytest.fail("displayable content must stay opaque")
+
+    text = widget("{image=icon}" + suffix)
+    text.tokens = [(support.DISPLAYABLE, Icon())] + native_tokens(renpy, suffix)
+    text.dirty = False
+    button = Button("", Return("selected"))
+    button.children, button.child = [text], text
+    assert scrape(ns, text)["texts"] == [expected]
+    assert scrape(ns, button)["buttons"][0]["label"] == expected
+    actions = []
+    ns["_vnf_collect_button_actions"](button, actions, "owned")
+    assert actions[0][2] == expected
+    spoken = ns["_vnf_plain_text"]("", tokens=text.tokens, dialogue=True, allow=[])
+    assert spoken.strip() == ("Buy bread" if "Buy bread" in suffix else "")
+
+
+@pytest.mark.parametrize("version", RENDERED_SDK)
+@pytest.mark.parametrize("tags,visible", [
+    (["0.001"], False), (["0.004"], True), (["+0.5", "-1"], False),
+    (["0.5", "*0.00785"], False), (["0.5", "*0.008"], True),
+    (["-2", "+0.1"], True),
+])
+def test_text_and_button_follow_native_opacity_bytes(version, tags, visible):
+    renpy, widget, ns = screen_engine(version)
+    label = "A" + "".join("{alpha=" + arg + "}" for arg in tags) + "B" + "{/alpha}" * len(tags) + "C"
+    text = widget(label)
+    text.tokens = native_tokens(renpy, label)
+    button = Button("", Return("selected"))
+    button.children, button.child = [text], text
+    expected = "ABC" if visible else "AC"
+    for text.dirty in (True, False):
+        assert scrape(ns, text)["texts"] == [expected]
+        assert scrape(ns, button)["buttons"][0]["label"] == expected

@@ -66,6 +66,8 @@ file. For [Steam or GOG](#steam-and-gog), skip the SDK example below.
 }
 ```
 
+In Windows paths use `/` or `\\`; a single backslash is not valid JSON.
+
 Quote each path that contains spaces inside the launch string. On Linux, also quote paths containing apostrophes (double quotes preserve an
 apostrophe literally). Unquoted paths with spaces are separate arguments;
 vnflight does not guess where one path ends and the next begins.

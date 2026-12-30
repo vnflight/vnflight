@@ -86,3 +86,23 @@ def test_unreleased_real_time_timer_keeps_native_url_behavior(monkeypatch, engin
     q.tick(0)
     q.tick(3)
     assert p.opened == [URL] and not q.events and not q.faults
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+def test_released_timer_hides_url_even_if_callback_removes_masked_input(monkeypatch, engine):
+    q, p = released_timer(monkeypatch, engine)
+    q.ns['_vnf_request'] = NS(input_delivery={'masked': True})
+
+    def callback():
+        q.ns['_vnf_request'].input_delivery = None
+        p.ns['renpy'].open_url(URL)
+
+    q.p.timer.function = callback
+    q.render(0)
+    q.tick(20)
+    q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    q.tick(20)
+    q.tick(23)
+    notice, = [e for e in q.events if e['type'] == 'notification']
+    assert notice['urls'] == ['[masked]']
+    assert URL not in str(q.events) and not p.opened

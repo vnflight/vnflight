@@ -790,13 +790,17 @@ def _pending_owns_story_interaction(pending: Any) -> bool:
     )
 
 
+def _annotation_suffix(row: dict) -> str:
+    return " \u2014 {}".format(row["annotation"]) if row.get("annotation") else ""
+
+
 def _json_button_summary(by_category: dict) -> dict:
     """JSON's per-category button summary: each row worded as text shows it."""
     summary = {}
     for category, rows in by_category.items():
         labels = []
         for row in rows:
-            label = row['label'] + _control_description_suffix(row)
+            label = row['label'] + _annotation_suffix(row) + _control_description_suffix(row)
             # INFO rows are information, never controls; text marks none.
             labels.append(_mark_disabled(label) if row.get('disabled') and category != 'info' else label)
         summary[category] = labels
@@ -837,7 +841,7 @@ def _format_pending_action_groups(
         if compact:
             parts = []
             for action in entries:
-                label = action.get("label", "?") + _control_description_suffix(action)
+                label = action.get("label", "?") + _annotation_suffix(action) + _control_description_suffix(action)
                 if item_is_disabled(action):
                     parts.append(_mark_disabled(label))
                 else:

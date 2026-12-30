@@ -10,7 +10,7 @@ RESET_FIELDS = {
     """.split()),
     'rewrite': frozenset("""
         _act_transactions _recent_command_nonces _input_results pending_commands
-        _restoration_invalidations _load_applied_receipts
+        _restoration_invalidations _load_applied_receipts _rewind_landings
     """.split()),
     'replace': frozenset("""
         _active_action_nonce _last_settled_action_nonce _last_settled_at _post_settle_events
@@ -44,7 +44,7 @@ RESET_FIELDS = {
         _event_ingest_lock _shim_delivery_lock _last_shim_command_poll_at
         _generation_fence _generation_fence_lock auto_advance auto_advance_delay
         infer_endings _staged_closure _closure_published _log_write_lock _published_inventory
-        _last_lease_stamp _rewind_landings
+        _last_lease_stamp
     """.split()),
 }
 

@@ -113,15 +113,18 @@ def _vnf_cmd_resync(cmd_name, cmd_args):
         _vnf_periodic_vis_check()
     ctx = _vnf_current_menu_context[0]
     if ctx is None or not _vnf_menu_is_current(ctx):
-        _vnf_publish_command_result(_nonce, _vnf_receipt(command="resync", **_vnf_refusal(
-            reason="no_active_menu", error="No active menu")), _vnf_client.push_event)
+        refusal = _vnf_refusal(reason="no_active_menu", error="No active menu")
+        if _nonce is None:
+            return refusal  # A command's reply; the orphan repair ignores it.
+        _vnf_publish_command_result(_nonce, _vnf_receipt(command="resync", **refusal), _vnf_client.push_event)
         return
     scope = _vnf_menu_request_scope(ctx)
     if scope.publication_refused:
-        _vnf_publish_command_result(_nonce, _vnf_receipt(command="resync", **_vnf_refusal(
-            reason="request_publication_refused",
-            error="The interaction request could not be published. Re-enter this menu after repairing the adapter.")),
-            _vnf_client.push_event)
+        refusal = _vnf_refusal(reason="request_publication_refused",
+            error="The interaction request could not be published. Re-enter this menu after repairing the adapter.")
+        if _nonce is None:
+            return refusal
+        _vnf_publish_command_result(_nonce, _vnf_receipt(command="resync", **refusal), _vnf_client.push_event)
         return
     read = getattr(_vnf_runtime, "resync_read", None)
     if read is not None and read["ctx"] is ctx and read["req_id"] == ctx["req_id"]:
@@ -162,6 +165,10 @@ def _vnf_finish_resync_read(superseded=False):
     _vnf_runtime.resync_read = None
     def push(**fields):
         for nonce in read["nonces"]:
+            # An orphan repair has no command owner. A surrounding remote
+            # resync must not stamp its own nonce on this older read.
+            if nonce is None:
+                continue
             _vnf_publish_command_result(nonce, _vnf_receipt(command="resync", **fields),
                                         _vnf_client.push_event)
     ctx = read["ctx"]
@@ -1554,6 +1561,10 @@ def _vnf_install_private_save_guard():
             self.directory = directory
             self.active = True
             self.mtimes = _VNF_NATIVE_DICT_TYPE()
+            # A secondary store can use a filesystem-encoded path on
+            # Python 2. Keep the native directory field exactly as passed.
+            if isinstance(directory, bytes) and not isinstance(directory, _vnf_bi_type(u"")):
+                directory = renpy.exports.fsdecode(directory)
             self.persistent = _vnf_os_module.path.join(directory, "persistent")
             # 8.5 starts from the engine persistent module value; earlier SDKs from 0.
             engine = getattr(renpy, "renpy", renpy)

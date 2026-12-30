@@ -11,6 +11,7 @@ import math
 import secrets
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, unquote, urlsplit
 from .shim_schema import SHIM_OPERATION_LOCK_TIMEOUT
@@ -282,7 +283,8 @@ class ReservationAuthority:
         self._shim_hashes = {}
         self._historical = {}
         self._operation_locks = {}
-        self._closing = False
+        self._closers = set()
+        self._reopened = deque(maxlen=256)
 
     def operation_lock(self, slot_id):
         """Only call for a known live/historical slot; never wait under _lock."""
@@ -544,18 +546,33 @@ class ReservationAuthority:
             self._expire()
             return not any(r.state in ("pending", "claimed") for r in self._records.values())
 
-    def close_if_empty(self):
-        """Stop admission atomically with the final empty-reservation check."""
+    @property
+    def _closing(self):
+        return bool(self._closers)
+
+    def close_if_empty(self, closer=None):
+        """Stop admission atomically with the final empty-reservation check.
+
+        Overlapping stops each close it under their own ``closer``. One that
+        already reopened is over: its delayed close must not apply.
+        """
         with self._lock:
             if not self.is_empty() or getattr(self, 'cleanup_pending', lambda: False)():
                 return False
-            self._closing = True
+            if closer is not None and closer in self._reopened:
+                return False
+            self._closers.add(closer)
             return True
 
-    def reopen(self):
-        """Undo close_if_empty when the stop that asked for it did not stop."""
+    def reopen(self, closer=None):
+        """Undo ``closer``'s close_if_empty when its stop did not stop.
+
+        Admission stays closed while another stop still holds it.
+        """
         with self._lock:
-            self._closing = False
+            self._closers.discard(closer)
+            if closer is not None:
+                self._reopened.append(closer)
 
     def restore_archive_authority(self, *, bridge_launch_id, game_launch_id, slot_id, token_hash):
         """Trusted archive loader only; old bindings never enter the live token index."""

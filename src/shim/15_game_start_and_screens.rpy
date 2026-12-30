@@ -183,10 +183,7 @@ init 999 python:
             if _vnf_6x_scrape_last[0] is not None and _now - _vnf_6x_scrape_last[0] < 0.3:
                 return
             _vnf_6x_scrape_last[0] = _now
-            try:
-                _vnf_scrape_visible_screens()
-            except Exception:
-                pass
+            _vnf_scrape_visible_screens()
 
         _vnf_6x_ctx_last = _VNF_NATIVE_LIST_TYPE([None])
         def _vnf_6x_context_tick():
@@ -194,10 +191,7 @@ init 999 python:
             if _vnf_6x_ctx_last[0] is not None and _now - _vnf_6x_ctx_last[0] < 0.5:
                 return
             _vnf_6x_ctx_last[0] = _now
-            try:
-                _vnf_detect_context()
-            except Exception:
-                pass
+            _vnf_detect_context()
 
         _vnf_6x_scrape_tick = _vnf_observer_hook(_vnf_6x_scrape_tick)
         _vnf_6x_context_tick = _vnf_observer_hook(_vnf_6x_context_tick)
