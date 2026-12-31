@@ -675,8 +675,12 @@ def _mutate_install_claim(runtime, identity, **changes):
 def record_plan_spawn(runtime, identity, process):
     """Persist the identity captured by the actual spawn, never reread its PID."""
     if process is not None:
-        runtime.mutate(lambda document: document['reservations'][identity].update(process=process))
-        _mutate_install_claim(runtime, identity, launcher=process)
+        try:
+            runtime.mutate(lambda document: document['reservations'][identity].update(process=process))
+        finally:
+            # Independent records: if one cannot be written, the other still
+            # names the running process for stop.
+            _mutate_install_claim(runtime, identity, launcher=process)
 
 
 def _merge_bounded_children(existing, additions):

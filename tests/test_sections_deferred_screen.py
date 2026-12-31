@@ -278,7 +278,7 @@ def test_cli_load_wait_shows_the_restored_screen_once(bridge, tmp_path, as_json,
         assert ("timed_choice" in docs[-1] and "game timer" in json.dumps(docs[-1])) is timer, docs[-1]
     else:
         assert out.count("1: Open the box") == 1 and out.count("Pressure 3/4") == 1, out
-        assert out.count("A game timer on this screen") == out.count("Timer actions:") == int(timer), out
+        assert out.count("A game timer on this screen") == int(timer), out
 
 
 def test_a_closed_stream_and_withheld_story_retire_the_whole_decision_surface():

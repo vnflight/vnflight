@@ -501,3 +501,53 @@ def test_unreadable_declared_slot_does_not_match_another_field():
     scrape([field()])
     assert len(requests) == 2 and not request.input_delivery.get("accepted")
     assert len(events) == 1 and events[0]["input_nonce"] == "original" and not events[0]["success"]
+
+
+@pytest.mark.parametrize('case', ['closure', 'default', 'sibling', 'action'])
+def test_recreated_function_cannot_redirect_an_answer(case):
+    ns, request, requests, events, _ = _field_environment()
+    scrape = ns['_vnf_refresh_screen_inputs']
+
+    def row(sink):
+        widget = _field()
+        widget.value = None
+        widget.changed = lambda text: sink.append(text)
+        if case == 'sibling':
+            widget.changed = lambda text: writes.append(text)
+        if case == 'default':
+            widget.changed = lambda text, dest=sink: dest.append(text)
+        if case == 'action':
+            widget.changed = None
+            widget.action = lambda: sink.append('enter')
+        return widget
+
+    writes = []
+    first = row(writes)
+    next_field = row(writes if case == 'sibling' else [])
+    screen = _screen(first)
+    if case == 'sibling':
+        screen['_input_widgets'].append(((1,), next_field))
+    scrape([screen])
+    request.input_delivery.update(input_nonce='old', accepted=True, text='Alice')
+    scrape([_screen(next_field)])
+    assert len(events) == 1 and events[0]['success'] is False
+    assert events[0]['input_nonce'] == 'old'
+    assert len(requests) == 2 and not request.input_delivery.get('accepted')
+
+
+def test_recreated_function_is_authorized_only_on_the_observed_redraw():
+    ns, request, requests, events, _ = _field_environment()
+
+    def rebuild():
+        return lambda text: None
+
+    for _ in range(3):
+        widget = _field()
+        widget.value = None
+        widget.changed = rebuild()
+        ns['_vnf_refresh_screen_inputs']([_screen(widget)])
+    assert len(requests) == 1 and not events
+    check = ns['_vnf_input_callbacks_current']
+    assert check(widget, request.input_delivery)
+    widget.changed = rebuild()
+    assert not check(widget, request.input_delivery)

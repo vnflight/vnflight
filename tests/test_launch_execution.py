@@ -209,7 +209,7 @@ except CredentialError:
         for child in children:
             if child.poll() is None:
                 child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=30)
 
 
 def test_sdk_shells_can_share_code_but_not_writable_storage(tmp_path, monkeypatch):

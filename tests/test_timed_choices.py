@@ -173,6 +173,93 @@ def test_native_decision_holds_but_its_release_runs_the_real_timer(engine, kind)
     assert len(q.events) == 1 and not q.faults
 
 
+def screen_timer(engine, mode):
+    from types import SimpleNamespace
+    q = decision_timer(engine, mode=mode, kind='screen')
+    q.ns['renpy'].store = SimpleNamespace()
+    return q
+
+
+def screen_row(name, **changes):
+    action = type(name, (), {})()
+    return dict(dict(label=name, screen='puzzle', source='button', actions=[name], _action_obj=action), **changes)
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+@pytest.mark.parametrize('mode', ['auto', 'hold'])
+def test_a_timer_with_nothing_else_to_pick_runs_by_itself(engine, mode):
+    q = screen_timer(engine, mode)
+    q.p.timer.function = lambda: 'native timeout value'
+    q.render(0)
+    q.tick(0)
+    q.tick(20)
+    timed = q.ns['_vnf_timed_scope']()
+    release, = q.ns['_vnf_timed_rows']()
+    assert not q.events
+    # The quick menu, found on its own screen or through the focus list.
+    chrome = [release, screen_row('Rollback', screen='_focus_list'), screen_row('Skip', screen='_focus_list'),
+              screen_row('ShowMenu', screen='quick_menu'), screen_row('Rollback', disabled=True, is_disabled=True)]
+    bars = dict(_input_controls=[dict(kind='key'), dict(kind='bar', destination='volume')])
+    q.ns['_vnf_timed_idle'](timed, chrome, [bars])
+    assert q.ns['_vnf_timed_metadata']() is None and not q.ns['_vnf_timed_rows']()
+    assert q.ns['_vnf_timed_metadata'](idle=True)['id'] == timed['id']
+    q.tick(21)  # The clock runs again, with the time it had left.
+    q.tick(22)
+    # A control that comes later makes it a decision, with the time left then.
+    q.ns['_vnf_timed_idle'](timed, chrome + [screen_row('Function')], [bars])
+    q.tick(23)
+    q.tick(60)
+    assert q.ns['_vnf_timed_metadata']()['held'] and q.ns['_vnf_timed_rows']() and not q.events
+    q.ns['_vnf_timed_idle'](timed, chrome, [bars])
+    q.tick(61)
+    assert q.tick(64) == 'native timeout value'
+    assert not q.events and not q.faults  # Nothing was asked, so nothing expired.
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+@pytest.mark.parametrize('replaces', [False, True], ids=['new state', 'same state'])
+def test_the_next_timer_of_the_same_interaction_is_held_until_its_screen_is_read(engine, replaces):
+    from sdk_action_bindings import install
+    # A pause screen is replaced by a decision inside one ui.interact.
+    q = screen_timer(engine, 'auto')
+    sdk = install(q.ns, sdk_fixture(engine))
+    q.p.timer.function = sdk.Return('pause')
+    q.p.types['run'] = lambda action, *a, **k: q.p.fired.append(action.value)
+    q.render(0)
+    q.tick(0)
+    q.ns['_vnf_timed_metadata'](idle=True)
+    q.ns['_vnf_timed_idle'](q.ns['_vnf_timed_scope'](), [], [{}])
+    q.tick(1)
+    q.p.timer = q.p.types['Timer'](3, action=sdk.Return('decision'), replaces=q.p.timer if replaces else None)
+    q.runtime.key_event_frame = (q.p.timer, q.context, q.runtime.timeline_serial)
+    q.render(2)
+    q.tick(2)
+    q.tick(30)
+    assert not q.p.fired and q.ns['_vnf_timed_metadata']()['held'] and not q.faults
+
+
+@pytest.mark.parametrize('actions, screens', [
+    (None, [{}]),  # A menu, whatever it draws.
+    ([screen_row('Return')], [{}]),
+    ([screen_row('Return', disabled=True, is_disabled=True)], [{}]),
+    ([screen_row('none', _action_obj=None, is_disabled=True)], [{}]),
+    ([dict(label='Adapter row', source='button', screen='mod', actions=[])], [{}]),
+    ([screen_row('KeyBinding', _category='keys')], [{}]),
+    ([], [dict(_other_interactive=True)]),
+    ([], [dict(_input_widgets=[((), object())])]),
+    ([], [dict(_input_controls=[dict(kind='bar')])]),
+], ids=['menu', 'button', 'disabled button', 'button without action', 'adapter row', 'screen key',
+        'unread control', 'input', 'slider'])
+def test_anything_to_pick_keeps_the_timer_held(actions, screens):
+    q = screen_timer('8.5.2', 'auto')
+    q.p.timer.function = lambda: q.p.fired.append('native action')
+    q.render(0)
+    q.tick(0)
+    q.ns['_vnf_timed_idle'](q.ns['_vnf_timed_scope'](), actions, screens)
+    q.tick(20)
+    assert q.ns['_vnf_timed_rows']() and not q.p.fired and not q.faults
+
+
 @pytest.mark.parametrize('engine', ['6.99.4', '7.5.2', '8.5.2'])
 def test_a_released_timer_reports_the_time_left_now(engine, monkeypatch):
     # After "Let the time run out", state() must not keep the remaining
@@ -280,6 +367,199 @@ def test_auto_mode_holds_only_timers_that_can_end_the_decision(engine, kind):
         assert not q.ns['_vnf_timed_rows']()
 
 
+def countdown_functions():
+    """Repeating timer callbacks a game writes, with what may end the screen."""
+    source = '''
+def leave():
+    renpy.jump("lost")
+def progress():
+    global left
+    left -= 1
+    if left <= 0:
+        renpy.jump("lost")
+def progress_through_a_helper():
+    if left <= 0:
+        leave()
+def progress_in_a_nested_function():
+    def end():
+        renpy.end_interaction(True)
+    if left <= 0:
+        end()
+def quantize_music():
+    renpy.music.set_volume(0.5)
+    renpy.restart_interaction()
+def notify_server():
+    client.call("tick")
+def recursive():
+    return recursive()
+class Clock:
+    def tick(self):
+        if self.left <= 0:
+            renpy.call("lost")
+class Puzzle:
+    def tick(self):
+        if self.left <= 0:
+            self.lose()
+    def lose(self):
+        pass
+class Oven(Puzzle):
+    def lose(self):
+        renpy.jump("lost")
+bound = Clock().tick
+bound_helper = Oven().tick
+bound_harmless = Puzzle().tick
+class HUD:
+    def __getattr__(self, name):
+        raise SystemError("a game hook ran for " + name)
+    def call(self, message):
+        pass
+    def update(self):
+        pass
+    def __call__(self):
+        pass
+hud, oven = HUD(), Oven()
+def update():
+    renpy.jump("lost")
+def redraw_hud():
+    hud.call("update")
+    renpy.restart_interaction()
+def namesake():
+    hud.update()
+def progress_through_an_object():
+    oven.tick()
+def progress_by_action():
+    renpy.run(Jump("lost"))
+def progress_through_a_bound_name():
+    bound_helper()
+def progress_by_import():
+    import renpy
+    renpy.jump("lost")
+def progress_by_imported_name():
+    from renpy import jump
+    jump("lost")
+def redraw_by_import():
+    import renpy
+    renpy.restart_interaction()
+'''
+    env = dict(left=9)
+    exec(compile(source, 'owned-countdown', 'exec'), env)
+    return env
+
+
+@pytest.mark.parametrize('engine', ENGINES)
+@pytest.mark.parametrize('name, holds', [
+    ('progress', True), ('progress_through_a_helper', True), ('progress_in_a_nested_function', True),
+    ('bound', True), ('bound_harmless', False), ('bound_helper', True), ('hud', False), ('redraw_hud', False),
+    ('namesake', False), ('progress_through_an_object', True), ('progress_by_action', True),
+    ('progress_through_a_bound_name', True), ('progress_by_import', True), ('progress_by_imported_name', True),
+    ('redraw_by_import', False), ('quantize_music', False), ('notify_server', False), ('recursive', False)])
+def test_auto_mode_holds_a_repeating_function_whose_code_can_leave_the_screen(engine, name, holds):
+    # A puzzle keeps its clock in its own function: nothing is run to read it.
+    from sdk_action_bindings import install
+    q = decision_timer(engine, mode='auto', kind='screen')
+    sdk = install(q.ns, sdk_fixture(engine))
+    env = countdown_functions()
+    q.p.timer.function, q.p.timer.repeat = sdk.Function(env[name]), True
+    q.p.types['run'] = lambda action, *a, **k: q.p.fired.append(name)
+    q.render(0)
+    q.tick(0)
+    q.tick(3)
+    assert env['left'] == 9 and not q.faults
+    if holds:
+        assert not q.p.fired and q.ns['_vnf_timed_metadata']()['held']
+        assert q.ns['_vnf_timed_metadata']()['outcomes'] == [{'kind': 'game_defined'}]
+    else:
+        assert q.p.fired and q.ns['_vnf_timed_metadata']() is None
+    # A line under the same timer still waits for its click.
+    assert not q.ns['_vnf_timer_may_end'](q.p.timer)
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('shape', ['function', 'setter and check', 'if branch'])
+def test_one_release_lets_a_whole_game_countdown_run_out(engine, shape):
+    q, sdk, store = sdk_run_timer(engine)
+    q.player.timed_choices = 'auto'
+    choose = q.ns['_vnf_wrap_if'](sdk_if(engine))
+    jumps, env = [], dict(renpy=sdk.renpy, store=store)
+    sdk.renpy.jump = jumps.append
+    exec('''
+def check():
+    if store.time <= 0: renpy.jump("lost")
+def lose():
+    renpy.jump("lost")
+def tick():
+    store.time -= 1
+    check()
+''', env)
+    exec(compile(sdk_fact(engine, 'display/behavior.py:run'), 'run', 'exec'), q.p.types)
+    q.p.renpy.run = q.p.types['run']
+    store.time = 3
+    def action():
+        if shape == 'function':
+            return sdk.Function(env['tick'])
+        lower = sdk.SetVariable('time', store.time - 1)
+        if shape == 'setter and check':
+            return [lower, sdk.Function(env['check'])]
+        return choose(store.time > 0, lower, sdk.Function(env['lose']))
+    def draw(at, old=None):
+        cls = type(q.p.timer)
+        timer = q.p.timer = cls.__new__(cls)
+        q.ns['_vnf_wrap_timer_init'](cls.__init__)(timer, 1.0, action=action(), repeat=True, replaces=old)
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        q.render(at)
+        q.tick(at)
+        return timer
+    timer = draw(0)
+    for at in (2, 4, 6):  # Held from the first tick.
+        q.tick(at)
+        timer = draw(at, timer)
+    assert store.time == 3 and q.ns['_vnf_timed_metadata']()['held']
+    q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    for step in range(12):
+        if jumps:
+            break
+        at = 6 + .55 * step
+        q.tick(at)
+        timer = draw(at + .01, timer)
+        shown = q.ns['_vnf_timed_metadata']()
+        assert jumps or not shown or not shown['held']  # Never offered a second time.
+    assert jumps == ['lost'] and not q.faults
+
+
+@pytest.mark.parametrize('engine', ['6.99.12.4', '7.5.2', '8.5.2'])
+@pytest.mark.parametrize('mode', ['auto', 'hold'])
+@pytest.mark.parametrize('redraw', [False, True], ids=['event first', 'redraw first'])
+def test_another_countdown_on_the_same_clock_is_held_again(engine, mode, redraw):
+    q, sdk, store = sdk_run_timer(engine)
+    q.player.timed_choices = mode
+    choose = q.ns['_vnf_wrap_if'](sdk_if(engine))
+    env = dict(renpy=sdk.renpy, store=store)
+    exec('def check():\n    if store.time <= 0: renpy.jump("lost")\ndef lose():\n    renpy.jump("lost")\n', env)
+    exec(compile(sdk_fact(engine, 'display/behavior.py:run'), 'run', 'exec'), q.p.types)
+    q.p.renpy.run = q.p.types['run']
+    store.time = 3
+    cls = type(q.p.timer)
+    def draw(action, old=None):
+        timer = q.p.timer = cls.__new__(cls)
+        q.ns['_vnf_wrap_timer_init'](cls.__init__)(timer, 1.0, action=action, repeat=True, replaces=old)
+        q.runtime.key_event_frame = (timer, q.context, q.runtime.timeline_serial)
+        return timer
+    timer = draw([sdk.SetVariable('time', 2), sdk.Function(env['check'])])
+    q.render(0)
+    q.tick(0)
+    assert q.ns['_vnf_timed_metadata']()['held']
+    q.ns['_vnf_timed_rows']()[0]['_action_obj']()
+    q.tick(1)
+    q.tick(2.1)
+    assert store.time == 2
+    draw(choose(True, sdk.SetVariable('time', 1), sdk.Function(env['lose'])), timer)
+    if redraw:
+        q.render(2.2)
+    q.tick(4)
+    q.tick(9)
+    assert store.time == 2 and q.ns['_vnf_timed_metadata']()['held'] and not q.faults
+
+
 @pytest.mark.parametrize('engine', ['6.99.4', '7.5.2', '8.5.2'])
 def test_auto_mode_holds_a_one_shot_unreadable_game_action(engine):
     # The cautious reading the held line shares (_vnf_timer_may_end): a
@@ -354,8 +634,8 @@ def test_an_unreadable_held_timer_is_not_published_as_the_decisions_deadline(eng
         game_state=dict(timed_choice=timed, interactions=[]))))
     guidance = shown['pacing_guidance']
     assert 'This decision has' not in guidance and 'remaining' not in guidance
-    assert guidance.startswith('A game timer on this screen is held with about 3.0 seconds left;')
-    assert 'what it does is not known' in guidance and "'Let the time run out'" in guidance
+    assert guidance.startswith('A game timer on this screen is paused with about 3.0 seconds left while you decide')
+    assert "'Let the time run out'" in guidance
     # A readable ending is still the decision's deadline.
     readable = dict(timed, outcomes=[{'kind': 'jump', 'target': 'late'}])
     shown = format_state_text(build_state_data(dict(status='running',
@@ -587,6 +867,10 @@ def test_timer_release_receipt_and_later_timeout_survive_transaction_compaction(
     assert record['timer_released'] == 'owned-decision'
     text = handlers.render_tool_result_text(dict(ok=True, timer_released='owned-decision'))
     assert 'timeout is a separate game event' in text
+    # Once the timeout itself is in the reply, there is nothing left to wait for.
+    ended = '[Timed choice] The game timer ran out after you released it.'
+    text = handlers.render_tool_result_text(dict(ok=True, timer_released='owned-decision', control_notice=ended))
+    assert ended in text and 'separate game event' not in text
 
 
 @pytest.mark.parametrize('identity', [None, False, 1, '', 'a' * 129])

@@ -13,6 +13,7 @@ from .act_resolution import (
     _target_was_visible_before_act,
 )
 from .act_settle import (
+    CHOICES_NOT_READY, _next_step_note,
     WAIT_IDLE_SECONDS,
     _ACT_SETTLE_CONTINUE,
     _ACT_SETTLE_HANDBACK_POLL_CHUNK_SECONDS,
@@ -546,6 +547,16 @@ def _recover_failed_act_after_advance(
     return result
 
 
+def record_superseded_act(client: Any, original: str, replacement: str) -> None:
+    """Remember that asking for *original* means asking for its retry."""
+    superseded = getattr(client, "_act_superseded", None)
+    if not isinstance(superseded, dict):
+        superseded = client._act_superseded = {}
+    superseded[original] = replacement
+    while len(superseded) > 64:
+        superseded.pop(next(iter(superseded)))
+
+
 def _retry_failed_act_after_resync(
     ctx: HandlerContext,
     result: dict,
@@ -647,6 +658,7 @@ def _retry_failed_act_after_resync(
                 ctx.client, "_retire_auto_action_nonce", None)
             if callable(retire_nonce):
                 retire_nonce(original_nonce, "resync_retry_replaced")
+            record_superseded_act(ctx.client, original_nonce, retry_nonce)
             retry["_recovered_from_action_nonce"] = original_nonce
     else:
         retry["_resync_retry_failed"] = True
@@ -1018,6 +1030,12 @@ def _wait_for_rendered_state_change(
     return handle_state(ctx, state_params)
 
 
+def _state_screens(state_result: Any) -> list:
+    """The screens a rendered state shows; a state without a screen repeats no text."""
+    data = state_result.get("_data") if isinstance(state_result, dict) else None
+    return (data.get("_visible_screens") if isinstance(data, dict) else None) or []
+
+
 def _settle_state_after_screen_action(
     ctx: HandlerContext,
     result: dict,
@@ -1063,6 +1081,7 @@ def _settle_state_after_screen_action(
                 nonce,
                 action_id=result.get("action_id"),
                 timeout=timeout,
+                live_screens=_state_screens(state_result),
             )
         except Exception:
             receipt = None
@@ -1536,10 +1555,7 @@ def _settle_wait_after_action(
                 if isinstance(data, dict):
                     data.pop("pending", None)
                     data.pop("_pending_raw", None)
-                result["warning"] = (
-                    "The choice resolved, but its successor menu is still "
-                    "settling. Call {} before acting again.".format(tool_ref("wait"))
-                )
+                result["warning"] = _next_step_note(CHOICES_NOT_READY, tool_ref("wait"))
                 result["_stale_pending_suppressed"] = True
                 clear_binding(ctx.client, AWAITING_SUCCESSOR)
 
@@ -1583,10 +1599,7 @@ def _settle_wait_after_action(
             if isinstance(data, dict):
                 data.pop("pending", None)
                 data.pop("_pending_raw", None)
-            result["warning"] = (
-                "The choice resolved, but its successor menu is still "
-                "settling. Call {} before acting again.".format(tool_ref("wait"))
-            )
+            result["warning"] = _next_step_note(CHOICES_NOT_READY, tool_ref("wait"))
             result["_stale_pending_suppressed"] = True
             clear_binding(ctx.client, AWAITING_SUCCESSOR)
 

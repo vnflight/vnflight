@@ -28,6 +28,7 @@ SAVE_SCAN_SHIM_CLASSES = (
     "_VNFRequestScope",
     "_VNFExternalLinkReturned",
     "_VNFGuidance",
+    "_VNFControlOwner",
 )
 SAVE_SCAN_PATTERNS = (
     "vnflight",

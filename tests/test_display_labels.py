@@ -16,6 +16,8 @@ def test_markup_conversion_stays_at_named_raw_text_intakes():
                '_vnf_layer_caption_text', '_vnf_author_text_string', '_vnf_holds_text_input', '_vnf_author_text'}  # Rendered Text.text still holds markup, but has already been substituted.
     # A menu row's label is raw intake, also when read through the engine's tag filter.
     allowed.add('_vnf_menu_label_forms')
+    # The raw say text's own tokens, up to its last {fast}, not a published line.
+    allowed.add('_vnf_fast_continuation_parent')
     # Native Text.text likewise retains markup after the engine substitutes it.
     # An unverified fallback instead strips tags from the original raw prompt;
     # neither intake evaluates interpolation again.

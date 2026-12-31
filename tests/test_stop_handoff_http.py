@@ -280,4 +280,4 @@ def test_registration_naming_a_foreign_process_is_refused_and_stop_spares_it(own
     finally:
         if foreign.poll() is None:
             foreign.kill()
-            foreign.wait(timeout=5)
+            foreign.wait(timeout=30)

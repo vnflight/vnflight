@@ -50,7 +50,8 @@ def test_menu_body_type_error_is_not_retried(reentrant):
         raise TypeError('game menu failed')
     ns = load_shim_functions('_vnf_make_menu_wrapper', namespace={
         'vnf_player': SimpleNamespace(enabled=True),
-        '_vnf_runtime': SimpleNamespace(_vnf_menu_wrapper_active=reentrant),
+        '_vnf_runtime': SimpleNamespace(
+            _vnf_menu_wrapper_active=reentrant, active_menu_serial=None, menu_records={}),
     })
     wrapper = ns['_vnf_make_menu_wrapper'](original)
     with pytest.raises(TypeError, match='game menu failed'):
@@ -76,7 +77,8 @@ def test_menu_omitted_interact_stays_omitted(kind, enabled):
                 'instance': Menu(), 'partial': partial(legacy)}[kind]
     ns = load_shim_functions('_vnf_make_menu_wrapper', namespace={
         'vnf_player': SimpleNamespace(enabled=enabled),
-        '_vnf_runtime': SimpleNamespace(_vnf_menu_wrapper_active=True),
+        '_vnf_runtime': SimpleNamespace(
+            _vnf_menu_wrapper_active=True, active_menu_serial=None, menu_records={}),
     })
     wrapper = ns['_vnf_make_menu_wrapper'](original)
     assert wrapper([]) == 'native'
@@ -837,6 +839,9 @@ def test_shim_class_bases_are_native_not_store_object():
             continue
         if node.name == '_VNFGuidance':  # Native text, never stored.
             assert len(node.bases) == 1 and ast.unparse(node.bases[0]) == "_vnf_bi_type(u'')"
+            continue
+        if node.name == '_VNFControlOwner':  # Native tuple, never stored.
+            assert len(node.bases) == 1 and ast.unparse(node.bases[0]) == '_vnf_bi_type(())'
             continue
         if node.name == 'NoRedirect':
             assert len(node.bases) == 1 and ast.unparse(node.bases[0]) == 'module.HTTPRedirectHandler'

@@ -469,7 +469,7 @@ def test_s14_lost_cleanup_receipt_failed_shim_outcome_and_guidance_boundaries(
             cl_un = MockClient()
             cl_un._wait_result = MockWaitResult(events=[{"type": "narration", "text": "A shadow moves."}], pending=pend, transaction={"action_nonce": "n1", "transaction_state": "applied", "pending": True})
             r_un = handlers.handle_tool(handlers.HandlerContext(client=cl_un), "wait", {"action_nonce": "n1", "timeout": 0})
-            assert r_un["warning"].startswith("The action ran") and 'wait(action_nonce="n1")' in r_un["warning"] and ("choices are shown" in r_un["warning"]) is bool(pend)
+            assert r_un["warning"].startswith("Not ready for a choice yet" if pend else "More story might come") and 'wait(action_nonce="n1")' in r_un["warning"]
         for act_list in (["a"], ["old", "a"]):
             w_obj = {"transaction": {"action_nonce": "a", "transaction_state": "accepted"}, "action_nonce": "a", "warning": handlers._unconfirmed_submission_warning("a")}
             handlers._plain_settling_continuation(NS(client=NS(_active_action_nonces=act_list)), {}, w_obj)
@@ -1632,7 +1632,7 @@ def test_story_left_open_preserves_existing_guidance_and_excludes_hide_story_ent
         "transaction_state": "settled",
         "text": "Clicked Yes",
         "_data": {},
-        "warning": "The action ran; more story may still follow. Call " + tool_ref("wait") + " to read it.",
+        "warning": "More story might come, call " + tool_ref("wait") + " to read it.",
     }
     before = dict(guided)
     handlers._note_story_left_open(guided)

@@ -859,6 +859,9 @@ def _vnf_wrap_screenshot_draw(original):
                 _vnf_runtime.key_event_frame = (args[0] if args else kwargs.get("root_widget"),
                     renpy.game.context(), _vnf_runtime.timeline_serial)
                 _vnf_engine_entry(_vnf_input_after_draw)
+                captions = getattr(_vnf_runtime, "layer_caption_states", None)
+                if captions and _vnf_bi_any(None in row[2].values() for row in captions):
+                    _vnf_engine_entry(_vnf_observe_layer_text, (), {}, "draw")
             _vnf_drag_after_draw()
             try:
                 _vnf_screenshot_after_draw(interface)

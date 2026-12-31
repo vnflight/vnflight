@@ -239,6 +239,19 @@ def test_t3_match_kind_ranks_and_short_script_rules():
     assert control_label_match_kind("please restart or take a rest", "rest", inside=True) == 1
 
     # Short (<=3 chars) Latin rejected; 4 chars allowed; 2-3 char Hangul / CJK allowed at start or whole segment!
+    # A part never ends or starts inside a number: that is another option.
+    for label, part in (("buy 10", "buy 1"), ("pay 1,000 gold", "pay 1"), ("wait 1.5 hours", "wait 1"),
+                        ("pay 1,500 gold", "500 gold"), ("wait 1.5 hours", "5 hours"),
+                        ("buy 1 500", "buy 1"), ("buy 1'500 pears", "buy 1"), ("buy 1 500 pears", "500 pears")):
+        assert control_label_match_kind(label, part, inside=True) is None, (label, part)
+    assert control_label_match_kind("buy 1 (cheap)", "buy 1", inside=True) == 0
+    assert control_label_match_kind("room 1. the attic", "room 1", inside=True) == 0
+    assert control_label_match_kind("room 1 2nd floor", "room 1", inside=True) == 0
+    assert control_label_match_kind("take 2 1000 volt cells", "take 2", inside=True) == 0
+    menu = [{"label": u"Buy 1,000", "id": "a"}, {"label": u"Buy 1\u202f500", "id": "b"}]
+    assert match_control_label("Buy 1", menu)[0] is None
+    assert match_control_label("Buy 1", [{"label": u"Buy 1\u00a0000", "id": "a"}])[0] is None
+    assert control_label_match_kind("buy 10, then buy 1", "buy 1", inside=True) == 1
     assert control_label_match_kind("restart", "re", inside=True) is None
     assert control_label_match_kind("the door", "the", inside=True) is None
     assert control_label_match_kind("\u6771\u4eac\u99c5", "\u6771\u4eac", inside=True) == 0  # label start allowed in CJK
@@ -981,12 +994,120 @@ def test_t6_action_request_fingerprint_separates_operations_and_values() -> None
     assert action_request_fingerprint("Gem", "drag", drop_target="Box") != action_request_fingerprint("Gem", "drag", drop_target="Hole")
 
 
-def test_t6_action_inmem_bridge_push_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def _push_menu(gs: GameState, rid: str, labels: list[str]) -> None:
-        rows = [{"id": f"choice:{i}", "source": "choice", "type": "choice", "index": i, "choice_index": i, "display_label": lbl, "screen": "choice"} for i, lbl in enumerate(labels, 1)]
-        gs.set_pending_request({"type": "choice_request", "id": rid, "choices": list(labels), "interactions": rows, "timeline_serial": 1})
-        gs.push_event({"type": "game_state", "choice_request_id": rid, "choices": list(labels), "interactions": rows, "screen_buttons": [], "timeline_serial": 1})
+def _push_menu(gs: GameState, rid: str, labels: list[str], timeline: int = 1) -> None:
+    rows = [
+        {"id": f"choice:{i}", "source": "choice", "type": "choice", "index": i,
+         "choice_index": i, "display_label": label, "screen": "choice"}
+        for i, label in enumerate(labels, 1)
+    ]
+    gs.set_pending_request({"type": "choice_request", "id": rid, "choices": list(labels),
+                            "interactions": rows, "timeline_serial": timeline})
+    gs.push_event({"type": "game_state", "choice_request_id": rid, "choices": list(labels),
+                   "interactions": rows, "screen_buttons": [], "timeline_serial": timeline})
 
+
+def _miss_act_submission(client, ctx, args, monkeypatch):
+    post = client._post_continuation
+
+    def lose_submission(path, data, **kwargs):
+        if path == "/command":
+            return 0, {"error": "timed out"}
+        return post(path, data, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(client, "_post_continuation", lose_submission)
+        return handle_tool(ctx, "act", args)
+
+
+@pytest.mark.parametrize("boundary", ["reset", "load"])
+def test_uncertain_act_cannot_choose_a_new_row_after_reset(tmp_path, monkeypatch, boundary):
+    mgr, client, *_ = _inmem_bridge_client(tmp_path, "retry-menu")
+    gs = mgr.get(client.credential.binding.slot_id)
+    try:
+        gs.push_event({"type": "context", "context": "in_game"})
+        _push_menu(gs, "first", ["Go left", "Stay"])
+        ctx = HandlerContext(client)
+        handle_tool(ctx, "state", {})
+        args = {"target": "1", "action_nonce": "old", "wait": False}
+        first = _miss_act_submission(client, ctx, args, monkeypatch)
+        assert first["transaction_state"] == "acceptance_unknown"
+        assert client._uncertain_act_commands["old"]["args"]["label"] == "Go left"
+        assert gs.consume_command() is None
+
+        if boundary == "reset":
+            assert client.reset_bridge()
+        else:
+            with monkeypatch.context() as mp:
+                mp.setattr(client, "command", lambda *a, **kw: {"ok": True, "success": True})
+                assert handle_tool(ctx, "load", {"slot": "1-1"})["ok"]
+            gs.push_event({"type": "choice_resolved", "request_id": "first"})
+        _push_menu(gs, "second", ["Jump", "Leave"], timeline=2)
+        if boundary == "load":
+            handle_tool(ctx, "wait", {"timeout": 0.2})
+        handle_tool(ctx, "state", {})
+        retry = handle_tool(ctx, "act", dict(args))
+        assert gs.consume_command() is None, retry
+        assert retry["reason"] == "outcome_unconfirmed"
+        assert not retry["pending"]
+        observed = client.wait(action_nonce="old", timeout=0.1).transaction
+        assert observed["reason"] == "outcome_unconfirmed" and not observed["pending"]
+
+        handle_tool(ctx, "state", {})
+        assert handle_tool(ctx, "act", dict(args, action_nonce="new"))["ok"]
+        assert gs.consume_command()["args"]["label"] == "Jump"
+    finally:
+        gs._durability.close()
+
+
+@pytest.mark.parametrize("changed", [{"target": "choice:1"}, {"by": "number"}])
+def test_retry_without_receipt_preserves_original_selector(tmp_path, monkeypatch, changed):
+    mgr, client, *_ = _inmem_bridge_client(tmp_path, "same-row")
+    gs = mgr.get(client.credential.binding.slot_id)
+    try:
+        gs.push_event({"type": "context", "context": "in_game"})
+        _push_menu(gs, "first", ["Go left", "Stay"])
+        ctx = HandlerContext(client)
+        handle_tool(ctx, "state", {})
+        args = {"target": "1", "action_nonce": "once", "wait": False}
+        assert _miss_act_submission(client, ctx, args, monkeypatch)["transaction_state"] == "acceptance_unknown"
+        assert gs.consume_command() is None
+        retry = handle_tool(ctx, "act", dict(args, **changed))
+        assert gs.consume_command() is None
+        assert retry["reason"] == "nonce_payload_mismatch"
+        assert handle_tool(ctx, "act", dict(args))["ok"]
+        cmd = gs.consume_command()
+        assert cmd["nonce"] == "once" and cmd["request_fingerprint"] == action_request_fingerprint("1")
+    finally:
+        gs._durability.close()
+
+
+def test_reset_still_allows_lookup_of_a_settled_act(tmp_path):
+    mgr, client, *_ = _inmem_bridge_client(tmp_path, "receipt-menu")
+    gs = mgr.get(client.credential.binding.slot_id)
+    try:
+        gs.push_event({"type": "context", "context": "in_game"})
+        _push_menu(gs, "first", ["Go left", "Stay"])
+        ctx = HandlerContext(client)
+        handle_tool(ctx, "state", {})
+        args = {"target": "1", "action_nonce": "old", "wait": False}
+        assert handle_tool(ctx, "act", args)["ok"]
+        assert gs.consume_command()["nonce"] == "old"
+        gs.push_event({"type": "command_result", "command": "act", "nonce": "old",
+                       "success": True, "label": "Go left", "resolved_as": "choice",
+                       "execution_applied": True})
+        with gs._lock:
+            gs._settle_transaction_locked(gs._act_transactions["old"])
+        assert client.reset_bridge()
+        handle_tool(ctx, "state", {})
+        retry = handle_tool(ctx, "act", args)
+        assert retry["deduplicated"] and retry["transaction_state"] == "settled"
+        assert retry["execution_applied"] is True
+        assert gs.consume_command() is None
+    finally:
+        gs._durability.close()
+
+
+def test_t6_action_inmem_bridge_push_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for target in ("1", "Go left", "Go le"):
         for wait_flag in (False, True):
             for lost_reply in (False, True):

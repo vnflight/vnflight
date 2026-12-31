@@ -25,17 +25,23 @@ def enforced_assertions(source):
     return '# -*- coding: utf-8 -*-\n' + ast.unparse(tree)
 
 
-@pytest.mark.parametrize('version', ['6.99.12', '7.5.2'])
-def test_binding_evidence_in_real_python2(tmp_path, version):
+def python2():
     executable = Path(os.environ.get('VNFLIGHT_PYTHON2',
         os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'renpy-7.5.2-sdk/lib/py2-windows-x86_64/python.exe')))
     if not executable.is_file():
         pytest.skip('Set VNFLIGHT_PYTHON2 to run the actual Python 2 fixture gate')
+    return executable
+
+
+@pytest.mark.parametrize('version', ['6.99.12', '7.5.2'])
+def test_binding_evidence_in_real_python2(tmp_path, version):
+    executable = python2()
     names = {'_vnf_capture_sdk_action_types', '_vnf_capture_sdk_recovery_functions', '_vnf_binding_type_name', '_vnf_action_binding_fields',
              '_vnf_binding_container_kind', '_vnf_binding_instance_dict', '_vnf_binding_reduce',
              '_vnf_binding_uses_sdk_dict_equality', '_vnf_binding_scalar_key',
              '_vnf_stored_field', '_vnf_dotted_owners', '_vnf_key_class_attr',
-             '_vnf_capture_binding_value', '_vnf_capture_binding_header', '_vnf_capture_action_binding',
+             '_vnf_unread_binding_value', '_vnf_capture_binding_value', '_vnf_capture_binding_header', '_vnf_capture_action_binding',
+             '_vnf_is_lasting_callable', '_vnf_is_c_method', '_vnf_names_another_callable', '_vnf_names_another_value',
              '_vnf_binding_value_assessment', '_vnf_compare_action_binding_records',
              '_vnf_assess_action_binding', '_vnf_is_sequence', '_vnf_is_mapping', '_vnf_is_list'}
     source = '\n\n'.join(ast.unparse(node) for node in parse_shim_python().body
@@ -129,6 +135,29 @@ def factory(item):
     def buy(): return item
     return buy
 check(Function(factory('Potion')), Function(factory('Herb')), 'changed')
+items, spare = [1], [1]
+class OldStyle:
+    def one(self): pass
+    def two(self): pass
+class NewStyle(object):
+    def one(self): pass
+    def two(self): pass
+o, n = OldStyle(), NewStyle()
+def other_use(*args, **kwargs): pass
+for make, swap in ((lambda: items.append, lambda: items.remove), (lambda: items.append, lambda: spare.append),
+                   (lambda: items.__len__, lambda: items.__iter__), (lambda: len, lambda: abs),
+                   (lambda: use, lambda: other_use), (lambda: o.one, lambda: o.two), (lambda: n.one, lambda: n.two),
+                   (lambda: OldStyle, lambda: NewStyle), (lambda: OldStyle.one, lambda: OldStyle.two),
+                   (lambda: list.append, lambda: list.remove)):
+    for hold in (lambda f: f, Function, lambda f: Function(functools.partial(f))):
+        assert assess(cap(hold(make())), hold(make())) != 'changed', make()
+        check(hold(make()), hold(swap()), 'changed')
+    big = [[i] * 5 for i in range(150)]  # Reading stops before the callable.
+    check(Function(use, big, make()), Function(use, big, make()), 'unverified')
+    # As an argument, a new owner of the same method proves nothing.
+    moved = make().__name__ == swap().__name__
+    for args in ((), (big,)):
+        check(Function(use, *(args + (make(),))), Function(use, *(args + (swap(),))), 'unverified' if moved else 'changed')
 class Custom(env['Action'], env['DictEquality']):
     def __init__(self, item): self.item = item
 check(Custom('Potion'), Custom('Herb'), 'changed')
@@ -223,4 +252,50 @@ assert assess(record, retained) == 'changed'
 assert assess(cap(retained), retained) == 'unverified'
 assert calls == [], calls
 print('binding cases passed:', cases[0])
+'''
+
+
+def test_a_countdown_in_an_old_style_class_is_read_in_real_python2(tmp_path):
+    executable = python2()
+    names = {'_vnf_key_class_attr', '_vnf_code_reads', '_vnf_code_class', '_vnf_code_class_attr', '_vnf_function_may_end'}
+    source = '\n\n'.join(ast.unparse(node) for node in parse_shim_python().body
+                         if isinstance(node, ast.FunctionDef) and node.name in names)
+    payload = tmp_path / 'countdown.json'
+    payload.write_text(json.dumps(source), encoding='utf-8')
+    runner = tmp_path / 'probe.py'
+    runner.write_text(enforced_assertions(PY2_COUNTDOWNS), encoding='utf-8')
+    result = subprocess.run(python_script_command(executable, runner, payload), cwd=tmp_path,
+                            text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'countdowns passed: 7' in result.stdout
+
+
+PY2_COUNTDOWNS = r'''
+from __future__ import print_function
+import json
+import sys
+import types
+class NS(object): pass
+shim = dict(_vnf_types=types, _vnf_runtime=NS(), _vnf_bi_type=type, _vnf_bi_id=id, _vnf_bi_any=any,
+            _VNF_NATIVE_DICT_TYPE=dict)
+exec(compile(json.load(open(sys.argv[1], 'rb')), '<shim>', 'exec'), shim)
+class Puzzle:
+    def tick(self): self.lose()
+    def lose(self): pass
+    def __getattr__(self, name): raise SystemError('a game hook ran for ' + name)
+class Oven(Puzzle):
+    def lose(self): renpy.jump('lost')
+class Modern(Puzzle, object):
+    def lose(self): renpy.jump('lost')
+oven, puzzle = Oven(), Puzzle()
+def through_an_object(): oven.tick()
+def imported():
+    import renpy
+    renpy.jump('lost')
+def redraw(): renpy.restart_interaction()
+cases = [(oven.tick, True), (puzzle.tick, False), (Modern().tick, True), (through_an_object, True),
+         (imported, True), (redraw, False), (oven, False)]
+for function, ends in cases:
+    assert shim['_vnf_function_may_end'](function) is ends, function
+print('countdowns passed:', len(cases))
 '''

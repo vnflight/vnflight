@@ -221,7 +221,8 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_input_callback", "_vnf_input_widget_current", "_vnf_report_input_delivery", "_vnf_input_blocked_by_modal", "_vnf_input_covering_modal",
         "_vnf_input_mask_current", "_vnf_reoffer_native_input",
         "_vnf_capture_input_privacy",
-        "_vnf_native_input_current", "_vnf_retire_before_native_input", "_vnf_native_prompt_text", "_vnf_input_after_draw", "_vnf_input_callbacks_current",
+        "_vnf_native_input_current", "_vnf_retire_before_native_input", "_vnf_native_prompt_text", "_vnf_input_after_draw",
+        "_vnf_input_callbacks_current", "_vnf_input_callback_key",
         "_vnf_drag_retire", "_vnf_drag_render_ready", "_vnf_drag_interact",
         "_vnf_drag_after_draw",
         "_vnf_drag_after_draw_checked", "_vnf_drag_decode_checked", "_vnf_fail_drag_hook",
@@ -244,18 +245,22 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_timer_clock", "_vnf_timed_scope", "_vnf_timed_held", "_vnf_internal_timer",
         "_vnf_exempt_timer", "_vnf_timer_can_end_decision", "_vnf_timer_outcome", "_vnf_timer_part_outcome",
         "_vnf_timer_event_blocked", "_vnf_timer_observe", "_vnf_timer_writer_parts", "_vnf_timer_tick_progress",
-        "_vnf_countdown_sibling", "_vnf_check_timer_identity", "_vnf_timed_tree", "_vnf_timed_metadata", "_vnf_timer_finished",
-        "_vnf_if_alternatives", "_vnf_timer_branches", "_vnf_timer_branches_can_end", "_vnf_timer_may_end",
+        "_vnf_countdown_sibling", "_vnf_check_timer_identity", "_vnf_timed_tree", "_vnf_timed_idle", "_vnf_timed_metadata", "_vnf_timer_finished",
+        "_vnf_if_alternatives", "_vnf_timer_branches", "_vnf_timer_branches_can_end", "_vnf_timer_may_end", "_vnf_timer_holds_decision", "_vnf_function_may_end", "_vnf_code_reads",
+        "_vnf_code_class", "_vnf_code_class_attr",
         "_vnf_timer_terminal_outcome", "_vnf_timer_target_changed", "_vnf_timer_branches_outcome", "_vnf_timer_alternatives", "_vnf_timer_cosmetic",
         "_vnf_wrap_timer_event", "_vnf_wrap_timer_render", "_vnf_timed_current",
         "_vnf_release_timer", "_vnf_timed_rows", "_vnf_timed_controls", "_vnf_cmd_timed_observed",
         "_vnf_current_pause", "_vnf_pause_is_timed", "_vnf_observe_pausebehavior", "_vnf_presented_say",
         "_vnf_menu_pointer_verdict", "_vnf_menu_pointer_targets",
-        "_vnf_story_extension_delta", "_vnf_story_decoration",
+        "_vnf_story_extension_delta", "_vnf_same_source_rows", "_vnf_returns_same_object", "_vnf_names_another_object", "_vnf_binding_objects", "_vnf_shown_object_changed",
+        "_vnf_control_owner", "_vnf_current_row_bindings", "_vnf_unread_binding_value", "_vnf_current_key_bindings", "_vnf_same_facts", "_vnf_story_decoration", "_vnf_say_recorded", "_vnf_is_plain_value",
         "_vnf_prepare_menu_choice", "_vnf_plan_choice", "_vnf_choice_action_parts", "_vnf_decide_auto_resolve",
         "_vnf_competing_input", "_vnf_autoskip_other_controls", "_vnf_button_is_decision_control", "_vnf_categorize_action",
         "_vnf_run_menu_choice", "_vnf_reveal_menu_choice", "_vnf_mark_focus_snapshot_stale",
+        "_vnf_button_event_overridden", "_vnf_click_root_target", "_vnf_click_through_root", "_vnf_root_event",
         "_vnf_choice_setup_apply", "_vnf_finish_choice_attempt", "_vnf_match_menu_rows", "_vnf_menu_label_forms",
+        "_vnf_menu_opens_another", "_vnf_menu_label_explains",
         "_vnf_promote_choice", "_vnf_control_flow_end", "_vnf_choice_action_facts", "_vnf_choice_action_kinds", "_vnf_record_menu_completion", "_vnf_record_menu_click",
         "_vnf_wrap_menu_call_screen", "_vnf_screen_binding", "_vnf_called_screen_owner",
         "_vnf_screen_input_eligible", "_vnf_input_observation_current",
@@ -276,7 +281,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_compare_action_binding_records",
         "_vnf_capture_action_binding", "_vnf_capture_sdk_action_types",
         "_vnf_capture_sdk_recovery_functions",
-        "_vnf_binding_value_assessment", "_vnf_assess_action_binding", "_vnf_binding_policy_refusal", "_vnf_count_binding_outcome",
+        "_vnf_is_lasting_callable", "_vnf_is_c_method", "_vnf_names_another_callable", "_vnf_names_another_value", "_vnf_binding_value_assessment", "_vnf_assess_action_binding", "_vnf_binding_policy_refusal", "_vnf_count_binding_outcome",
         "_vnf_bind_interaction_revisions",
         "_vnf_displayable_source_location",
         "_vnf_screen_input_snapshot", "_vnf_screen_roots_above_modal", "_vnf_screen_root_blocker",
@@ -301,6 +306,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_register_engine_callback", "_vnf_reassert_engine_callbacks",
         "_vnf_register_label_callback", "_vnf_reassert_label_callbacks",
         "_vnf_call_visual", "_vnf_observe_visual", "_vnf_observe_layer_text",
+        "_vnf_transform_hides_text", "_vnf_publish_layer_caption",
         "_vnf_layer_caption_text", "_vnf_layer_caption_state", "_vnf_layer_caption_snapshot",
         "_vnf_story_choice_coverage",
         "_vnf_extend_scope", "_vnf_extend_delta", "_vnf_fast_continuation_parent",
@@ -377,7 +383,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_control_label_text", "_vnf_control_label_visible_text", "_vnf_control_label_width_fold", "_vnf_control_label_key",
         "_vnf_control_label_aliases", "_vnf_match_control_label",
         "_vnf_control_label_is_prompt", "_vnf_control_label_is_hidden_chrome", "_vnf_control_label_ranked_match",
-        "_vnf_control_label_letter", "_vnf_control_label_spaceless", "_vnf_control_label_hangul", "_vnf_control_label_word_char", "_vnf_control_label_match_kind",
+        "_vnf_control_label_letter", "_vnf_control_label_spaceless", "_vnf_control_label_hangul", "_vnf_control_label_word_char", "_vnf_control_label_splits_number", "_vnf_control_label_match_kind",
         # The act refusal for a prompt or disabled row.
         "_vnf_act_row_refusal",
         "_vnf_hyperlink_render_points", "_vnf_hyperlink_probe_points",
@@ -407,7 +413,7 @@ def _support_prelude_code(source: str, filename: str):
     ) if name in functions)
     selected.extend(_indexed_function(functions, name) for name in support_functions)
     selected.extend(node for node in module.body
-                    if isinstance(node, ast.ClassDef) and node.name in ('_VNFPublicCallable', '_VNFAutoSkipState', '_VNFRequestScope', '_VNFDeferredCommand', '_VNFExternalLinkReturned', '_VNFGuidance'))
+                    if isinstance(node, ast.ClassDef) and node.name in ('_VNFPublicCallable', '_VNFAutoSkipState', '_VNFRequestScope', '_VNFDeferredCommand', '_VNFExternalLinkReturned', '_VNFGuidance', '_VNFControlOwner'))
     # fix_missing_locations mutates ASTs, including the support templates.
     tree = ast.Module(body=copy.deepcopy(selected), type_ignores=[])
     ast.fix_missing_locations(tree)
@@ -492,6 +498,7 @@ def exec_shim_nodes(nodes: list[ast.AST], namespace: dict | None = None, *, _sou
     loaded.setdefault("_vnf_button_observation_focus_applied", False)
     loaded.setdefault("button_outline_displayable", None)
     loaded.setdefault("native_command_pending", None)
+    loaded.setdefault("menu_records", {})
     loaded.setdefault("_vnf_request_snapshots", {})
     loaded.setdefault("_vnf_input_control_transforms", [])
     loaded.setdefault("_vnf_command_result_cache", {})
@@ -646,7 +653,7 @@ def install_fixture_menu_owner(ns):
         ns["_vnf_runtime"].timeline_serial, game.context(), len(game.contexts))
 
 SHOWN_INPUT_HELPERS = ('_vnf_type_input_text', '_vnf_input_type', '_vnf_retire_synthetic_input', '_vnf_input_binding_owned',
-                       '_vnf_input_callbacks_current', '_vnf_same_input_target', '_vnf_key_class_attr', '_vnf_input_field_lists', '_vnf_stored_field', '_vnf_dotted_owners',
+                       '_vnf_input_callbacks_current', '_vnf_input_callback_key', '_vnf_same_input_target', '_vnf_key_class_attr', '_vnf_input_field_lists', '_vnf_stored_field', '_vnf_dotted_owners',
                        '_vnf_same_return_value', '_vnf_is_plain_value',
                        '_vnf_input_binding_lost', '_vnf_note_input_write',
                        '_vnf_partial_input_reason', '_vnf_agent_callback', '_vnf_input_link_evidence',

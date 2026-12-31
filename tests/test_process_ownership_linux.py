@@ -20,7 +20,7 @@ def test_project_scoped_census_recovers_after_child_exit(tmp_path):
         assert runtime_process_state([root], str(tmp_path/'different-project')) == 'dead'
     finally:
         child.terminate()
-        child.wait(timeout=5)
+        child.wait(timeout=30)
     assert owned_process_state(identity) == 'dead'
     assert runtime_process_state([root], str(project)) == 'dead'
 
@@ -220,4 +220,4 @@ def test_posix_real_launch_preserves_python_environment(tmp_path, monkeypatch, m
         for child in children:
             if child.poll() is None:
                 child.kill()
-            child.wait(timeout=10)
+            child.wait(timeout=30)

@@ -609,7 +609,8 @@ def test_delegated_renderer_preserves_row_identity_and_late_handover(mode):
             assert ns['_vnf_current_menu_context'][0] is before
         menu = ns['_vnf_current_menu_context'][0]
         plan = ns['_vnf_plan_choice'](menu, 2 if mode in ('removed_action', 'collapsed_rows') else 1)
-        if mode in ('missing', 'duplicate', 'removed_action', 'collapsed_rows', 'raw_relabelled', 'raw_renumbered'):
+        # A renderer that rewords or renumbers rows draws its own; they are offered.
+        if mode in ('missing', 'duplicate', 'removed_action', 'collapsed_rows'):
             assert plan['error'] and plan['verdict'] == 'unavailable'
         else:
             assert plan['error'] is None
@@ -647,9 +648,9 @@ def test_delegated_renderer_preserves_row_identity_and_late_handover(mode):
         items = [('Left', 0), ('Right', 1)]
     ns['_vnf_make_menu_wrapper'](custom, public_name='menu')(items)
     expected = {'prefix': 'Drawn Left', 'color': '{color=#f00}Left{/color}',
-                'translated': 'Lewo', 'raw_relabelled': 'Raw Left'}.get(mode, 'Left')
-    assert selected == ([] if mode in ('missing', 'duplicate', 'removed_action', 'collapsed_rows',
-                                      'raw_relabelled', 'raw_renumbered') else [expected])
+                'translated': 'Lewo', 'raw_relabelled': 'Raw Right',
+                'raw_renumbered': 'Right'}.get(mode, 'Left')
+    assert selected == ([] if mode in ('missing', 'duplicate', 'removed_action', 'collapsed_rows') else [expected])
 
 
 @pytest.mark.parametrize('ending', ['other', 'same', 'jump', 'refused', 'error', 'no_nonce', 'report_error',

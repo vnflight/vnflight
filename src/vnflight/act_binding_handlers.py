@@ -7,6 +7,7 @@ import time
 from typing import Any, Callable
 
 from .act_settle import (
+    CHOICES_NOT_READY, GAME_WORKING, MORE_STORY, NEXT_STEP_NOTES, NOT_READY, _next_step_note,
     WAIT_IDLE_SECONDS,
     _mark_act_story_continues,
     act_story_handback_hint,
@@ -349,9 +350,7 @@ def _bind_returned_pending(
             if isinstance(transaction, dict) else None
         ) or rendered.get("action_nonce")
         continuation = _wait_ref(nonce)
-        note_wait_again(rendered,
-            "The choice resolved, but its successor menu is still settling. "
-            f"Call {continuation} before acting again.", replace=True)
+        note_wait_again(rendered, _next_step_note(CHOICES_NOT_READY, continuation), replace=True)
         rendered["_stale_pending_suppressed"] = True
         clear_binding(ctx.client, AWAITING_SUCCESSOR)
         return
@@ -693,10 +692,7 @@ def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
     """
     warning = result.get("warning")
     recognized_warning = isinstance(warning, str) and warning.startswith((
-        "The action was accepted, but its result is still settling.",
-        "Available output is shown.",
-        "The choice resolved, but its successor menu is still settling.",
-        "The successor menu is visible, but the prior action is still settling.",
+        *NEXT_STEP_NOTES, "Available output is shown.",
     ))
     transaction = result.get("transaction")
     if isinstance(transaction, dict):
@@ -708,11 +704,7 @@ def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
         ):
             nonce = transaction.get("action_nonce") or result.get("action_nonce")
             if nonce or not recognized_warning:
-                result["warning"] = (
-                    "The successor menu is visible, but the prior action is "
-                    "still settling. "
-                    f'Call {_wait_ref(nonce)} before acting again.'
-                )
+                result["warning"] = _next_step_note(NOT_READY, _wait_ref(nonce))
             result.pop("_stale_pending_suppressed", None)
             return
     if recognized_warning:
@@ -888,12 +880,7 @@ def _mark_act_result_timeout(
             return
         if transaction:
             transaction["successor_actionable"] = True
-        result.setdefault(
-            "warning",
-            "The successor menu is visible, but the prior action is still "
-            "settling. "
-            "Call {} before acting again.".format(tool_ref("wait")),
-        )
+        result.setdefault("warning", _next_step_note(NOT_READY, tool_ref("wait")))
     else:
         # A settling warning and a numbered menu make contradictory promises:
         # the warning says observe again, while the menu invites an immediate
@@ -911,36 +898,13 @@ def _mark_act_result_timeout(
             data.pop("_pending_raw", None)
             clear_presentation(data)
         result["_stale_pending_suppressed"] = True
-        window = _STORY_READ.get()
         if _rendered_has_story_text(result) and not presentation_only_timeout:
-            known = ("The action ran." if state == "applied" else "Execution is not confirmed.")
-            result.setdefault("warning", (
-                "Available output is shown. {} Do not repeat the action. "
-                "Call {} to check its result and continue the story.".format(known, tool_ref("wait"))))
-        elif window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
-            result.setdefault("warning", "Available output is shown. Call {} to continue the story.".format(
-                tool_ref("wait")))
-        elif presentation_only_timeout and _rendered_has_story_text(result):
-            result.setdefault(
-                "warning",
-                "Available output is shown, but observation reached the "
-                "result timeout before any successor decision was confirmed. "
-                "Call {} to continue; that wait may contain no additional "
-                "story.".format(tool_ref("wait")),
-            )
-        elif presentation_only_timeout:
-            result.setdefault(
-                "warning",
-                "The action settled, but observation reached the result "
-                "timeout before any successor decision was confirmed. Call "
-                "{} to continue.".format(tool_ref("wait")),
-            )
+            result.setdefault("warning", _next_step_note(MORE_STORY, tool_ref("wait")) if state == "applied" else (
+                "Available output is shown. Execution is not confirmed. Do not repeat the action. "
+                "Call {} to check its result and continue the story.").format(tool_ref("wait")))
         else:
-            result.setdefault(
-                "warning",
-                "The action was accepted, but its result is still settling. "
-                "Call {} to continue this transaction.".format(tool_ref("wait")),
-            )
+            result.setdefault("warning", _next_step_note(
+                MORE_STORY if _rendered_has_story_text(result) else GAME_WORKING, tool_ref("wait")))
 
 
 def _act_preflight_timeout_result(params: dict) -> dict | None:

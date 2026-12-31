@@ -1365,3 +1365,44 @@ def test_rebuilt_widget_rebound_to_another_destination_stops_typing(running_brid
     assert writes == ['x'] and other_writes == ['x']
     code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
     assert code == 200 and receipt["status"] == "cancelled", receipt
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('during_typing', [False, True])
+def test_rebuilt_lambda_delivers_one_answer_across_redraws(running_bridge, version, during_typing):
+    m = synthetic_privacy_model(version, running_bridge, None)
+    player = m.ns['vnf_player']
+    player.allow_user_override, player.typing_speed, player.post_typing_delay = True, 10.0, 2.0
+    now = [1000.0]
+    m.ns['_vnf_clock'] = lambda: now[0]
+    owner = m.p.current.scene_lists.screens['screens', 'form']
+    submits = []
+
+    def draw(content):
+        widget = m.p.Input(dict(default=content, editable=True, allow=None, exclude='{}',
+                               length=None, pixel_width=None, mask=None, multiline=False))
+        widget._location = m.selected._location
+        widget.changed = lambda text: m.writes.append(text)
+        if version == '8.5.2':
+            widget.action = lambda: submits.append(True)
+        owner.child.children[1] = owner.widgets['username'] = widget
+        m.ns['_vnf_refresh_screen_inputs']([dict(_tag='form', _layer='screens', modal=False,
+            texts=['Owned privacy form'], _input_widgets=[((1,), widget)])])
+        return widget
+
+    first = draw('')
+    request_id = m.ns['_vnf_request'].request_id
+    m.accept('xy', request_id)
+    if during_typing:
+        now[0] += 0.11
+        m.ns['_vnf_observation_tick']()
+        assert m.writes == ['x']
+    second = draw(first.content)
+    assert first.changed is not second.changed
+    assert m.ns['_vnf_request'].request_id == request_id
+    now[0] += 4
+    m.ns['_vnf_observation_tick']()
+    code, receipt = m.peer._get('/input-result', params={'request_id': request_id})
+    assert code == 200 and receipt['success'], receipt
+    assert m.writes == (['x', 'xy'] if during_typing else ['xy'])
+    assert submits == ([True] if version == '8.5.2' else [])

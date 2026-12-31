@@ -84,7 +84,7 @@ def test_private_mcp_stdio_owns_and_cleans_only_its_bridge(tmp_path, running_bri
         assert running_bridge.slots.get(foreign.credential.binding.slot_id).pending_command is None
     finally:
         other.kill()
-        other.wait(timeout=5)
+        other.wait(timeout=30)
         # Exact captured identity only, also when an assertion failed.
         from vnflight.process_ownership import terminate_owned_process
         for record in records:

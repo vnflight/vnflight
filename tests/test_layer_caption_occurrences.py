@@ -27,6 +27,34 @@ def test_registered_parameterized_caption_is_read_without_reparameterizing(name)
     assert texts() == ["Later"]
 
 
+def test_nested_show_publishes_both_caption_tags_once_in_order():
+    ns, _, texts, events = setup()
+    native = ns["native_show"]
+    call = ns["_vnf_call_visual"]
+
+    def game_show(name):
+        call("show", native, (name,), {})
+        call("show", native, (("vtext", "'Harbour'"),), {})
+
+    call("show", game_show, (("text", "'Night 3'"),), {})
+    assert texts() == ["Night 3", "Harbour"]
+    assert [row["type"] for row in events].count("show") == 1
+    assert ns["_vnf_client"]._visual_last_story_id == events[-1]["story_id"]
+
+
+def test_nested_show_checks_final_scene_after_the_outer_hook_returns():
+    ns, _, texts, _ = setup()
+    call = ns["_vnf_call_visual"]
+
+    def game_show(name):
+        ns["native_show"](name)
+        call("show", ns["native_show"], (("vtext", "'Transient'"),), {})
+        ns["native_hide"]("vtext")
+
+    call("show", game_show, (("text", "'Night 3'"),), {})
+    assert texts() == ["Night 3"]
+
+
 def test_continuous_reposition_and_noop_are_not_new_story_occurrences():
     ns, show, texts, events = setup()
     show()
@@ -241,3 +269,54 @@ def test_a_layer_rebuilt_before_the_rollback_notice_is_not_new_story():
     ns["_vnf_call_visual"]("hide", ns["native_hide"], ("text",), {})
     show("Day one")
     assert texts() == ["Day one", "Day one"]
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_hidden_layer_caption_waits_for_first_visible_draw(removed):
+    ns, _, texts, _ = setup()
+    r = ns["renpy"]
+    Text, Transform = r.text.text.Text, r.display.transform.Transform
+    fade = Transform(Text("The next morning"))
+    fade.state = NS(alpha=0.0)
+    shown = Transform(fade)
+    scenes = r.game.context().scene_lists
+    scenes.get_displayable_by_tag = lambda layer, tag: shown
+    scenes.layers = {"master": [NS(tag="chapter", displayable=shown)]}
+    r.config = NS(layers=["master"], top_layers=[])
+    ns["_vnf_call_visual"]("show", lambda *a, **kw: None, ("chapter",), {})
+    assert not texts() and not ns["_vnf_layer_caption_snapshot"]()
+    observe = ns["_vnf_observe_layer_text"]
+    observe((), {}, "draw")
+    assert not texts()
+    if removed:
+        shown = None
+        observe((), {}, "hide")
+    fade.state.alpha = 0.1
+    observe((), {}, "draw")
+    fade.state.alpha = 1.0
+    observe((), {}, "draw")
+    assert texts() == ([] if removed else ["The next morning"])
+    if removed:
+        assert not ns["_vnf_layer_caption_state"]()
+
+
+def test_layer_caption_defers_uninitialized_atl_until_visible():
+    ns, _, texts, _ = setup()
+    r = ns["renpy"]
+    class ATLTransform(r.display.transform.Transform):
+        def execute(self, *args):
+            pytest.fail("Caption inspection must not advance ATL")
+    r.display.transform.ATLTransform = ATLTransform
+    shown = ATLTransform(r.text.text.Text("Chapter"))
+    shown.active = False
+    shown.state = NS(alpha=1.0)
+    r.game.context().scene_lists.get_displayable_by_tag = lambda *a: shown
+    ns["_vnf_call_visual"]("show", lambda *a: None, ("chapter",), {})
+    assert not texts()
+    shown.active = True
+    shown.state.alpha = 0.0
+    ns["_vnf_observe_layer_text"]((), {}, "draw")
+    assert not texts()
+    shown.state.alpha = 1.0
+    ns["_vnf_observe_layer_text"]((), {}, "draw")
+    assert texts() == ["Chapter"]

@@ -19,7 +19,7 @@ class ChoiceReturn:
 
 @pytest.fixture(scope='module')
 def match_rows():
-    ns = load_shim_functions('_vnf_match_menu_rows', '_vnf_menu_label_forms', '_vnf_choice_return_value',
+    ns = load_shim_functions('_vnf_match_menu_rows', '_vnf_menu_label_forms', '_vnf_menu_label_explains', '_vnf_choice_return_value',
                              '_vnf_plain_text')
     ns['renpy'].ui = NS(ChoiceReturn=ChoiceReturn)
     ns['renpy'].text = NS(extras=NS(filter_text_tags=filter_text_tags))

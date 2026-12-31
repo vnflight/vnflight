@@ -749,7 +749,7 @@ def test_cmd_stop_accepts_native_exit_during_force_stop_check(owned_cli_stop, mo
     original = session_runtime.terminate_owned_process
     def late_native_exit(record):
         process.terminate()
-        process.wait(timeout=5)
+        process.wait(timeout=30)
         return original(record)
     monkeypatch.setattr(session_runtime, "terminate_owned_process", late_native_exit)
     assert cli.cmd_stop(args, state) == 0

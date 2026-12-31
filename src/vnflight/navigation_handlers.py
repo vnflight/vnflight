@@ -148,10 +148,7 @@ def render_tool_result_text(result: dict) -> str:
     # agents read "No choice yet" below the story as "nothing happened".
     handback_note = (warning if isinstance(warning, str) and warning.startswith((
         "No choice yet", "Every listed option is disabled", "The action ran. Do not repeat it.",
-        "The action ran; more story may still follow.", "The transaction is still settling.",
-        "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
-        "The choice resolved, but its successor menu is still settling.",
-        "The successor menu is visible, but the prior action is still settling.")) else None)
+        *_TIMEOUT_WARNINGS)) else None)
     title_hint = isinstance(warning, str) and warning.startswith(_TITLE_WAIT_PREFIX)
     if warning and handback_note is None and not title_hint:
         # A warning is guidance for a normal condition ("story is still
@@ -245,7 +242,8 @@ def render_tool_result_text(result: dict) -> str:
     if result.get("external_link_returned"):
         sections.extend("External URL (not opened): " + render_game_label(url) for url in result.get("urls", ())
                         if isinstance(url, str))
-    if result.get("timer_released"):
+    from .wait_format import RELEASED_TIMER_RAN_OUT
+    if result.get("timer_released") and RELEASED_TIMER_RAN_OUT not in str(result.get("control_notice")):
         sections.append("The countdown was released. Its timeout is a separate game event; wait to observe the outcome.")
     if result.get("binding_validation") == "unverified" and (
             err or result.get("success", result.get("ok")) is False):
@@ -550,7 +548,7 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
             detail = ("The bridge denied access. Restore access first. "
                       if wait_result.get("reason") == "access_denied" else
                       "The bridge could not finish reading the story. ")
-            note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
+            note = "Text entered, do not resend it. {}{} to continue.".format(
                 detail, tool_ref("wait", verb="Call"))
             result["warning"] = " ".join(filter(None, (own_warning, note)))
             result["_outage_reported"] = True

@@ -403,6 +403,47 @@ def _button_decision_successor(rendered: dict | None, pre_rendered: dict | None,
     return bool(shown) and (pre_left or shown != _decision_button_labels(pre_rendered))
 
 
+def _game_screen_labels(rendered: dict | None) -> set[str]:
+    """Labels of the enabled buttons a game screen draws, without the quick menu."""
+    return {_normalize_label(str(button.get("label") or ""))
+            for button in ((rendered or {}).get("_data") or {}).get("buttons") or ()
+            if isinstance(button, dict) and selectable_row(button)
+            and button.get("screen") not in ("quick_menu", "menu", "_focus_list")}
+
+
+def _shown_texts(rendered: dict | None) -> tuple[set[str], set[str]]:
+    """The question texts *rendered* shows and the called screens that are up."""
+    data = (rendered or {}).get("_data") or {}
+    texts = {str(text).strip() for text in data.get("_screen_texts") or ()} - {""}
+    owners = {str(tag) for key in ("_screen_text_owners", "_live_prompt_screens") for tag in data.get(key) or () if tag}
+    return texts, owners
+
+
+def _other_screen_shown(rendered: dict | None, pre_rendered: dict | None) -> bool:
+    """Was another called screen with only text (a chapter card) shown since the act?
+
+    It is still up, or it already closed and is told as story. Text of the
+    answered screen itself proves nothing: it can be redrawn while it closes.
+    """
+    before, asked = _shown_texts(pre_rendered)
+    texts, owners = _shown_texts(rendered)
+    if not before or not asked:
+        return False
+    if texts and owners and not owners & asked and not texts & before and not _game_screen_labels(rendered):
+        return True
+    return any(
+        isinstance(row, dict) and row.get("source") == "screen_text" and not row.get("passive_overlay_snapshot")
+        and row.get("_screen_tags") and not set(map(str, row["_screen_tags"])) & (asked | owners)
+        and str(row.get("text") or "").strip() not in texts | before | {""}
+        for row in ((rendered or {}).get("_data") or {}).get("story") or ())
+
+
+def _asks_something_else(rendered: dict | None, pre_rendered: dict | None) -> bool:
+    """Does a game screen offer buttons under a question the answered one did not show?"""
+    texts, before = _shown_texts(rendered)[0], _shown_texts(pre_rendered)[0]
+    return bool(texts and before) and not texts & before and bool(_game_screen_labels(rendered))
+
+
 def _has_actionable_rendered_state(rendered: dict) -> bool:
     """True when rendered state has a real decision, not just quick nav."""
     data = rendered.get("_data") or {}
@@ -1018,6 +1059,7 @@ class _ActSettleObserver:
         self._text_follows_seen = {}
         self._pre_rendered = pre_rendered
         self.pre_surface_left = False
+        self._other_screen_seen = False
         self._issued_at = (
             float(issued_at) if isinstance(issued_at, (int, float)) else time.monotonic()
         )
@@ -1172,6 +1214,8 @@ class _ActSettleObserver:
             and _decision_button_labels(rendered) != _decision_button_labels(self._pre_rendered)
         ):
             self.pre_surface_left = True
+        self._other_screen_seen = self._other_screen_seen or _other_screen_shown(
+            rendered, self._pre_rendered)
         client = getattr(self._ctx, "client", None)
         evidence = _ActSettleEvidence(
             bridge_settled=self._settled,
@@ -1193,7 +1237,7 @@ class _ActSettleObserver:
             auto_advancing=auto_advancing,
             surface_changed=_rendered_surface_left_pre_act_screen(
                 rendered, self._pre_surface_sig, game_menu=self.pre_game_menu
-            ),
+            ) or (self._other_screen_seen and _asks_something_else(rendered, self._pre_rendered)),
             story_flowing=story_flowing,
             terminal=bool(rendered_ended(rendered) or rendered.get("_title_boundary")),
             story_boundary=_story_tail_has_boundary(

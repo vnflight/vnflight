@@ -1049,7 +1049,10 @@ def _vnf_run_button_action(action, screen_owner, focus_plan=None, activate_widge
             # never replace an already-propagating action error with pop's.
             screen_api._current_screen = previous
 
-_vnf_runtime.native_button_event = _vnf_key_function(renpy.display.behavior.Button.event)
+# Shift+R re-runs init while a game's global Button.event patch can
+# still be installed. Keep the engine identity from the first init.
+if getattr(_vnf_runtime, "native_button_event", None) is None:
+    _vnf_runtime.native_button_event = _vnf_key_function(renpy.display.behavior.Button.event)
 
 def _vnf_button_event_overridden(widget):
     """A game Button subclass (or instance) that handles clicks in its own event()."""
@@ -1082,7 +1085,7 @@ def _vnf_root_event(root, event, x, y):
         return True, None
     return rv is not None, rv
 
-def _vnf_click_through_root(widget, target):
+def _vnf_click_through_root(widget, target, button=1):
     """Deliver a player's click to a game Button subclass.
 
     The widget's own event() decides (confirm on a second click, cooldown,
@@ -1090,6 +1093,8 @@ def _vnf_click_through_root(widget, target):
     centre of the widget's focus rectangle, so containers give it native
     local coordinates and shown time. Native focus is on the widget, as
     mouse_handler leaves it; the class plays its own activate sound.
+    Alternate clicks go only to the verified widget. A sibling shortcut
+    or the game menu would otherwise receive a declined right click.
     Returns (down_taken, up_taken, value). Mouse down is normally
     consumed as a no-op (button_ignore), but a widget may act on the
     press, so a taken down is kept as evidence. The value is the
@@ -1099,16 +1104,22 @@ def _vnf_click_through_root(widget, target):
     context = renpy.game.context()
     pg = renpy.display.behavior.pygame
     point = (int(focus.x + focus.w / 2.0), int(focus.y + focus.h / 2.0))
+    receiver, x, y = root, point[0], point[1]
+    if button == 3:
+        # Button inherits Window's last rendered local dimensions. Keep
+        # event.pos in screen coordinates, like a native pointer event.
+        width, height = getattr(widget, "window_size", (focus.w, focus.h))
+        receiver, x, y = widget, int(width / 2.0), int(height / 2.0)
     scene, focus_api = context.scene_lists, renpy.display.focus
     previous, argument = scene.focused, focus_api.argument
     try:
         scene.focused, focus_api.argument = widget, focus.arg
-        down, rv = _vnf_root_event(root, pg.event.Event(
-            pg.MOUSEBUTTONDOWN, button=1, pos=point, mod=0), point[0], point[1])
+        down, rv = _vnf_root_event(receiver, pg.event.Event(
+            pg.MOUSEBUTTONDOWN, button=button, pos=point, mod=0), x, y)
         up = False
         if rv is None:  # A value from the press itself ends the click.
-            up, rv = _vnf_root_event(root, pg.event.Event(
-                pg.MOUSEBUTTONUP, button=1, pos=point, mod=0), point[0], point[1])
+            up, rv = _vnf_root_event(receiver, pg.event.Event(
+                pg.MOUSEBUTTONUP, button=button, pos=point, mod=0), x, y)
     finally:
         if renpy.game.context() is context and scene.focused is widget:
             scene.focused, focus_api.argument = previous, argument
@@ -2097,6 +2108,7 @@ def _vnf_execute_native_action_once():
                         renpy.restart_interaction()
                         return
                 own_event = None
+                alternate_event = False
                 if hover_result is None and (drag_click or (not key_click and _vnf_button_event_overridden(widget))):
                     own_event = _vnf_click_root_target(widget, click_screen_owner[0])
                     if own_event is None:
@@ -2105,6 +2117,38 @@ def _vnf_execute_native_action_once():
                                                 "drawn position to click; click not executed.",
                                          reason="target_focus_unavailable")
                         return
+                    locator = completed_click.get("native_locator")
+                    if locator and len(locator) == 15 and locator[14] and locator[14][0] == "alternate":
+                        # Only send a right click if the engine still maps it to
+                        # the alternate, without an earlier primary activation.
+                        try:
+                            behavior = renpy.display.behavior
+                            pg = behavior.pygame
+                            press = pg.event.Event(pg.MOUSEBUTTONDOWN, button=3, pos=(0, 0), mod=0)
+                            release = pg.event.Event(pg.MOUSEBUTTONUP, button=3, pos=(0, 0), mod=0)
+                            # Button.event checks widget shortcuts and its local
+                            # keymap before the standard alternate binding.
+                            primary = getattr(widget, "keysym", None)
+                            alternate = getattr(widget, "alternate_keysym", None)
+                            local_keys = getattr(widget, "keymap", None) or {}
+                            alternate_event = (behavior.map_event(press, "button_alternate_ignore")
+                                and behavior.map_event(release, "button_alternate")
+                                and not behavior.map_event(press, "button_select")
+                                and not behavior.map_event(release, "button_select")
+                                and not behavior.map_event(release, "button_ignore")
+                                and not behavior.map_event(release, "button_alternate_ignore")
+                                and not (primary is not None and (behavior.map_event(press, primary)
+                                         or behavior.map_event(release, primary)))
+                                and not (alternate is not None and behavior.map_event(press, alternate))
+                                and not _vnf_bi_any(behavior.map_event(ev, key)
+                                                    for key in local_keys for ev in (press, release)))
+                        except Exception:
+                            alternate_event = False
+                        if not alternate_event:
+                            # not refused: a hover may already have run.
+                            report_execution(False, "Cannot verify the right-click mapping; click not executed.",
+                                             reason="target_activation_changed")
+                            return
                 if hover_result is not None:
                     rv = hover_result  # Native hover ended the interaction.
                 else:
@@ -2119,8 +2163,12 @@ def _vnf_execute_native_action_once():
                         menu_entry["binding_validation"] = click_binding[-1]
                         menu_entry["binding_counts"] = binding_counts[0]
                     if own_event is not None:
-                        down, up, rv = _vnf_run_button_action(lambda: _vnf_click_through_root(widget, own_event),
-                                                              click_screen_owner[0], external_urls=external_urls)
+                        def dispatch_click():
+                            if alternate_event:
+                                return _vnf_click_through_root(widget, own_event, button=3)
+                            return _vnf_click_through_root(widget, own_event)
+                        down, up, rv = _vnf_run_button_action(dispatch_click, click_screen_owner[0],
+                                                              external_urls=external_urls)
                         if rv is None and not up and not down:
                             # The widget's own event() declined the click
                             # (hit test, grab, its own rule): nothing ran.
@@ -3742,6 +3790,18 @@ def _vnf_same_input_target(left, right, depth=0):
                     tuple_type.__getitem__(right, index), depth + 1) for index in range(size)))
     return False
 
+def _vnf_input_callback_key(callback):
+    # A screen can recreate a lambda every interaction. The same code
+    # can close over a different row. Require the same closure cells,
+    # whose contents (e.g. a request ID) can change during delivery.
+    # Default arguments can bind a row too, so keep those functions opaque.
+    if (_vnf_bi_type(callback) is not _vnf_types.FunctionType or callback.__defaults__
+            or getattr(callback, "__kwdefaults__", None)):
+        return callback
+    captured = tuple(_vnf_bi_id(cell) for cell in callback.__closure__ or ())
+    return (_vnf_types.FunctionType, _vnf_bi_id(callback.__code__),
+            _vnf_bi_id(callback.__globals__), captured)
+
 def _vnf_input_callbacks_current(widget, delivery):
     """Bind the writer and Enter action through submission."""
     value = getattr(widget, "value", None)
@@ -3864,6 +3924,11 @@ def _vnf_input_callbacks_current(widget, delivery):
         kind = _vnf_bi_type(before)
         if kind is not _vnf_bi_type(after):
             return False
+        if kind is _vnf_types.FunctionType and value is None:
+            redraw = delivery.get("redrawn_callbacks")
+            return (redraw is not None and redraw[0] is widget
+                    and redraw[1 if writer else 2] is after
+                    and _vnf_input_callback_key(before) == _vnf_input_callback_key(after))
         if kind is _vnf_types.MethodType:
             # A proven InputValue rebuild can also rebuild its bound setter.
             return (before.__func__ is after.__func__
@@ -3991,6 +4056,11 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
                     delivery, u"The field or its contents changed during typing."))
                 return False
             typed = None
+    # A typing tick offers only a prefix. Never shorten a matching
+    # default just to animate the rest of the answer back into it.
+    if (typed is None and target and len(text) < len(target)
+            and target.startswith(text) and getattr(widget, "content", None) == target):
+        text = target
     if _vnf_input_text_applied(widget, delivery, text):
         return True
     if not getattr(widget, "editable", True):
@@ -4014,12 +4084,13 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
 
         def update(offered, check_size=True):
             previous = widget.content
-            old_caret = widget.old_caret_pos
             size_checked = check_size and bool(getattr(widget, "pixel_width", None))
-            # A game-supplied filter may have rebound the destination
-            # while checking the characters for this very edit.
-            if not still_current() or not _vnf_input_mask_current(widget, delivery):
+            # A game filter can cover or rebind the field. Check again
+            # before moving the caret or calling the edit callback.
+            if not may_edit():
                 return None
+            old_caret = widget.old_caret_pos = getattr(widget, "caret_pos", 0)
+            widget.caret_pos = len(offered)
             _vnf_input_callback(delivery, widget.update_text, offered, widget.editable,
                                 check_size=check_size)
             if not still_current():
@@ -4036,8 +4107,15 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
             # before assigning content or calling changed. A validator can
             # restore the previous text itself. Do not replay that edit.
             if (size_checked and widget.content == previous and offered != previous
-                    and widget.caret_pos == old_caret
-                    and (len(offered) != old_caret or getattr(widget, "changed", None) is None)):
+                    and widget.caret_pos == old_caret):
+                if len(offered) == old_caret and getattr(widget, "changed", None) is not None:
+                    # No caret movement distinguishes a width refusal from a
+                    # validator restoring the default. Neither retype nor
+                    # submit that default on the player's behalf.
+                    _vnf_retire_faulted_input(
+                        "The field kept its previous text. Enter was not pressed. "
+                        "Read state and try a shorter answer if the game still asks.")
+                    return None
                 return False
             return True
 
@@ -4065,8 +4143,6 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
             if not chars:
                 return True
             candidate = previous + chars
-            widget.old_caret_pos = getattr(widget, "caret_pos", 0)
-            widget.caret_pos = len(candidate)
             # Native input_next_line inserts a newline without the
             # pixel-width check; typed text keeps it.
             return update(candidate, check_size=chars != "\n")
@@ -4093,8 +4169,6 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
             # Replace other content: one event with the whole value, as
             # before; a refused one clears the field once and types.
             shown = _vnf_constrain_input_text(text, widget)
-            widget.old_caret_pos = getattr(widget, "caret_pos", 0)
-            widget.caret_pos = len(shown)
             replaced = update(shown)
             if replaced is None:
                 return False
@@ -4103,8 +4177,6 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
             else:
                 if not may_edit():
                     return False
-                widget.old_caret_pos = getattr(widget, "caret_pos", 0)
-                widget.caret_pos = 0
                 if not update(u""):
                     return False
                 offered = u""
@@ -4144,7 +4216,7 @@ def _vnf_type_input_text(text, widget, delivery, target=None):
     else:
         # No engine typing path: the whole value, within length.
         shown = _vnf_constrain_input_text(text, widget)
-        if not still_current() or not _vnf_input_mask_current(widget, delivery):
+        if not may_edit():
             return False
         widget.old_caret_pos = getattr(widget, "caret_pos", 0)
         widget.caret_pos = len(shown)

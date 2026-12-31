@@ -160,11 +160,11 @@ time.sleep(90)
             record = json.loads(record_path.read_text(encoding="utf-8"))
             assert owned_process_state(record) == "alive"
             creator.kill()
-            creator.wait(5)
+            creator.wait(30)
             until(lambda: owned_process_state(record) == "dead", timeout=20)
         finally:
             if creator.poll() is None:
                 creator.kill()
-            creator.wait(5)
+            creator.wait(30)
             if record is not None:
                 terminate_owned_process(record)

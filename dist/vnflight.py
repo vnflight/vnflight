@@ -7,7 +7,7 @@ from pathlib import Path as _vnf_Path
 import sys as _vnf_sys
 
 __version__ = "0.9.0"
-_VNFLIGHT_RUNTIME_SHA256 = "67b9a43227c792f61667653806fc9829af4f4bca7d423bbde691d37cb79b911a"
+_VNFLIGHT_RUNTIME_SHA256 = "00e5f5a130f753a931fb6136aa9fd058bc9f64810d070d3e240e3bd9cdafdbe7"
 
 
 def _vnf_load_runtime():

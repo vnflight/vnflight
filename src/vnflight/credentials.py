@@ -797,17 +797,23 @@ def _session_cleanup_temporaries(path: Path, *, now_wall=None):
                 pass
 
 
+# Waits between tries, 2.75 s in all: a scanner or indexer can hold a file for
+# a second or two, and a writer waiting for the session lock allows 5 s.
+_REPLACE_RETRY_DELAYS = tuple(0.05 * step for step in range(1, 11))
+
+
 def _replace_private_file(temporary, target, *, sleep=None, retry=True, replace_fn=None):
+    """os.replace, waiting out a reader that briefly blocks it on Windows."""
     sleep_fn = time.sleep if sleep is None else sleep
     do_replace = os.replace if replace_fn is None else replace_fn
-    for attempt in range(5):
+    for delay in _REPLACE_RETRY_DELAYS + (None,):
         try:
             do_replace(temporary, target)
             return
         except PermissionError:
-            if not retry or attempt == 4:
+            if not retry or delay is None:
                 raise
-            sleep_fn(0.05 * (attempt + 1))
+            sleep_fn(delay)
 
 
 def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeout=5.0,

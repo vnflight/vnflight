@@ -576,14 +576,15 @@ def test_fm1_fm2_mcp_cli_tool_ref_keep_reader_wording_names_tool():
         ({"held": True, "mode": "real_time", "remaining": 8.0}, "held until this decision is delivered"),
         ({"held": True, "countdown": True}, "repeating game timer"),
         ({"held": True, "remaining": None}, "several game timers"),
-        ({"held": True, "remaining": 5.0, "timer_count": 1, "outcomes": [{"kind": "game_defined"}]}, "with about 5.0 seconds left; what it does is not known"),
-        ({"held": True, "countdown": True, "timer_count": 1, "outcomes": [{"kind": "game_defined"}]}, "A game timer on this screen is held; what it does is not known"),
-        ({"held": True, "remaining": None, "timer_count": 1, "outcomes": [{"kind": "game_defined"}]}, "A game timer on this screen is held; what it does is not known"),
+        ({"held": True, "remaining": 5.0, "timer_count": 1, "outcomes": [{"kind": "game_defined"}]}, "is paused with about 5.0 seconds left while you decide, so take your time"),
+        ({"held": True, "countdown": True, "timer_count": 1, "outcomes": [{"kind": "game_defined"}]}, "A game timer on this screen is paused while you decide"),
+        ({"held": True, "remaining": None, "timer_count": 2, "outcomes": [{"kind": "game_defined"}]}, "Game timers on this screen are paused while you decide, so take your time. Choose a control, or 'Let the time run out' to resume them."),
         ({"held": True, "mode": "real_time", "timer_count": 2, "remaining": 5.0, "outcomes": [{"kind": "game_defined"}]}, "Game timers on this screen are held with about 5.0 seconds left until this decision is delivered"),
         ({"held": False, "timer_count": 2, "remaining": 5.0, "outcomes": [{"kind": "game_defined"}]}, "Game timers on this screen are running with about 5.0 seconds left"),
     ):
-        g_out = F._attach_playback_status({}, {"timed_choice": tc})["pacing_guidance"]
-        assert phrase in g_out
+        out = F._attach_playback_status({}, {"timed_choice": tc})
+        assert phrase in out["pacing_guidance"]
+        assert "timer_guidance" not in out  # Nothing more is known about it.
 
 
 def test_fm1_fm2_attach_playback_status_pacing():

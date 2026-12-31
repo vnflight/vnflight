@@ -970,12 +970,18 @@ def _vnf_bind_interaction_revisions(interactions, set_global):
                 else "changed")
         else:
             assessment = _vnf_assess_action_binding(old[2][13], ref[1]) if old is not None else "changed"
+            if assessment != "changed" and len(old[2]) == 15 and len(locator) == 15:
+                # A row that now names another shown object is a new choice.
+                # Carrying the old evidence would refuse it for good.
+                shown = (getattr(locator[14], "seen", None) or [(locator[13], {}, locator[3])])[0]
+                if _vnf_shown_object_changed(old[2], locator[3], locator[13], shown[1].values()):
+                    assessment = "changed"
         same = (old is not None and old[1] == timeline
             and old[2][1] is locator[1] and old[2][10:12] == locator[10:12]
             and old[2][6] == locator[6]
-            and old[2][2] == locator[2] and old[2][4:6] == locator[4:6]
+            and old[2][2] == locator[2]
             and old[2][7] == locator[7]
-            and assessment != "changed")
+            and assessment != "changed" and _vnf_same_facts(old[2][4:6], locator[4:6]))
         if same and locator[1] is None:
             # A screenless route still has an exact native focus owner.
             # Re-publication cannot silently move the same widget/action
@@ -997,6 +1003,10 @@ def _vnf_bind_interaction_revisions(interactions, set_global):
                 # Carry the original selection's evidence through redraws.
                 # Keeping only its revision while replacing its captured
                 # binding would launder an unknown intermediate into proof.
+                seen = getattr(old[2][14], "seen", None) if len(old[2]) == 15 else None
+                if seen is not None and getattr(locator[14], "seen", None):
+                    # A screen that builds fresh objects: also remember the latest.
+                    seen[1:] = locator[14].seen[:1]
                 locator = old[2]
                 row["_raw_ref"] = tuple(ref[:4]) + (locator,) + tuple(ref[5:])
                 original_support = support(locator[13])
@@ -1206,7 +1216,10 @@ def _vnf_build_interactions(actions, set_global=True):
                 _vnf_log(u"Alias provider {} changed row identity or binding; keeping previous interactions".format(
                     getattr(fn, "__name__", _vnf_bi_type(fn).__name__)))
                 continue
-            interactions = transformed
+            # Alias providers can omit rows, but the order of the surviving
+            # bindings must still agree with the menu's printed choices.
+            by_id = _VNF_NATIVE_DICT_TYPE((row["id"], row) for row in transformed)
+            interactions = [by_id[row["id"]] for row in interactions if row["id"] in by_id]
         except _VNF_CONTROL_EXCEPTIONS:
             raise
         except Exception as exc:

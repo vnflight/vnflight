@@ -37,7 +37,7 @@ def dead_creator():
         identity = read_owned_process(process.pid)
     finally:
         process.terminate()
-        process.wait(timeout=10)
+        process.wait(timeout=30)
     return identity
 
 
@@ -176,7 +176,7 @@ finally:
             creator.wait(timeout=10)
         except subprocess.TimeoutExpired:
             creator.terminate()
-            creator.wait(timeout=10)
+            creator.wait(timeout=30)
 
 
 def test_private_prune_contains_deeply_corrupt_owner_document(tmp_path):

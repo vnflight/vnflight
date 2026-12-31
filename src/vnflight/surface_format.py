@@ -589,8 +589,9 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text", *, wall
                        else "Game timers on this screen")
             verb = "is" if subject.startswith("A ") else "are"
             result["pacing_guidance"] = (
-                "{} {} held{}; what it does is not known, so this decision may have no deadline. "
-                "Choose a control, or 'Let the time run out' to resume it.".format(subject, verb, left)
+                "{} {} paused{} while you decide, so take your time. "
+                "Choose a control, or 'Let the time run out' to resume {}.".format(
+                    subject, verb, left, "it" if verb == "is" else "them")
                 if timed.get("held") and timed.get("mode") != "real_time" else
                 "{} {} held{} until this decision is delivered to the agent; what it does is not known.".format(
                     subject, verb, left)
@@ -619,7 +620,7 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text", *, wall
                 actions.append('continue with native timer actions')
             else:
                 actions.append('game-defined action; no outcome inferred')
-        if actions:
+        if actions and not unknown:  # The pacing line already says it.
             # A game's description may already end its sentence.
             joined = '; '.join(actions)
             result['timer_guidance'] = 'Timer actions: ' + joined + ('' if joined.endswith(('.', '!', '?')) else '.')

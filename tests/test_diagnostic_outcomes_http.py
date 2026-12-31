@@ -75,7 +75,7 @@ def diagnostic_mcp(peer, directory, *, reply_timeout=8.0):
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.terminate()  # Only this owned, piped Python subprocess.
-            process.wait(timeout=3)
+            process.wait(timeout=30)
         for reader in readers:
             reader.join(timeout=3)
             assert not reader.is_alive()

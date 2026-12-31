@@ -124,11 +124,8 @@ def test_wr03_normalize_terminal_act_result_clicks_drags_and_warnings() -> None:
     assert settled["ok"] is True and settled["success"] is True
 
     for prefix in (
-        "The choice resolved, waiting",
-        "The action was accepted, but its result is still settling.",
+        *wr.NEXT_STEP_NOTES,
         "Available output is shown.",
-        "The successor menu is visible, but the prior action is still settling.",
-        "The transaction is still settling.",
         "The action was submitted, but execution is not confirmed.",
     ):
         r_warn: dict[str, Any] = {

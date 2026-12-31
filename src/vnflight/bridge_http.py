@@ -629,6 +629,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                  body.get('nonce') if body.get('name') == 'act' or self._route.endswith('/act') else None)
         if not isinstance(nonce, str):
             nonce = None
+        # A late act result can correct an unconfirmed transaction long
+        # after it has left the memory cache. Recover it before admission.
+        if (self._route.endswith('/event') and body.get('type') == 'command_result'
+                and body.get('command') == 'act' and isinstance(body.get('nonce'), str)):
+            nonce = body['nonce']
         # A replay's disk recovery runs outside the memory-commit mutex. The
         # pin prevents another admission evicting it before this one uses it.
         with gs.reading_transaction(nonce):
@@ -1327,12 +1332,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             targets = body.get('issued_against') if request_id is not None else None
             if request_id is not None and (not isinstance(targets, dict) or any(
-                    not key.isdecimal() or not self._valid_reset_scope(scope) for key, scope in targets.items())):
+                    not key.isascii() or not key.isdecimal() or key.startswith("0")
+                    or not self._valid_reset_scope(scope) for key, scope in targets.items())):
                 self._respond_error(400, 'invalid_payload', 'Reset requires the observed scope of each target slot.')
                 return
+            # Parse every key before touching a slot. The canonical spelling
+            # must identify the same scope when the operation is applied.
+            try:
+                ids = [int(key) for key in targets] if targets is not None else None
+            except ValueError:
+                self._respond_error(400, 'invalid_payload', 'Invalid reset slot number.')
+                return
             with self.server.slots._lock:
-                slots = (list(self.server.slots.slots.items()) if targets is None else
-                         [(int(key), self.server.slots.slots.get(int(key))) for key in targets])
+                slots = (list(self.server.slots.slots.items()) if ids is None else
+                         [(sid, self.server.slots.slots.get(sid)) for sid in ids])
             results = []
             for slot_id, gs in slots:
                 receipt = {}
@@ -1346,7 +1359,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         else:
                             result = ('retired' if gs._sealed_transactions is not None else
                                       'reset' if gs.reset(request_id=request_id,
-                                          issued_against=targets.get(str(slot_id)) if targets is not None else None,
+                                          issued_against=targets[str(slot_id)] if targets is not None else None,
                                           receipt=receipt) else 'persistence_failed')
                             if result == 'reset':
                                 result = receipt['outcome']

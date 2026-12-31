@@ -336,6 +336,19 @@ def test_sor_action_transform_and_alias_provider_containment_preserves_identity(
     assert built2[0]["display_label"] == "Town" and built2[0]["action_names"] == ["Function"] and logs2
 
 
+def test_alias_provider_keeps_menu_order_and_drops_only_omitted_rows():
+    ns, _ = _transforms_ns()
+
+    def aliases(rows):
+        rows[0]["aliases"].append("First")
+        return [rows[2], rows[0]]
+
+    ns["_vnf_alias_providers"] = [(0, aliases)]
+    actions = [dict(source="choice", label="Stay", choice_value_index=i) for i in (1, 2, 3)]
+    result = ns["_vnf_build_interactions"](actions, set_global=False)
+    assert [(row["choice_index"], row["aliases"]) for row in result] == [(1, ["First"]), (3, [])]
+
+
 def test_sor_alias_provider_malformations_control_exceptions_and_screen_normalization() -> None:
     for malf in ("none", "missing_id", "bad_aliases", "exception"):
         ns, logs = _transforms_ns()
@@ -1239,12 +1252,12 @@ def test_sor_character_callback_raw_fallback_nvl_and_user_initiated_branches() -
     st_r.last_say_who, st_r.last_say_what = alt_speaker, "Alt line"
     g_r["_vnf_character_display_name"] = lambda _w: ""
     rt_r.say_owner = {"context": ctx_live, "interactive": True, "shown": True, "shown_serial": 0}
-    g_r["_vnf_publish_story_event"] = lambda ev, _fp=None: (ev.update(story_id="s-1", append_text="Alt line"), psh_r.append(ev))
+    g_r["_vnf_publish_story_event"] = lambda ev, _fp=None, **kw: (ev.update(story_id="s-1", append_text="Alt line"), psh_r.append(ev))
     g_r["_vnf_extend_delta"] = lambda _cw, _wn: " delta"
     rt_r._vnf_last_visible_scrape_hash = "keep-on-interact"
     cb_r("begin", True)
     assert psh_r[-1]["character"] == "AltHero" and rt_r.last_say_text == " delta" and rt_r.say_owner["visual_story"] == (4, "s-1") and rt_r._vnf_last_visible_scrape_hash == "keep-on-interact"
-    g_r["_vnf_publish_story_event"] = lambda ev, _fp=None: (ev.update(story_id="s-2", append_text=""), psh_r.append(ev))
+    g_r["_vnf_publish_story_event"] = lambda ev, _fp=None, **kw: (ev.update(story_id="s-2", append_text=""), psh_r.append(ev))
     rt_r.say_owner.pop("visual_story", None)
     cb_r("begin", False, what="Auto line")
     assert "visual_story" not in rt_r.say_owner and rt_r._vnf_last_visible_scrape_hash is None

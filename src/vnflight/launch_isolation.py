@@ -9,7 +9,8 @@ import zipfile
 import zlib
 from fnmatch import fnmatchcase
 
-from .credentials import CredentialError, validate_save_slot, is_path_link, game_base_environment
+from .credentials import (CredentialError, _replace_private_file, validate_save_slot, is_path_link,
+                          game_base_environment)
 
 
 _LAUNCH_HANDOFF = {
@@ -924,14 +925,16 @@ def materialize_plan(plan):
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.is_file() and not is_path_link(target):
                 _make_writable(target)  # Copied read-only by an earlier refresh.
-            os.replace(_project_child(stage, name), target)
+            _replace_private_file(_project_child(stage, name), target)
         write_private_document(marker, dict(version=2, source=os.path.realpath(source),
             state='complete', files=recorded))
         plan['materialization'] = dict(copied_bytes=needed,
             shared_bytes=sum(row['size'] for row in rows.values() if row['kind']=='asset'),
             refreshed_files=len(changed))
     finally:
-        shutil.rmtree(stage)
+        # A held staged file must not fail a finished refresh, nor hide why
+        # an unfinished one failed. The next refresh removes the leftovers.
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def verify_plan_shim(plan, game_id, repository, *, materialized=False):

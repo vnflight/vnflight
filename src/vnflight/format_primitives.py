@@ -52,6 +52,16 @@ _CLI_FLAG_NAMES = {"drag": {"target": "to"}}
 _CLI_WORD_ARGS = {"sections": ("show", "open", "close")}
 
 
+def _shell_quoted(value: str) -> str:
+    """One shell word; a label's own quotes, $ or backquotes reach the CLI as written."""
+    if not any(char in value for char in '"$`\\'):
+        return '"{}"'.format(value)
+    if "'" not in value:
+        return "'{}'".format(value)  # Literal in POSIX shells and PowerShell.
+    # Inside double quotes a backslash is literal unless it precedes one of these.
+    return '"{}"'.format(re.sub(r'(["$`]|\\(?=["$`\\]|$))', r'\\\1', value))
+
+
 class Slot(str):
     """A value the agent fills in, such as ``<N>``: printed bare, never quoted."""
 
@@ -95,7 +105,7 @@ def tool_ref(name: str, /, *args: Any, verb: str = "", phrase: bool = True, invo
     def option_like(value):
         # The parser reads a word starting with "-" as an option, quoted or not.
         return isinstance(value, str) and value.strip('"').startswith("-")
-    positionals = ['"{}"'.format(value) if isinstance(value, str) and not isinstance(value, Slot) else str(value)
+    positionals = [_shell_quoted(value) if isinstance(value, str) and not isinstance(value, Slot) else str(value)
                    for value in args]
     late_positionals = any(option_like(value) for value in args)
     if not late_positionals:
@@ -104,7 +114,7 @@ def tool_ref(name: str, /, *args: Any, verb: str = "", phrase: bool = True, invo
         if key in _CLI_DROPPED_ARGS.get(name, ()):
             continue
         if key in _CLI_WORD_ARGS.get(name, ()):
-            parts += [key, "SECTION" if value is Ellipsis else '"{}"'.format(value)]
+            parts += [key, "SECTION" if value is Ellipsis else _shell_quoted(str(value))]
             continue
         flag = "--" + _CLI_FLAG_NAMES.get(name, {}).get(key, key).replace("_", "-")
         if value is True:

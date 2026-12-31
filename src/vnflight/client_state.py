@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .client import normalize_bridge_url
+from .credentials import _replace_private_file
 from .jsonl_store import JsonlStore
 from .process_ownership import pid_state
 from .launch_lock import (
@@ -387,14 +388,7 @@ class ClientState:
                     json.dump(merged, f, indent=2, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
-                for attempt in range(5):
-                    try:
-                        os.replace(str(tmp), str(target))
-                        break
-                    except PermissionError:
-                        if attempt == 4:
-                            raise
-                        time.sleep(0.05 * (attempt + 1))
+                _replace_private_file(str(tmp), str(target), sleep=time.sleep, replace_fn=os.replace)
                 self.data = merged
                 self._pending_mutations.clear()
         finally:

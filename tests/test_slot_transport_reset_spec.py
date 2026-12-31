@@ -1839,3 +1839,64 @@ def test_reader_refusing_replacement_skips_compaction_without_pausing_actions(
     finally:
         state._durability.close()
         state._close_log()
+
+
+def test_admin_reset_rejects_noncanonical_slot_keys_before_mutating_any_slot(tmp_path):
+    from vnflight.credentials import Credential, CredentialBinding, CredentialRole
+    mgr, client, _, _, _, mem = _inmem_bridge_client(tmp_path)
+    slot = client.credential.binding.slot_id
+    admin = mem(client.bridge_url, credential=Credential(CredentialRole.ADMIN,
+        CredentialBinding(client.bridge_url, mgr.bridge_launch_id), mgr.admin_token))
+    game = mgr.get(slot)
+    try:
+        stale = game.reset_scope()
+        assert game.reset()
+        game.push_event(dict(type="narration", text="Must survive"))
+        live = game.reset_scope()
+        alias = "0" + str(slot)
+        for i, (targets, status) in enumerate([
+            ({str(slot): stale}, 409), ({alias: stale}, 400), ({str(slot): live, alias: stale}, 400),
+        ]):
+            code, _ = admin._request("POST", client.bridge_url + "/reset", dict(
+                origin="client", request_id=f"scope-{i}", issued_against=targets))
+            assert code == status
+            assert game.reset_scope() == live
+            assert game.transcript[-1]["text"] == "Must survive"
+    finally:
+        game._durability.close()
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_eviction_does_not_change_late_action_confirmation(tmp_path, warm):
+    mgr, client, shim, _, _, _ = _inmem_bridge_client(tmp_path)
+    game = mgr.get(client.credential.binding.slot_id)
+    game._MAX_ACT_TRANSACTIONS = 1
+
+    def dispatch(nonce):
+        body = dict(name="act", nonce=nonce, reset_generation=game.reset_generation,
+                    args=dict(index=1, decision=game.get_state()["decision"]))
+        assert client._post("/command", body)[0] == 200
+        assert shim("GET", "/command")[1]["command"]["nonce"] == nonce
+
+    try:
+        assert shim("POST", "/request", dict(type="choice_request", id="old", choices=["A", "B"]))[0] == 200
+        dispatch("first")
+        assert shim("POST", "/event", dict(type="game_resumed", reason="rollback"))[0] == 200
+        assert shim("GET", "/command")[1]["command"] is None
+        assert game.get_action_transaction("first")["outcome_unconfirmed"]
+        assert shim("POST", "/request", dict(type="choice_request", id="new", choices=["C", "D"]))[0] == 200
+        for nonce in ["second", "third"]:
+            dispatch(nonce)
+            assert shim("POST", "/event", dict(type="command_result", command="act", nonce=nonce,
+                success=False, error="refused", execution_pending=False, execution_applied=False))[0] == 200
+        assert "first" not in game._act_transactions
+        if warm:
+            assert game.get_action_transaction("first")["outcome_unconfirmed"]
+        assert shim("POST", "/event", dict(type="command_result", command="act", nonce="first",
+            success=True, execution_pending=False, execution_applied=True, resolved_as="choice"))[0] == 200
+        assert game.transcript[-1]["success"]
+        tx = game.get_action_transaction("first")
+        assert tx["transaction_state"] == "settled" and tx["late_outcome_confirmed"]
+        assert not tx.get("outcome_unconfirmed")
+    finally:
+        game._durability.close()

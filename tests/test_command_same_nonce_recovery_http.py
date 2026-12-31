@@ -19,7 +19,7 @@ from vnflight.client import command_continuation_metadata
 from vnflight.lib import ClientState
 
 
-def drop_first(peer, monkeypatch, *, accepted=False):
+def drop_first(peer, monkeypatch, *, accepted=False, name="owned_counter", args=None):
     post = peer.client._post
     sent = []
 
@@ -34,7 +34,7 @@ def drop_first(peer, monkeypatch, *, accepted=False):
         return post(path, body, **kwargs)
 
     monkeypatch.setattr(peer.client, '_post', lost_reply)
-    first = peer.client.command('owned_counter', amount=1, _deadline=time.monotonic() + .5)
+    first = peer.client.command(name, _deadline=time.monotonic() + .5, **(args or {"amount": 1}))
     assert first['acceptance_unknown'] and not first['retry_safe']
     assert first['command_nonce'] == sent[0]['nonce']
     assert peer.client._uncertain_command_submissions[first['command_nonce']] == sent[0]
@@ -203,3 +203,31 @@ def test_failed_first_state_read_is_retryable_without_submitting(monkeypatch, st
     assert result['reason'] == 'command_identity_unavailable'
     assert 'Read state and retry' in result['error']
     assert result['submission_attempted'] is result['mutation_may_have_applied'] is False
+
+
+@pytest.mark.parametrize("name,args", [("owned_counter", {"amount": 1}), ("save", {"slot": "1-owned"})])
+@pytest.mark.parametrize("during_retry", [False, True])
+def test_retired_timeline_proves_a_lost_post_was_never_admitted(bridge, monkeypatch, name, args, during_retry):
+    peer = CounterPeer(bridge)
+    nonce, sent = drop_first(peer, monkeypatch, name=name, args=args)
+    if during_retry:
+        post = peer.client._post
+
+        def retire_after_lookup(path, body, **kwargs):
+            code, reply = post(path, body, **kwargs)
+            if path == "/command-result" and reply.get("reason") == "command_not_received":
+                peer.state.push_event(dict(type="left_to_title"))
+            return code, reply
+
+        monkeypatch.setattr(peer.client, "_post", retire_after_lookup)
+    else:
+        peer.state.push_event(dict(type="left_to_title"))
+    for _ in range(2):
+        result = peer.client.command(name, _nonce=nonce, _deadline=time.monotonic() + 5, **args)
+        assert result["reason"] == "command_replay_window_expired"
+        assert result["confirmed"] and result["accepted"] is False
+        assert not result["outcome_unconfirmed"] and not result["mutation_may_have_applied"]
+        assert result["retry_safe"] is False and action_verdict(result).kind == "refused"
+        assert peer.client._uncertain_command_submissions[nonce] == sent[0]
+    assert sent == [sent[0]] * (2 if during_retry else 1)
+    assert not peer.effects and not peer.state.pending_commands

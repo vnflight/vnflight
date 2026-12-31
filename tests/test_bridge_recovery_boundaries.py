@@ -214,3 +214,47 @@ def test_sync_failure_after_acceptance_append_never_proves_rejection(state, monk
     assert ack["transaction_state"] == "acceptance_unknown"
     assert ack["delivery"] == "unknown" and ack["pending"]
     assert ack["reason"] == "persistence_error"
+
+
+@pytest.mark.parametrize("event", [
+    dict(type="game_started"), dict(type="left_to_title"),
+    dict(type="game_resumed", reason="rollback"),
+])
+def test_load_read_before_a_new_timeline_is_still_sent(state, event):
+    load = dict(name="load", args={"slot": "1-owned"}, nonce="load",
+                instance_id=state.instance_id, reset_generation=state.reset_generation,
+                command_replay_epoch=state.get_state()["command_replay_epoch"])
+    state.push_event(dict(event))
+    assert state.submit_command_with_ack(load)[0]
+    assert state.consume_command()["nonce"] == "load"
+
+
+@pytest.mark.parametrize("event", [
+    dict(type="game_started"), dict(type="left_to_title"),
+    dict(type="game_resumed", reason="rollback"),
+])
+def test_lost_save_cannot_be_replayed_on_a_new_timeline(state, event):
+    def save(nonce):
+        return dict(name="save", args={"slot": "1-owned"}, nonce=nonce,
+                    instance_id=state.instance_id, reset_generation=state.reset_generation,
+                    command_replay_epoch=state.get_state()["command_replay_epoch"])
+
+    accepted = save("sent")
+    assert state.submit_command_with_ack(accepted)[0]
+    assert state.consume_command()["nonce"] == "sent"
+    state.push_event(dict(type="command_result", command="save", nonce="sent",
+                          success=True, execution_pending=False))
+    lost = save("lost")
+    assert state.observe_command_result(lost)[2]["retry_safe"]
+    state.push_event(dict(event))
+
+    for call in (state.observe_command_result, state.submit_command_with_ack):
+        ok, _, ack = call(lost)
+        assert not ok and ack["reason"] == "command_replay_window_expired"
+        assert not ack["retry_safe"]
+        assert ack["confirmed"] and ack["accepted"] is False
+        assert not ack["mutation_may_have_applied"] and not ack["outcome_unconfirmed"]
+    assert state.consume_command() is None
+    assert state.observe_command_result(accepted)[2]["command_result"]["success"]
+    assert state.submit_command_with_ack(save("fresh"))[0]
+    assert state.consume_command()["nonce"] == "fresh"

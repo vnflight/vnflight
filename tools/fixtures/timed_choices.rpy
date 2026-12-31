@@ -7,7 +7,7 @@ init -10001 python:
     config.save_directory = None
     tc_root = tc_os.environ['OWNED_DIFFERENTIAL_ROOT']
     tc_phases = ('menu', 'countdown', 'call_screen', 'transition_screen', 'choice_screen', 'legacy_ui',
-                 'if_countdown', 'if_no_else_countdown')
+                 'if_countdown', 'if_no_else_countdown', 'function_countdown')
     tc_index = 0
     tc_phase = None
     tc_count = 12
@@ -39,9 +39,15 @@ init 1000 python:
             tc_ticks[tc_phase] = tc_ticks.get(tc_phase, 0) + 1
             if tc_ticks[tc_phase] == 5:
                 tc_mark('decision survived five ticks', tc_phase)
-                if tc_phase.startswith('if_'):
+                if tc_phase.startswith(('if_', 'function_')):
                     # 12: held from its first tick; 1: ran until If() gave its Jump.
                     tc_mark('if countdown at five ticks', dict(phase=tc_phase, count=tc_count))
+    def tc_count_down():
+        # A clock the game keeps in its own code, as a puzzle screen does.
+        global tc_count
+        tc_count -= 1
+        if tc_count <= 0:
+            renpy.jump('tc_timeout')
     # Five ticks span at least four seconds, beyond the three-second timeout.
     _register_periodic(tc_held_tick, 1.0)
 
@@ -70,6 +76,10 @@ screen tc_if_no_else_countdown():
     timer .25 repeat True action [SetVariable('tc_count', tc_count - 1), If(tc_count <= 1, Jump('tc_timeout'))]
     text 'If countdown without else [tc_count]'
 
+screen tc_function_countdown():
+    timer .25 repeat True action Function(tc_count_down)
+    text 'Function countdown [tc_count]'
+
 screen tc_call():
     modal True
     frame:
@@ -85,6 +95,13 @@ screen tc_choice(items):
     timer 3.0 action Jump('tc_timeout')
 
 screen tc_transition():
+    vbox:
+        text 'The timer or the button closes this screen'
+        textbutton 'Do not pick this' action Return('picked')
+    timer 3.0 action Return('elapsed')
+
+screen tc_idle():
+    modal True
     text 'Only the timer can close this screen'
     timer 3.0 action Return('elapsed')
 
@@ -96,6 +113,10 @@ label start:
     show screen tc_ordinary('pause')
     pause
     hide screen tc_ordinary
+    if vnf_player.timed_choices in ('hold', 'auto') or vnf_player.timer_start == 'observed':
+        # Nothing to pick: the timer runs without being offered as a choice.
+        call screen tc_idle
+        $ tc_mark('idle timer ended', _return)
     jump tc_checkpoint
 
 label tc_checkpoint:
@@ -119,6 +140,7 @@ label tc_next:
     hide screen tc_countdown
     hide screen tc_if_countdown
     hide screen tc_if_no_else_countdown
+    hide screen tc_function_countdown
     if tc_index >= len(tc_phases):
         $ tc_phase = None
         $ tc_mark('finished')
@@ -137,11 +159,11 @@ label tc_next:
             menu:
                 'Do not pick countdown':
                     jump tc_picked
-        elif tc_phase in ('if_countdown', 'if_no_else_countdown'):
+        elif tc_phase in ('if_countdown', 'if_no_else_countdown', 'function_countdown'):
             $ tc_count = 12
             $ renpy.show_screen('tc_' + tc_phase)
             menu:
-                'Do not pick the If() countdown':
+                'Do not pick this countdown':
                     jump tc_picked
         elif tc_phase == 'call_screen':
             call screen tc_call

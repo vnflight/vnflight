@@ -246,7 +246,7 @@ def test_cleanup_stops_only_spawned_child_and_preserves_log_reader(tmp_path):
     finally:
         ledger.finish()
         if reader.poll() is None: reader.terminate()
-        reader.wait(timeout=5)
+        reader.wait(timeout=30)
 
 
 @needs_tool('run_native_differential.py')
@@ -391,7 +391,7 @@ def test_exited_bootstrap_child_is_owned_but_log_reader_is_not(tmp_path):
         if child_identity is not None: process_ownership.terminate_owned_process(child_identity)
         for child in (parent, reader):
             if child.poll() is None: child.terminate()
-            child.wait(timeout=5)
+            child.wait(timeout=30)
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows parent lifetime ownership')
@@ -493,7 +493,7 @@ def test_job_owner_crash_does_not_leave_payload_running(tmp_path):
         assert process_ownership.owned_process_state(identity) == 'dead'
     finally:
         if owner.poll() is None: owner.terminate()
-        owner.wait(timeout=5)
+        owner.wait(timeout=30)
         if identity is not None: process_ownership.terminate_owned_process(identity)
 
 
@@ -603,7 +603,7 @@ def test_empty_job_does_not_prove_unrelated_record_dead(monkeypatch):
         if identity in ledger.identities: ledger.identities.remove(identity)
         ledger.finish()
         if outsider.poll() is None: outsider.terminate()
-        outsider.wait(timeout=5)
+        outsider.wait(timeout=30)
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows contained CLI pipes')

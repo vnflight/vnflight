@@ -600,6 +600,31 @@ def _scripted_client(current):
     return client
 
 
+def test_truncated_ended_state_checks_for_remaining_story_until_drained():
+    from vnflight.handlers import HandlerContext, handle_tool, render_tool_result_text
+
+    gs = GameState()
+    client = _scripted_client([gs])
+    ctx = HandlerContext(client)
+    gs.push_event({"type": "game_started"})
+    gs.push_event({"type": "narration", "text": "Earlier.", "main_menu_context": False})
+    handle_tool(ctx, "wait", {"timeout": 0.1})
+    gs._MAX_STATE_TRANSCRIPT_BYTES = 512
+    gs.push_event({"type": "narration", "text": "Final line.", "main_menu_context": False})
+    gs.push_event({"type": "stats_update", "stats": {"entry": "x" * 800}})
+    gs.push_event({"type": "process_exiting", "reason": "quit"})
+    assert gs.get_state()["transcript_floor"] > client.cursor + 1
+
+    def state():
+        return render_tool_result_text(handle_tool(ctx, "state", {"format": "text"}))
+
+    before = state()
+    assert "check for any remaining output" in before and "Launch" not in before
+    reply = handle_tool(ctx, "wait", {"format": "text", "timeout": 1})
+    assert "Final line." in render_tool_result_text(reply)
+    assert "session is over" in state()
+
+
 def test_closure_knowledge_ends_with_the_binding_that_read_it():
     """FR-30: game A's closure must not close game B's results after rebinding."""
     from vnflight.handlers import HandlerContext, handle_tool

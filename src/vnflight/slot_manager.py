@@ -138,7 +138,11 @@ class SlotManager:
             lock=self._lock, max_slots=self.max_slots, first_slot_id=self._next_slot,
             audit=self._audit_override)
         self.authority.cleanup_pending = self.cleanup_obligations.pending
-        for sid, gs in self.transaction_archives.items():
+        # A delayed prune may leave more seals than historical bindings.
+        # Prioritize the slots that oldest-slot-first pruning will keep,
+        # even if wall time went backwards while the index was written.
+        for sid in sorted(self.transaction_archives, reverse=True):
+            gs = self.transaction_archives[sid]
             old_bridge = getattr(gs, "bridge_launch_id", None)
             old_game = gs.registration_launch_id
             hashed = self._archived_token_hashes.get(sid)
@@ -146,7 +150,9 @@ class SlotManager:
                 try:
                     self.authority.restore_archive_authority(bridge_launch_id=old_bridge,
                         game_launch_id=old_game, slot_id=sid, token_hash=hashed)
-                except ReservationError:
+                except ReservationError as exc:
+                    if exc.code == "archive_metadata_capacity":
+                        break
                     # Preserve the journal for diagnosis, but grant no authority
                     # from a malformed identity. Other archives remain usable.
                     diagnostic("[bridge] Invalid archived reservation identity; access refused", file=sys.stderr)

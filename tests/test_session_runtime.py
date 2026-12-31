@@ -45,7 +45,7 @@ def sleepers():
         for child in children:
             if child.poll() is None:
                 child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=30)
 
 
 def runtime_for(client, directory, process):
@@ -218,7 +218,7 @@ def test_retired_reservation_allows_local_cleanup_without_signalling_foreign_pro
     identity = client.credential.binding.game_launch_id
     if ownership == 'dead':
         child.kill()
-        child.wait(timeout=5)
+        child.wait(timeout=30)
     elif ownership == 'reused':
         monkeypatch.setattr('vnflight.session_runtime.owned_process_state', lambda record: 'mismatch')
     assert client.free_slot(client.credential.binding.slot_id)[0]
@@ -367,7 +367,7 @@ def test_stop_missing_registered_pid_releases_slot_but_never_guesses_kill_author
     monkeypatch.setattr(runtime, 'reservation_status', missing_pid)
     if owner_state == 'dead':
         owner.kill()
-        owner.wait(timeout=5)
+        owner.wait(timeout=30)
         stop_reservation(runtime, identity, quit_wait=0, release_install=False)
         assert runtime.selected(identity)[1]['status'] == 'ended'
         assert running_bridge.slots.get(record['slot_id']) is None
@@ -669,7 +669,7 @@ def test_dead_owned_game_cleanup_does_not_require_shared_pid_state(running_bridg
     client = provision(running_bridge, "owner", game_pid=owner.pid)
     runtime = runtime_for(client, tmp_path / "agent", owner)
     owner.kill()
-    owner.wait(timeout=5)
+    owner.wait(timeout=30)
     if bridge_state != "live":
         monkeypatch.setattr(session_runtime, "probe_bridge", lambda *a, **kw:
             None if bridge_state == "offline" else {"bridge_launch_id": "replacement"})
@@ -746,11 +746,11 @@ def test_bridge_startup_failure_never_kills_foreign_responder(tmp_path, monkeypa
         assert foreign.poll() is None
     finally:
         foreign.kill()
-        foreign.wait(timeout=5)
+        foreign.wait(timeout=30)
         for child in children:
             if child.poll() is None:
                 child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=30)
 
 
 @pytest.mark.parametrize('failure', ['prune', 'capture', 'identity_refuses', 'identity_raises'])
@@ -815,7 +815,7 @@ def test_every_post_spawn_failure_reaps_retained_child(tmp_path, monkeypatch, fa
         for child in children:
             if child.poll() is None:
                 child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=30)
 
 
 @pytest.fixture(scope='module')

@@ -728,8 +728,11 @@ def _vnf_input_field_key(path, widget):
                 tuple((name, _vnf_bi_id(_vnf_stored_field(value, name))) for name in
                       ("object", "dict", "screen") if _vnf_stored_field(value, name, absent) is not absent))
     changed = getattr(widget, "changed", None) if value is None else None
-    return (getattr(widget, "_location", None) or path, target, changed,
-            getattr(widget, "action", None), 0)
+    action = getattr(widget, "action", None)
+    if value is None:
+        changed = _vnf_input_callback_key(changed)
+        action = _vnf_input_callback_key(action)
+    return (getattr(widget, "_location", None) or path, target, changed, action, 0)
 
 def _vnf_input_screen_still_filled(tag, field_key=None, layer=None, widget=None):
     """A filled field does not hide other editable fields on its screen."""
@@ -1035,7 +1038,8 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True, click_frame=
             if not partial:
                 return True
             changed = getattr(widget, "changed", None)
-            return (_vnf_same_input_target(changed, evidence["changed"])
+            return (_vnf_same_input_target(_vnf_input_callback_key(changed),
+                                           _vnf_input_callback_key(evidence["changed"]))
                     and (changed is not None or widget is prior_widget))
         destination, prior_destination = destination_identity(widget), evidence["destination"]
         if destination is not None or prior_destination is not None:
@@ -1097,6 +1101,11 @@ def _vnf_refresh_screen_inputs(per_screen, snapshot_available=True, click_frame=
             widget = current[2]
             value = getattr(widget, "value", None)
             delivery = _vnf_request.input_delivery
+            if value is None and not evidence["repeated"]:
+                # Authorize only the callbacks on this proven redraw. A
+                # later replacement between discovery and typing still fails.
+                delivery["redrawn_callbacks"] = (widget, getattr(widget, "changed", None),
+                                                 getattr(widget, "action", None))
             typed = delivery.get("typed")
             if (typed is not None and typed[0] is evidence["widget"]
                     and typed[1] is evidence["value"] and not evidence["repeated"]

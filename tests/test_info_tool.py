@@ -132,6 +132,32 @@ def test_unread_story_refuses():
     assert text(info(ctx)) == LISTING
 
 
+@pytest.mark.parametrize("held,navigation", [(True, False), (False, False), (True, True)])
+def test_state_names_wait_for_a_late_line_with_no_control(held, navigation):
+    """advance() would click past a line that arrived after the last reply."""
+    vnflight_format.set_text_interface("mcp")
+    raw = game(transcript=[{"type": "narration", "text": "A late line.", "_seq": 5}],
+               screen={"texts": ["A late line."]}, context={"context": "in_game"})
+    raw["game_state"]["playback_status"] = {
+        "auto_advance_requested": False, "native_afm_enabled": False, "line_awaits_click": held}
+    if navigation:  # A quick menu is nothing to decide.
+        raw["game_state"]["interactions"] = [dict(
+            category="navigation", type="nav", source="button", screen="quick_menu", index=1,
+            action_names=["ShowMenu"], id="quick_menu:Settings", display_label="Settings")]
+        # The shim lists the same button once more, without its category.
+        raw["game_state"]["screen_buttons"] = [dict(
+            id="quick_menu:Settings", label="Settings", screen="quick_menu", actions=["ShowMenu"])]
+    ctx = session(raw)
+    ctx.client.cursor = 2
+    unread = render_tool_text("state", handle_tool(ctx, "state", {}))
+    assert ("Call wait() to read it" in unread) is held, unread
+    assert "call advance()" not in unread
+    ctx.client.cursor = 5
+    read = render_tool_text("state", handle_tool(ctx, "state", {}))
+    assert "unread story" not in read
+    assert ("call advance() to continue" in read) is held, read
+
+
 @pytest.mark.parametrize("limit", ["retention", "read_size", "normal"])
 def test_unread_story_a_read_no_longer_holds_refuses_without_a_menu(bridge, limit):  # noqa: F811
     """No menu is on screen; the line that changes the stats is unread but

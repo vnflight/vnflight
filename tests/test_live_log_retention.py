@@ -72,7 +72,7 @@ class LiveLogRetentionTests(unittest.TestCase):
             for proc in processes:
                 if proc.poll() is None:
                     proc.terminate()
-                proc.wait(timeout=5)
+                proc.wait(timeout=30)
         self.assertEqual(logs.prune_owned_logs(str(self.root), force=True), [path.name])
 
     def test_startup_stdout_is_protected_before_spawn(self):

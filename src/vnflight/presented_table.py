@@ -64,16 +64,23 @@ def _formatted_pending_labels(rendered: dict | None) -> list[str]:
     pending = (rendered or {}).get("pending")
     if not isinstance(pending, str):
         return []
-    labels = []
+    labels, open_row = [], False
     for line in pending.splitlines():
         # Numbered actions following the menu have their own category
         # headers. They are not entries in the request's choice list.
         if labels and line.startswith("--- ") and line.endswith(" ---"):
             break
+        # A label's further lines are printed under its text, so deeper than
+        # any row ("  1: ", "  - "). An unnumbered row's belong to no label.
+        if line.startswith(" " * 4) and line.strip():
+            if open_row:
+                labels[-1] += " " + line.strip()
+            continue
         number, separator, label = line.strip().partition(":")
-        if separator and number.isdigit() and label.strip():
-            labels.append(_normalize_label(label.strip()))
-    return labels
+        open_row = bool(separator and number.isdigit() and label.strip())
+        if open_row:
+            labels.append(label.strip())
+    return [_normalize_label(label) for label in labels]
 
 
 def _displayed_pending_labels(pending: dict | None) -> list[str]:
@@ -85,20 +92,23 @@ def _displayed_pending_labels(pending: dict | None) -> list[str]:
     ``_formatted_pending_labels``.
     """
     from .format import _is_suppressed_pending_choice, _normalize_label, choice_line_suffix
+    from .render_text import render_game_label_lines
     if not isinstance(pending, dict):
         return []
+    def printed(label):
+        return " ".join(render_game_label_lines(label))
     shown = []
     for position, choice in enumerate(pending.get("choices") or [], 1):
         if not isinstance(choice, dict):
             if str(choice or "").strip():
-                shown.append(_normalize_label(str(choice).strip()))
+                shown.append(_normalize_label(printed(str(choice).strip())))
             continue
         if (choice.get("caption") or choice.get("is_caption") or choice.get("disabled")
                 or choice.get("is_disabled") or _is_suppressed_pending_choice(choice)):
             continue
         label = str(choice.get("label") or "").strip()
         if label:
-            shown.append(_normalize_label(label + choice_line_suffix(
+            shown.append(_normalize_label(printed(label) + choice_line_suffix(
                 choice, choice.get("index", position))))
     return shown
 

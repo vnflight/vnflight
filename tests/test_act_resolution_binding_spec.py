@@ -138,7 +138,7 @@ def test_ar16_handlers_visibility_retry_timeline_start_and_target_seams(monkeypa
     monkeypatch.setattr(
         _act_handlers,
         "_recover_numeric_act_during_autoadvance",
-        lambda *_a: (rec_calls.append(1), {"ok": True, "recovered": True})[1],
+        lambda *_a: (rec_calls.append(1), {"ok": True, "_recovered_after_advance": True})[1],
     )
     call_num = _ActCall(target=1, params={}, act_deadline=999.0)
     call_num.is_numeric, call_num.idx, call_num.do_wait = True, 1, True
@@ -149,7 +149,7 @@ def test_ar16_handlers_visibility_retry_timeline_start_and_target_seams(monkeypa
     call_num.pre_state_result = {"_data": {}}
     call_num.pre_state_sig = ("sig",)
     r_rec = hm._bind_numeric_act_target(ctx, call_num)
-    assert r_rec == {"ok": True, "recovered": True} and len(rec_calls) == 1
+    assert r_rec == {"ok": True, "_recovered_after_advance": True} and len(rec_calls) == 1
 
 
 # ---------------------------------------------------------------------------

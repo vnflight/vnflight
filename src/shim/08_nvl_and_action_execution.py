@@ -1149,9 +1149,11 @@ def _vnf_prepare_pre_resolve_steps():
                 refusal = []
                 step_screen_owner = _VNF_NATIVE_LIST_TYPE()
                 step_binding = _VNF_NATIVE_LIST_TYPE()
+                step_widget = _VNF_NATIVE_LIST_TYPE()
                 action = _vnf_live_button_action(action, step.get("_screen"),
                                                  step.get("_native_locator"), refusal=refusal,
-                                                 screen_owner=step_screen_owner, binding_assessment=step_binding)
+                                                 screen_owner=step_screen_owner, binding_assessment=step_binding,
+                                                 live_widget=step_widget)
                 if action is None:
                     reason = refusal[0] if refusal else "control_unavailable"
                     if not step.get("_binding_counted"):
@@ -1165,6 +1167,14 @@ def _vnf_prepare_pre_resolve_steps():
                         ("Re-read state before another action; if this repeats, this control needs binding support."
                          if reason == "binding_unproven" else "Re-read state and choose again."), reason=reason,
                         refused=True)
+                    return
+                if _vnf_button_event_overridden(step_widget[-1] if step_widget else step.get("_displayable")):
+                    # Its own event() may only arm a confirmation, and a
+                    # taken click would not prove that the setup happened.
+                    _vnf_fail_pre_resolve(
+                        "The required setup button handles clicks itself, so it was not clicked and the choice "
+                        "was not made. Click that button yourself, read state, then choose again.",
+                        reason="control_unavailable", refused=True)
                     return
                 _vnf_unblock_mouse()
                 _vnf_request.focus_applied = False
@@ -1956,6 +1966,13 @@ def _vnf_prepare_observation():
                 def begin_submit():
                     if not _vnf_input_mask_current(widget, input_delivery, typing=False):
                         return False
+                    if (not _vnf_input_widget_current(widget, input_delivery)
+                            or not _vnf_input_callbacks_current(widget, input_delivery)
+                            or not getattr(widget, "editable", True)
+                            or widget.content != target or _vnf_input_covering_modal()):
+                        fail_and_reoffer("The input field changed or was covered before Enter. "
+                            "Read state before answering again.", masked_safe=True)
+                        return False
                     input_delivery["submit_started"] = True
                     return True
 
@@ -1987,9 +2004,7 @@ def _vnf_prepare_observation():
                         has_changed = not use_value and bool(getattr(widget, "changed", None))
                         # Truth tests and descriptors can replace the
                         # destination. Never follow a second lookup.
-                        if (value is not getattr(widget, "value", None)
-                                or not _vnf_input_callbacks_current(widget, input_delivery)
-                                or not _vnf_input_widget_current(widget, input_delivery)):
+                        if value is not getattr(widget, "value", None):
                             fail_and_reoffer("The input field changed before Enter. "
                                 "Read state before answering again.", masked_safe=True)
                             return False, None
@@ -2021,6 +2036,14 @@ def _vnf_prepare_observation():
                     report_synthetic_input(False, _vnf_partial_input_reason(
                         input_delivery, u"The input field changed after Enter."),
                         masked_safe=True, enter_unconfirmed=True)
+                    # A native Enter callback can rebuild the field and keep
+                    # interacting. Only a fresh draw may bind the next answer.
+                    if (entered is None and input_scope is not None
+                            and _vnf_request.input_delivery is input_delivery
+                            and getattr(_vnf_request, "poll_scope", None) is input_scope
+                            and _vnf_input_observation_current()
+                            and _vnf_find_input_widget() is not widget):
+                        _vnf_reoffer_native_input(input_scope, input_delivery, "")
                     return
                 if entered is None:
                     if not synthetic_input:

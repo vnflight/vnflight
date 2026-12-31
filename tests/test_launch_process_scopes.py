@@ -241,7 +241,7 @@ def test_sdk_exec_registers_the_incarnation_captured_before_handoff(tmp_path):
     finally:
         if child.poll() is None:
             child.terminate()
-            child.wait(timeout=10)
+            child.wait(timeout=30)
         reader.join(timeout=1)
 
 

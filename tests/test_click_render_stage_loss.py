@@ -152,7 +152,7 @@ def test_public_result_says_executed_observation_failed_and_never_safe_to_repeat
     now[0] += p.game._CLICK_RENDER_OBSERVATION_TIMEOUT + 1
     transaction = p.game.get_action_transaction('one')
     result = dict(ok=True, success=True, message="Command 'act' submitted.",
-                  warning='The action was accepted, but its result is still settling.')
+                  warning='The game is still working, call wait() to continue.')
     handlers._apply_transaction_to_output(result, transaction)
     handlers.finalize_act_presentation(result, actionable_decision=False)
     assert result['ok'] is False and result['success'] is False

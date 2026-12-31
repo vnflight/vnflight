@@ -92,12 +92,54 @@ def test_nested_sibling_changes_and_native_transform_keep_exact_widget_identity(
 
 
 @pytest.mark.parametrize('native_id', [False, True])
-def test_tooltip_inserted_before_target_does_not_retarget_another_control(native_id):
+def test_control_inserted_before_target_does_not_retarget_another_control(native_id):
     ns, root, box, chosen, peer, locator = surface(native_id=native_id)
     decoy = Button('North', CustomAction('decoy'))
     decoy._location = chosen._location
     box.children.insert(0, decoy)
+    # The observed widget itself moved along; it is still the one that runs.
+    assert ns['_vnf_live_button_action'](chosen.action, 'panel', locator) is chosen.action
+    box.children[1] = Button('North', chosen.action)
+    box.children[1]._location = chosen._location
     assert ns['_vnf_live_button_action'](chosen.action, 'panel', locator) is None
+
+
+@pytest.mark.parametrize('change', [None, 'rebuilt', 'rebuilt_opaque', 'same_item_twice', 'reordered', 'longer', 'item_changed', 'gone', 'hidden'])
+def test_item_moved_along_by_its_own_description_is_still_clicked(change):
+    """An inventory draws unlabelled image buttons in a loop. Hovering one
+    draws its description before them and rebuilds the box around them;
+    SDK 6 rebuilds the buttons too. A rebuilt one counts as the same only
+    while its row stands and its action provably returns the same item."""
+    ns = shim()
+    items = [object() for _ in range(5)]
+    def button(value):
+        row = Button('', CustomAction(value) if change == 'rebuilt_opaque' else Return(value))
+        row._location = ('owned-grid.rpy', 12)
+        return row
+    def page(*children, shown=True):
+        box = Container(*children)
+        box._location = ('owned-grid.rpy', 10)
+        body = ShowIf(shown, box)
+        body._location = ('owned-grid.rpy', 9)
+        return body
+    rows = [button(item) for item in items]
+    root = NativeScreen(page(Text('Bag'), *rows))
+    native_screen_roots(ns, lambda: [('inventory', root)])
+    chosen = rows[4]
+    action = chosen.action
+    locator = ns['_vnf_button_locator'](chosen, 'inventory')
+    if change in ('rebuilt', 'rebuilt_opaque'): rows = [button(item) for item in items]
+    elif change == 'same_item_twice': rows = [button(item) for item in items[:3] + items[4:] * 2]
+    elif change == 'reordered': rows = [button(item) for item in reversed(items)]
+    elif change == 'longer': rows = [button(item) for item in [object()] + items]
+    elif change == 'item_changed': chosen.action = Return(items[0])
+    elif change == 'gone': rows.pop()
+    root.children = [page(Text('Bag'), Text('A bucket.'), *rows, shown=change != 'hidden')]
+    result = ns['_vnf_live_button_action'](action, 'inventory', locator)
+    if change == 'rebuilt':
+        assert result is rows[4].action and result.value is items[4]
+    else:
+        assert result is (None if change else action)
 
 
 @pytest.mark.parametrize('reordered', [False, True])
@@ -341,6 +383,80 @@ def test_composite_source_duplicate_loops_still_refuse(reordered, tooltip):
     root.children = [make(i) for i in ((0,2,1) if reordered else (0,1,2))]
     if tooltip: root.children.append(Text('Tip'))
     assert ns['_vnf_live_button_action'](original[1].action, 'panel', locator) is None
+
+
+@pytest.mark.parametrize('kept', [False, True])
+@pytest.mark.parametrize('equal_items', [False, True])
+def test_rebuilt_item_button_needs_its_whole_action_proven(kept, equal_items):
+    """A shared return code, or an equal item, does not name the taken item."""
+    ns = shim()
+    compared = []
+    class Item:
+        def __eq__(self, other):
+            compared.append(other)
+            return equal_items
+        __hash__ = object.__hash__
+    class Take:
+        def __init__(self, item): self.item = item
+    def row(action):
+        button = Button('Pick', action)
+        button._location = ('owned-grid.rpy', 12)
+        return button
+    rope, sword, potion = Item(), Item(), Item()
+    def click(old, new, chosen=0):
+        root = NativeScreen(*map(row, old))
+        native_screen_roots(ns, lambda: [('panel', root)])
+        button = root.children[chosen]
+        locator = ns['_vnf_button_locator'](button, 'panel')
+        root.children = [Text('tooltip'), *map(row, new)]
+        return ns['_vnf_live_button_action'](button.action, 'panel', locator)
+    first = rope if kept else sword
+    assert click([[Take(rope), Return(True)], [Take(sword), Return(True)]],
+                 [[Take(first), Return(True)], [Take(potion), Return(False)]]) is None
+    result = click([Return(rope), Return(sword)], [Return(first), Return(potion)])
+    assert (result.value is rope) if kept else result is None
+    assert not compared  # Deciding never asks the game whether two items match.
+
+
+@pytest.mark.parametrize('chosen', [0, 1])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('after', ['moved', 'one_row_gone'])
+def test_tooltip_replacing_a_footer_does_not_shift_the_clicked_row(chosen, rebuilt, after):
+    """The same number of children does not mean they stand where they did."""
+    ns = shim()
+    def row(item):
+        button = Button('Pick', CustomAction(item))
+        button._location = ('owned-grid.rpy', 12)
+        return button
+    rows = [row('rope'), row('sword')]
+    root = NativeScreen(*rows, Text('footer'))
+    native_screen_roots(ns, lambda: [('panel', root)])
+    action = rows[chosen].action
+    locator = ns['_vnf_button_locator'](rows[chosen], 'panel')
+    if rebuilt:
+        rows = [row('rope'), row('sword')]
+    root.children = ([Text('tooltip'), *rows] if after == 'moved'
+                     else [rows[1], Text('tooltip'), Text('footer')])
+    result = ns['_vnf_live_button_action'](action, 'panel', locator)
+    survives = not rebuilt and (after == 'moved' or chosen == 1)
+    assert result is (action if survives else None)
+
+
+def test_loop_growing_from_one_row_does_not_pass_the_click_to_the_new_one():
+    """A second item takes the footer's place, so the count stays the same."""
+    ns = shim()
+    def row(item):
+        button = Button('Pick', CustomAction(item))
+        button._location = ('owned-grid.rpy', 12)
+        return button
+    rope = row('rope')
+    root = NativeScreen(rope, Text('footer'))
+    native_screen_roots(ns, lambda: [('panel', root)])
+    locator = ns['_vnf_button_locator'](rope, 'panel')
+    root.children = [row('sword'), row('rope')]
+    assert ns['_vnf_live_button_action'](rope.action, 'panel', locator) is None
+    root.children = [row('sword'), rope]
+    assert ns['_vnf_live_button_action'](rope.action, 'panel', locator) is rope.action
 
 
 def test_direct_native_location_wins_over_composite_main_location():

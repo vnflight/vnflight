@@ -404,7 +404,7 @@ class TestHandleAct:
         assert "pending" not in rendered
         assert "_pending_raw" not in rendered
         assert rendered["_stale_pending_suppressed"] is True
-        assert "Call wait()" in rendered["warning"]
+        assert "call wait()" in rendered["warning"]
         assert ctx.client.last_choices is None
 
     def test_nested_different_request_without_snapshot_clears_provenance(self, ctx):
@@ -992,7 +992,7 @@ class TestHandleAct:
         assert submissions[0][1]['expected_decision']['request_id'] == 'opening'
         assert result.get("_stale_pending_suppressed") is True
         assert "pending" not in result
-        assert "Call wait()" in result.get("warning", "")
+        assert "call wait()" in result.get("warning", "")
 
     def test_choice_wait_ignores_repeated_pre_action_screen(self, ctx, monkeypatch):
         from vnflight import handlers
@@ -1229,7 +1229,7 @@ class TestHandleAct:
 
         cleanup_seen = []
 
-        def lost_receipt(action_nonce, *, action_id=None, timeout=1.5):
+        def lost_receipt(action_nonce, *, action_id=None, timeout=1.5, live_screens=None):
             # BridgeClient's answer when the bridge 404s the nonce.
             cleanup_seen.append(action_nonce)
             return MockWaitResult(transaction={

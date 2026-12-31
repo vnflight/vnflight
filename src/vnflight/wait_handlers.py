@@ -16,6 +16,7 @@ from .act_resolution import (
     _numbered_choice_labels,
 )
 from .act_settle import (
+    GAME_WORKING, MORE_STORY, NEXT_STEP_NOTES, NOT_READY, _next_step_note,
     STORY_READ_SECONDS,
     _ACT_PRE_GAMEPLAY_WAIT_SECONDS,
     _mark_act_story_continues,
@@ -251,11 +252,7 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
         )
         return
     nonce = transaction.get("action_nonce") or params.get("action_nonce")
-    rendered["warning"] = (
-        "The transaction is still settling; no additional output is "
-        "available yet. Call {} again to continue "
-        "it."
-    ).format(_wait_ref(nonce))
+    rendered["warning"] = _settling_warning(nonce)
 
 
 # Shown when a chronology/ownership fence withheld a decision this wait would
@@ -1142,7 +1139,9 @@ def _replace_stale_pending_from_state(
     # still checked against the story this client holds. (A cursor below the
     # decision proves nothing here: the rows between may all be invisible, and
     # no read follows to settle it. wait() itself reads up to a decision.)
-    if not _decision_prefix_delivered(ctx, raw or {"pending_request": data.get("_pending_raw") or {}}):
+    def withhold_if_unread(snapshot):
+        if _decision_prefix_delivered(ctx, snapshot):
+            return False
         # Withhold every decision surface, as _withhold_unread_decision does.
         for key in _WITHHELD_DECISION_FIELDS:
             data.pop(key, None)
@@ -1150,6 +1149,9 @@ def _replace_stale_pending_from_state(
         # The decision's own story is still unread: say so, rather than the
         # "no new dialogue or decision" a bare empty result would earn.
         data["unread_story"] = True
+        return True
+
+    if withhold_if_unread(raw or {"pending_request": data.get("_pending_raw") or {}}):
         return
     if not raw:
         return
@@ -1189,6 +1191,9 @@ def _replace_stale_pending_from_state(
         except Exception:
             return
         if _mark_closing_from_state(ctx, data, raw):
+            return
+        # A successor and its question may both have arrived during the gap.
+        if raw and withhold_if_unread(raw):
             return
         state_data = _build_decision_state_data(raw)
         state_id = _pending_id_from_data(state_data)
@@ -1619,19 +1624,15 @@ def _wait_ref(nonce=None) -> str:
 
 
 def _settling_warning(nonce) -> str:
-    return "The transaction is still settling. Call {} again to continue it.".format(_wait_ref(nonce))
+    return _next_step_note(GAME_WORKING, _wait_ref(nonce))
 
 
 def _applied_settling_warning(nonce, shown: bool) -> str:
     """An action that ran but has not settled: say what more to expect (F-3).
 
-    "applied" beside "still settling, call again" left agents unsure whether
-    more output was coming before they could act.
+    Agents were left unsure whether more output was coming before they could act.
     """
-    if shown:
-        return ("The action ran and the next choices are shown, but the game has not finished "
-                "the action yet; call {} before acting on them.".format(_wait_ref(nonce)))
-    return ("The action ran; more story may still follow. Call {} to read it.".format(_wait_ref(nonce)))
+    return _next_step_note(NOT_READY if shown else MORE_STORY, _wait_ref(nonce))
 
 
 def _note_superseded_action(ctx, params, result) -> None:
@@ -1656,10 +1657,7 @@ def _note_superseded_action(ctx, params, result) -> None:
     result["warning"] = note + (" " + previous if isinstance(previous, str) and previous else "")
 
 
-_TIMEOUT_WARNINGS = (
-    "Available output is shown", "The action settled, but observation reached",
-    "The action was accepted, but its result is still settling.",
-)
+_TIMEOUT_WARNINGS = ("Available output is shown", *NEXT_STEP_NOTES)
 
 
 def _choose_wait_guidance(result: dict) -> None:
@@ -1678,6 +1676,8 @@ def _choose_wait_guidance(result: dict) -> None:
             # Preserve the uncertainty. The more specific instruction to
             # read the decision's lead-up is enough for the next step.
             result["warning"] = warning.partition(" Call ")[0]
+            if warning.startswith(NEXT_STEP_NOTES):
+                result.pop("warning")  # Nothing uncertain: one hint is enough.
         elif retry or warning in (act_story_handback_hint(), _plain_wait_hint()):
             result.pop("warning")
             result.pop("_wait_again_notes", None)

@@ -1408,7 +1408,8 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
 
         Each row (and a transcript gap, also one mid-send) keeps its source
         stamp, its story position; the bridge's source dedup drops one that
-        did arrive. An ending is handed over the same way. The handover
+        did arrive. An ending, and the final receipt of a command (the act
+        that restarted the game ran), are handed over the same way. The handover
         stops at a reset, load or lifecycle item it cannot deliver: a title
         return or exit row there, story beyond it, or story over the budget
         becomes one runtime_restart gap. Held state samples belong to the
@@ -1447,6 +1448,9 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
                 # Told like story: which ending was reached is not inferred
                 # again. Source dedup drops one that did arrive.
                 (lost if boundary else carried).append(data)
+            elif data.get("type") == "command_result":
+                if not boundary and data.get("nonce") is not None and not data.get("execution_pending"):
+                    carried.append(data)
             elif (item.get("path") == "/reset" or data.get("type") in self.LIFECYCLE_OCCURRENCES
                     or data.get("type") in ("game_resumed", "load_ready")):
                 if data.get("type") in ("left_to_title", "process_exiting"):
@@ -1466,11 +1470,12 @@ class VNFBridgeClient(_VNF_NATIVE_OBJECT_TYPE):
         for data in carried + gaps:
             payload = _VNF_NATIVE_DICT_TYPE(data)
             policy = ("diagnostic" if payload.get("type") == "delivery_gap"
-                      else "lifecycle" if payload.get("type") == "ending" else "story")
+                      else "lifecycle" if payload.get("type") in ("ending", "command_result") else "story")
             if policy == "story":
                 payload["late_delivery"] = "restart"  # A hint; the bridge decides lateness.
             payload["_shim_instance"] = self._source_id
             critical_key = (None if policy == "diagnostic" else
+                            self._critical_event_key(payload) if payload.get("type") == "command_result" else
                             ("story" if policy == "story" else payload["type"], _vnf_text(_vnf_uuid_module.uuid4())))
             item = _VNF_NATIVE_DICT_TYPE(path="/event", data=payload, timeout=2.0, done=_vnf_event(),
                 result=_VNF_NATIVE_LIST_TYPE((None,)), wait=False, deadline=_vnf_clock(),

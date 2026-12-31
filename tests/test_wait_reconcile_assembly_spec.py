@@ -1831,3 +1831,99 @@ def test_wr_psh_two_consumed_updates_are_both_kept_once():
     handlers._merge_newer_render(result, second, keep_story=False)
     handlers._merge_newer_render(result, {'text': 'Then.', 'status': 'Waiting for choice', '_data': {}}, keep_story=False)
     assert result['status'].count('bread') == 1 and result['status'].count('coins +2') == 1
+
+
+def test_wait_rechecks_unread_question_before_binding_a_successor(tmp_path, monkeypatch):
+    from urllib.parse import urlsplit
+    transport = InMemoryBridgeTransport(tmp_path).install(monkeypatch)
+    try:
+        client, _, game = transport.provision_slot("changing-menu")
+        ctx = HandlerContext(client)
+        game.set_pending_request(dict(type="choice_request", id="first", choices=["North", "South"]))
+        reads = None
+
+        def change_during_recheck(method, url, data):
+            nonlocal reads
+            if reads is None and "/transcript" in url:
+                reads = 0
+            if reads is not None and urlsplit(url).path.endswith("/state") and "since" not in url:
+                reads += 1
+                if reads == 1:
+                    game.push_event(dict(type="choice_resolved", request_id="first", id="first", label="South"))
+                if reads == 2:
+                    game.push_event(dict(type="narration", text="Which planet has rings?"))
+                    game.set_pending_request(dict(type="choice_request", id="second", choices=["Earth", "Saturn"]))
+
+        transport.before_dispatch_hooks.append(change_during_recheck)
+        first = handlers.handle_tool(ctx, "wait", dict(timeout=2, _public_wait=True))
+        assert first["unread_story"] and not first.get("pending")
+        assert "Earth" not in render_tool_result_text(first)
+        handlers.handle_tool(ctx, "act", dict(target="1", wait=False, action_nonce="early"))
+        assert game.consume_command() is None
+        next_wait = handlers.handle_tool(ctx, "wait", dict(timeout=2, _public_wait=True))
+        text = render_tool_result_text(next_wait)
+        assert text.index("Which planet has rings?") < text.index("1: Earth") < text.index("2: Saturn")
+    finally:
+        transport.close()
+
+
+@pytest.fixture
+def late_save_failure(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from vnflight.reader_continuation import attach_reader
+    transport = InMemoryBridgeTransport(tmp_path).install(monkeypatch)
+    try:
+        client, _, game = transport.provision_slot("owned-reader")
+        client.session_runtime = SimpleNamespace(path=tmp_path / "synthetic-agent.json")
+        game.push_event(dict(type="game_state", see_visuals=True))
+        game.push_event(dict(type="narration", text="Already read."))
+        ctx = HandlerContext(client)
+        assert attach_reader(ctx, mark_new=False)
+        client.poll(timeout=0)
+        receipt = client.command("save", slot="owned-slot", _deadline=transport.clock.monotonic() + 0.1)
+        nonce = receipt["command_nonce"]
+        assert nonce in client._command_receipt_watches
+        assert game.consume_command()["nonce"] == nonce
+        ctx.reader_continuation.save(ctx)
+        game.push_event(dict(type="command_result", command="save", nonce=nonce,
+                             success=False, error="Simulated failure."))
+        yield ctx, game, nonce
+    finally:
+        transport.close()
+
+
+def test_state_waits_for_late_save_failure_before_offering_exit(late_save_failure):
+    ctx, game, nonce = late_save_failure
+    game.set_pending_request(dict(type="choice_request", id="question", choices=["Exit", "Continue"]))
+    for _ in range(2):
+        result = handlers.handle_tool(ctx, "state", {})
+        assert result["unread_story"] and "Exit" not in render_tool_result_text(result)
+        assert nonce in ctx.client._command_receipt_watches
+    handlers.handle_tool(ctx, "act", dict(target=1, wait=False, action_nonce="early"))
+    assert game.consume_command() is None
+    text = render_tool_result_text(handlers.handle_tool(ctx, "wait", dict(timeout=1, _public_wait=True)))
+    assert text.index("Simulated failure.") < text.index("1: Exit")
+    assert nonce not in ctx.client._command_receipt_watches
+
+
+def test_reader_restart_delivers_late_command_failure_exactly_once(late_save_failure):
+    from vnflight.client import BridgeClient
+    from vnflight.reader_continuation import attach_reader
+    ctx, game, nonce = late_save_failure
+    game.push_event(dict(type="narration", text="The cat sits on the mat."))
+
+    def restart():
+        client = BridgeClient(ctx.client.bridge_url, credential=ctx.client.credential)
+        client.session_runtime = ctx.client.session_runtime
+        restored = HandlerContext(client)
+        assert attach_reader(restored)
+        return restored
+
+    resumed = restart()
+    assert resumed.client._command_receipt_watches == {nonce: "save"}
+    result = handlers.handle_tool(resumed, "wait", dict(timeout=1, _public_wait=True))
+    text = render_tool_result_text(result)
+    assert text.count(nonce) == 1
+    assert text.index("Simulated failure.") < text.index("The cat sits on the mat.")
+    resumed.reader_continuation.save(resumed)
+    assert restart().client._command_receipt_watches == {}

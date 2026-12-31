@@ -163,6 +163,7 @@ def _vnf_publish_input_controls(data, root, snapshot, key_scan=None):
     result = []
     ordinals = {}
     rows = []
+    key_records = _VNF_NATIVE_DICT_TYPE()
     for raw in data.get("_input_controls", []):
         path = raw["_path"]
         ordinal = ordinals.get(path, 0)
@@ -198,12 +199,12 @@ def _vnf_publish_input_controls(data, root, snapshot, key_scan=None):
                         # The published label, an adapter's rename included,
                         # is what act matches.
                         label = _vnf_text(row.get("label") or u"").strip() or u"Key " + row["key"]
-                        identity = ("key", row["key"], owner[3], renpy.game.context(),
-                                    _vnf_runtime.timeline_serial)
+                        record = _vnf_capture_action_binding(action)
+                        identity = _vnf_control_owner(("key", row["key"], owner[3], renpy.game.context(),
+                                    _vnf_runtime.timeline_serial), record, key_records, control_id, widget)
                         locator = (owner[1], root, path, widget, label,
                             _vnf_button_action_shape(action), _vnf_displayable_source_location(widget),
-                            (), None, False, owner[0], owner[1], (),
-                            _vnf_capture_action_binding(action), identity)
+                            (), None, False, owner[0], owner[1], (), record, identity)
                         _vnf_runtime.key_actions.append(_VNF_NATIVE_DICT_TYPE(
                             label=label, screen=owner[1], actions=_VNF_NATIVE_LIST_TYPE(("KeyBinding",)),
                             action_strs=_VNF_NATIVE_LIST_TYPE(("KeyBinding " + row["key"],)),
@@ -298,6 +299,18 @@ def _vnf_publish_input_controls(data, root, snapshot, key_scan=None):
         result.append(row)
     return result
 
+def _vnf_current_key_bindings(root):
+    """The bindings of every screen key drawn under a root now."""
+    found, pending = [], [(root, 0)]
+    while pending:
+        widget, depth = pending.pop()
+        if widget is None or _vnf_screen_depth_exceeded(depth):
+            continue
+        if _vnf_key_route_type(widget) == "Keymap":
+            found.extend(_vnf_capture_action_binding(action) for action in widget.keymap.values())
+        pending.extend((child, depth + 1) for child in _vnf_displayable_children(widget))
+    return found
+
 def _vnf_live_key_action(locator, refusal, screen_owner, binding_assessment, live_widget):
     identity = locator[14]
     key, original_owner, context, timeline = identity[1:]
@@ -318,6 +331,9 @@ def _vnf_live_key_action(locator, refusal, screen_owner, binding_assessment, liv
                 if (action is not None and _vnf_key_action_supported(action)
                         and renpy.display.behavior.is_sensitive(action)):
                     assessment = _vnf_assess_action_binding(locator[13], action)
+                    if _vnf_shown_object_changed(locator, widget, _vnf_capture_action_binding(action),
+                                                 lambda: _vnf_current_key_bindings(locator[1])):
+                        assessment = "changed"
                     reason = _vnf_binding_policy_refusal(assessment)
                     if reason is None:
                         candidate = action
@@ -380,6 +396,8 @@ def _vnf_live_drag_click(locator, refusal, screen_owner, binding_assessment, liv
                 and _vnf_drag_methods_native(widget)
                 and _vnf_pointer_target_reachable(widget, snapshot)):
             assessment = _vnf_assess_action_binding(locator[13], clicked)
+            if _vnf_shown_object_changed(locator, widget, _vnf_capture_action_binding(clicked)):
+                assessment = "changed"
             reason = _vnf_binding_policy_refusal(assessment)
             if reason is None:
                 if screen_owner is not None: screen_owner.append(owner)
@@ -598,6 +616,66 @@ def _vnf_binding_uses_sdk_dict_equality(action):
         pass
     return False
 
+def _vnf_is_lasting_callable(kind):
+    """A class, or a C type's own method (list.append): one object for good."""
+    return (issubclass(kind, _vnf_bi_type) or kind is getattr(_vnf_types, "ClassType", None)
+            or kind is _vnf_bi_type(_VNF_NATIVE_LIST_TYPE.append)
+            or kind is _vnf_bi_type(_VNF_NATIVE_LIST_TYPE.__len__))
+
+def _vnf_is_c_method(kind):
+    """items.append or len; items.__len__ has a type of its own."""
+    return kind is _vnf_types.BuiltinMethodType or kind is _vnf_bi_type([].__len__)
+
+def _vnf_names_another_callable(before, after, target=True):
+    """Whether two callables of one type are known to be different ones.
+
+    items.append and a screen's lambda are new objects on every read, so a
+    new object alone proves nothing: its name, code or function does. As the
+    ``target`` of a click, a method of another object is another one too;
+    as an argument its owner stays unproven. Reads no game attribute.
+    """
+    kind = _vnf_bi_type(before)
+    if before is after or kind is not _vnf_bi_type(after):
+        return False
+    if kind is _vnf_types.FunctionType:
+        if before.__code__ is not after.__code__:
+            return True
+        # A game can name a function with its own kind of text: never compare that.
+        old, new = before.__name__, after.__name__
+        plain = _vnf_bi_type(_vnf_bi_type.__name__)
+        return _vnf_bi_type(old) is plain and _vnf_bi_type(new) is plain and old != new
+    if kind is _vnf_types.MethodType:
+        if target and before.__self__ is not after.__self__:
+            return True
+        # Wrapped methods share one code object, so compare the function.
+        old, new = before.__func__, after.__func__
+        return (old is not new if _vnf_bi_type(old) is _vnf_types.FunctionType
+                else _vnf_names_another_callable(old, new, target))
+    if _vnf_is_c_method(kind):
+        old, new = before.__self__, after.__self__
+        return (before.__name__ != after.__name__ or _vnf_bi_type(old) is not _vnf_bi_type(new)
+                or (old is not new and (target or _vnf_bi_type(old) is _vnf_types.ModuleType)))
+    return _vnf_is_lasting_callable(kind)
+
+def _vnf_unread_binding_value(value, declared):
+    """Evidence for a value the budget no longer reads: nothing is known of
+    its contents, but an object at a declared place still names the target."""
+    if declared and _vnf_binding_container_kind(value) is None:
+        return ("unknown", value)
+    return ("unknown",)
+
+def _vnf_names_another_value(before, after):
+    """Whether two records differ in what they name, when one was not read."""
+    named = []
+    for record in (before, after):
+        if record[0] in ("object", "opaque_value", "value"):
+            named.append(record[2])
+        elif record[0] in ("unknown", "argument") and len(record) > 1:
+            named.append(record[1])
+    return (len(named) == 2 and not _vnf_bi_any(_vnf_binding_container_kind(v) for v in named)
+            and (_vnf_bi_type(named[0]) is not _vnf_bi_type(named[1])
+                 or _vnf_names_another_callable(named[0], named[1], target=False)))
+
 def _vnf_capture_binding_value(value, mode="value", depth=0, active=None, budget=None, atomic=False):
     """Bounded native snapshots; no game equality, iteration or deepcopy hooks.
 
@@ -630,9 +708,11 @@ def _vnf_capture_binding_value(value, mode="value", depth=0, active=None, budget
         # SDK-owned nested actions (for example Confirm.yes) share the
         # action-header allowance, not an already spent payload allowance.
         return ("action", _vnf_capture_action_binding(value, depth + 1, budget))
+    if mode == "callable" and depth < 16 and budget[0] < 0:
+        return _vnf_capture_binding_header(value, mode, depth, budget)
     if depth >= 16 or (budget[0] < 0 and mode not in (
             "items", "identity_items", "mapping", "identity_mapping")):
-        return ("unknown",)
+        return _vnf_unread_binding_value(value, atomic and mode in ("value", "argument"))
     def capture(item, item_mode="value", atomic=False):
         return _vnf_capture_binding_value(item, item_mode, depth + 1, active, budget, atomic)
     if (mode == "callable" and _vnf_bi_type(value) is _vnf_types.MethodType
@@ -656,9 +736,15 @@ def _vnf_capture_binding_value(value, mode="value", depth=0, active=None, budget
                 active.remove(_vnf_bi_id(value))
         if _vnf_action_binding_fields(value) is not None:
             return ("action", _vnf_capture_action_binding(value, depth + 1, budget))
-        return ("opaque_callable", capture(value))
+        if _vnf_bi_type(value) is getattr(_vnf_types, "InstanceType", None):
+            # An old-style class: its instance dictionary has no descriptor.
+            return ("opaque_callable", ("object", _vnf_bi_type(value), value, capture(value.__dict__, "mapping")))
+        kind = _vnf_bi_type(value)
+        if _vnf_is_c_method(kind) or _vnf_is_lasting_callable(kind) or kind is _vnf_types.MethodType:
+            return ("opaque_callable", ("opaque_value", kind, value))
+        return ("opaque_callable", capture(value, atomic=True))
     if mode == "argument":
-        return ("argument", value, capture(value))
+        return ("argument", value, capture(value, atomic=True))
     if mode == "closure" and not _vnf_bi_any(_vnf_bi_type(value) is cls for cls in (
             _vnf_bi_type(None), _vnf_bi_type(True), _vnf_bi_type(0), _vnf_bi_type(1 << 64), _vnf_bi_type(0.0), _vnf_bi_type(b""), _vnf_bi_type(u""))):
         # A callback often closes over its entire controller. Its logs,
@@ -709,7 +795,8 @@ def _vnf_capture_binding_value(value, mode="value", depth=0, active=None, budget
         # exhausted recursive inspection. Descendants share the budget.
         outer = mode == "timer_return"
         if kind == "tuple_subclass":
-            payload = tuple(capture(v, atomic=outer) for v in tuple.__iter__(value))
+            # Its direct items name the target even where the budget ends.
+            payload = tuple(capture(v, atomic=True) for v in tuple.__iter__(value))
             fields = _vnf_binding_instance_dict(value)
             return (kind, _vnf_bi_type(value), value, payload,
                     capture(fields, "mapping") if fields is not None else ("unknown",))
@@ -746,7 +833,8 @@ def _vnf_capture_binding_header(value, mode, depth, budget):
         return ("identity", value)
     if mode in ("value", "argument"):
         evidence = (("value", _vnf_bi_type(value), value)
-                    if _vnf_bi_any(_vnf_bi_type(value) is cls for cls in scalar_types) else ("unknown",))
+                    if _vnf_bi_any(_vnf_bi_type(value) is cls for cls in scalar_types)
+                    else _vnf_unread_binding_value(value, True))
         return ("argument", value, evidence) if mode == "argument" else evidence
     if mode == "callable":
         if _vnf_bi_type(value) is _vnf_types.MethodType:
@@ -760,6 +848,9 @@ def _vnf_capture_binding_header(value, mode, depth, budget):
                     (("unknown",),) * tuple.__len__(cells), ("unknown",))
         if _vnf_action_binding_fields(value) is not None:
             return ("action", _vnf_capture_action_binding(value, depth + 1, budget))
+        kind = _vnf_bi_type(value)
+        if _vnf_is_c_method(kind) or _vnf_is_lasting_callable(kind):
+            return ("opaque_callable", ("opaque_value", kind, value))
         return ("unknown",)
     kind = _vnf_binding_container_kind(value)
     if mode in ("items", "identity_items") and kind in ("tuple", "list"):
@@ -867,7 +958,7 @@ def _vnf_binding_value_assessment(before, after, callable_field=False):
     """Compare captured evidence, with a known difference winning uncertainty."""
     tag = before[0]
     if tag == "unknown" or after[0] == "unknown":
-        return "unverified"
+        return "changed" if _vnf_names_another_value(before, after) else "unverified"
     if tag != after[0]:
         return "changed"
     if tag == "value":
@@ -889,10 +980,14 @@ def _vnf_binding_value_assessment(before, after, callable_field=False):
             return result
         return result if before[1] is after[1] else "unverified"
     if tag == "opaque_callable":
-        result = _vnf_binding_value_assessment(before[1], after[1])
+        old, new = before[1], after[1]
+        if (old[0] in ("object", "opaque_value") and new[0] == old[0]
+                and _vnf_names_another_callable(old[2], new[2])):
+            return "changed"
+        result = _vnf_binding_value_assessment(old, new)
         return "changed" if result == "changed" else "unverified"
     if tag == "function":
-        if before[2] is not after[2]:
+        if before[2] is not after[2] or _vnf_names_another_callable(before[1], after[1]):
             return "changed"
         if len(before[4]) != len(after[4]):
             return "changed"
@@ -923,6 +1018,8 @@ def _vnf_binding_value_assessment(before, after, callable_field=False):
             # state. Its private fields do not declare the action's target.
             # SDK fields and native containers have separate contracts below.
             return "unverified"
+        if _vnf_names_another_callable(before[2], after[2], target=False):
+            return "changed"
         if tag == "object" and _vnf_binding_value_assessment(before[3], after[3]) == "changed":
             return "changed"
         # Even a retained object can read data not in its instance dictionary.
@@ -972,7 +1069,8 @@ def _vnf_compare_action_binding_records(before, after):
     if before[0] != after[0]:
         return "changed"
     if before[0] == "opaque":
-        return "changed" if _vnf_bi_type(before[1]) is not _vnf_bi_type(after[1]) else "unverified"
+        return ("changed" if _vnf_bi_type(before[1]) is not _vnf_bi_type(after[1])
+                or _vnf_names_another_callable(before[1], after[1]) else "unverified")
     if before[0] == "sdk_recovery_function":
         if before[1] is not after[1] or before[2] is not after[2]:
             return "changed"
@@ -1012,6 +1110,114 @@ def _vnf_compare_action_binding_records(before, after):
             return "changed"
     return _vnf_binding_reduce(parts)
 
+class _VNFControlOwner(_vnf_bi_type(())):
+    """A locator's owner entry, with what the reader has been shown there.
+
+    ``seen`` holds (binding, the bindings of every row shown with it, widget):
+    first the original selection's, then the latest republished one."""
+
+def _vnf_control_owner(entry, record, rows, key, widget):
+    owner = _VNFControlOwner(entry)
+    if rows is None:
+        rows = _VNF_NATIVE_DICT_TYPE()
+    rows[key] = record  # Shared by the rows of one scrape: complete once it ends.
+    owner.seen = [(record, rows, widget)]
+    return owner
+
+def _vnf_binding_objects(record):
+    """(objects by their place in one captured action, unread places, loose places).
+
+    A loose place (a closure's variable, a game's own action or callable, a
+    named tuple around the target) may hold a new object at any time: only
+    one known from another row counts."""
+    found, unread, loose, pending = _VNF_NATIVE_DICT_TYPE(), [], set(), [(record, ())]
+    while pending:
+        part, path = pending.pop()
+        if _vnf_bi_type(part) is not tuple or not part:
+            continue
+        tag = part[0]
+        if tag in ("object", "opaque_value") or tag == "unknown" and len(part) > 1:
+            named = part[1 if tag == "unknown" else 2]
+            found[path] = named  # Its own contents do not name the target.
+            kind = _vnf_bi_type(named)
+            if kind is _vnf_types.MethodType or _vnf_is_c_method(kind):
+                loose.add(path)  # items.append is new on every read; items is not.
+                found[path + ("self",)] = named.__self__
+        elif tag == "tuple_subclass":
+            found[path] = part[2]
+            loose.add(path)
+            pending.append((("tuple", part[3]), path + ("items",)))
+        elif tag in ("opaque", "closure_identity"):
+            found[path] = part[1]
+            loose.add(path)
+        elif tag == "unknown":
+            unread.append(path)
+        elif tag == "function":
+            # lambda item=item: use(item), or use(item) with item in a closure
+            pending.append((part[3], path + ("defaults",)))
+            pending.extend((cell, path + ("closure", n)) for n, cell in enumerate(part[4]))
+            pending.append((part[5], path + ("kwdefaults",)))
+        elif tag == "opaque_callable":
+            # Often new on every redraw: what it holds names the target.
+            inner = part[1]
+            pending.append((inner, path))
+            if inner[0] in ("object", "unknown"):
+                loose.add(path)
+            if inner[0] == "object":
+                pending.append((inner[3], path + ("fields",)))
+        elif tag == "dictionary_action":
+            pending.append((part[2], path))
+        elif tag == "argument":
+            pending.append((part[2], path))
+        elif tag == "action":
+            pending.append((part[1], path))
+        elif tag == "sdk":
+            pending.extend((value, path + (name,)) for name, value in part[3])
+        elif tag in ("items", "tuple", "list", "sequence"):
+            pending.extend((value, path + (n,)) for n, value in enumerate(part[1]))
+        elif tag == "mapping":
+            pending.extend((value, path + (name,)) for name, value in part[1])
+        elif tag == "dict":
+            pending.extend((value, path + (_vnf_binding_scalar_key(key),)) for key, value in part[1])
+    return found, unread, loose
+
+def _vnf_names_another_object(record, current, retained, before=(), now=()):
+    """Whether an action now names a different game object than the one shown.
+
+    Equal-looking objects are told apart by identity, never by a game's
+    __eq__. A screen may build fresh objects on every redraw, so a new object
+    alone proves nothing. It does when the very control shown now names
+    another one, when it names one shown in another row (``before``), or when
+    the object it named is now in another row (``now``).
+    """
+    (old, old_unread, loose), (new, new_unread, new_loose) = (
+        _vnf_binding_objects(record), _vnf_binding_objects(current))
+    def missing(found, other, unread):
+        # A place one side could not read is no evidence of a change.
+        return _VNF_NATIVE_DICT_TYPE((path, value) for path, value in found.items()
+            if other.get(path) is not value
+            and not _vnf_bi_any(path[:len(place)] == place for place in unread))
+    gained, lost = missing(new, old, old_unread), missing(old, new, new_unread)
+    if not gained and not lost:
+        return False
+    if retained and (set(gained) - new_loose or set(lost) - loose):
+        return True
+    gained, lost = gained.values(), lost.values()
+    shown, present = list(old.values()), list(new.values())
+    for row in before() if callable(before) else before:
+        shown.extend(_vnf_binding_objects(row)[0].values())
+    if _vnf_bi_any(value is known for value in gained for known in shown):
+        return True
+    for row in now() if callable(now) else now:
+        present.extend(_vnf_binding_objects(row)[0].values())
+    return _vnf_bi_any(value is known for value in lost for known in present)
+
+def _vnf_shown_object_changed(locator, widget, current, now=()):
+    """_vnf_names_another_object against everything this control was shown as."""
+    seen = getattr(locator[14], "seen", None) or [(locator[13], {}, locator[3])]
+    return _vnf_bi_any(_vnf_names_another_object(record, current, shown is widget, rows.values(), now)
+                       for record, rows, shown in seen)
+
 def _vnf_assess_action_binding(record, current):
     """No retained-object shortcut or arbitrary game equality at admission."""
     if not record or record[0] != "sdk":
@@ -1045,6 +1251,16 @@ def _vnf_count_binding_outcome(assessment=None, reason=None):
     if key is not None:
         _vnf_runtime.action_binding_counts[key] += 1
     return _VNF_NATIVE_DICT_TYPE(_vnf_runtime.action_binding_counts)
+
+def _vnf_same_facts(before, after):
+    """Compare routing facts. They can hold a game's Return value, whose own
+    __eq__ may fail: that proves nothing, and must not stop a publication."""
+    try:
+        return bool(before == after)
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
+    except Exception:
+        return False
 
 def _vnf_button_action_shape(action):
     """Stable routing facts, without comparing rebuilt Function/custom actions."""
@@ -1122,6 +1338,7 @@ def _vnf_screen_input_snapshot():
             return len(self.rows)
     snapshot = ScreenSnapshot((records, _vnf_screen_roots_above_modal(records)))
     snapshot.indexes = {}
+    snapshot.shown = _VNF_NATIVE_DICT_TYPE()
     return snapshot
 
 def _vnf_locator_peer_key(location, shape, label):

@@ -772,7 +772,7 @@ def test_switching_session_file_checks_and_retires_a_private_bridge(
         for rt, proc, rec in spawned_private:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=30)
     if reserve:
         assert payload.get("reason") == "bridge_has_reservations" and priv_still_alive
         assert "switch" in payload["error"]

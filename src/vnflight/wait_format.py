@@ -723,6 +723,9 @@ def row_rendered_for_reader(event) -> bool:
     return etype not in _RENDER_DECIDED_ROW_TYPES
 
 
+WITHHELD_ROWS_KEY = "_withheld_screen_rows"
+
+
 def _without_prompt_echo(data):
     """A called page can publish both its expansion and the full page.
 
@@ -767,6 +770,10 @@ def format_wait_text(
     result = _attach_playback_status(_attach_anomaly_note(
         _format_wait_text_core(projected, fmt, surface), data, anomalies), data, fmt)
     if isinstance(result, dict):
+        withheld = (data.get("story") or [])[len(projected.get("story") or []):]
+        if fmt == "json" and withheld:
+            # Shown as the screen, not as story: story once that screen closes.
+            result[WITHHELD_ROWS_KEY] = withheld
         # Delivery, not state: the rows THIS result carried.
         for key in ("endings", "lifecycle"):
             if data.get(key):
@@ -792,10 +799,13 @@ def format_wait_text(
     return _attach_input_controls(result, data)
 
 
+RELEASED_TIMER_RAN_OUT = "[Timed choice] The game timer ran out after you released it."
+
+
 def _control_notice_text(event: dict) -> str | None:
     if event.get("type") == "timed_choice_elapsed":
         if event.get("released"):
-            return "[Timed choice] The game timer ran out after you released it."
+            return RELEASED_TIMER_RAN_OUT
         if event.get("answer_pending") is True:
             # The answer arrived but was still in vnflight's highlight delay.
             return ("[Timed choice] The game timer ran out after your answer arrived, before it "

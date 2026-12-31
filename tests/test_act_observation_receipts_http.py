@@ -136,7 +136,7 @@ def test_known_acceptance_does_not_prescribe_wait_after_result_expiry(bridge, mo
     result = wait_past_expiry(ctx, accepted['action_nonce'], 'accepted', monkeypatch)
     assert action_recovery(result) == 'state', result
     text = handlers.render_tool_result_text(result)
-    assert 'state()' in text and 'still settling' not in text
+    assert 'state()' in text and 'still working' not in text
     assert 'wait(action_nonce=' not in text
 
 
@@ -168,5 +168,5 @@ def test_expired_observation_keeps_definitive_receipt_guidance(bridge, monkeypat
     assert action_outcome(result) == verdict
     assert action_recovery(result) == 'state'
     assert 'receipt is known' in text and 'state()' in text
-    assert 'unconfirmed' not in text and 'still settling' not in text
+    assert 'unconfirmed' not in text and 'still working' not in text
     assert game.consume_command() is None

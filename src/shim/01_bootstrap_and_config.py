@@ -2125,10 +2125,18 @@ def _vnf_get_inventory_stats():
                     inventory.append({"name": _vnf_text(item)})
         elif _vnf_is_mapping(inv):
             for name, qty in inv.items():
-                inventory.append({
-                    "name": _vnf_text(name),
-                    "quantity": qty
-                })
+                row = {"name": _vnf_text(name)}
+                if _vnf_is_plain_value(qty):
+                    row["quantity"] = qty
+                else:
+                    # {id: item}. An object's repr is a memory address, which
+                    # says nothing and changes with every load. Only stored
+                    # values: a game's property can raise or have effects.
+                    for field in ("name", "quantity", "description"):
+                        value = _vnf_stored_field(qty, field)
+                        if value is not None and _vnf_is_plain_value(value):
+                            row[field] = _vnf_text(value) if field == "name" else value
+                inventory.append(row)
 
     # Check for individual stats
     stats = {}
@@ -2141,7 +2149,8 @@ def _vnf_get_inventory_stats():
     # Check for stats object
     if hasattr(renpy.store, "stats") and hasattr(renpy.store.stats, "__dict__"):
         for k, v in renpy.store.stats.__dict__.items():
-            if not k.startswith("_"):
+            if not k.startswith("_") and (_vnf_is_plain_value(v)
+                    or _vnf_is_sequence(v) or _vnf_is_mapping(v)):
                 stats[k] = v
 
     return inventory, stats

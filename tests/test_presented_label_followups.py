@@ -256,3 +256,27 @@ def test_numbered_act_at_a_text_prompt_names_input_at_once(running_bridge, read_
     assert 'What is your name?' in result['error'] and 'input' in result['error']
     assert 'narration' not in result['error']
     assert state.consume_command() is None and not state._act_transactions
+
+
+@pytest.mark.parametrize('target', ['Leave', '1'])
+def test_refusal_does_not_reveal_a_withheld_decision(running_bridge, target):
+    from argparse import Namespace
+    from vnflight.cli import _cli_json_data
+
+    game, ctx = context(running_bridge)
+    menu(game, 'old', ['Leave', 'Continue'])
+    handlers.handle_tool(ctx, 'state', {})
+    game.push_event(dict(type='choice_resolved', request_id='old'))
+    game.push_event(dict(type='narration', text='A new path opens.'))
+    hidden = ['Leave by the tunnel', 'Leave by the river']
+    menu(game, 'new', hidden)
+    state = handlers.handle_tool(ctx, 'state', {})
+    assert 'unread_story' in handlers.render_tool_result_text(state)
+    result = handlers.handle_tool(ctx, 'act', dict(target=target, wait=False))
+    assert game.consume_command() is None
+    assert result['reason'] == 'unread_story'
+    text = handlers.render_tool_result_text(result)
+    public = _cli_json_data(Namespace(json=True), 'act', result, {})
+    assert 'wait' in text
+    for label in hidden:
+        assert label not in text and label not in str(public)

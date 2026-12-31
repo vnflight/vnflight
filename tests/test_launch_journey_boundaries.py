@@ -82,7 +82,7 @@ def _crash_after_spawn(fx, monkeypatch):
     def crash(*args, **kwargs):
         pid, error = original(*args, **kwargs)
         fx.process.kill()  # Exact child created and retained by this test fixture.
-        fx.process.wait(timeout=5)
+        fx.process.wait(timeout=30)
         return pid, error
     monkeypatch.setattr(lib, '_launch_subprocess', crash)
     return original
@@ -156,7 +156,7 @@ def test_dead_wrapper_is_not_proof_its_child_game_exited(launch_fixture, monkeyp
     def wrapper_exit(*args, **kwargs):
         pid, error = original(*args, **kwargs)
         fx.process.kill()
-        fx.process.wait(timeout=5)
+        fx.process.wait(timeout=30)
         return pid, error
     monkeypatch.setattr(lib, '_launch_subprocess', wrapper_exit)
     # The same cleanup authority used by stop says a handoff may still be alive.
@@ -262,7 +262,7 @@ def test_the_engine_a_launcher_started_is_stopped_with_it(launch_fixture, monkey
         if 'engine' in spawned:
             terminate_owned_process(spawned['engine'])  # The exact child this test's launcher started.
         bystander.kill()
-        bystander.wait(timeout=5)
+        bystander.wait(timeout=30)
 
 
 def _start_engine_launcher(kwargs, spawned):
@@ -438,7 +438,7 @@ def test_stop_ends_the_engine_a_running_launcher_started_after_the_launch(launch
     finally:
         _end_engine_launch(spawned)
         bystander.kill()
-        bystander.wait(timeout=5)
+        bystander.wait(timeout=30)
 
 
 def test_stop_ends_an_engine_the_launcher_starts_after_stops_census(launch_fixture, monkeypatch):
@@ -513,7 +513,7 @@ def test_stop_ends_an_engine_the_launcher_starts_after_stops_census(launch_fixtu
     finally:
         _end_engine_launch(spawned)
         bystander.kill()
-        bystander.wait(timeout=5)
+        bystander.wait(timeout=30)
 
 
 def test_cli_preserves_slot_on_postspawn_failure(monkeypatch, capsys):

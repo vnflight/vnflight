@@ -324,7 +324,7 @@ class TestHandleAct:
         assert result["transaction"]["admission_pending"] is True
         assert result["transaction"]["successor_actionable"] is True
         assert result["warning"].endswith(
-            "Call wait() before acting again.")
+            "call wait() first.")
 
     def test_timeout_marker_does_not_contradict_failed_transaction(self):
         from vnflight.handlers import _mark_act_result_timeout
@@ -360,7 +360,7 @@ class TestHandleAct:
 
         assert result["result_timeout_reached"] is True
         assert "admission_pending" not in result["transaction"]
-        assert "observation reached the result timeout" in result["warning"]
+        assert result["warning"].startswith("More story might come, call ")
         assert result["text"] == "The opening story is available."
 
     def test_handle_act_warns_when_settled_story_reaches_deadline_before_menu(
@@ -459,7 +459,7 @@ class TestHandleAct:
         assert acted["transaction_state"] == "settled"
         assert acted.get("result_timeout_reached") is True, acted
         assert "admission_pending" not in acted["transaction"]
-        assert "observation reached the result timeout" in acted["warning"]
+        assert acted["warning"].startswith("More story might come, call ")
         assert acted["text"] == "The complete opening story."
         assert "pending" not in acted
 
@@ -496,8 +496,7 @@ class TestHandleAct:
         _mark_act_result_timeout(result, actionable_decision=actionable)
 
         assert actionable is False
-        assert "still settling" in result["warning"]
-        assert result["warning"].endswith("Call wait() to continue this transaction.")
+        assert result["warning"] == "The game is still working, call wait() to continue."
         assert "pending" not in result
         assert "buttons" not in result
         assert "_pending_raw" not in result["_data"]
@@ -518,7 +517,7 @@ class TestHandleAct:
 
         _mark_act_result_timeout(result)
 
-        assert "Call wait() to continue this transaction." in result["warning"]
+        assert result["warning"] == "The game is still working, call wait() to continue."
         assert "action_nonce" not in result["warning"]
 
     def test_story_timeout_warning_describes_confirmation_and_clears(self, monkeypatch):
@@ -538,9 +537,7 @@ class TestHandleAct:
 
         _mark_act_result_timeout(result)
 
-        assert result["warning"].startswith("Available output is shown. The action ran.")
-        assert "Do not repeat the action" in result["warning"]
-        assert "Call wait() to check its result" in result["warning"]
+        assert result["warning"] == "More story might come, call wait() to read it."
         assert "action_nonce" not in result["warning"]
 
         result["transaction"]["admission_open"] = True
@@ -553,11 +550,7 @@ class TestHandleAct:
         )
 
         result = {
-            "warning": (
-                "The action was accepted, but its result is still settling. "
-                'Call wait(action_nonce="action-48") to continue this '
-                "transaction."
-            ),
+            "warning": 'The game is still working, call wait(action_nonce="action-48") to continue.',
             "_stale_pending_suppressed": True,
             "transaction": {"transaction_state": "applied"},
         }
@@ -574,11 +567,7 @@ class TestHandleAct:
         )
 
         result = {
-            "warning": (
-                "The action was accepted, but its result is still settling. "
-                'Call wait(action_nonce="action-49") to continue this '
-                "transaction."
-            ),
+            "warning": 'The game is still working, call wait(action_nonce="action-49") to continue.',
             "transaction": {
                 "action_nonce": "action-49",
                 "transaction_state": "applied",
@@ -1467,6 +1456,8 @@ class TestHandleAct:
         assert result["ok"] is True
         assert result["_resynced_before_act"] is True
         assert result["_recovered_from_action_nonce"] == "failed-opening"
+        # Asking for the caller's nonce later means asking for the retry.
+        assert ctx.client._act_superseded == {"failed-opening": result["action_nonce"]}
         assert result["_original_error"].startswith("No active choice request")
         assert "failed-opening" not in ctx.client._active_action_nonces
         assert ctx.client.action_transaction("failed-opening") == {
@@ -2325,7 +2316,7 @@ class TestHandleAct:
 
         assert "pending" not in result
         assert result["_stale_pending_suppressed"] is True
-        assert "Call wait()" in result["warning"]
+        assert result["warning"] == "The next choices are not ready yet, call wait()."
         assert "She begins" in result["text"]
         assert "Still speaking 5" in result["text"]
         assert ctx.client.last_request_id == (

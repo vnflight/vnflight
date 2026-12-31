@@ -315,10 +315,13 @@ The default, `auto`, holds only a timer whose action can end the current menu,
 called screen or input decision (a Jump, Call or Return, also in either branch of
 an `If()`, as in the cookbook countdown that ticks a variable until it jumps), or
 a one-shot timer whose game callback vnflight cannot read: it keeps its remaining
-time while the decision is active. Every other timer (clocks, animations, music,
-popups, repeating game callbacks) runs on the game's own schedule and is not reported.
-The same rule decides whether a line with auto-advance off still waits for a click:
-only a timer that would be held at a decision moves the line on by itself.
+time while the decision is active. A repeating game callback, such as a puzzle's own
+clock, is held when its code, or a game function or method it calls by name, uses a jump,
+call or return from `renpy` or `ui`; vnflight reads the compiled code and runs nothing. A callback that ends the screen only by returning a value is not recognized. Every other
+timer (clocks, animations, music, popups, other repeating callbacks) runs on the
+game's own schedule and is not reported.
+A line with auto-advance off waits for a click unless a timer can move it on: one of
+the timers above, except a repeating game callback.
 A countdown written as `If(cond, Jump(...))` with no else branch (for example
 `[SetVariable("time", time - 1), If(time <= 1, Jump("too_slow"))]`) runs in real
 time under `auto`: until its last tick that `If()` gives nothing, so vnflight
@@ -329,6 +332,9 @@ pause it from the start.
 implemented another way; set it in that game's profile, or let its adapter
 declare which screens' timers are cosmetic. Dialogue outside a decision keeps its
 normal timing, and vnflight's own command timers always run.
+A timer is held only while there is something else to pick. A screen that only a
+timer can close (a pause between scenes) runs on the game's own schedule and is not
+reported; if a control appears there later, the timer is held again with the time it has left.
 State and wait describe a held timer and offer **Let the time run out**. That control
 resumes the native countdown; its receipt confirms release, and a later notice
 reports the timeout. Use `set timed_choices real_time` or
@@ -372,7 +378,7 @@ before the next input.
 After an uncertain act, observe its existing identity with
 `wait --action-nonce NONCE`; do not submit a new act to discover whether the first ran.
 
-CLI text `input` waits for the native input result and the adapter's confirmation hook by default; `--wait` also reads the story that follows. If input is still pending, repeat the same text with `--wait` to resume the saved request; it will not apply the text to a newer prompt. New text goes only to the prompt that was shown: if the game replaces that prompt before the text is sent, nothing is typed and the reply says to read the new prompt with `wait`. In MCP, `input_text` waits by default, while `wait=false` returns after submission. A pending or acceptance-unknown response includes a `request_id`: retry that ID with identical text. Cancellation, supersession, or a user completing the prompt is reported explicitly rather than as successful application of the submitted text. If an action's transaction can no longer be resolved, read `state`; a new nonce does not prove the earlier input failed. With `--json`, output consists of JSON objects; verbs with a follow-up wait can emit more than one object.
+When the field already holds other text, `input` and `input_text` replace the whole value in one edit, so a filter that the game applies to each typed key sees the replacement once. CLI text `input` waits for the native input result and the adapter's confirmation hook by default; `--wait` also reads the story that follows. If input is still pending, repeat the same text with `--wait` to resume the saved request; it will not apply the text to a newer prompt. New text goes only to the prompt that was shown: if the game replaces that prompt before the text is sent, nothing is typed and the reply says to read the new prompt with `wait`. In MCP, `input_text` waits by default, while `wait=false` returns after submission. A pending or acceptance-unknown response includes a `request_id`: retry that ID with identical text. Cancellation, supersession, or a user completing the prompt is reported explicitly rather than as successful application of the submitted text. If an action's transaction can no longer be resolved, read `state`; a new nonce does not prove the earlier input failed. With `--json`, output consists of JSON objects; verbs with a follow-up wait can emit more than one object.
 
 For an uncertain generic command, repeat the same tool with its `command_nonce` (CLI: `--command-nonce`) and identical arguments, or omit the arguments to use its saved payload. The client preserves the original envelope before its first send. If the bridge proves it never received that nonce within the original replay window, recovery resends that exact envelope under the same nonce. If the window has expired, or a new client has no saved envelope, recovery only observes retained evidence and may remain unconfirmed. Read `state` in that case; do not replace an uncertain command with a fresh nonce. CLI `poll` exits nonzero when its state read fails; transient failures are retryable.
 

@@ -34,7 +34,8 @@ RESET_FIELDS = {
         _transaction_read_pins instance_id _storage_dir game_pid game_process game_process_lifetime shim_protocol_version
         registration_launch_id process_verified registered_at _max_transcript _shim_transport
         _target_occurrence_serial
-        _back_dispatch_serial _command_replay_epoch _command_replay_floor
+        _back_dispatch_serial _command_replay_epoch _command_replay_floor _command_timeline_floor
+        _command_settings_floor
         timeline_boundary _seen_restorations slot_id game_id
         _next_action_id _offloaded_transaction_nonces _transaction_log_path
         _transaction_seal_id _sealed_transactions _terminal_stage _transaction_log_lock

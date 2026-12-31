@@ -2895,7 +2895,7 @@ def test_streaming_wait_keeps_its_hand_back_note_out_of_the_story(monkeypatch, c
 
 def test_streaming_wait_keeps_an_unsettled_actions_note_out_of_the_story(monkeypatch, capsys):
     """While an earlier act still delivers its story, a round's note reads
-    "The action ran; more story may still follow. Call wait --action-nonce ...
+    "More story might come, call wait --action-nonce ...
     No choice yet; ...". It too only asks for this command's next round."""
     from vnflight import handlers
     from vnflight.act_settle import _mark_act_story_continues
@@ -2910,7 +2910,7 @@ def test_streaming_wait_keeps_an_unsettled_actions_note_out_of_the_story(monkeyp
             result["transaction"] = {"action_nonce": "a1d89d68", "transaction_state": "applied"}
             handlers._ensure_transaction_recovery_guidance(result)
             _mark_act_story_continues(result)
-            assert "more story may still follow" in result["warning"]
+            assert "More story might come" in result["warning"]
         return result
     rounds = [round_(["Line 32."], unsettled=True),
               round_(["Line 33."], _ended_by="held_line")]
@@ -2923,7 +2923,7 @@ def test_streaming_wait_keeps_an_unsettled_actions_note_out_of_the_story(monkeyp
     assert cli._perform_wait(session, _wait_args(), FakeClientState(), 30.0) == 0
     out = capsys.readouterr().out
     assert out.index("Line 32.") < out.index("Line 33."), out
-    assert "more story may still follow" not in out and "No choice yet" not in out, out
+    assert "More story might come" not in out and "No choice yet" not in out, out
 
 
 def test_streaming_wait_keeps_other_notes_of_a_round(monkeypatch, capsys):

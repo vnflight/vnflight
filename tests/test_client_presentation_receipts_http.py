@@ -466,6 +466,29 @@ def _shown_label_menu(bridge, labels, ids, annotations=None, *, scraped=True):
     return state, ctx, seen
 
 
+@pytest.mark.parametrize("target,expected", [
+    ("1", "friendly"), ("1: Stay", "friendly"), ("1: Stay (friendly)", "friendly"),
+    ("2. Stay (hostile)", "hostile"), ("Stay (friendly)", "friendly"),
+])
+def test_copied_choice_keeps_its_identity_when_interactions_are_reordered(bridge, target, expected):
+    client = provision(bridge, "reordered-choices")
+    game = bridge.slots.get(client.credential.binding.slot_id)
+    game.push_event(dict(type="context", context="in_game"))
+    items = [dict(label="Stay", annotation=note) for note in ("friendly", "hostile")]
+    rows = [dict(id="option:" + item["annotation"], index=i, choice_index=i, source="choice",
+                 type="choice", screen="choice", display_label="Stay", annotation=item["annotation"])
+            for i, item in enumerate(items, 1)]
+    game.set_pending_request(dict(type="choice_request", id="new", choices=["Stay", "Stay"],
+                                  full_items=items, timeline_serial=1))
+    game.push_event(dict(type="game_state", choices=["Stay", "Stay"], screen_buttons=[], interactions=rows[::-1]))
+    ctx = handlers.HandlerContext(client)
+    shown = handlers.render_tool_result_text(handlers.handle_tool(ctx, "state", {}))
+    assert "1: Stay  (friendly)" in shown and "2: Stay  (hostile)" in shown
+    result = handlers.handle_tool(ctx, "act", dict(target=target, wait=False))
+    command = game.consume_command()
+    assert command and command["args"]["id"] == "option:" + expected, result
+
+
 @pytest.mark.parametrize("target", ["2: Go right", "2. Go right", "2: go right"])
 def test_copied_numbered_line_selects_its_row(bridge, target):
     state, ctx, seen = _shown_label_menu(bridge, ["Go left", "Go right"], ["c1", "c2"])

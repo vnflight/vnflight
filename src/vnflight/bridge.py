@@ -267,6 +267,8 @@ class GameState:
         self._recent_command_nonces: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         self._command_replay_epoch = 0
         self._command_replay_floor = 0
+        self._command_timeline_floor = 0
+        self._command_settings_floor = 0
         self._back_epoch = 0
         self._shim_transport = ShimTransportWindow()
         self._shim_timeline_serial = None
@@ -4534,6 +4536,14 @@ class GameState:
         further execution, and queue consumption terminalizes that record.
         """
         self._back_epoch += 1
+        # A first send lost in transit belongs to the old timeline too.
+        # Previously admitted nonces still resolve through their receipts.
+        # A load replaces whatever timeline it finds, so it stays sendable.
+        # A launch's settings stay sendable across the game's own start.
+        self._command_replay_epoch += 1
+        self._command_timeline_floor = self._command_replay_epoch
+        if reason != "game_started":
+            self._command_settings_floor = self._command_replay_epoch
         receipts = self._cancel_queued_commands_locked(reason)
         self._supersede_inputs_locked(reason)
         correlated_load = bool(restore_event and restore_event.get("reason") == "load"

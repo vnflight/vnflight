@@ -246,8 +246,8 @@ def test_a_settling_action_with_only_navigation_never_promises_choices(game, mon
             args["action_nonce"] = result["action_nonce"]
         result, text, _ = call(g.ctx, "wait", args)
     assert "Settings" in text and "The torch flickers." in text
-    assert "next choices are shown" not in text
-    assert "next choices are shown" not in ((result.get("wait") or {}).get("warning") or "")
+    assert "Not ready for a choice yet" not in text
+    assert "Not ready for a choice yet" not in ((result.get("wait") or {}).get("warning") or "")
     assert text.count("wait(") == 1
     if route == "scoped_wait":
         assert 'wait(action_nonce="' + args["action_nonce"] + '")' in text
@@ -268,7 +268,7 @@ def test_settling_note_names_only_real_choices_if_an_older_action_is_active(game
     if not game_control:
         handlers._mark_act_story_continues(out)
     handlers._plain_settling_continuation(ctx, {}, out)
-    assert ("next choices are shown" in out["warning"]) == game_control
+    assert ("Not ready for a choice yet" in out["warning"]) == game_control
     assert out["warning"].count("wait(") == 1 and 'wait(action_nonce="a")' in out["warning"]
 
 
@@ -313,7 +313,7 @@ def test_settling_note_preserves_formatted_controls_without_a_raw_frame(heading,
     out = dict(buttons="--- " + heading + " ---\n  Lake",
                transaction=dict(transaction_state="applied", action_nonce="a", pending=True))
     handlers._ensure_transaction_recovery_guidance(out)
-    assert ("next choices are shown" in out["warning"]) == shown
+    assert ("Not ready for a choice yet" in out["warning"]) == shown
 
 
 @pytest.mark.parametrize("kind", ["unread", "discovery"])

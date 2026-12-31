@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import sys
 
+from .client_decisions import command_receipt_watches
 from .credentials import CredentialRole, session_lock, write_private_document
 from .delivery_ownership import validate_ownership_tuples
 from .overlay_presentation import OverlayPresentationState
@@ -23,7 +24,7 @@ _CLIENT_FIELDS = (
     'cursor', 'instance_id', '_instance_reset_generation', 'last_request_id',
     '_abandoned_story_floor', '_load_parked_unread', '_reset_gap_cursor', '_reset_gap_held_min',
     '_reset_read_held_min', '_prefetched_events', '_action_delivery_reset_generation', '_state_poll_serial',
-    '_delivered_input_results', 'rendered_receipts',
+    '_delivered_input_results', 'rendered_receipts', '_command_receipt_watches',
     '_active_action_nonces', '_action_ids_by_nonce', '_action_numbers_by_nonce',
     '_action_boundary_floor_by_nonce', '_action_nonce_started',
     '_action_nonce_unknown_streak', '_auto_action_nonce_retired',
@@ -184,6 +185,8 @@ class ReaderContinuation:
                      # The image checkpoint this reading position belongs to.
                      visual_mark=getattr(getattr(ctx, 'visual_delivery', None), 'mark', None))
         try:
+            saved['client']['_command_receipt_watches'] = command_receipt_watches(
+                getattr(client, '_command_receipt_watches', {}))
             if len(json.dumps(saved, ensure_ascii=True).encode('utf-8')) > self.MAX_BYTES:
                 raise ValueError('Reading checkpoint exceeds size limit')
             with session_lock(path, timeout=.05):
@@ -362,6 +365,7 @@ def _read_checkpoint(checkpoint):
     parked = fields.get('_load_parked_unread')
     if parked is not None and (not isinstance(parked, list) or any(type(n) is not int or n <= 0 for n in parked)):
         raise ValueError('Invalid parked transcript rows')
+    fields['_command_receipt_watches'] = command_receipt_watches(fields.get('_command_receipt_watches', {}))
     return saved, fields, shown, overlay, ownership
 
 

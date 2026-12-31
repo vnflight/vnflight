@@ -163,7 +163,7 @@ def bridge(artifact, artifact_env, tmp_path_factory):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=30)
         log.close()
 
 
@@ -354,7 +354,7 @@ def reserved_bridge(artifact, tmp_path_factory):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=30)
         log.close()
 
 

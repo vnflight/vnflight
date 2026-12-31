@@ -80,9 +80,9 @@ def test_legacy_nvl_suppressed_speaker_does_not_erase_the_extended_lines_speaker
 @pytest.mark.parametrize("mode", ["adv", "nvl"])
 @pytest.mark.parametrize("base", ["", "skipped", "shown", "revised"])
 def test_extend_links_only_the_displayed_base_even_when_a_skipped_line_shares_its_prefix(mode, base):
-    from shim_spec_helpers import _character_callback_env
+    from shim_spec_helpers import _character_callback_env, _FakeSayNode
 
-    callback, rows, state = _character_callback_env(NS(), "Ada", "", mode=mode, return_state=True)
+    callback, rows, state = _character_callback_env(_FakeSayNode(), "Ada", "", mode=mode, return_state=True)
     ns = callback.__globals__
     context = NS(current=("script", 1))
     renpy = ns["renpy"]
@@ -137,6 +137,68 @@ def test_extend_links_only_the_displayed_base_even_when_a_skipped_line_shares_it
             rendered = format_wait_text(build_wait_data(batch))["text"]
             assert "[revised]" not in rendered and "[continued]" not in rendered
             assert last["text"] in rendered
+
+
+@pytest.mark.parametrize("scripted", [True, "nvl", "unrecorded", False])
+def test_extend_continues_the_last_scripted_line_of_a_nested_context(scripted):
+    """The engine keeps _last_say_what in the store, which a nested context
+    shares: extend after it continues the nested line. A Python say never
+    sets it, nor does a scripted speaker with record_say False, so the same
+    words from one are not the base. A switch to NVL mode names "nvl" as the
+    last speaker before the line shows; the line stays the base."""
+    from shim_spec_helpers import _character_callback_env, _FakeSayNode
+
+    callback, rows, state = _character_callback_env(_FakeSayNode(), "Ada", "", mode="adv", return_state=True)
+    ns = callback.__globals__
+    outer, child = NS(current=("script", 1)), NS(current=("script", 2))
+    stack = [outer]
+    renpy = ns["renpy"]
+    renpy.game.context = lambda: stack[-1]
+    renpy.game.contexts = stack
+    renpy.config = NS(skipping=None)
+    ns["_vnf_plain_text"] = lambda value, **kw: value
+    wrappers = load_shim_functions("_vnf_wrap_extend", "_vnf_wrap_display_say", namespace=dict(ns))
+    wrappers["_vnf_flush_nvl_entries"] = lambda reason: None
+    wrappers["_vnf_nvl_fingerprint"] = lambda entries: entries
+    ns["_vnf_runtime"].say_serial = 0
+
+    def engine(who, text, show_function):
+        callback("begin", interact=True, type="say", what=text)
+        show_function(who, text)
+
+    display = wrappers["_vnf_wrap_display_say"](engine)
+    extend = wrappers["_vnf_wrap_extend"](lambda suffix: display("Ada", "Child base" + suffix, lambda *a: None))
+    store = renpy.store
+    def say(who, text, record=True):
+        # What ast.Say.execute leaves in the store before it speaks.
+        node = _FakeSayNode()
+        node.who, node.who_fast = who, True
+        renpy.ast.eval_who = lambda who, fast=None: NS(record_say=record)
+        renpy.game.script.lookup = lambda name: node
+        store._last_raw_what = text
+        if record:
+            store._last_say_who, store._last_say_what = who, text
+        if scripted == "nvl":
+            store._last_say_who = "nvl"
+        display("Ada", text, lambda *a: None)
+        store._last_raw_what = ""
+    say("ada", "Outer base")
+    stack.append(child)
+    if scripted:
+        # The aside repeats the recorded line word for word.
+        store._last_say_what = "Child base"
+        say("aside", "Child base", record=scripted != "unrecorded")
+    else:
+        renpy.game.script.lookup = lambda name: object()
+        display("Ada", "Child base", lambda *a: None)
+    stack.pop()
+    extend(" plus")
+    assert rows[-1]["text"] == "Child base plus"
+    assert (rows[-1].get("extends") == rows[1]["story_id"]) is (scripted in (True, "nvl"))
+    assert ("append_text" in rows[-1]) is (scripted in (True, "nvl"))
+    if scripted in (True, "nvl"):
+        extend(" plus end")
+        assert rows[-1]["extends"] == rows[-2]["story_id"] and rows[-1]["append_text"] == " end"
 
 
 def test_rewind_to_nvl_extend_baselines_the_restored_page_before_drain():
@@ -390,6 +452,10 @@ def _nvl_extend_scene():
     runtime.timeline_serial, runtime.say_serial, runtime.say_owner = 1, 0, None
     ns["renpy"].game.context = lambda: store
     ns["renpy"].game.contexts = [store]
+    from shim_spec_helpers import _FakeSayNode
+    store.current = _FakeSayNode()
+    ns["renpy"].ast = NS(Say=_FakeSayNode)
+    ns["renpy"].game.script = NS(lookup=lambda node: node)
     ns = load_shim_functions("_vnf_wrap_extend", "_vnf_wrap_display_say", namespace=ns)
 
     def engine(who, what, **kwargs):
@@ -478,3 +544,30 @@ def test_custom_page_row_before_replacement_say_cannot_consume_extend(extra):
     assert rows[2]["append_text"] == " plus"
     rendered = format_wait_text(build_wait_data(rows))["text"]
     assert rendered.splitlines() == ["[Nia] Base", extra, "[Nia] [continued] plus"]
+
+
+@pytest.mark.parametrize("intervening", ["Interlude", "Wait", "Wait here please"])
+def test_python_character_display_cannot_own_scripted_extend(intervening):
+    ns, rows, store, _, say = _nvl_extend_scene()
+    statement = store.current
+    say("Wait here")
+    store.current = object()
+    say(intervening)
+    store.current = statement
+    ns["_vnf_wrap_extend"](lambda suffix: say("Wait here" + suffix))(" please")
+    assert [row["text"] for row in rows] == ["Wait here", intervening, "Wait here please"]
+    assert "extends" not in rows[-1] and "append_text" not in rows[-1]
+    ns["_vnf_wrap_extend"](lambda suffix: say("Wait here please" + suffix))(" now")
+    assert rows[-1]["extends"] == rows[-2]["story_id"]
+    assert rows[-1]["append_text"] == " now"
+
+
+def test_chained_python_extends_keep_the_scripted_parent():
+    ns, rows, store, _, say = _nvl_extend_scene()
+    say("Base")
+    store.current = object()  # Python statement, not ast.Say.
+    extend = ns["_vnf_wrap_extend"](say)
+    extend("Base one")
+    extend("Base one two")
+    assert [row.get("append_text") for row in rows] == [None, " one", " two"]
+    assert [row["extends"] for row in rows[1:]] == [row["story_id"] for row in rows[:2]]

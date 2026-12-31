@@ -146,7 +146,7 @@ def test_public_startup_choice_returns_the_title_without_a_followup_wait(monkeyp
     assert now[0] - 1000 < 5
     text = handlers.render_tool_result_text(result)
     assert "Begin" in text and "title screen" in text, text
-    assert "Nothing new" not in text and "still settling" not in text
+    assert "Nothing new" not in text and "still working" not in text
 
 
 def play_native_choice(monkeypatch, kind, proven_boundary):

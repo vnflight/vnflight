@@ -1166,6 +1166,147 @@ def _vnf_timer_may_end(timer):
         return False
     return _vnf_timer_outcome(timer.function)["kind"] != "nonreturning"
 
+_vnf_runtime.ending_functions = None
+
+def _vnf_code_reads(code):
+    """The dotted names compiled code reads: ["global", "renpy", "jump"]."""
+    import dis as _code_dis
+    steps = []
+    if hasattr(_code_dis, "get_instructions"):
+        steps = [(step.opname, step.argval) for step in _code_dis.get_instructions(code)]
+    else:  # Python 2.7: one byte, or three with an argument.
+        raw, at = bytearray(code.co_code), 0
+        while at < len(raw):
+            op, name = _code_dis.opname[raw[at]], None
+            if raw[at] >= _code_dis.HAVE_ARGUMENT:
+                index = raw[at + 1] | raw[at + 2] << 8
+                names = (code.co_names if op in ("LOAD_GLOBAL", "LOAD_ATTR", "IMPORT_NAME", "IMPORT_FROM") else
+                         code.co_varnames if op == "LOAD_FAST" else
+                         code.co_cellvars + code.co_freevars if op == "LOAD_DEREF" else ())
+                name = names[index] if index < len(names) else None
+                at += 2
+            at += 1
+            steps.append((op, name))
+    reads, path, imported = [], None, []
+    for op, name in steps:
+        if op in ("LOAD_ATTR", "LOAD_METHOD"):
+            if path is not None:
+                path.append(name)
+        elif op == "LOAD_GLOBAL" or "LOAD_FAST" in op or op == "LOAD_DEREF":
+            # Python 3.13 loads two locals in one step; the last is on top.
+            path = ["global" if op == "LOAD_GLOBAL" else "local",
+                    name[-1] if _vnf_bi_type(name) is tuple else name]
+            reads.append(path)
+        elif op == "IMPORT_NAME":
+            imported.append(name.split(".")[0])
+        elif op == "IMPORT_FROM":
+            reads.append(["global", imported[-1], name])
+        elif op not in ("CACHE", "EXTENDED_ARG"):
+            path = None
+    # A module the code imports itself is the same as a global one.
+    return [["global"] + path[1:] if path[1] in imported else path for path in reads]
+
+def _vnf_code_class(value):
+    """The class whose methods an object, or a class itself, calls."""
+    kind = _vnf_bi_type(value)
+    if issubclass(kind, _vnf_bi_type) or kind is getattr(_vnf_types, "ClassType", None):
+        return value
+    # Python 2: the instances of every old-style class share one type.
+    return value.__class__ if kind is getattr(_vnf_types, "InstanceType", None) else kind
+
+def _vnf_code_class_attr(cls, name):
+    """One attribute as its class stores it, for old-style classes too."""
+    pending = [cls]
+    while pending:
+        base = pending.pop(0)
+        if _vnf_bi_type(base) is not getattr(_vnf_types, "ClassType", None):
+            found = _vnf_key_class_attr(base, name)
+            if found is not None:
+                return found
+        elif name in base.__dict__:
+            return base.__dict__[name]
+        else:
+            pending[:0] = base.__bases__
+    return None
+
+def _vnf_function_may_end(function):
+    """Whether a game function's own code names a way to end the interaction.
+
+    Reads its compiled code; nothing is run and no game object is asked for an
+    attribute. The functions it calls by name, on its own object or on a
+    global one, are followed, up to 64 in all. Timers ask on every event, so
+    each answer is kept with its function.
+    """
+    owner = None
+    if _vnf_bi_type(function) is _vnf_types.MethodType:
+        owner, function = function.__self__, function.__func__
+        owner = None if owner is None else _vnf_code_class(owner)
+    if _vnf_bi_type(function) is not _vnf_types.FunctionType:
+        return False
+    known = getattr(_vnf_runtime, "ending_functions", None)
+    if known is None or len(known) >= 256:
+        known = _vnf_runtime.ending_functions = _VNF_NATIVE_DICT_TYPE()
+    key = (_vnf_bi_id(function), _vnf_bi_id(owner))
+    if key in known:
+        return known[key][2]
+    ending = ("jump", "jump_out_of_context", "call", "call_in_new_context", "end_interaction",
+              "full_restart", "jumps", "returns", "Jump", "Call", "Return",
+              "JumpException", "CallException")
+    seen, ends = [(function, owner)], False
+    for current, cls in seen:  # Grows while it is read.
+        reads, codes = [], [current.__code__]
+        while codes:
+            code = codes.pop()
+            reads.extend(_vnf_code_reads(code))
+            codes.extend(item for item in code.co_consts if _vnf_bi_type(item) is _vnf_types.CodeType)
+        runs = ["global", "renpy", "run"] in reads
+        if _vnf_bi_any(path[0] == "global" and (
+                path[1] in ("renpy", "ui") and path[-1] in ending
+                or runs and len(path) == 2 and path[1] in ("Jump", "Call", "Return")) for path in reads):
+            ends = True
+            break
+        receiver = current.__code__.co_varnames[:1] if current.__code__.co_argcount else ()
+        for path in reads:
+            helper = helper_cls = None
+            if path[0] == "global":
+                helper = _VNF_NATIVE_DICT_TYPE.get(current.__globals__, path[1])
+                if len(path) == 3:
+                    helper_cls = _vnf_code_class(helper)
+                elif len(path) == 2 and _vnf_bi_type(helper) is _vnf_types.MethodType:
+                    helper_cls, helper = _vnf_code_class(helper.__self__), helper.__func__
+                    if (len(seen) < 64 and _vnf_bi_type(helper) is _vnf_types.FunctionType
+                            and not _vnf_bi_any(helper is other and helper_cls is known_cls for other, known_cls in seen)):
+                        seen.append((helper, helper_cls))
+                    continue
+            elif cls is not None and len(path) == 3 and path[1:2] == list(receiver):
+                helper_cls = cls
+            if helper_cls is not None:
+                helper = _vnf_code_class_attr(helper_cls, path[2])
+                if _vnf_bi_type(helper) in (staticmethod, classmethod):
+                    helper = helper.__func__
+            elif len(path) != 2:
+                continue
+            if (len(seen) < 64 and _vnf_bi_type(helper) is _vnf_types.FunctionType
+                    and not _vnf_bi_any(helper is other and helper_cls is known_cls for other, known_cls in seen)):
+                seen.append((helper, helper_cls))
+    known[key] = (function, owner, ends)
+    return ends
+
+def _vnf_timer_holds_decision(timer):
+    """Whether timed_choices=auto pauses this timer during a decision.
+
+    Besides the timers that may end a line, this holds a repeating
+    Function(...) countdown that can jump away from the screen, now or as
+    the other branch of its If(): a puzzle whose clock the game keeps in
+    its own code. A dialogue line keeps
+    waiting for its click under one, so the held-line rule does not use this.
+    """
+    if _vnf_timer_may_end(timer):
+        return True
+    return _vnf_bi_any(_vnf_function_may_end((_vnf_binding_instance_dict(part) or {}).get("callable", part))
+                       for action in (timer.function,) + tuple(_vnf_timer_branches(timer))
+                       for part in _vnf_choice_action_parts(action)[:256])
+
 def _vnf_timer_clock(state, delay, st, held, clock):
     """Pause a native TimerState, then return its remaining native delay.
 
@@ -1218,7 +1359,7 @@ def _vnf_timed_scope():
     return timed
 
 def _vnf_timed_held(timed):
-    return (timed is not None and not timed["released"]
+    return (timed is not None and not timed["released"] and not timed.get("idle")
             and (getattr(vnf_player, "timed_choices", "auto") in ("auto", "hold")
                  or (getattr(vnf_player, "timer_start", "shown") == "observed"
                      and not timed["observed"])))
@@ -1349,10 +1490,20 @@ def _vnf_timer_writer_parts(record):
 
 def _vnf_timer_tick_progress(before, after):
     """One executed cosmetic tick may advance its own numeric setters."""
-    if (before is None or "_tick_writes" not in before
-            or before["kind"] not in ("jump", "call", "return")
-            or before["kind"] != after["kind"] or before.get("target") != after.get("target")):
+    if before is None or before["kind"] != after["kind"] or before.get("target") != after.get("target"):
         return False
+    # [SetVariable("time", time - 1), Function(check)]: the whole list ran,
+    # and only the game's own code knows which tick is the last.
+    game = before["kind"] == "game_defined"
+    whole = game and "_tick_writes" not in before and "_writes" in before
+    if not whole and ("_tick_writes" not in before
+                      or before["kind"] not in ("jump", "call", "return", "game_defined")):
+        return False
+    if whole and "_tick_writes" in after:
+        return False  # Another kind of countdown took its place.
+    def same(old, new):
+        result = _vnf_binding_value_assessment(old, new)
+        return result == "matched" or game and result == "unverified"
 
     # On the last tick the ending itself becomes the chosen branch.
     # While counting, keep the same writers in the same order.
@@ -1366,14 +1517,16 @@ def _vnf_timer_tick_progress(before, after):
                     _vnf_timer_writer_parts(left)[0], _vnf_timer_writer_parts(right)[0]) != "matched":
                 return False
     if "_writes" not in before and "_writes" not in after:
-        return _vnf_binding_value_assessment(before["_payload"], after["_payload"]) == "matched"
+        return same(before.get("_payload", ("unknown",)), after.get("_payload", ("unknown",)))
     if "_writes" not in before or "_writes" not in after:
         return False
     old_end, old, common = before["_writes"]
     new_end, new, projected = after["_writes"]
+    if whole:
+        common = tuple(index for index, _part in enumerate(old))
     if (len(old) != len(new) or common is None
             or (projected is not None and projected != common)
-            or _vnf_binding_value_assessment(old_end, new_end) != "matched"):
+            or not same(old_end, new_end)):
         return False
     for index, (left, right) in enumerate(_vnf_bi_zip(old, new)):
         if index in common:
@@ -1435,13 +1588,14 @@ def _vnf_check_timer_identity(timed, state, destination, repeat):
         if repeat and previous[2].get("ran") == (timed["id"], state.next_event):
             executed = previous[2].pop("tick", None)
             if ((previous[1]["kind"] == "nonreturning"
-                    and destination["kind"] in ("jump", "call", "return"))
+                    and destination["kind"] in ("jump", "call", "return", "game_defined"))
                     or (executed is not None and not _vnf_timer_target_changed(previous[1], executed)
                         and _vnf_timer_tick_progress(executed, destination))):
                 previous[2].pop("ran", None)
                 published[_vnf_bi_id(state)] = (previous[0], destination, previous[2])
                 return
-    timed.update(id=_vnf_uuid_module.uuid4().hex, observed=False,
+    # The new decision may offer something to pick: held until that is read.
+    timed.update(id=_vnf_uuid_module.uuid4().hex, observed=False, idle=None,
                  released=False, finished=False, binding=None, published=None)
 
 def _vnf_timer_observe(timer, st, rendering=False, blocked=None):
@@ -1471,7 +1625,7 @@ def _vnf_timer_observe(timer, st, rendering=False, blocked=None):
     # animations, repeating music ticks and game polls) to the game: never
     # held, never published as a countdown, and never worth a scope query.
     timed = (None if getattr(vnf_player, "timed_choices", "auto") == "auto"
-             and not _vnf_timer_may_end(timer) else _vnf_timed_scope())
+             and not _vnf_timer_holds_decision(timer) else _vnf_timed_scope())
     # A render can precede its frame. Authorize only timers on the
     # drawn tree, here before their event or below at publication.
     tree = _vnf_timed_tree(timed) if timed is not None else None
@@ -1492,6 +1646,11 @@ def _vnf_timer_observe(timer, st, rendering=False, blocked=None):
             # offered nor held, and its native clock runs as in the game.
             timed["rows"].pop(_vnf_bi_id(timer.state), None)
             timed, hold = None, False
+    if (timed is not None and timed.get("idle") and tree is not None and _vnf_bi_id(timer) in tree
+            and _vnf_bi_id(timer.state) not in timed["idle"]):
+        # Another screen's timer: held until the next scrape reads what it offers.
+        timed["idle"] = None
+        hold = _vnf_timed_held(timed)
     outcome = None
     if timed is not None:
         try:
@@ -1535,9 +1694,36 @@ def _vnf_timer_observe(timer, st, rendering=False, blocked=None):
         renpy.game.interface.timeout(.1)
     return held
 
-def _vnf_timed_metadata():
+def _vnf_timed_idle(timed, actions, screens):
+    """Let a held timer run while there is nothing else to pick.
+
+    A pause between scenes is not a decision: with the release as its only
+    answer, the agent would confirm every such pause by hand. Controls we
+    cannot read, disabled answers (they may become available) and text
+    inputs all count as something to pick. The mark is taken back as soon
+    as one appears, and the timer is held again with the time it has left.
+    """
+    def can_pick(row):
+        if row.get("hidden") or row.get("caption") or row.get("screen") == "_timed_choice":
+            return False
+        if row.get("_action_obj") is None or row.get("actions") == ["KeyBinding"]:
+            # A greyed-out answer, an adapter's own row or a screen's key:
+            # only a stated category makes one safe to ignore.
+            return (row.get("_category") or row.get("category")) not in ("nav", "navigation", "info")
+        return _vnf_button_is_decision_control(dict(row, is_disabled=False))
+    idle = actions is not None and not (
+        _vnf_bi_any(screen.get("_other_interactive") or _vnf_competing_input(screen)
+                    for screen in screens)
+        or _vnf_bi_any(can_pick(row) for row in actions))
+    # The mark covers the timers read with these rows, by their TimerState.
+    idle = set(timed["rows"]) if idle else None
+    if idle != (timed.get("idle") or None):
+        timed["idle"] = idle
+        renpy.game.interface.timeout(0)
+
+def _vnf_timed_metadata(idle=False):
     timed = _vnf_timed_scope()
-    if timed is None:
+    if timed is None or (timed.get("idle") and not idle):
         return None
     # Publish only timers on the drawn event tree; keep their held clocks
     # separately so a later native reappearance preserves remaining time.
@@ -1585,6 +1771,8 @@ def _vnf_timer_finished(timed):
     if timed is None or timed["finished"]:
         return
     timed["finished"] = True
+    if timed.get("idle"):
+        return  # Nothing was asked: a pause between scenes ended.
     # In real_time an accepted answer can still be in vnflight's own
     # highlight/pacing delay when the timer fires. That answer
     # arrived; saying none did would be untrue.
@@ -1792,10 +1980,12 @@ def _vnf_screen_locator_index(snapshot, root):
             frequencies[key] = frequencies.get(key, 0) + 1
         parent = (node if node is owner and len(children) == 1
                   and children[0] is getattr(node, "child", None) else None)
+        passed = {}
         for n, (child, source, key) in enumerate(_vnf_bi_zip(children, locations, keys)):
-            unique = source is not None and frequencies[key] == 1
+            row = (passed.get(key, 0), frequencies[key])
+            passed[key] = row[0] + 1
             visit(child, path + (n,), counts + (len(children),),
-                  sources + ((child, _vnf_bi_type(child), source, parent, unique),), ancestors)
+                  sources + ((child, _vnf_bi_type(child), source, parent, row),), ancestors)
     visit(root)
     indexes[_vnf_bi_id(root)] = index
     return index
@@ -2535,6 +2725,16 @@ def _vnf_run_menu_choice(value, nonce=None, completion=None, plan=None, unresolv
     if plan.get("error") or plan.get("kind") == "reveal":
         raise ValueError(plan.get("error") or "The native choice must be revealed and checked before execution")
     widget, action, owner = plan["widget"], plan["action"], plan["owner"]
+    own_event = None
+    if widget is not None and _vnf_button_event_overridden(widget):
+        # A custom event may only arm a confirmation. Never auto-click it
+        # or bypass it by directly running the underlying ChoiceReturn.
+        if unresolved is not None:
+            unresolved()
+            return
+        own_event = _vnf_click_root_target(widget, owner)
+        if own_event is None:
+            raise ValueError("The native choice has no unique drawn position to click")
     links = _vnf_external_action_urls(action)
     if links and getattr(vnf_player, "external_links", "return") != "open":
         if unresolved is not None:
@@ -2566,8 +2766,12 @@ def _vnf_run_menu_choice(value, nonce=None, completion=None, plan=None, unresolv
         if completion is not None:
             completion["started"] = True
         if widget is not None:
-            result = _vnf_run_button_action(action, owner, focus_plan=focus_plan,
-                activate_widget=widget, external_urls=external_urls)
+            if own_event is not None:
+                down, up, result = _vnf_run_button_action(
+                    lambda: _vnf_click_through_root(widget, own_event), owner, external_urls=external_urls)
+            else:
+                result = _vnf_run_button_action(action, owner, focus_plan=focus_plan,
+                    activate_widget=widget, external_urls=external_urls)
             native_returned = True
             if focus_plan is not None and focus_plan["error"] is not None:
                 raise ValueError("The native choice's target focus changed; earlier actions may have run")
@@ -2789,6 +2993,22 @@ def _vnf_locator_reachable(locator, snapshot, require_sensitive=True):
             return _vnf_pointer_target_reachable(widget, snapshot)
     return False
 
+def _vnf_returns_same_object(record, shape, current):
+    """Whether a lone native Return still returns the very object observed.
+
+    A returned game object is only unverified by value, but its identity
+    names the item. An action with other parts needs its whole binding."""
+    return bool(record and record[0] == "sdk" and _vnf_bi_type(current) is record[2]
+                and _vnf_binding_type_name(record[2]) in ("Return", "ChoiceReturn")
+                and shape[1] is not None and current.value is shape[1])
+
+def _vnf_same_source_rows(children, kind, source):
+    """Indexes of the children one screen-language line drew."""
+    if source is None:
+        return []
+    return [i for i, child in enumerate(children) if _vnf_bi_type(child) is kind
+            and _vnf_displayable_source_location(child) == source]
+
 def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapshot=None):
     """Private native identity, captured before adapters rename a row."""
     native_layer, native_tag = None, screen_name
@@ -2840,9 +3060,9 @@ def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapsho
                          and children[0] is getattr(node, "child", None) else None)
         node = children[part]
         source = _vnf_displayable_source_location(node)
-        unique = source is not None and _vnf_bi_sum(1 for sibling in children
-            if _vnf_bi_type(sibling) is _vnf_bi_type(node) and _vnf_displayable_source_location(sibling) == source) == 1
-        route_sources.append((node, _vnf_bi_type(node), source, screen_parent, unique))
+        peers = _vnf_same_source_rows(children, _vnf_bi_type(node), source)
+        row = (_vnf_bi_sum(1 for i in peers if i < part), len(peers))
+        route_sources.append((node, _vnf_bi_type(node), source, screen_parent, row))
     if indexed_route is not None:
         counts, route_sources = indexed_route
     widget_id = None
@@ -2863,8 +3083,7 @@ def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapsho
             _vnf_collect_button_actions(root, peers, screen_name)
         ambiguous = _vnf_bi_sum(1 for w, a, text, tag in peers
             if _vnf_displayable_source_location(w) == location
-            and _vnf_button_action_shape(a) == shape
-            and text == label) > 1
+            and text == label and _vnf_same_facts(_vnf_button_action_shape(a), shape)) > 1
     focus_owner = ("focus_owner", False, None)
     if root is None:
         try:
@@ -2878,10 +3097,19 @@ def _vnf_button_locator(widget, screen_name, root=None, path=None, input_snapsho
             raise
         except Exception:
             pass
+    record = _vnf_capture_action_binding(action)
     return (screen_name, root, path, widget,
             label, shape, location, tuple(counts), widget_id, ambiguous,
-            native_layer, native_tag, tuple(route_sources),
-            _vnf_capture_action_binding(action), focus_owner)
+            native_layer, native_tag, tuple(route_sources), record,
+            _vnf_control_owner(focus_owner, record, getattr(input_snapshot, "shown", None), _vnf_bi_id(widget), widget))
+
+def _vnf_current_row_bindings(root, screen_name, alternates=False):
+    """The bindings of every button a screen draws now."""
+    rows = []
+    if root is not None:
+        _vnf_collect_button_actions(root, rows, screen_name)
+    actions = [_vnf_button_alternate(w, a) if alternates else a for w, a, text, tag in rows]
+    return [_vnf_capture_action_binding(a) for a in actions if a is not None]
 
 def _vnf_button_alternate(widget, primary):
     """A pointer alternate belongs to a usable native button, not its action's sensitivity."""
@@ -2900,7 +3128,7 @@ def _vnf_alternate_rows(buttons):
     has a separate captured action binding and a distinct presented label.
     Discovery neither runs the action nor changes hover/focus.
     """
-    rows, seen = [], set()
+    rows, seen, records = [], set(), _VNF_NATIVE_DICT_TYPE()
     for button in buttons:
         try:
             widget, parent = button.get("_displayable"), button.get("_native_locator")
@@ -2913,8 +3141,9 @@ def _vnf_alternate_rows(buttons):
             if alternate is None:
                 continue
             seen.add(_vnf_bi_id(widget))
+            record = _vnf_capture_action_binding(alternate)
             locator = (parent[:5] + (_vnf_button_action_shape(alternate),) + parent[6:13]
-                + (_vnf_capture_action_binding(alternate), ("alternate", parent, primary)))
+                + (record, _vnf_control_owner(("alternate", parent, primary), record, records, _vnf_bi_id(widget), widget)))
             row = dict(label=u"{} (right click)".format(_vnf_text(button.get("label") or u"[unlabelled]")),
                 screen=button.get("screen", ""),
                 actions=[_vnf_bi_type(part).__name__ for part in _vnf_choice_action_parts(alternate)],
@@ -2944,7 +3173,9 @@ def _vnf_live_alternate_action(screen_name, locator, refusal, screen_owner, bind
             return None
         assessment = _vnf_assess_action_binding(locator[13], alternate)
         error = _vnf_binding_policy_refusal(assessment)
-        if error or _vnf_button_action_shape(alternate) != locator[5]:
+        if (error or _vnf_shown_object_changed(locator, widget, _vnf_capture_action_binding(alternate),
+                    lambda: _vnf_current_row_bindings(parent[1], parent[0], alternates=True))
+                or not _vnf_same_facts(_vnf_button_action_shape(alternate), locator[5])):
             if refusal is not None:
                 refusal.append(error or "binding_changed")
             return None
@@ -3031,40 +3262,55 @@ def _vnf_live_button_action(action, screen_name, locator=None, refusal=None, scr
             current_root = _vnf_bi_next((row[2] for row in snapshot[0]
                 if row[2] is original_root), None)
             ancestors = ()
+            counts_changed = by_row = False
             if original_root is not None and path is not None:
                 if current_root is not original_root:
                     return None
                 widget = current_root
-                counts_changed = False
                 route_sources = locator[12] if len(locator) > 12 else ()
                 same_route = len(route_sources) == len(path)
                 for depth, index in enumerate(path):
                     ancestors += (_vnf_bi_id(widget),)
                     children = _vnf_displayable_children(widget)
+                    found = []
+                    if len(route_sources) == len(path):
+                        old_node, old_type, old_location, screen_parent, row = route_sources[depth]
+                        found = [i for i, child in enumerate(children) if child is old_node]
+                        if not found:
+                            # A redraw may rebuild a loop's rows. Among as many
+                            # rows, the same one stands at the same place.
+                            rows = _vnf_same_source_rows(children, old_type, old_location)
+                            if len(rows) == row[1]:
+                                found = rows[row[0]:row[0] + 1]
+                                by_row = by_row or row[1] > 1
+                            elif old_location is not None and (row[1] > 1 or len(rows) > 1):
+                                counts_changed = True
+                    if len(children) != counts[depth]:
+                        counts_changed = True
+                    if found and index not in found:
+                        # Something drawn before it moved it along, even if
+                        # something after it went and the count is the same.
+                        counts_changed = True
+                        index = found[0]
                     if index >= len(children):
                         return None
-                    counts_changed = counts_changed or len(children) != counts[depth]
                     parent = widget
                     widget = children[index]
                     if same_route:
-                        old_node, old_type, old_location, screen_parent, old_unique = route_sources[depth]
                         # ScreenDisplayable.update creates a new source-less
                         # default_fixed. Only that same native screen's sole
                         # direct child has this engine-owned structural role.
                         screen_child = (screen_parent is not None and parent is screen_parent
                             and len(children) == 1 and widget is getattr(parent, "child", None))
-                        same_route = (widget is old_node or
-                            (_vnf_bi_type(widget) is old_type and (screen_child or
-                             (old_unique and old_location is not None and
-                              _vnf_displayable_source_location(widget) == old_location
-                              and _vnf_bi_sum(1 for sibling in children if _vnf_bi_type(sibling) is old_type
-                                  and _vnf_displayable_source_location(sibling) == old_location) == 1))))
+                        same_route = (index in found
+                            or screen_child and _vnf_bi_type(widget) is old_type)
                 # Hover can add a tooltip sibling without replacing this
                 # control. Count changes are harmless only when the native
                 # cached widget, explicit same-root widget ID, or known SL
                 # source/type at every rebuilt route segment survives. Source
                 # locations do not identify loop iterations: the ambiguity
-                # check below still rejects non-equivalent rebuilt peers.
+                # check below still rejects a rebuilt row unless its action
+                # is proven the same, or it alone returns the same object.
                 if (counts_changed and not same_route and widget is not original_widget
                         and (widget_id is None or
                             getattr(current_root, "widgets", {}).get(widget_id) is not widget)):
@@ -3096,7 +3342,18 @@ def _vnf_live_button_action(action, screen_name, locator=None, refusal=None, scr
                 if refusal is not None:
                     refusal.append(binding_error)
                 return None
-            if _vnf_button_facts(widget, candidate, roots=(current_root, widget), ancestors=ancestors) != (label, shape, location):
+            # Asked before the facts, whose comparison can run a game's __eq__.
+            if assessment != "matched" and _vnf_shown_object_changed(
+                    locator, widget, _vnf_capture_action_binding(candidate),
+                    lambda: _vnf_current_row_bindings(current_root, native_screen)):
+                if refusal is not None:
+                    refusal.append("binding_changed")
+                return None
+            if by_row and counts_changed and not (assessment == "matched"
+                    or _vnf_returns_same_object(locator[13], shape, candidate)):
+                return None
+            if not _vnf_same_facts(_vnf_button_facts(widget, candidate, roots=(current_root, widget), ancestors=ancestors),
+                                   (label, shape, location)):
                 return None
             if not _vnf_pointer_target_reachable(widget, snapshot):
                 return None
@@ -3112,12 +3369,14 @@ def _vnf_live_button_action(action, screen_name, locator=None, refusal=None, scr
                 _vnf_collect_button_actions(current_root, peers, native_screen)
                 ambiguous = [a for w, a, text, tag in peers
                     if _vnf_displayable_source_location(w) == location
-                    and _vnf_button_action_shape(a) == shape
+                    and (_vnf_returns_same_object(locator[13], shape, a) if by_row and counts_changed
+                         else _vnf_same_facts(_vnf_button_action_shape(a), shape))
                     and text == label]
-                if (was_ambiguous or len(ambiguous) > 1) and counts_changed:
-                    # A changed loop cardinality cannot preserve the selected
-                    # visible occurrence by position. With stable structure,
-                    # assess only the selected row, never its other peers.
+                proven = by_row and (assessment == "matched" or len(ambiguous) == 1)
+                if (was_ambiguous or len(ambiguous) > 1 or by_row) and counts_changed and not proven:
+                    # A changed cardinality cannot preserve the selected
+                    # visible occurrence by position alone. With stable
+                    # structure, assess only the selected row, never its peers.
                     return None
             if screen_owner is not None:
                 if current_root is not None:
@@ -4242,6 +4501,24 @@ def _vnf_apply_layout_names(root, data):
             # Shared names would make act and adjust ambiguous.
             owners[index]["label"] = name
 
+def _vnf_transform_hides_text(node):
+    """Read native opacity without evaluating an animation or a custom matrix."""
+    try:
+        state = getattr(node, "state", None)
+        alpha = getattr(state, "alpha", None)
+        numbers = (_vnf_bi_type(0), _vnf_bi_type(1 << 64), _vnf_bi_type(0.0))
+        if _vnf_bi_type(alpha) in numbers and alpha <= 0:
+            return True
+        matrix = getattr(state, "matrixcolor", None)
+        if matrix is not None and _vnf_bi_type(matrix) is getattr(renpy.store, "OpacityMatrix", None):
+            opacity = matrix.value
+            return _vnf_bi_type(opacity) in numbers and opacity == 0
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
+    except Exception:
+        pass  # Unknown opacity is not evidence that the text is hidden.
+    return False
+
 def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, _path=(),
                      _group_description=None, _observed=None, _hidden_text=False, _ancestors=()):
     """
@@ -4533,6 +4810,19 @@ def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, 
                 print(u"[LLM Scraper]   button: {!r}  actions={}".format(
                     btn_info["label"][:60], action_names))
 
+        # A button inside this one ("Use" on an inventory row) is a control
+        # of its own: the engine offers it the click first.
+        for inner in btn_data["buttons"]:
+            inner.update(_path=_path + inner["_path"], _section=_current_section)
+            if _group_description:
+                inner.setdefault("group_description", _group_description)
+            if inner.get("_choice_index") is not None:
+                _inner_index = inner["_choice_index"]
+                inner["_choice_index"] = len(data["choices"]) + 1
+                data["choices"].append(btn_data["choices"][_inner_index - 1])
+                data["value_map"][inner["_choice_index"]] = btn_data["value_map"][_inner_index]
+            data["buttons"].append(inner)
+
     # 2b. Input Widget Detection
     # Custom screens may use an Input widget directly (via `call screen`)
     # instead of `renpy.input()`.  Flag it so the scraper can create a
@@ -4562,23 +4852,7 @@ def _vnf_walk_screen(d, data, depth=0, _section_depth=None, _current_section=0, 
         # state on each walk, including when a fade reuses the same tree.
         if (not _hidden_text and not data.get("_button_caption")
                 and _vnf_is_displayable(d, "Transform")):
-            try:
-                state = getattr(d, "state", None)
-                alpha = getattr(state, "alpha", None)
-                numbers = (_vnf_bi_type(0), _vnf_bi_type(1 << 64), _vnf_bi_type(0.0))
-                _hidden_text = _vnf_bi_type(alpha) in numbers and alpha <= 0
-                # A standalone SDK OpacityMatrix multiplies every channel.
-                # Never evaluate a custom matrix or run an ATL animation.
-                if not _hidden_text:
-                    matrix = getattr(state, "matrixcolor", None)
-                    if matrix is not None and _vnf_bi_type(matrix) is getattr(renpy.store, "OpacityMatrix", None):
-                        opacity = matrix.value
-                        _hidden_text = _vnf_bi_type(opacity) in numbers and opacity == 0
-            except _VNF_CONTROL_EXCEPTIONS:
-                raise
-            except Exception:
-                # Unknown opacity is not evidence that the text is hidden.
-                pass
+            _hidden_text = _vnf_transform_hides_text(d)
         for _ci, c in enumerate(_children):
             _section = (_ci if _section_depth is not None and depth == _section_depth
                         else _current_section)

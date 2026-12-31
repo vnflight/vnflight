@@ -241,5 +241,5 @@ def test_stop_waits_for_exact_exit_after_query_or_signal_refusal(monkeypatch, fa
     finally:
         if child.poll() is None:
             child.kill()
-        child.wait(timeout=5)
+        child.wait(timeout=30)
         child.stdin.close()

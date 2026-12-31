@@ -105,6 +105,40 @@ def scenario(version='8.5.2', kind='plain', result='validated-result', layer=Fal
     return p
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+def test_enter_replacing_native_field_allows_a_fresh_answer(version):
+    def prepare(p):
+        screen = p.renpy.exports.get_screen("input" if version == "6.99.4" else "custom_input")
+
+        def swap():
+            p.calls.append("entered")
+            replacement = p.Input(dict(vars(p.widgets["owned"]), default=""))
+            screen.widgets["input"] = screen.child.children[1] = replacement
+
+        p.widgets["owned"].action = swap
+
+    def exercise(p):
+        old = p.runtime.request_poll_owner
+        p.ns["_vnf_execute_observation"]()
+        assert p.client.events[-1]["outcome_unconfirmed"]
+        for _ in range(3):
+            p.ns["_vnf_input_after_draw"]()
+        first, second = p.client.requests
+        assert first["id"] != second["id"]
+        assert second.get("default", "") == ""
+        p.ns["_vnf_publish_polled_action"](old, {"text": "old", "input_nonce": "once"}, 0)
+        p.ns["_vnf_periodic_action_poll"]()
+        p.answer("fresh", "twice")
+        with pytest.raises(EndInteraction) as end:
+            p.ns["_vnf_execute_observation"]()
+        return end.value.value
+
+    p = scenario(version, prepare=prepare, exercise=exercise)
+    assert p.run() == "fresh"
+    assert p.calls == ["entered"]
+    assert p.client.events[-1]["input_nonce"] == "twice"
+
+
 def test_native_input_redraw_reoffers_changed_rendered_question_before_polling():
     transformed = []
     def prepare(p):
@@ -1323,3 +1357,95 @@ def test_native_submit_transfer_reports_the_external_answer_once(transfer, maske
              pending_request=None)
     assert record_input_outcome(slot, dict(outcome))
     assert slot._input_results[request_id]['value'] == (None if masked else 'abc123')
+
+
+@pytest.mark.parametrize("version", ["7.5.2", "8.5.2"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_width_rejection_at_same_caret_never_submits_old_default(version, masked):
+    def prepare(p):
+        widget = p.widgets["owned"]
+        widget.pixel_width = 3
+        widget.size = lambda: (sum(2 if ch in "W*" else 1 for ch in
+                                   widget.rendered_text[1] + widget.rendered_text[4]), 1)
+        widget.changed = p.changed.append
+
+    p = scenario(version, kind="value", default="ii", prepare=prepare, masked=masked)
+    answer = p.answer
+    p.answer = lambda: answer("WW")
+    p.run()
+    assert p.calls == [] and p.changed == []
+    assert p.widgets["owned"].content == "ii"
+    failures = [e for e in p.client.events if e.get("type") == "input_resolved"]
+    assert len(failures) == 1 and not failures[0]["success"]
+    assert "WW" not in str(failures)
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+def test_matching_default_while_typing_never_sends_an_empty_edit(version):
+    def prepare(p):
+        widget = p.widgets['owned']
+        def changed(text):
+            p.changed.append(text)
+            if not text:
+                widget.editable = False
+        widget.changed = changed
+
+    def exercise(p):
+        start = p.ns['_vnf_request'].obs_start
+        for offset in (0.01, 0.2, 1, 32):
+            p.ns['_vnf_clock'] = lambda: start + offset
+            try:
+                p.ns['_vnf_execute_observation']()
+            except EndInteraction as end:
+                return end.value
+            assert p.widgets['owned'].content == 'abc123'
+
+    p = scenario(version, kind='value', default='abc123', prepare=prepare, exercise=exercise)
+    p.ns['vnf_player'].allow_user_override = True
+    p.ns['vnf_player'].typing_speed = 10.0
+    assert p.run() == 'validated-result'
+    assert p.changed == [] and p.calls == ['submit']
+
+
+@pytest.mark.parametrize('version', ('7.5.2', '8.5.2'))
+@pytest.mark.parametrize('trigger', ['filter', 'cover', 'disable', 'replace'])
+def test_recheck_after_game_lookups_before_edit_or_enter(version, trigger):
+    def prepare(p):
+        widget = p.widgets['owned']
+        def cover():
+            modal = ScreenDisplayable()
+            modal.tag, modal.layer, modal.modal, modal.screen = 'cover', 'overlay', True, N()
+            modal.child = Container()
+            modal.child.children = []
+            p.current.scene_lists.screens['overlay', 'cover'] = modal
+
+        class Value:
+            def __bool__(self):
+                if trigger == 'cover':
+                    cover()
+                elif trigger == 'disable':
+                    widget.editable = False
+                elif trigger == 'replace':
+                    widget.content = 'replacement'
+                return True
+
+            def enter(self):
+                p.calls.append('enter')
+                return 'done'
+
+        class Filter:
+            def search(self, char):
+                cover()
+                return True
+
+        widget.value = Value()
+        widget.changed = p.changed.append
+        if trigger == 'filter':
+            widget.allow = Filter()
+
+    p = scenario(version, kind='value', prepare=prepare)
+    assert p.run() == 'user-confirmed'
+    assert p.calls == []
+    assert p.changed == ([] if trigger == 'filter' else ['abc123'])
+    resolved, = [e for e in p.client.events if e['type'] == 'input_resolved']
+    assert resolved['success'] is False

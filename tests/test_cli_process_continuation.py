@@ -152,8 +152,8 @@ def test_act_then_fresh_explicit_wait_preserves_intervening_story(
                         # The story row lands BEFORE the command result.  The
                         # earlier order (result, then dialogue) raced the act's
                         # settle window: when the CLI read the result with no
-                        # story behind it yet, it correctly answered "accepted,
-                        # still settling" and the dialogue reached the next
+                        # story behind it yet, it correctly answered "still
+                        # working" and the dialogue reached the next
                         # wait instead, which this test does not model.  A
                         # real shim also publishes the row before it confirms
                         # the action that produced it.
@@ -175,12 +175,12 @@ def test_act_then_fresh_explicit_wait_preserves_intervening_story(
             assert response_published.is_set(), "Simulated game did not publish the act response"
             # The product contract (act_settle.py): an act returns within its
             # budget whenever story is still arriving, rendering whatever
-            # has landed, or hands back ("still settling; call wait") and the
+            # has landed, or hands back ("still working, call wait") and the
             # next wait continues from the same cursor.  Both are correct;
             # what must never happen is the row showing twice or not at all.
             shown_by_act = "What is it?" in first
             if not shown_by_act:
-                assert "still settling" in first, first
+                assert "The game is still working" in first or "More story might come" in first, first
         else:
             run("act", "1", "--no-wait", "--timeout", "5")
             resolve(game.consume_command())

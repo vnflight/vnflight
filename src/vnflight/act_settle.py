@@ -272,9 +272,26 @@ def act_story_handback_hint() -> str:
 WAIT_AGAIN_NOTES_KEY = "_wait_again_notes"
 
 
+# What to do next while an action is not finished. Each is an opening that
+# later passes recognize, completed by _next_step_note.
+MORE_STORY = "More story might come, "
+GAME_WORKING = "The game is still working, "
+CHOICES_NOT_READY = "The next choices are not ready yet, "
+NOT_READY = "Not ready for a choice yet, "
+NEXT_STEP_NOTES = (MORE_STORY, GAME_WORKING, CHOICES_NOT_READY, NOT_READY)
+
+
+def _next_step_note(opening: str, wait_ref: str) -> str:
+    ending = {MORE_STORY: " to read it.", GAME_WORKING: " to continue.",
+              CHOICES_NOT_READY: ".", NOT_READY: " first."}[opening]
+    return opening + "call " + wait_ref + ending
+
+
 def note_wait_again(result: dict, sentence: str, *, replace: bool = False) -> None:
     """Add (or with *replace*, set) a warning sentence that only asks for the next wait."""
     warning = "" if replace else str(result.get("warning") or "").strip()
+    if any(note in warning for note in NEXT_STEP_NOTES):
+        return  # It already says to wait: once is enough.
     if sentence not in warning:
         warning = "{} {}".format(warning, sentence).strip()
     result["warning"] = warning

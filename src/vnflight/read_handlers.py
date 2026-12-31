@@ -19,6 +19,7 @@ from .client import (
     actionable_state_snapshot,
     unclaimed_reservation_error,
 )
+from .client_decisions import _watched_outcome
 from .delivery_ownership import (
     ActionDeliveryOwnership,
     _VISIBLE_STORY_EVENT_TYPES,
@@ -568,7 +569,14 @@ def _decision_prefix_delivered(ctx: HandlerContext, raw: dict, *, story_only: bo
     # game_started resets ownership but has no visible row of its own.
     title_page = not pending and screen.get("main_menu") is True
 
+    watches = getattr(ctx.client, "_command_receipt_watches", None)
+
     def counts(e):
+        # Raw state precedes poll's late-result tagging. Inspect the watch
+        # without consuming it until the receipt is actually delivered.
+        if (e.get("type") == "command_result" and (e.get("late_command_result")
+                or (isinstance(watches, dict) and _watched_outcome(e, watches)))):
+            return True
         if title_page:
             # The title page's own text and toasts are that page, not story
             # before it (F-6: the first state read "unread_story" at the title).
@@ -591,9 +599,27 @@ def _decision_prefix_delivered(ctx: HandlerContext, raw: dict, *, story_only: bo
                    for e in held + unread if isinstance(e, dict))
 
 
+def _held_line_unread(ctx: HandlerContext, raw: dict) -> bool:
+    """A line holds for a click, nothing but navigation is on screen, and
+    unread story waits: "call advance()" would click past a line the reader
+    never saw."""
+    from .lifecycle import held_for_advance, line_held_for_click
+    state = raw.get("game_state") or {}
+    rows = [row for key in ("interactions", "screen_buttons", "choices")
+            for row in state.get(key) or () if isinstance(row, dict)]
+    navigation = [row for row in rows if row.get("type") == "nav" or row.get("category") == "navigation"]
+    # screen_buttons repeats an interaction by id, without its category.
+    ids = {row.get("id") for row in navigation} - {None, ""}
+    return bool(
+        not raw.get("pending_request")
+        and all(row in navigation or row.get("id") in ids for row in rows)
+        and (held_for_advance(raw) or line_held_for_click(raw))
+        and _unread_story_ahead(ctx, raw))
+
+
 def _withhold_unread_decision(ctx: HandlerContext, raw: dict, data: dict) -> None:
     """Observations must not expose controls ahead of their undelivered story."""
-    if _decision_prefix_delivered(ctx, raw):
+    if _decision_prefix_delivered(ctx, raw) and not _held_line_unread(ctx, raw):
         return
     for key in _WITHHELD_DECISION_FIELDS:
         data.pop(key, None)
@@ -927,9 +953,15 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
     elif data.get("_ended_choice_request_id") and not data.get("unread_story"):
         note_wait_again(out, "The previous menu has ended. Call {} for the game's next screen.".format(tool_ref("wait")))
     if out.get("stream_closed"):
-        # State is a snapshot. Only suggest a drain if it still owes lines.
+        # A capped snapshot cannot rule out story between the reader and
+        # its first retained row. A cursor-based wait can still fetch it.
+        cursor = getattr(ctx.client, "cursor", None)
+        floor = raw.get("transcript_floor") if isinstance(raw, dict) else None
         if _closing_lines_unread(ctx, raw):
             out["closure_note"] = _closure_note(ctx, unread=True)
+        elif (type(floor) is int and raw.get("transcript_truncated")
+              and type(cursor) is int and cursor + 1 < floor):
+            out["closure_note"] = _closure_note(ctx)
         else:
             out["text"] = _session_ended_text(data.get("process"))
     if not params.get("_private_read"):
@@ -944,6 +976,16 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
 
 
 _TRANSCRIPT_RETENTION_LIMIT = 2000
+
+
+HISTORY_TRIMMED_NOTE = ("[vnflight: earlier events were trimmed from retained history; "
+                        "this is the oldest retained part of the run.]")
+
+
+def history_trimmed(client: Any) -> bool:
+    """Whether retained history starts mid-run: its first row is not the start."""
+    floor, cause = getattr(client, "transcript_floor", (None, None)) or (None, None)
+    return cause == "trim" and type(floor) is int and floor > 1
 
 
 def _recent_transcript_entries(
@@ -1055,11 +1097,8 @@ def handle_transcript(ctx: HandlerContext, params: dict) -> dict:
     result = {"first_cursor": first_cursor, "last_cursor": last_cursor,
               "has_more_before": has_more_before,
               "has_more_after": any(entry[0] > last_index for entry in entries)}
-    floor, floor_reason = getattr(ctx.client, "transcript_floor", (None, None)) or (None, None)
-    if not has_more_before and floor_reason == "trim" and type(floor) is int and floor > 1:
-        # Retained history starts mid-run; the first page is not the start.
-        lines.insert(0, "[vnflight: earlier events were trimmed from retained history; "
-                        "this is the oldest retained part of the run.]")
+    if not has_more_before and history_trimmed(ctx.client):
+        lines.insert(0, HISTORY_TRIMMED_NOTE)
         result["history_trimmed"] = True
     result["text"] = "\n".join(lines)
     return result

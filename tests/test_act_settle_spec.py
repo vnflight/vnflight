@@ -948,7 +948,7 @@ def test_s9_plain_settling_continuation_and_handback_note_ordering(monkeypatch):
     def settling():
         return {
             "transaction": {"action_nonce": "a", "transaction_state": "applied", "pending": True},
-            "warning": 'The transaction is still settling. Call wait(action_nonce="a") again to continue it.',
+            "warning": 'The game is still working, call wait(action_nonce="a") to continue.',
         }
 
     only = SimpleNamespace(client=SimpleNamespace(_active_action_nonces=["a"]))

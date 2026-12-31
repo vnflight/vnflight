@@ -1362,7 +1362,11 @@ def _vnf_emit_prompt_story(per_screen, modal_screens, texts, sources, prev_pairs
         return
     delta = _vnf_modal_delta_texts(texts, sources, prev_pairs, due, full=fresh & due)
     if delta:
-        _vnf_client.push_event(dict(type="screen_text", texts=delta, screens=list(prompt_tags)))
+        # Name only the screens that said it: another awaited screen can
+        # stay open after the one with this text has closed.
+        said = [tag for tag in prompt_tags if tag in due and _vnf_modal_delta_texts(
+            texts, sources, prev_pairs, (tag,), full=fresh & due)]
+        _vnf_client.push_event(dict(type="screen_text", texts=delta, screens=said or list(prompt_tags)))
 
 _vnf_register_engine_callback("start_interact_callbacks",
                               _vnf_observer_hook(_vnf_note_interaction_start))
@@ -2022,11 +2026,22 @@ def _vnf_scrape_visible_screens(force=False, verify_option=None):
     all_data["buttons"].extend(_vnf_native_dismiss_rows())
     # A new observed countdown needs a new acknowledgment even on
     # an identical screen without a release button. Ignore clock ticks.
-    _timer_now = _vnf_timed_metadata() if _snapshot_available else None
-    _timer_id = _timer_now and _timer_now["id"]
+    _timer_now = None
     if _snapshot_available:
         all_data["buttons"].extend(_vnf_hyperlink_rows(_input_snapshot))
+        _timer_now = _vnf_timed_metadata(idle=True)
+        if (_timer_now is not None and not _timer_now["released"]
+                and (_timer_now["mode"] in ("auto", "hold")
+                     or _timer_now["start"] == "observed" and not _timer_now["observed"])):
+            # A menu is a decision whatever it draws. Read the rows only:
+            # building the surface here would register it as current.
+            _vnf_timed_idle(_vnf_timed_scope(),
+                None if _vnf_current_menu_context[0] or all_data["choices"]
+                else _vnf_menu_action_rows([], all_data["buttons"], modal_screens, timed=False)[0],
+                per_screen)
+            _timer_now = _vnf_timed_metadata()
         all_data["buttons"].extend(_vnf_timed_controls(_timer_now))
+    _timer_id = _timer_now and _timer_now["id"]
 
     # This independent channel describes observed post-transform ordinary
     # texts only. It does not change event deltas or control provenance.
@@ -2672,6 +2687,7 @@ def _vnf_state_lifetimes():
             # If() branch observations bound to timers of this timeline.
             "if_branches": ("timeline", None),
             "timer_if_alternatives": ("timeline", None),
+            "ending_functions": ("timeline", None),
             "native_dismiss_scope": ("operation", None),
             "slider_actions": ("interaction", None),
             "action_binding_recovery_functions": ("process", None),
@@ -2692,6 +2708,7 @@ def _vnf_state_lifetimes():
             "say_owner": ("interaction", None),
             "last_say_text": ("timeline", None),
             "say_serial": ("process", None),
+            "say_scripted": ("timeline", True),
             "rollback_serial": ("process", 0),
             "rollback_observed_serial": ("process", 0),
             "extend_scope": ("timeline", None),
@@ -2722,6 +2739,7 @@ def _vnf_state_lifetimes():
             "menu_context": ("interaction", None),
             "ast_menu_scope": ("timeline", None),
             "suspended_menus": ("interaction", None),
+            "menu_records": ("interaction", None),
             "poll_shutdown": ("process", None),
             "poll_lock": ("process", None),
             "poll_workers": ("process", None),

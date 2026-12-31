@@ -886,11 +886,15 @@ def _sor_say_sequence(lines, version: str = "8.5.2", kind: str = "adv"):
     native = engine(version)
     ns["renpy"].text, ns["renpy"].character = native.text, native.character
     ns["_vnf_runtime"].timeline_serial = 1
+    ns["_vnf_runtime"].menu_serial = 0
     ns["_vnf_runtime"].last_story = None
     for who, what in lines:
         state.last_say_who, state.last_say_what = who, what
         ns["renpy"].store._last_say_who, ns["renpy"].store._last_say_what = who, what
         if what == "nvl clear":
+            continue
+        if what == "choose":
+            ns["_vnf_runtime"].menu_serial += 1
             continue
         if what == "show sprite":
             observed = load_shim_functions("_vnf_observe_visual", namespace=ns)
@@ -929,6 +933,25 @@ def test_sor_nvl_fast_continuation_keeps_both_page_entries(version: str, page_br
     pushed = _sor_say_sequence(lines, version, kind="nvl")
     assert [row["text"] for row in pushed] == ["Hello.", "Hello. And goodbye."]
     assert "extends" not in pushed[1] and "append_text" not in pushed[1]
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+@pytest.mark.parametrize("line", ["{fast}Nobody came.", "Nobody came.{fast}", "N{fast}obody came.", "{alpha=0}No{/alpha}{fast}Nobody came."])
+def test_fast_tag_before_the_end_of_an_earlier_line_does_not_join_it(version, line):
+    from vnflight.format import build_wait_data, format_wait_text
+
+    events = _sor_say_sequence([("e", "No"), ("e", line)], version)
+    rows = [dict(event, _seq=i) for i, event in enumerate(events, 1)]
+    assert "extends" not in rows[1] and "append_text" not in rows[1]
+    assert format_wait_text(build_wait_data(rows))["text"] == "[Eileen] No\n[Eileen] Nobody came."
+    assert format_wait_text(build_wait_data(rows[1:]))["text"] == "[Eileen] Nobody came."
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+def test_last_fast_tag_can_cover_the_formatted_base(version):
+    rows = _sor_say_sequence([("e", "Hello."), ("e", "He{fast}{i}llo.{/i}{fast} Again.")], version)
+    assert rows[1]["extends"] == rows[0]["story_id"]
+    assert rows[1]["append_text"] == " Again."
 
 
 def test_identical_fast_says_repeat_unless_redrawing_a_sprite() -> None:
@@ -1202,7 +1225,7 @@ def test_sor_icon_speaker_name_uses_alt_text_in_character_callback(
         _vnf_plain_text=plain,
         _vnf_text=str,
         _vnf_extend_delta=lambda *a, **k: None,
-        _vnf_publish_story_event=lambda event, *parent: pushed.append(event),
+        _vnf_publish_story_event=lambda event, *parent, **kw: pushed.append(event),
         _vnf_take_shim_advance=lambda: True,
         _vnf_clock=lambda: 0.0,
         _vnf_engine_entry=lambda *a, **k: None,
@@ -2078,7 +2101,20 @@ def test_ui_transient_text_is_one_story_row_per_showing_and_filters_non_story_co
 
 
 @pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
+@pytest.mark.parametrize("base,between", [
+    ("Stop.", []),
+    ("Stop.{nw}{fast}", []),
+    ("Stop.{nw}", [(None, "choose")]),
+])
+def test_fast_line_after_a_wait_or_menu_is_new_even_with_a_sprite_change(version, base, between):
+    rows = _sor_say_sequence([("e", base)] + between + [(None, "show sprite"), ("e", "Stop.{fast}")], version)
+    lines = [row for row in rows if row["type"] == "dialogue"]
+    assert [row["text"] for row in lines] == ["Stop.", "Stop."]
+    assert "extends" not in lines[1]
+
+
+@pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])
 def test_one_sprite_change_suppresses_only_one_identical_fast_redraw(version):
-    events = _sor_say_sequence([("e", "Hi."), (None, "show sprite"),
+    events = _sor_say_sequence([("e", "Hi.{nw}"), (None, "show sprite"),
                                 ("e", "Hi.{fast}"), ("e", "Hi.{fast}")], version)
     assert [row["text"] for row in events if row["type"] == "dialogue"] == ["Hi.", "Hi."]

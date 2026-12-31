@@ -370,7 +370,7 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
         # its ready restoration. Do not resurrect it from the saved checkpoint.
         # state() already reconciled act evidence through _observe_instance.
         # A load in this same stream retains the nonce for observation only;
-        # replacing the instance or an unrelated reset clears it there.
+        # a new instance or unrelated reset retires it from automatic waits.
         session._delivered_input_results = []
         # What was shown still fences a label act; its numbered table belongs
         # to the earlier timeline and is not restored.
@@ -1808,7 +1808,7 @@ def _perform_wait(
             result.pop("closure_note", None)
             from .act_settle import strip_wait_again_notes
             # A note that only asks for the next wait ("No choice yet", "more
-            # story may still follow") is this command's own next round:
+            # story might come") is this command's own next round:
             # printed here it split the story it streams.
             strip_wait_again_notes(result)
         # Use the same renderer as emission: late receipts, timer notices and
@@ -2624,6 +2624,8 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
         _output(args, _dim("(no transcript events)"), {"events": [], "event_count": 0})
         return 0
 
+    from .read_handlers import HISTORY_TRIMMED_NOTE, history_trimmed
+    trimmed = bool(show_all or first_n) and history_trimmed(session)
     if args.json:
         # --first/--last count displayable rows, as text mode does, so receipts
         # cannot crowd story out of "the last N". --all and diag_events stay raw.
@@ -2639,6 +2641,8 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
         if _diag_events_enabled(args):
             data["diag_events"] = raw_events
             data["diag_event_count"] = len(raw_events)
+        if trimmed:
+            data["history_trimmed"] = True
         _output(args, data=data)
     else:
         # Text mode: filter to displayable events, then slice.
@@ -2656,6 +2660,8 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
         else:
             displayable = displayable[-(last_n or 5) :]
 
+        if trimmed:
+            print(_dim(HISTORY_TRIMMED_NOTE))
         print("\n".join(fmt for _, _, fmt in displayable))
     return 0
 

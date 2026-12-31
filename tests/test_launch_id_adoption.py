@@ -90,7 +90,7 @@ def test_connection_owner_comes_from_the_operating_system(family, host):
             tcp_connection_owned_by(os.getpid(), (host, 1), accepted.getsockname())
     finally:
         other.kill()
-        other.wait(timeout=5)
+        other.wait(timeout=30)
         for item in (client, accepted, server):
             item.close()
 
@@ -243,7 +243,7 @@ def test_a_registration_naming_another_process_is_refused(bridge, tmp_path):
         assert other.poll() is None
     finally:
         other.kill()
-        other.wait(timeout=5)
+        other.wait(timeout=30)
 
 
 @pytest.mark.real_connection_owner

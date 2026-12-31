@@ -1077,17 +1077,23 @@ def _session_cleanup_temporaries(path: Path, *, now_wall=None):
                 pass
 
 
+# Waits between tries, 2.75 s in all: a scanner or indexer can hold a file for
+# a second or two, and a writer waiting for the session lock allows 5 s.
+_REPLACE_RETRY_DELAYS = tuple(0.05 * step for step in range(1, 11))
+
+
 def _replace_private_file(temporary, target, *, sleep=None, retry=True, replace_fn=None):
+    """os.replace, waiting out a reader that briefly blocks it on Windows."""
     sleep_fn = time.sleep if sleep is None else sleep
     do_replace = os.replace if replace_fn is None else replace_fn
-    for attempt in range(5):
+    for delay in _REPLACE_RETRY_DELAYS + (None,):
         try:
             do_replace(temporary, target)
             return
         except PermissionError:
-            if not retry or attempt == 4:
+            if not retry or delay is None:
                 raise
-            sleep_fn(0.05 * (attempt + 1))
+            sleep_fn(delay)
 
 
 def update_session(path, mutate: Callable[[dict], None], *, initial=None, timeout=5.0,
@@ -2099,14 +2105,16 @@ def materialize_plan(plan):
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.is_file() and not is_path_link(target):
                 _make_writable(target)  # Copied read-only by an earlier refresh.
-            os.replace(_project_child(stage, name), target)
+            _replace_private_file(_project_child(stage, name), target)
         write_private_document(marker, dict(version=2, source=os.path.realpath(source),
             state='complete', files=recorded))
         plan['materialization'] = dict(copied_bytes=needed,
             shared_bytes=sum(row['size'] for row in rows.values() if row['kind']=='asset'),
             refreshed_files=len(changed))
     finally:
-        shutil.rmtree(stage)
+        # A held staged file must not fail a finished refresh, nor hide why
+        # an unfinished one failed. The next refresh removes the leftovers.
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def verify_plan_shim(plan, game_id, repository, *, materialized=False):
@@ -3827,8 +3835,12 @@ def _mutate_install_claim(runtime, identity, **changes):
 def record_plan_spawn(runtime, identity, process):
     """Persist the identity captured by the actual spawn, never reread its PID."""
     if process is not None:
-        runtime.mutate(lambda document: document['reservations'][identity].update(process=process))
-        _mutate_install_claim(runtime, identity, launcher=process)
+        try:
+            runtime.mutate(lambda document: document['reservations'][identity].update(process=process))
+        finally:
+            # Independent records: if one cannot be written, the other still
+            # names the running process for stop.
+            _mutate_install_claim(runtime, identity, launcher=process)
 
 
 def _merge_bounded_children(existing, additions):
@@ -10017,7 +10029,8 @@ RESET_FIELDS = {
         _transaction_read_pins instance_id _storage_dir game_pid game_process game_process_lifetime shim_protocol_version
         registration_launch_id process_verified registered_at _max_transcript _shim_transport
         _target_occurrence_serial
-        _back_dispatch_serial _command_replay_epoch _command_replay_floor
+        _back_dispatch_serial _command_replay_epoch _command_replay_floor _command_timeline_floor
+        _command_settings_floor
         timeline_boundary _seen_restorations slot_id game_id
         _next_action_id _offloaded_transaction_nonces _transaction_log_path
         _transaction_seal_id _sealed_transactions _terminal_stage _transaction_log_lock
@@ -10435,6 +10448,18 @@ def control_label_word_char(char):
     return not control_label_spaceless(char) and control_label_letter(char)
 
 
+def control_label_splits_number(text, index, end):
+    """Whether text[index:end] starts or ends inside a longer number:
+    "Buy 1" in "Buy 10", "Pay 1" in "Pay 1,000 gold" or "Pay 1 000 gold".
+    A space or an apostrophe joins only a group of three digits."""
+    import re
+    return bool(
+        re.match(r"(?u)\d", text[end - 1]) and re.match(r"(?u)[.,]?\d|[ ']\d{3}(?!\d)", text[end:])
+        or re.match(r"(?u)\d", text[index]) and (
+            re.search(r"(?u)\d[.,]?$", text[:index])
+            or re.search(r"(?u)\d[ ']$", text[:index]) and re.match(r"(?u)\d{3}(?!\d)", text[index:])))
+
+
 def control_label_match_kind(text, part, inside):
     """How part matches text: 0 a whole-word prefix, 1 whole words later in
     the text, 2 a prefix ending mid-word, 3 later words ending mid-word; None
@@ -10444,7 +10469,8 @@ def control_label_match_kind(text, part, inside):
     "I stalk the deer.", and "Take a rest" outranks "Restart the
     day", while act("Foggy Lake") still finds "[map: Foggy Lake - 45m]" and
     act("Rest") alone still finds "Restart chapter". A part that begins or
-    ends with punctuation names its own boundary there. A part of 2-3
+    ends with punctuation names its own boundary there. A part never splits
+    a number: "Buy 1" is not "Buy 10". A part of 2-3
     characters matches only when it holds Hangul or a script without spaces
     (a Korean or CJK word), and only whole: in scripts without spaces that
     means the label's start or a segment set off by spaces or punctuation.
@@ -10464,7 +10490,8 @@ def control_label_match_kind(text, part, inside):
         end = index + len(part)
         if not (joins and index and control_label_word_char(text[index - 1])) and not (
                 short and index and (control_label_letter(text[index - 1])
-                                     or end < len(text) and control_label_letter(text[end]))):
+                                     or end < len(text) and control_label_letter(text[end]))) and not (
+                control_label_splits_number(text, index, end)):
             whole = not (ends and end < len(text) and control_label_word_char(text[end]))
             kind = (0 if whole else 2) + (1 if index else 0)
             if whole or not short:
@@ -11410,9 +11437,26 @@ def act_story_handback_hint() -> str:
 WAIT_AGAIN_NOTES_KEY = "_wait_again_notes"
 
 
+# What to do next while an action is not finished. Each is an opening that
+# later passes recognize, completed by _next_step_note.
+MORE_STORY = "More story might come, "
+GAME_WORKING = "The game is still working, "
+CHOICES_NOT_READY = "The next choices are not ready yet, "
+NOT_READY = "Not ready for a choice yet, "
+NEXT_STEP_NOTES = (MORE_STORY, GAME_WORKING, CHOICES_NOT_READY, NOT_READY)
+
+
+def _next_step_note(opening: str, wait_ref: str) -> str:
+    ending = {MORE_STORY: " to read it.", GAME_WORKING: " to continue.",
+              CHOICES_NOT_READY: ".", NOT_READY: " first."}[opening]
+    return opening + "call " + wait_ref + ending
+
+
 def note_wait_again(result: dict, sentence: str, *, replace: bool = False) -> None:
     """Add (or with *replace*, set) a warning sentence that only asks for the next wait."""
     warning = "" if replace else str(result.get("warning") or "").strip()
+    if any(note in warning for note in NEXT_STEP_NOTES):
+        return  # It already says to wait: once is enough.
     if sentence not in warning:
         warning = "{} {}".format(warning, sentence).strip()
     result["warning"] = warning
@@ -13620,6 +13664,7 @@ SAVE_SCAN_SHIM_CLASSES = (
     "_VNFRequestScope",
     "_VNFExternalLinkReturned",
     "_VNFGuidance",
+    "_VNFControlOwner",
 )
 SAVE_SCAN_PATTERNS = (
     "vnflight",
@@ -18069,8 +18114,8 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
 # ---------------------------------------------------------------------------
 
 
-def command_replay_window_matches(slot: Any, command: Mapping[str, Any]) -> bool:
-    """Whether *command*'s replay epoch falls within ``slot``'s unbroken admission window."""
+def _command_history_covers(slot: Any, command: Mapping[str, Any]) -> bool:
+    """Can absence from this slot's nonce history prove non-admission?"""
     return (
         command.get("instance_id") == slot.instance_id
         and type(command.get("reset_generation")) is int
@@ -18078,6 +18123,40 @@ def command_replay_window_matches(slot: Any, command: Mapping[str, Any]) -> bool
         and type(command.get("command_replay_epoch")) is int
         and slot._command_replay_floor <= command["command_replay_epoch"] <= slot._command_replay_epoch
     )
+
+
+# Playback settings belong to the running game, not to one of its timelines.
+SETTING_COMMANDS = frozenset({"set", "auto_advance_on", "auto_advance_off", "fast_forward_on", "fast_forward_off"})
+
+
+def command_replay_window_matches(slot: Any, command: Mapping[str, Any]) -> bool:
+    """Whether a command never received here may still be admitted.
+
+    A load may cross any timeline within the retained admission history. A
+    setting may cross only a game start, and only while no other setting
+    was accepted since: a launch sends its profile while the game is still
+    starting, but an old retry must not undo a newer choice.
+    """
+    if not _command_history_covers(slot, command):
+        return False
+    name = command.get("name")
+    if name == "load":
+        return True
+    epoch = command["command_replay_epoch"]
+    return epoch >= slot._command_timeline_floor or (name in SETTING_COMMANDS and epoch >= slot._command_settings_floor)
+
+
+def _expired_command_replay(slot: Any, command: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    # Called only for a missing nonce outside its replay window. Timeline
+    # retirement alone prevents a resend but does not erase admission evidence.
+    absent = _command_history_covers(slot, command)
+    fields = dict(reason="command_replay_window_expired", command_nonce=command.get("nonce"),
+                  confirmed=absent, outcome_unconfirmed=not absent, mutation_may_have_applied=not absent,
+                  pending=False, retry_safe=False, submission_attempted=False)
+    if absent:
+        fields.update(accepted=False, execution_applied=False, not_applied=True)
+        return "The command was never admitted. The timeline changed. Read state before acting again.", fields
+    return "Original command replay window expired; inspect state before deciding what to do next.", fields
 
 
 def _reject_load(ack: dict[str, Any], reason: str, message: str, nonce: Any, extra_ack: Mapping[str, Any] | None=None) -> tuple[Any, Any]:
@@ -18263,17 +18342,10 @@ def submit_generic_command(slot: Any, raw_command: Mapping[str, Any], *, now_mon
             return bool(prior_ok), str(prior_msg), nonce
 
     if "command_replay_epoch" in command and not command_replay_window_matches(slot, command):
+        message, fields = _expired_command_replay(slot, command)
         if ack is not None:
-            ack.update(
-                reason="command_replay_window_expired", command_nonce=nonce,
-                outcome_unconfirmed=True, mutation_may_have_applied=True, confirmed=False,
-                pending=False, retry_safe=False,
-            )
-        return (
-            False,
-            "Original command replay window expired; inspect state before deciding what to do next.",
-            nonce,
-        )
+            ack.update(fields)
+        return False, message, nonce
     slot_lifecycle = slot.lifecycle
     if slot_lifecycle == SlotLifecycle.CLOSED:
         if ack is not None:
@@ -18366,6 +18438,8 @@ def submit_generic_command(slot: Any, raw_command: Mapping[str, Any], *, now_mon
         return True, result_msg, None
 
     slot._command_replay_epoch += 1
+    if cmd_name in SETTING_COMMANDS:
+        slot._command_settings_floor = slot._command_replay_epoch
     nonce_record = {
         "signature": command_replay_signature(command), "result": (True, result_msg),
         "dispatched": False, "admission": slot._command_replay_epoch, "queued_at": now_mono,
@@ -18470,7 +18544,8 @@ def observe_generic_command(slot: Any, command: Mapping[str, Any]) -> Any:
                     "pending": False, "retry_safe": True, "submission_attempted": False,
                 },
             )
-        return unknown("command_replay_window_expired")
+        message, fields = _expired_command_replay(slot, command)
+        return False, message, fields
     elif "args" in command:
         return unknown(
             "save_retry_identity_unavailable"
@@ -19441,16 +19516,23 @@ def _formatted_pending_labels(rendered: dict | None) -> list[str]:
     pending = (rendered or {}).get("pending")
     if not isinstance(pending, str):
         return []
-    labels = []
+    labels, open_row = [], False
     for line in pending.splitlines():
         # Numbered actions following the menu have their own category
         # headers. They are not entries in the request's choice list.
         if labels and line.startswith("--- ") and line.endswith(" ---"):
             break
+        # A label's further lines are printed under its text, so deeper than
+        # any row ("  1: ", "  - "). An unnumbered row's belong to no label.
+        if line.startswith(" " * 4) and line.strip():
+            if open_row:
+                labels[-1] += " " + line.strip()
+            continue
         number, separator, label = line.strip().partition(":")
-        if separator and number.isdigit() and label.strip():
-            labels.append(_normalize_label(label.strip()))
-    return labels
+        open_row = bool(separator and number.isdigit() and label.strip())
+        if open_row:
+            labels.append(label.strip())
+    return [_normalize_label(label) for label in labels]
 
 
 def _displayed_pending_labels(pending: dict | None) -> list[str]:
@@ -19463,20 +19545,24 @@ def _displayed_pending_labels(pending: dict | None) -> list[str]:
     """
     # (intra-package import stripped by build)
     pass
+    # (intra-package import stripped by build)
+    pass
     if not isinstance(pending, dict):
         return []
+    def printed(label):
+        return " ".join(render_game_label_lines(label))
     shown = []
     for position, choice in enumerate(pending.get("choices") or [], 1):
         if not isinstance(choice, dict):
             if str(choice or "").strip():
-                shown.append(_normalize_label(str(choice).strip()))
+                shown.append(_normalize_label(printed(str(choice).strip())))
             continue
         if (choice.get("caption") or choice.get("is_caption") or choice.get("disabled")
                 or choice.get("is_disabled") or _is_suppressed_pending_choice(choice)):
             continue
         label = str(choice.get("label") or "").strip()
         if label:
-            shown.append(_normalize_label(label + choice_line_suffix(
+            shown.append(_normalize_label(printed(label) + choice_line_suffix(
                 choice, choice.get("index", position))))
     return shown
 
@@ -21007,8 +21093,12 @@ ENGINE_FLOOR_MESSAGE = (
 # Drop a stuck nonce from automatic selection after this much time without
 # new story from the applied action. Explicit receipt lookups still work.
 _AUTO_ACTION_NONCE_MAX_AGE_SECONDS = 600.0
-UNCONFIRMED_ACTION_RETIREMENTS = frozenset({"outcome_unconfirmed", "age_cap", "unknown_streak"})
-PERSISTED_ACTION_RETIREMENTS = UNCONFIRMED_ACTION_RETIREMENTS | {"timeline_reset"}
+# After a timeline change the old receipt may still be read, but a missing
+# receipt must never authorize submitting that nonce against a new decision.
+UNCONFIRMED_ACTION_RETIREMENTS = frozenset({
+    "outcome_unconfirmed", "age_cap", "unknown_streak", "timeline_reset",
+})
+PERSISTED_ACTION_RETIREMENTS = UNCONFIRMED_ACTION_RETIREMENTS
 # ... and this many CONSECUTIVE unknown-nonce answers on the auto path drop it
 # too: a bridge that does not know the transaction will never resolve it.
 _AUTO_ACTION_NONCE_UNKNOWN_STREAK = 3
@@ -21036,6 +21126,11 @@ RENDERED_ACTION_SEMANTIC_TYPES = frozenset({
     "dialogue",
     "auto_skipped",
     "notification",
+    # What a person or the game's own timer did, told once.
+    "user_choice",
+    "timed_choice_elapsed",
+    "external_timeout",
+    "choices_filtered",
     # Endings and lifecycle facts are history, never panel content.
     "ending",
     "left_to_title",
@@ -21880,7 +21975,13 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
         changed = True
     if changed:
         clear_table(client)
-        old_cursor = client.cursor
+        # A read since a restart zeroes the cursor; the position it replaced
+        # waits for the next poll and is still what this client has read.
+        gap_cursor = getattr(client, "_reset_gap_cursor", None)
+        old_cursor = client.cursor or reset_read_position(
+            gap_cursor, getattr(client, "_reset_read_held_min", None)) or 0
+        # Zero can be a position too: rows were held, none of them shown.
+        position_known = old_cursor > 0 or bool(gap_cursor)
         prefetched_events = list(client._prefetched_events)
         delivered_action_events = set(client._delivered_action_events)
         actions = (
@@ -21987,7 +22088,7 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
             # A native/operator load keeps the event sequence, but changes
             # its timeline. Re-read from the bridge's atomic restoration
             # boundary; poll() passes only history rows before it.
-            client.cursor = min(old_cursor, boundary - 1) if old_cursor > 0 else boundary - 1
+            client.cursor = min(old_cursor, boundary - 1) if position_known else boundary - 1
             client._abandoned_story_floor = boundary
             preserve_actions = True
         else:
@@ -22020,6 +22121,11 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
             client._action_boundary_floor_by_nonce.update(actions[2])
             for name, records in continuations.items():
                 getattr(client, name).update(records)
+        else:
+            # reset_binding discarded the old payloads. Keep their nonces
+            # lookup-only even if the new bridge has no record of them.
+            for nonce in actions[0]:
+                client._retire_auto_action_nonce(nonce, "timeline_reset")
 
     client.instance_id = identity
     client._instance_reset_generation = generation
@@ -22128,7 +22234,15 @@ def compute_anomaly_key(anomaly: Any) -> tuple[Any, Any, str, str] | None:
     )
 
 
-def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any]], rendered_action_id: int) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+def closed_screen_text(event: Any, live_screens: Any) -> bool:
+    """Text a screen that is no longer shown told: sent once, and in no newer state."""
+    if live_screens is None or not isinstance(event, dict) or event.get("type") != "screen_text":
+        return False
+    screens = event.get("screens")
+    return bool(screens) and not set(map(str, screens)) <= set(map(str, live_screens))
+
+
+def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any]], rendered_action_id: int, live_screens: Any=None) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     """Separate semantic/other-action prefetch rows from discarded panel scrapes."""
     remaining_prefetch = []
     delivered_keys = []
@@ -22137,7 +22251,8 @@ def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any
             event_action_id = int(event.get("action_id", 0) or 0)
         except (AttributeError, TypeError, ValueError):
             event_action_id = 0
-        if event_action_id != rendered_action_id or event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES:
+        if (event_action_id != rendered_action_id or event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES
+                or closed_screen_text(event, live_screens)):
             remaining_prefetch.append(event)
             continue
         try:
@@ -22149,15 +22264,16 @@ def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any
     return remaining_prefetch, delivered_keys
 
 
-def filter_rendered_action_receipt_events(events: Sequence[Any] | None) -> list[dict[str, Any]]:
-    """Keep only semantic story/history rows and late command corrections."""
+def filter_rendered_action_receipt_events(events: Sequence[Any] | None, live_screens: Any=None) -> list[dict[str, Any]]:
+    """Keep the rows the rendered state does not repeat, and late command corrections."""
     # A held late command correction ("Save was NOT written") was claimed
     # with the unowned prefetch; the act result shows it like any other read.
     return [
         event
         for event in (events or ())
         if isinstance(event, dict)
-        and (event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES or event.get("late_command_result"))
+        and (event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES or event.get("late_command_result")
+             or closed_screen_text(event, live_screens))
     ]
 
 
@@ -23681,6 +23797,14 @@ ENDED_GAME_MESSAGE = (" has ended, or never connected and its launch expired. To
                       "window it left open and launch it again, or ask the session that launched it.")
 
 
+def _command_never_admitted(code, reply, nonce):
+    """The timeline can retire before lookup (409) or before the resend (400)."""
+    return (code in (400, 409) and isinstance(reply, dict)
+            and reply.get("reason") == "command_replay_window_expired"
+            and reply.get("command_nonce") == nonce and reply.get("confirmed") is True
+            and reply.get("accepted") is False and reply.get("mutation_may_have_applied") is False)
+
+
 class BridgeClient(ActionDeliveryOwnership):
     """Stateful HTTP client for the vnflight bridge.
 
@@ -24337,7 +24461,10 @@ class BridgeClient(ActionDeliveryOwnership):
             if generic_nonce and ((answer[0] and answer[0] < 500) or (
                     answer[0] == 0 and isinstance(answer[1], dict)
                     and answer[1].get('request_not_sent') is True and prior is None)):
-                self._uncertain_command_submissions.pop(generic_nonce, None)
+                # Keep the original pins for repeat observations of a lost
+                # send even if its automatic resend proved non-admission.
+                if prior is None or not _command_never_admitted(answer[0], answer[1], generic_nonce):
+                    self._uncertain_command_submissions.pop(generic_nonce, None)
         except Exception as exc:
             if evidence is not None:
                 evidence.failure = exc
@@ -27275,6 +27402,10 @@ class BridgeClient(ActionDeliveryOwnership):
                     code, resp = self._post_continuation('/command', cmd, timeout=remaining)
             elif code == 200:
                 self._uncertain_command_submissions.pop(nonce, None)
+            # A timeline cutoff can still prove the original never arrived.
+            # Keep its envelope pinned so the same nonce cannot be resubmitted.
+            if _command_never_admitted(code, resp, nonce):
+                return _CommandSubmission(False, resp.get('error', 'Command was not admitted.'), response=resp)
             if (code != 200 and code < 500 and code != 0
                     and (resp or {}).get('reason') not in {
                         'command_retry_payload_mismatch', 'nonce_family_mismatch',
@@ -27683,6 +27814,7 @@ class BridgeClient(ActionDeliveryOwnership):
 
     def discard_rendered_action_transaction(
         self, action_nonce: str, *, action_id: object = None, timeout: float = 1.5,
+        live_screens: Any = None,
     ) -> WaitResult:
         """Drain a screen action already represented by an authoritative state.
 
@@ -27701,6 +27833,8 @@ class BridgeClient(ActionDeliveryOwnership):
         story is therefore preserved exactly like the semantic rows -- kept in
         the prefetch stash for the next wait when it is parked there, and
         returned on the receipt when the transaction still holds it.
+        *live_screens* names the screens that state shows: text told by a
+        screen that has closed since is kept the same way.
         """
         try:
             rendered_action_id = int(action_id or 0)
@@ -27708,7 +27842,7 @@ class BridgeClient(ActionDeliveryOwnership):
             rendered_action_id = 0
         if rendered_action_id > 0:
             remaining_prefetch, delivered_keys = partition_rendered_action_prefetch(
-                list(self._prefetched_events or []), rendered_action_id,
+                list(self._prefetched_events or []), rendered_action_id, live_screens,
             )
             self._retain_held_events(remaining_prefetch)
             self._record_delivered_action_events(delivered_keys)
@@ -27725,7 +27859,7 @@ class BridgeClient(ActionDeliveryOwnership):
         finally:
             if action_nonce in self._active_action_nonces:
                 self._retire_auto_action_nonce(action_nonce, "rendered_screen_state")
-        receipt.events = filter_rendered_action_receipt_events(receipt.events)
+        receipt.events = filter_rendered_action_receipt_events(receipt.events, live_screens)
         return receipt
 
     def command(
@@ -29361,14 +29495,7 @@ class ClientState:
                     json.dump(merged, f, indent=2, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
-                for attempt in range(5):
-                    try:
-                        os.replace(str(tmp), str(target))
-                        break
-                    except PermissionError:
-                        if attempt == 4:
-                            raise
-                        time.sleep(0.05 * (attempt + 1))
+                _replace_private_file(str(tmp), str(target), sleep=time.sleep, replace_fn=os.replace)
                 self.data = merged
                 self._pending_mutations.clear()
         finally:
@@ -30956,10 +31083,17 @@ def _shim_fingerprint(path: Path) -> str:
     translation — so a byte hash reports "drifted" for files that are identical
     code. What we care about is whether the game is running the same SOURCE.
     """
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    for delay in (0.1, 0.3, 0.6, None):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            break
+        except PermissionError:
+            # A scanner's brief hold is not a modified shim.
+            if delay is None:
+                return ""
+            time.sleep(delay)
+        except OSError:
+            return ""
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
@@ -33338,7 +33472,7 @@ def cancel_queued_commands(slot: Any, reason: str, cause_nonce: str | None=None)
             and accepted.get("dispatched")
         ):
             continue
-        if reason == "game_started" and qname in ("set", "auto_advance_on", "auto_advance_off"):
+        if reason == "game_started" and qname in SETTING_COMMANDS:
             continue
         prior = latest.get(nonce)
         if (prior is not None and not prior.get("execution_pending")) or (
@@ -33936,6 +34070,16 @@ _CLI_FLAG_NAMES = {"drag": {"target": "to"}}
 _CLI_WORD_ARGS = {"sections": ("show", "open", "close")}
 
 
+def _shell_quoted(value: str) -> str:
+    """One shell word; a label's own quotes, $ or backquotes reach the CLI as written."""
+    if not any(char in value for char in '"$`\\'):
+        return '"{}"'.format(value)
+    if "'" not in value:
+        return "'{}'".format(value)  # Literal in POSIX shells and PowerShell.
+    # Inside double quotes a backslash is literal unless it precedes one of these.
+    return '"{}"'.format(re.sub(r'(["$`]|\\(?=["$`\\]|$))', r'\\\1', value))
+
+
 class Slot(str):
     """A value the agent fills in, such as ``<N>``: printed bare, never quoted."""
 
@@ -33979,7 +34123,7 @@ def tool_ref(name: str, /, *args: Any, verb: str = "", phrase: bool = True, invo
     def option_like(value):
         # The parser reads a word starting with "-" as an option, quoted or not.
         return isinstance(value, str) and value.strip('"').startswith("-")
-    positionals = ['"{}"'.format(value) if isinstance(value, str) and not isinstance(value, Slot) else str(value)
+    positionals = [_shell_quoted(value) if isinstance(value, str) and not isinstance(value, Slot) else str(value)
                    for value in args]
     late_positionals = any(option_like(value) for value in args)
     if not late_positionals:
@@ -33988,7 +34132,7 @@ def tool_ref(name: str, /, *args: Any, verb: str = "", phrase: bool = True, invo
         if key in _CLI_DROPPED_ARGS.get(name, ()):
             continue
         if key in _CLI_WORD_ARGS.get(name, ()):
-            parts += [key, "SECTION" if value is Ellipsis else '"{}"'.format(value)]
+            parts += [key, "SECTION" if value is Ellipsis else _shell_quoted(str(value))]
             continue
         flag = "--" + _CLI_FLAG_NAMES.get(name, {}).get(key, key).replace("_", "-")
         if value is True:
@@ -35433,9 +35577,23 @@ def _printed_choice_lines(printed: list) -> dict:
             continue
         # The bare line, and the whole line as printed with its decoration.
         shown = [label] + ([label + choice_line_suffix(choice)] if choice_line_suffix(choice) else [])
-        lines.setdefault(_shown_label_key(label), []).append(
-            [u"%d%s %s" % (number, mark, text) for text in shown for mark in (":", ".")])
+        forms = [u"%d%s %s" % (number, mark, text) for text in shown for mark in (":", ".")]
+        lines.setdefault(_shown_label_key(label), []).append((choice, forms))
     return lines
+
+
+def _same_numbered_choice(choice: dict, row: dict) -> bool:
+    """Resolve a repeated label only when the available identities agree."""
+    cid = choice.get("id")
+    index = row.get("choice_index", row.get("index"))
+    if cid is not None and row.get("id") != cid:
+        return False
+    if index is not None and (type(index) is not int or index != choice["index"]):
+        return False
+    if choice.get("annotation") and row.get("annotation"):
+        if _shown_label_key(choice["annotation"]) != _shown_label_key(row["annotation"]):
+            return False
+    return cid is not None or index is not None
 
 
 def resolve_with_shown_choices(resolve, target: str, interactions: list, choices: list,
@@ -35448,8 +35606,8 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
     already knows it), so a same-label sibling's note never names it.
     ``printed`` holds the reply's numbered choice rows: "2: Go right" and
     "2. Go right" name the choice row printed there, whole only (like an
-    id). Same-label rows pair with their lines in order; when the counts
-    differ every such row takes every line, so the line ties and refuses.
+    id). Same-label rows need a unique binding for each line. Interaction
+    order is not evidence of which numbered option the player saw.
     """
     names = shown_choice_aliases(choices)
     lines = _printed_choice_lines(printed)
@@ -35458,12 +35616,21 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
         row.get("type") == "choice" and row.get("source") not in ("button", "screen"))
     numbered = {}
     for label_key, label_lines in lines.items():
-        rows = [row for row in interactions or [] if is_choice(row) and key(row) == label_key]
-        if len(rows) == len(label_lines):
-            numbered.update((id(row), forms) for row, forms in zip(rows, label_lines))
+        rows = [row for row in interactions or [] if is_choice(row) and key(row) == label_key
+                and not item_is_disabled(row) and not row.get("caption")]
+        if len(rows) != len(label_lines):
+            continue
+        if len(rows) == 1:
+            numbered[id(rows[0])] = label_lines[0][1]
+            continue
+        bindings = {}
+        for choice, forms in label_lines:
+            matches = [row for row in rows if _same_numbered_choice(choice, row)]
+            if len(matches) != 1 or id(matches[0]) in bindings:
+                break
+            bindings[id(matches[0])] = forms
         else:
-            every = [form for forms in label_lines for form in forms]
-            numbered.update((id(row), every) for row in rows)
+            numbered.update(bindings)
     originals, pool = {}, []
     for row in interactions or []:
         extra = names.get(key(row)) if names and not row.get("annotation") else None
@@ -36121,8 +36288,9 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text", *, wall
                        else "Game timers on this screen")
             verb = "is" if subject.startswith("A ") else "are"
             result["pacing_guidance"] = (
-                "{} {} held{}; what it does is not known, so this decision may have no deadline. "
-                "Choose a control, or 'Let the time run out' to resume it.".format(subject, verb, left)
+                "{} {} paused{} while you decide, so take your time. "
+                "Choose a control, or 'Let the time run out' to resume {}.".format(
+                    subject, verb, left, "it" if verb == "is" else "them")
                 if timed.get("held") and timed.get("mode") != "real_time" else
                 "{} {} held{} until this decision is delivered to the agent; what it does is not known.".format(
                     subject, verb, left)
@@ -36151,7 +36319,7 @@ def _attach_playback_status(result: dict, data: dict, fmt: str = "text", *, wall
                 actions.append('continue with native timer actions')
             else:
                 actions.append('game-defined action; no outcome inferred')
-        if actions:
+        if actions and not unknown:  # The pacing line already says it.
             # A game's description may already end its sentence.
             joined = '; '.join(actions)
             result['timer_guidance'] = 'Timer actions: ' + joined + ('' if joined.endswith(('.', '!', '?')) else '.')
@@ -37953,6 +38121,9 @@ def row_rendered_for_reader(event) -> bool:
     return etype not in _RENDER_DECIDED_ROW_TYPES
 
 
+WITHHELD_ROWS_KEY = "_withheld_screen_rows"
+
+
 def _without_prompt_echo(data):
     """A called page can publish both its expansion and the full page.
 
@@ -37997,6 +38168,10 @@ def format_wait_text(
     result = _attach_playback_status(_attach_anomaly_note(
         _format_wait_text_core(projected, fmt, surface), data, anomalies), data, fmt)
     if isinstance(result, dict):
+        withheld = (data.get("story") or [])[len(projected.get("story") or []):]
+        if fmt == "json" and withheld:
+            # Shown as the screen, not as story: story once that screen closes.
+            result[WITHHELD_ROWS_KEY] = withheld
         # Delivery, not state: the rows THIS result carried.
         for key in ("endings", "lifecycle"):
             if data.get(key):
@@ -38022,10 +38197,13 @@ def format_wait_text(
     return _attach_input_controls(result, data)
 
 
+RELEASED_TIMER_RAN_OUT = "[Timed choice] The game timer ran out after you released it."
+
+
 def _control_notice_text(event: dict) -> str | None:
     if event.get("type") == "timed_choice_elapsed":
         if event.get("released"):
-            return "[Timed choice] The game timer ran out after you released it."
+            return RELEASED_TIMER_RAN_OUT
         if event.get("answer_pending") is True:
             # The answer arrived but was still in vnflight's highlight delay.
             return ("[Timed choice] The game timer ran out after your answer arrived, before it "
@@ -38486,6 +38664,8 @@ def build_state_data(raw: dict) -> dict:
         data["_text_follows"] = text_follows
     screen = raw.get("screen")
     button_screen = None if lifecycle.get("stale_menu_overlay") else screen
+    if isinstance(screen, dict) and isinstance(screen.get("screens"), list):
+        data["_visible_screens"] = list(screen["screens"])
     # A click can settle directly on a state read, without a nested wait.
     # Require the drawn title, not a page in the main-menu context.
     if (button_screen and button_screen.get("title_showing") is True
@@ -40648,6 +40828,47 @@ def _button_decision_successor(rendered: dict | None, pre_rendered: dict | None,
     return bool(shown) and (pre_left or shown != _decision_button_labels(pre_rendered))
 
 
+def _game_screen_labels(rendered: dict | None) -> set[str]:
+    """Labels of the enabled buttons a game screen draws, without the quick menu."""
+    return {_normalize_label(str(button.get("label") or ""))
+            for button in ((rendered or {}).get("_data") or {}).get("buttons") or ()
+            if isinstance(button, dict) and selectable_row(button)
+            and button.get("screen") not in ("quick_menu", "menu", "_focus_list")}
+
+
+def _shown_texts(rendered: dict | None) -> tuple[set[str], set[str]]:
+    """The question texts *rendered* shows and the called screens that are up."""
+    data = (rendered or {}).get("_data") or {}
+    texts = {str(text).strip() for text in data.get("_screen_texts") or ()} - {""}
+    owners = {str(tag) for key in ("_screen_text_owners", "_live_prompt_screens") for tag in data.get(key) or () if tag}
+    return texts, owners
+
+
+def _other_screen_shown(rendered: dict | None, pre_rendered: dict | None) -> bool:
+    """Was another called screen with only text (a chapter card) shown since the act?
+
+    It is still up, or it already closed and is told as story. Text of the
+    answered screen itself proves nothing: it can be redrawn while it closes.
+    """
+    before, asked = _shown_texts(pre_rendered)
+    texts, owners = _shown_texts(rendered)
+    if not before or not asked:
+        return False
+    if texts and owners and not owners & asked and not texts & before and not _game_screen_labels(rendered):
+        return True
+    return any(
+        isinstance(row, dict) and row.get("source") == "screen_text" and not row.get("passive_overlay_snapshot")
+        and row.get("_screen_tags") and not set(map(str, row["_screen_tags"])) & (asked | owners)
+        and str(row.get("text") or "").strip() not in texts | before | {""}
+        for row in ((rendered or {}).get("_data") or {}).get("story") or ())
+
+
+def _asks_something_else(rendered: dict | None, pre_rendered: dict | None) -> bool:
+    """Does a game screen offer buttons under a question the answered one did not show?"""
+    texts, before = _shown_texts(rendered)[0], _shown_texts(pre_rendered)[0]
+    return bool(texts and before) and not texts & before and bool(_game_screen_labels(rendered))
+
+
 def _has_actionable_rendered_state(rendered: dict) -> bool:
     """True when rendered state has a real decision, not just quick nav."""
     data = rendered.get("_data") or {}
@@ -41263,6 +41484,7 @@ class _ActSettleObserver:
         self._text_follows_seen = {}
         self._pre_rendered = pre_rendered
         self.pre_surface_left = False
+        self._other_screen_seen = False
         self._issued_at = (
             float(issued_at) if isinstance(issued_at, (int, float)) else time.monotonic()
         )
@@ -41417,6 +41639,8 @@ class _ActSettleObserver:
             and _decision_button_labels(rendered) != _decision_button_labels(self._pre_rendered)
         ):
             self.pre_surface_left = True
+        self._other_screen_seen = self._other_screen_seen or _other_screen_shown(
+            rendered, self._pre_rendered)
         client = getattr(self._ctx, "client", None)
         evidence = _ActSettleEvidence(
             bridge_settled=self._settled,
@@ -41438,7 +41662,7 @@ class _ActSettleObserver:
             auto_advancing=auto_advancing,
             surface_changed=_rendered_surface_left_pre_act_screen(
                 rendered, self._pre_surface_sig, game_menu=self.pre_game_menu
-            ),
+            ) or (self._other_screen_seen and _asks_something_else(rendered, self._pre_rendered)),
             story_flowing=story_flowing,
             terminal=bool(rendered_ended(rendered) or rendered.get("_title_boundary")),
             story_boundary=_story_tail_has_boundary(
@@ -45650,7 +45874,7 @@ _CLIENT_FIELDS = (
     'cursor', 'instance_id', '_instance_reset_generation', 'last_request_id',
     '_abandoned_story_floor', '_load_parked_unread', '_reset_gap_cursor', '_reset_gap_held_min',
     '_reset_read_held_min', '_prefetched_events', '_action_delivery_reset_generation', '_state_poll_serial',
-    '_delivered_input_results', 'rendered_receipts',
+    '_delivered_input_results', 'rendered_receipts', '_command_receipt_watches',
     '_active_action_nonces', '_action_ids_by_nonce', '_action_numbers_by_nonce',
     '_action_boundary_floor_by_nonce', '_action_nonce_started',
     '_action_nonce_unknown_streak', '_auto_action_nonce_retired',
@@ -45811,6 +46035,8 @@ class ReaderContinuation:
                      # The image checkpoint this reading position belongs to.
                      visual_mark=getattr(getattr(ctx, 'visual_delivery', None), 'mark', None))
         try:
+            saved['client']['_command_receipt_watches'] = command_receipt_watches(
+                getattr(client, '_command_receipt_watches', {}))
             if len(json.dumps(saved, ensure_ascii=True).encode('utf-8')) > self.MAX_BYTES:
                 raise ValueError('Reading checkpoint exceeds size limit')
             with session_lock(path, timeout=.05):
@@ -45990,6 +46216,7 @@ def _read_checkpoint(checkpoint):
     parked = fields.get('_load_parked_unread')
     if parked is not None and (not isinstance(parked, list) or any(type(n) is not int or n <= 0 for n in parked)):
         raise ValueError('Invalid parked transcript rows')
+    fields['_command_receipt_watches'] = command_receipt_watches(fields.get('_command_receipt_watches', {}))
     return saved, fields, shown, overlay, ownership
 
 
@@ -46776,10 +47003,7 @@ def _normalize_terminal_act_result(result: dict[str, Any]) -> None:
     result["success"] = False
     warning = result.get("warning")
     if isinstance(warning, str) and warning.startswith((
-        "The choice resolved,", "The action was accepted, but its result is still settling.",
-        "Available output is shown.",
-        "The successor menu is visible, but the prior action is still settling.",
-        "The transaction is still settling.",
+        *NEXT_STEP_NOTES, "Available output is shown.",
         "The action was submitted, but execution is not confirmed.",
     )):
         result.pop("warning", None)
@@ -48099,7 +48323,7 @@ def _adopt_render(result: dict[str, Any], wait_result: dict[str, Any], *, merge_
         "command_results", "command_result_note", "overlay_note", "buttons", "_buttons_categorized",
         "controls", "brief", "stream_closed", "process", "endings", "lifecycle", "_footer", "_data",
         "_pending_raw", "_title_boundary", "_foreign_action_boundary", _OVERLAY_DELIVERIES_KEY,
-        _SCREEN_TEXT_BEFORE_STORY_KEY, _STORY_RENDER_SECTIONS_KEY,
+        _SCREEN_TEXT_BEFORE_STORY_KEY, _STORY_RENDER_SECTIONS_KEY, WITHHELD_ROWS_KEY,
     )
     # The newer render's screen is adopted whole (format.SCREEN_FIELDS).
     keys += tuple(key for key in SCREEN_FIELDS if key not in keys)
@@ -48164,7 +48388,21 @@ def _adopt_render_keeping_story(result: dict[str, Any], wait_result: dict[str, A
     """Adopt a newer render's screen after the story already delivered
     (_merge_newer_render, keep_story=True). Also records it as ``result["wait"]``."""
     previous_sections = _complete_story_sections(result)
+    # JSON shows a called screen's text as the screen only. Once another
+    # screen replaces it, that text is story: it was read once (a chapter card).
+    # New text on the same screen (a clock) closes nothing, and a read that
+    # does not name its screens decides nothing, unless the game has ended.
+    newer_data = wait_result.get("_data") or {}
+    live = newer_data.get("_live_prompt_screens")
+    if live is None and any(source.get(key) for source in (wait_result, newer_data)
+                            for key in ("stream_closed", "_closure_pending", "_title_boundary")):
+        live = ()
+    withheld = list(result.get(WITHHELD_ROWS_KEY) or ())
+    closed = [row for row in withheld if live is not None
+              and not set(map(str, row.get("_screen_tags") or ())) & set(map(str, live))]
+    still_shown = [row for row in withheld if row not in closed]
     if _active_overlay_snapshot_replaces_previous(result, wait_result):
+        closed = []
         # Blocking overlays are current-state snapshots, not occurrences. A
         # settle chain can observe the same LOG/KIT panel several times; only
         # explicitly identified historical rows are additive across those
@@ -48201,7 +48439,7 @@ def _adopt_render_keeping_story(result: dict[str, Any], wait_result: dict[str, A
         data = wait_result.get("_data")
         if isinstance(data, dict) and data.get("story"):
             wait_result["_data"] = {**data, "story": []}
-    previous_story = list(result.get("_story_rows", result.get("story")) or [])
+    previous_story = list(result.get("_story_rows", result.get("story")) or []) + closed
     previous_deliveries = _overlay_delivery_records(result)
     story_deliveries = [record for record in previous_deliveries if record.get("channel") == "story"]
     result[_OVERLAY_DELIVERIES_KEY] = [
@@ -48211,6 +48449,11 @@ def _adopt_render_keeping_story(result: dict[str, Any], wait_result: dict[str, A
     ]
     result["wait"] = wait_result
     _adopt_render(result, wait_result, merge_status=False)
+    if still_shown:
+        # Read again without its event: the row is still owed when it closes.
+        newer_rows = list(result.get(WITHHELD_ROWS_KEY) or ())
+        texts = {row.get("text") for row in newer_rows}
+        result[WITHHELD_ROWS_KEY] = [row for row in still_shown if row.get("text") not in texts] + newer_rows
     # Status events are occurrences just like story text. A follow-up state
     # render often carries the successor menu/footer but no event batch; it
     # must not erase a stats/inventory update already delivered by the
@@ -49471,7 +49714,14 @@ def _decision_prefix_delivered(ctx: HandlerContext, raw: dict, *, story_only: bo
     # game_started resets ownership but has no visible row of its own.
     title_page = not pending and screen.get("main_menu") is True
 
+    watches = getattr(ctx.client, "_command_receipt_watches", None)
+
     def counts(e):
+        # Raw state precedes poll's late-result tagging. Inspect the watch
+        # without consuming it until the receipt is actually delivered.
+        if (e.get("type") == "command_result" and (e.get("late_command_result")
+                or (isinstance(watches, dict) and _watched_outcome(e, watches)))):
+            return True
         if title_page:
             # The title page's own text and toasts are that page, not story
             # before it (F-6: the first state read "unread_story" at the title).
@@ -49494,9 +49744,28 @@ def _decision_prefix_delivered(ctx: HandlerContext, raw: dict, *, story_only: bo
                    for e in held + unread if isinstance(e, dict))
 
 
+def _held_line_unread(ctx: HandlerContext, raw: dict) -> bool:
+    """A line holds for a click, nothing but navigation is on screen, and
+    unread story waits: "call advance()" would click past a line the reader
+    never saw."""
+    # (intra-package import stripped by build)
+    pass
+    state = raw.get("game_state") or {}
+    rows = [row for key in ("interactions", "screen_buttons", "choices")
+            for row in state.get(key) or () if isinstance(row, dict)]
+    navigation = [row for row in rows if row.get("type") == "nav" or row.get("category") == "navigation"]
+    # screen_buttons repeats an interaction by id, without its category.
+    ids = {row.get("id") for row in navigation} - {None, ""}
+    return bool(
+        not raw.get("pending_request")
+        and all(row in navigation or row.get("id") in ids for row in rows)
+        and (held_for_advance(raw) or line_held_for_click(raw))
+        and _unread_story_ahead(ctx, raw))
+
+
 def _withhold_unread_decision(ctx: HandlerContext, raw: dict, data: dict) -> None:
     """Observations must not expose controls ahead of their undelivered story."""
-    if _decision_prefix_delivered(ctx, raw):
+    if _decision_prefix_delivered(ctx, raw) and not _held_line_unread(ctx, raw):
         return
     for key in _WITHHELD_DECISION_FIELDS:
         data.pop(key, None)
@@ -49836,9 +50105,15 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
     elif data.get("_ended_choice_request_id") and not data.get("unread_story"):
         note_wait_again(out, "The previous menu has ended. Call {} for the game's next screen.".format(tool_ref("wait")))
     if out.get("stream_closed"):
-        # State is a snapshot. Only suggest a drain if it still owes lines.
+        # A capped snapshot cannot rule out story between the reader and
+        # its first retained row. A cursor-based wait can still fetch it.
+        cursor = getattr(ctx.client, "cursor", None)
+        floor = raw.get("transcript_floor") if isinstance(raw, dict) else None
         if _closing_lines_unread(ctx, raw):
             out["closure_note"] = _closure_note(ctx, unread=True)
+        elif (type(floor) is int and raw.get("transcript_truncated")
+              and type(cursor) is int and cursor + 1 < floor):
+            out["closure_note"] = _closure_note(ctx)
         else:
             out["text"] = _session_ended_text(data.get("process"))
     if not params.get("_private_read"):
@@ -49853,6 +50128,16 @@ def handle_state(ctx: HandlerContext, params: dict) -> dict:
 
 
 _TRANSCRIPT_RETENTION_LIMIT = 2000
+
+
+HISTORY_TRIMMED_NOTE = ("[vnflight: earlier events were trimmed from retained history; "
+                        "this is the oldest retained part of the run.]")
+
+
+def history_trimmed(client: Any) -> bool:
+    """Whether retained history starts mid-run: its first row is not the start."""
+    floor, cause = getattr(client, "transcript_floor", (None, None)) or (None, None)
+    return cause == "trim" and type(floor) is int and floor > 1
 
 
 def _recent_transcript_entries(
@@ -49964,11 +50249,8 @@ def handle_transcript(ctx: HandlerContext, params: dict) -> dict:
     result = {"first_cursor": first_cursor, "last_cursor": last_cursor,
               "has_more_before": has_more_before,
               "has_more_after": any(entry[0] > last_index for entry in entries)}
-    floor, floor_reason = getattr(ctx.client, "transcript_floor", (None, None)) or (None, None)
-    if not has_more_before and floor_reason == "trim" and type(floor) is int and floor > 1:
-        # Retained history starts mid-run; the first page is not the start.
-        lines.insert(0, "[vnflight: earlier events were trimmed from retained history; "
-                        "this is the oldest retained part of the run.]")
+    if not has_more_before and history_trimmed(ctx.client):
+        lines.insert(0, HISTORY_TRIMMED_NOTE)
         result["history_trimmed"] = True
     result["text"] = "\n".join(lines)
     return result
@@ -50258,11 +50540,7 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
         )
         return
     nonce = transaction.get("action_nonce") or params.get("action_nonce")
-    rendered["warning"] = (
-        "The transaction is still settling; no additional output is "
-        "available yet. Call {} again to continue "
-        "it."
-    ).format(_wait_ref(nonce))
+    rendered["warning"] = _settling_warning(nonce)
 
 
 # Shown when a chronology/ownership fence withheld a decision this wait would
@@ -51153,7 +51431,9 @@ def _replace_stale_pending_from_state(
     # still checked against the story this client holds. (A cursor below the
     # decision proves nothing here: the rows between may all be invisible, and
     # no read follows to settle it. wait() itself reads up to a decision.)
-    if not _decision_prefix_delivered(ctx, raw or {"pending_request": data.get("_pending_raw") or {}}):
+    def withhold_if_unread(snapshot):
+        if _decision_prefix_delivered(ctx, snapshot):
+            return False
         # Withhold every decision surface, as _withhold_unread_decision does.
         for key in _WITHHELD_DECISION_FIELDS:
             data.pop(key, None)
@@ -51161,6 +51441,9 @@ def _replace_stale_pending_from_state(
         # The decision's own story is still unread: say so, rather than the
         # "no new dialogue or decision" a bare empty result would earn.
         data["unread_story"] = True
+        return True
+
+    if withhold_if_unread(raw or {"pending_request": data.get("_pending_raw") or {}}):
         return
     if not raw:
         return
@@ -51200,6 +51483,9 @@ def _replace_stale_pending_from_state(
         except Exception:
             return
         if _mark_closing_from_state(ctx, data, raw):
+            return
+        # A successor and its question may both have arrived during the gap.
+        if raw and withhold_if_unread(raw):
             return
         state_data = _build_decision_state_data(raw)
         state_id = _pending_id_from_data(state_data)
@@ -51630,19 +51916,15 @@ def _wait_ref(nonce=None) -> str:
 
 
 def _settling_warning(nonce) -> str:
-    return "The transaction is still settling. Call {} again to continue it.".format(_wait_ref(nonce))
+    return _next_step_note(GAME_WORKING, _wait_ref(nonce))
 
 
 def _applied_settling_warning(nonce, shown: bool) -> str:
     """An action that ran but has not settled: say what more to expect (F-3).
 
-    "applied" beside "still settling, call again" left agents unsure whether
-    more output was coming before they could act.
+    Agents were left unsure whether more output was coming before they could act.
     """
-    if shown:
-        return ("The action ran and the next choices are shown, but the game has not finished "
-                "the action yet; call {} before acting on them.".format(_wait_ref(nonce)))
-    return ("The action ran; more story may still follow. Call {} to read it.".format(_wait_ref(nonce)))
+    return _next_step_note(NOT_READY if shown else MORE_STORY, _wait_ref(nonce))
 
 
 def _note_superseded_action(ctx, params, result) -> None:
@@ -51667,10 +51949,7 @@ def _note_superseded_action(ctx, params, result) -> None:
     result["warning"] = note + (" " + previous if isinstance(previous, str) and previous else "")
 
 
-_TIMEOUT_WARNINGS = (
-    "Available output is shown", "The action settled, but observation reached",
-    "The action was accepted, but its result is still settling.",
-)
+_TIMEOUT_WARNINGS = ("Available output is shown", *NEXT_STEP_NOTES)
 
 
 def _choose_wait_guidance(result: dict) -> None:
@@ -51689,6 +51968,8 @@ def _choose_wait_guidance(result: dict) -> None:
             # Preserve the uncertainty. The more specific instruction to
             # read the decision's lead-up is enough for the next step.
             result["warning"] = warning.partition(" Call ")[0]
+            if warning.startswith(NEXT_STEP_NOTES):
+                result.pop("warning")  # Nothing uncertain: one hint is enough.
         elif retry or warning in (act_story_handback_hint(), _plain_wait_hint()):
             result.pop("warning")
             result.pop("_wait_again_notes", None)
@@ -52074,9 +52355,7 @@ def _bind_returned_pending(
             if isinstance(transaction, dict) else None
         ) or rendered.get("action_nonce")
         continuation = _wait_ref(nonce)
-        note_wait_again(rendered,
-            "The choice resolved, but its successor menu is still settling. "
-            f"Call {continuation} before acting again.", replace=True)
+        note_wait_again(rendered, _next_step_note(CHOICES_NOT_READY, continuation), replace=True)
         rendered["_stale_pending_suppressed"] = True
         clear_binding(ctx.client, AWAITING_SUCCESSOR)
         return
@@ -52420,10 +52699,7 @@ def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
     """
     warning = result.get("warning")
     recognized_warning = isinstance(warning, str) and warning.startswith((
-        "The action was accepted, but its result is still settling.",
-        "Available output is shown.",
-        "The choice resolved, but its successor menu is still settling.",
-        "The successor menu is visible, but the prior action is still settling.",
+        *NEXT_STEP_NOTES, "Available output is shown.",
     ))
     transaction = result.get("transaction")
     if isinstance(transaction, dict):
@@ -52435,11 +52711,7 @@ def _clear_settling_warning_for_actionable_decision(result: dict) -> None:
         ):
             nonce = transaction.get("action_nonce") or result.get("action_nonce")
             if nonce or not recognized_warning:
-                result["warning"] = (
-                    "The successor menu is visible, but the prior action is "
-                    "still settling. "
-                    f'Call {_wait_ref(nonce)} before acting again.'
-                )
+                result["warning"] = _next_step_note(NOT_READY, _wait_ref(nonce))
             result.pop("_stale_pending_suppressed", None)
             return
     if recognized_warning:
@@ -52616,12 +52888,7 @@ def _mark_act_result_timeout(
             return
         if transaction:
             transaction["successor_actionable"] = True
-        result.setdefault(
-            "warning",
-            "The successor menu is visible, but the prior action is still "
-            "settling. "
-            "Call {} before acting again.".format(tool_ref("wait")),
-        )
+        result.setdefault("warning", _next_step_note(NOT_READY, tool_ref("wait")))
     else:
         # A settling warning and a numbered menu make contradictory promises:
         # the warning says observe again, while the menu invites an immediate
@@ -52639,36 +52906,13 @@ def _mark_act_result_timeout(
             data.pop("_pending_raw", None)
             clear_presentation(data)
         result["_stale_pending_suppressed"] = True
-        window = _STORY_READ.get()
         if _rendered_has_story_text(result) and not presentation_only_timeout:
-            known = ("The action ran." if state == "applied" else "Execution is not confirmed.")
-            result.setdefault("warning", (
-                "Available output is shown. {} Do not repeat the action. "
-                "Call {} to check its result and continue the story.".format(known, tool_ref("wait"))))
-        elif window and window.capped(time.monotonic()) and _rendered_has_story_text(result):
-            result.setdefault("warning", "Available output is shown. Call {} to continue the story.".format(
-                tool_ref("wait")))
-        elif presentation_only_timeout and _rendered_has_story_text(result):
-            result.setdefault(
-                "warning",
-                "Available output is shown, but observation reached the "
-                "result timeout before any successor decision was confirmed. "
-                "Call {} to continue; that wait may contain no additional "
-                "story.".format(tool_ref("wait")),
-            )
-        elif presentation_only_timeout:
-            result.setdefault(
-                "warning",
-                "The action settled, but observation reached the result "
-                "timeout before any successor decision was confirmed. Call "
-                "{} to continue.".format(tool_ref("wait")),
-            )
+            result.setdefault("warning", _next_step_note(MORE_STORY, tool_ref("wait")) if state == "applied" else (
+                "Available output is shown. Execution is not confirmed. Do not repeat the action. "
+                "Call {} to check its result and continue the story.").format(tool_ref("wait")))
         else:
-            result.setdefault(
-                "warning",
-                "The action was accepted, but its result is still settling. "
-                "Call {} to continue this transaction.".format(tool_ref("wait")),
-            )
+            result.setdefault("warning", _next_step_note(
+                MORE_STORY if _rendered_has_story_text(result) else GAME_WORKING, tool_ref("wait")))
 
 
 def _act_preflight_timeout_result(params: dict) -> dict | None:
@@ -53543,6 +53787,16 @@ def _recover_failed_act_after_advance(
     return result
 
 
+def record_superseded_act(client: Any, original: str, replacement: str) -> None:
+    """Remember that asking for *original* means asking for its retry."""
+    superseded = getattr(client, "_act_superseded", None)
+    if not isinstance(superseded, dict):
+        superseded = client._act_superseded = {}
+    superseded[original] = replacement
+    while len(superseded) > 64:
+        superseded.pop(next(iter(superseded)))
+
+
 def _retry_failed_act_after_resync(
     ctx: HandlerContext,
     result: dict,
@@ -53645,6 +53899,7 @@ def _retry_failed_act_after_resync(
                 ctx.client, "_retire_auto_action_nonce", None)
             if callable(retire_nonce):
                 retire_nonce(original_nonce, "resync_retry_replaced")
+            record_superseded_act(ctx.client, original_nonce, retry_nonce)
             retry["_recovered_from_action_nonce"] = original_nonce
     else:
         retry["_resync_retry_failed"] = True
@@ -54016,6 +54271,12 @@ def _wait_for_rendered_state_change(
     return handle_state(ctx, state_params)
 
 
+def _state_screens(state_result: Any) -> list:
+    """The screens a rendered state shows; a state without a screen repeats no text."""
+    data = state_result.get("_data") if isinstance(state_result, dict) else None
+    return (data.get("_visible_screens") if isinstance(data, dict) else None) or []
+
+
 def _settle_state_after_screen_action(
     ctx: HandlerContext,
     result: dict,
@@ -54061,6 +54322,7 @@ def _settle_state_after_screen_action(
                 nonce,
                 action_id=result.get("action_id"),
                 timeout=timeout,
+                live_screens=_state_screens(state_result),
             )
         except Exception:
             receipt = None
@@ -54535,10 +54797,7 @@ def _settle_wait_after_action(
                 if isinstance(data, dict):
                     data.pop("pending", None)
                     data.pop("_pending_raw", None)
-                result["warning"] = (
-                    "The choice resolved, but its successor menu is still "
-                    "settling. Call {} before acting again.".format(tool_ref("wait"))
-                )
+                result["warning"] = _next_step_note(CHOICES_NOT_READY, tool_ref("wait"))
                 result["_stale_pending_suppressed"] = True
                 clear_binding(ctx.client, AWAITING_SUCCESSOR)
 
@@ -54582,10 +54841,7 @@ def _settle_wait_after_action(
             if isinstance(data, dict):
                 data.pop("pending", None)
                 data.pop("_pending_raw", None)
-            result["warning"] = (
-                "The choice resolved, but its successor menu is still "
-                "settling. Call {} before acting again.".format(tool_ref("wait"))
-            )
+            result["warning"] = _next_step_note(CHOICES_NOT_READY, tool_ref("wait"))
             result["_stale_pending_suppressed"] = True
             clear_binding(ctx.client, AWAITING_SUCCESSOR)
 
@@ -55309,7 +55565,13 @@ def _bind_numeric_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None
             call.params,
         )
         if recovered is not None:
-            return recovered
+            if recovered.get("_recovered_after_advance"):
+                return recovered
+            bind_refusal = dict(bind_refusal or refusal(
+                "nothing_numbered",
+                "Did not act: nothing is numbered. Read state again.",
+            ))
+            _merge_newer_render(bind_refusal, recovered, keep_story=True, adopt_state=False)
     return bind_refusal
 
 
@@ -56009,13 +56271,7 @@ def _act_with_auto_retry(ctx: HandlerContext, params: dict) -> dict:
                                                 _retry_presented=frozen,
                                                 _request_selector=(params.get("target"), _act_target_mode(params))))
         if previous and isinstance(result, dict) and result.get("action_nonce"):
-            superseded = getattr(ctx.client, "_act_superseded", None)
-            if not isinstance(superseded, dict):
-                superseded = {}
-                ctx.client._act_superseded = superseded
-            superseded[previous] = result["action_nonce"]
-            while len(superseded) > 64:
-                superseded.pop(next(iter(superseded)))
+            record_superseded_act(ctx.client, previous, result["action_nonce"])
     if not attempts:
         return result
     if not isinstance(result, dict):
@@ -56221,14 +56477,19 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
         if operation != "drag" and nonce and callable(getattr(ctx.client, "action_transaction", None)):
             observed = ctx.client.action_transaction(
                 nonce, timeout=min(3.0, _remaining_act_result_timeout(params)))
+            # A missing receipt permits recovery of the original request only.
+            # Compare before resolving a different selector to the same row.
+            prior = observed if isinstance(observed, dict) else (
+                getattr(ctx.client, "_uncertain_act_commands", {}).get(nonce)
+                or getattr(ctx.client, "_accepted_act_commands", {}).get(nonce))
+            if prior is not None and prior.get("request_fingerprint") != request_fingerprint:
+                return refusal("nonce_payload_mismatch" if prior.get("request_fingerprint")
+                               else "nonce_payload_unavailable",
+                               "This nonce already names an action whose original selector does not "
+                               "match this request. Use {} to read that action's "
+                               "outcome; no replacement was submitted.".format(_wait_ref(nonce)),
+                               action_nonce=nonce)
             if isinstance(observed, dict):
-                if observed.get("request_fingerprint") != request_fingerprint:
-                    return refusal("nonce_payload_mismatch" if observed.get("request_fingerprint")
-                                   else "nonce_payload_unavailable",
-                                   "This nonce already names an action whose original selector does not "
-                                   "match this request. Use {} to read that action's "
-                                   "outcome; no replacement was submitted.".format(_wait_ref(nonce)),
-                                   action_nonce=nonce)
                 # The receipt owns the original action even after its menu is
                 # gone. Do not re-resolve a number or label on the new surface.
                 result = dict(observed)
@@ -56288,7 +56549,8 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
         for phase in phases:
             phase_refusal = phase(ctx, call)
             if (isinstance(phase_refusal, dict)
-                    and phase_refusal.get("reason") in ("stale_numbered_surface", "target_not_visible")
+                    and phase_refusal.get("reason") in (
+                        "stale_numbered_surface", "target_not_visible", "ambiguous_target")
                     and _live_decision_lead_up_unread(ctx, call)):
                 # The live decision's lead-up has rows the reader has not
                 # seen (the same fence state and label acts use): read them
@@ -56297,7 +56559,7 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
                     "unread_story",
                     "Did not act: unread story comes first. Call {} before choosing.".format(tool_ref("wait")),
                     **{key: phase_refusal[key] for key in
-                       ("_stale_numeric_act", "stale_details", "_target_not_visible_at_act")
+                       ("_stale_numeric_act", "_target_not_visible_at_act")
                        if key in phase_refusal})
             if phase_refusal is not None:
                 if phase_refusal.get("_act_not_submitted"):
@@ -56427,6 +56689,8 @@ def _recover_numeric_act_during_autoadvance(
     We intentionally do not forward the raw number to the shim here: during
     narration the live focus list may contain unrelated nav buttons. Instead,
     use the same post-advance recovery path a transient shim error would use.
+    Without a recovery, returns what its wait consumed for the caller's
+    refusal to carry, or None when it consumed nothing.
     """
     result = {
         "success": False,
@@ -56441,7 +56705,9 @@ def _recover_numeric_act_during_autoadvance(
         pre_state_sig,
         params,
     )
-    return recovered if recovered.get("_recovered_after_advance") else None
+    if recovered.get("_recovered_after_advance") or _consumed_delivery(recovered, snapshots=False):
+        return recovered
+    return None
 
 
 # Per-call refusal evidence: {"shown": table chosen from, "preread": surface
@@ -57531,10 +57797,7 @@ def render_tool_result_text(result: dict) -> str:
     # agents read "No choice yet" below the story as "nothing happened".
     handback_note = (warning if isinstance(warning, str) and warning.startswith((
         "No choice yet", "Every listed option is disabled", "The action ran. Do not repeat it.",
-        "The action ran; more story may still follow.", "The transaction is still settling.",
-        "The action ran and the next choices are shown", *_TIMEOUT_WARNINGS,
-        "The choice resolved, but its successor menu is still settling.",
-        "The successor menu is visible, but the prior action is still settling.")) else None)
+        *_TIMEOUT_WARNINGS)) else None)
     title_hint = isinstance(warning, str) and warning.startswith(_TITLE_WAIT_PREFIX)
     if warning and handback_note is None and not title_hint:
         # A warning is guidance for a normal condition ("story is still
@@ -57630,7 +57893,9 @@ def render_tool_result_text(result: dict) -> str:
     if result.get("external_link_returned"):
         sections.extend("External URL (not opened): " + render_game_label(url) for url in result.get("urls", ())
                         if isinstance(url, str))
-    if result.get("timer_released"):
+    # (intra-package import stripped by build)
+    pass
+    if result.get("timer_released") and RELEASED_TIMER_RAN_OUT not in str(result.get("control_notice")):
         sections.append("The countdown was released. Its timeout is a separate game event; wait to observe the outcome.")
     if result.get("binding_validation") == "unverified" and (
             err or result.get("success", result.get("ok")) is False):
@@ -57938,7 +58203,7 @@ def handle_input_text(ctx: HandlerContext, params: dict) -> dict:
             detail = ("The bridge denied access. Restore access first. "
                       if wait_result.get("reason") == "access_denied" else
                       "The bridge could not finish reading the story. ")
-            note = "Input confirmed. Do not resend it. {}{} to continue reading.".format(
+            note = "Text entered, do not resend it. {}{} to continue.".format(
                 detail, tool_ref("wait", verb="Call"))
             result["warning"] = " ".join(filter(None, (own_warning, note)))
             result["_outage_reported"] = True
@@ -61177,8 +61442,8 @@ _TOOLS = [
             "by=\"label\" to say which you mean. "
             "By default, the tool waits for "
             "the next decision, up to 240 s total. Each new story line restarts a 20 s idle timer. "
-            "If an accepted action is still settling, "
-            "continue it with wait(action_nonce=...) using the returned nonce. "
+            "If the game is still working on an action, "
+            "continue with wait(action_nonce=...) using the returned nonce. "
             "A panel may cover the story menu. Close it using its displayed controls, "
             "then read state() before choosing from that menu."
         ),
@@ -63552,6 +63817,8 @@ class GameState:
         self._recent_command_nonces: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         self._command_replay_epoch = 0
         self._command_replay_floor = 0
+        self._command_timeline_floor = 0
+        self._command_settings_floor = 0
         self._back_epoch = 0
         self._shim_transport = ShimTransportWindow()
         self._shim_timeline_serial = None
@@ -67822,6 +68089,14 @@ class GameState:
         further execution, and queue consumption terminalizes that record.
         """
         self._back_epoch += 1
+        # A first send lost in transit belongs to the old timeline too.
+        # Previously admitted nonces still resolve through their receipts.
+        # A load replaces whatever timeline it finds, so it stays sendable.
+        # A launch's settings stay sendable across the game's own start.
+        self._command_replay_epoch += 1
+        self._command_timeline_floor = self._command_replay_epoch
+        if reason != "game_started":
+            self._command_settings_floor = self._command_replay_epoch
         receipts = self._cancel_queued_commands_locked(reason)
         self._supersede_inputs_locked(reason)
         correlated_load = bool(restore_event and restore_event.get("reason") == "load"
@@ -68277,7 +68552,11 @@ class SlotManager:
             lock=self._lock, max_slots=self.max_slots, first_slot_id=self._next_slot,
             audit=self._audit_override)
         self.authority.cleanup_pending = self.cleanup_obligations.pending
-        for sid, gs in self.transaction_archives.items():
+        # A delayed prune may leave more seals than historical bindings.
+        # Prioritize the slots that oldest-slot-first pruning will keep,
+        # even if wall time went backwards while the index was written.
+        for sid in sorted(self.transaction_archives, reverse=True):
+            gs = self.transaction_archives[sid]
             old_bridge = getattr(gs, "bridge_launch_id", None)
             old_game = gs.registration_launch_id
             hashed = self._archived_token_hashes.get(sid)
@@ -68285,7 +68564,9 @@ class SlotManager:
                 try:
                     self.authority.restore_archive_authority(bridge_launch_id=old_bridge,
                         game_launch_id=old_game, slot_id=sid, token_hash=hashed)
-                except ReservationError:
+                except ReservationError as exc:
+                    if exc.code == "archive_metadata_capacity":
+                        break
                     # Preserve the journal for diagnosis, but grant no authority
                     # from a malformed identity. Other archives remain usable.
                     diagnostic("[bridge] Invalid archived reservation identity; access refused", file=sys.stderr)
@@ -70222,6 +70503,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                  body.get('nonce') if body.get('name') == 'act' or self._route.endswith('/act') else None)
         if not isinstance(nonce, str):
             nonce = None
+        # A late act result can correct an unconfirmed transaction long
+        # after it has left the memory cache. Recover it before admission.
+        if (self._route.endswith('/event') and body.get('type') == 'command_result'
+                and body.get('command') == 'act' and isinstance(body.get('nonce'), str)):
+            nonce = body['nonce']
         # A replay's disk recovery runs outside the memory-commit mutex. The
         # pin prevents another admission evicting it before this one uses it.
         with gs.reading_transaction(nonce):
@@ -70920,12 +71206,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             targets = body.get('issued_against') if request_id is not None else None
             if request_id is not None and (not isinstance(targets, dict) or any(
-                    not key.isdecimal() or not self._valid_reset_scope(scope) for key, scope in targets.items())):
+                    not key.isascii() or not key.isdecimal() or key.startswith("0")
+                    or not self._valid_reset_scope(scope) for key, scope in targets.items())):
                 self._respond_error(400, 'invalid_payload', 'Reset requires the observed scope of each target slot.')
                 return
+            # Parse every key before touching a slot. The canonical spelling
+            # must identify the same scope when the operation is applied.
+            try:
+                ids = [int(key) for key in targets] if targets is not None else None
+            except ValueError:
+                self._respond_error(400, 'invalid_payload', 'Invalid reset slot number.')
+                return
             with self.server.slots._lock:
-                slots = (list(self.server.slots.slots.items()) if targets is None else
-                         [(int(key), self.server.slots.slots.get(int(key))) for key in targets])
+                slots = (list(self.server.slots.slots.items()) if ids is None else
+                         [(sid, self.server.slots.slots.get(sid)) for sid in ids])
             results = []
             for slot_id, gs in slots:
                 receipt = {}
@@ -70939,7 +71233,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         else:
                             result = ('retired' if gs._sealed_transactions is not None else
                                       'reset' if gs.reset(request_id=request_id,
-                                          issued_against=targets.get(str(slot_id)) if targets is not None else None,
+                                          issued_against=targets[str(slot_id)] if targets is not None else None,
                                           receipt=receipt) else 'persistence_failed')
                             if result == 'reset':
                                 result = receipt['outcome']
@@ -72727,7 +73021,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait = sub.add_parser(
         "wait", help="Watch the story; stop when a choice is needed"
     )
-    p_wait.add_argument("--action-nonce", help="Observe an existing action without resubmitting it (unconfirmed: exit 3)")
+    p_wait.add_argument("--action-nonce", help="Check an action by nonce. If admission is uncertain, wait may resend the original request and run it for the first time (unconfirmed: exit 3).")
     p_wait.add_argument(
         "--timeout",
         type=float,
@@ -73410,7 +73704,7 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
         # its ready restoration. Do not resurrect it from the saved checkpoint.
         # state() already reconciled act evidence through _observe_instance.
         # A load in this same stream retains the nonce for observation only;
-        # replacing the instance or an unrelated reset clears it there.
+        # a new instance or unrelated reset retires it from automatic waits.
         session._delivered_input_results = []
         # What was shown still fences a label act; its numbered table belongs
         # to the earlier timeline and is not restored.
@@ -74860,7 +75154,7 @@ def _perform_wait(
             # (intra-package import stripped by build)
             pass
             # A note that only asks for the next wait ("No choice yet", "more
-            # story may still follow") is this command's own next round:
+            # story might come") is this command's own next round:
             # printed here it split the story it streams.
             strip_wait_again_notes(result)
         # Use the same renderer as emission: late receipts, timer notices and
@@ -75681,6 +75975,9 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
         _output(args, _dim("(no transcript events)"), {"events": [], "event_count": 0})
         return 0
 
+    # (intra-package import stripped by build)
+    pass
+    trimmed = bool(show_all or first_n) and history_trimmed(session)
     if args.json:
         # --first/--last count displayable rows, as text mode does, so receipts
         # cannot crowd story out of "the last N". --all and diag_events stay raw.
@@ -75697,6 +75994,8 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
         if _diag_events_enabled(args):
             data["diag_events"] = raw_events
             data["diag_event_count"] = len(raw_events)
+        if trimmed:
+            data["history_trimmed"] = True
         _output(args, data=data)
     else:
         # Text mode: filter to displayable events, then slice.
@@ -75715,6 +76014,8 @@ def cmd_history(args: argparse.Namespace, client_state: ClientState) -> int:
         else:
             displayable = displayable[-(last_n or 5) :]
 
+        if trimmed:
+            print(_dim(HISTORY_TRIMMED_NOTE))
         print("\n".join(fmt for _, _, fmt in displayable))
     return 0
 

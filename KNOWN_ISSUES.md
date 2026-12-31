@@ -40,6 +40,7 @@ This page lists known limitations and open issues in the current vnflight releas
 
 ## Timed choices
 
+- Real-time minigames (reflexes, aiming, timing a key press) are not supported. A mod for the game, or a person at the keyboard, can get past them.
 - Timers started from Python code rather than from a screen `timer` are not detected, so a decision is not held for them and they are not reported.
 - During a decision made with `show screen` plus a bare `pause` (rather than a menu, called screen or input), timers on that screen keep running, even with `timed_choices` set to `hold`.
 - A cosmetic repeating timer that shares its action object with a button whose `If()` has a Jump branch is held, and that Jump is listed as a possible timeout outcome. Separate action objects behave normally.

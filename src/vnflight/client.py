@@ -329,6 +329,14 @@ ENDED_GAME_MESSAGE = (" has ended, or never connected and its launch expired. To
                       "window it left open and launch it again, or ask the session that launched it.")
 
 
+def _command_never_admitted(code, reply, nonce):
+    """The timeline can retire before lookup (409) or before the resend (400)."""
+    return (code in (400, 409) and isinstance(reply, dict)
+            and reply.get("reason") == "command_replay_window_expired"
+            and reply.get("command_nonce") == nonce and reply.get("confirmed") is True
+            and reply.get("accepted") is False and reply.get("mutation_may_have_applied") is False)
+
+
 class BridgeClient(ActionDeliveryOwnership):
     """Stateful HTTP client for the vnflight bridge.
 
@@ -979,7 +987,10 @@ class BridgeClient(ActionDeliveryOwnership):
             if generic_nonce and ((answer[0] and answer[0] < 500) or (
                     answer[0] == 0 and isinstance(answer[1], dict)
                     and answer[1].get('request_not_sent') is True and prior is None)):
-                self._uncertain_command_submissions.pop(generic_nonce, None)
+                # Keep the original pins for repeat observations of a lost
+                # send even if its automatic resend proved non-admission.
+                if prior is None or not _command_never_admitted(answer[0], answer[1], generic_nonce):
+                    self._uncertain_command_submissions.pop(generic_nonce, None)
         except Exception as exc:
             if evidence is not None:
                 evidence.failure = exc
@@ -3913,6 +3924,10 @@ class BridgeClient(ActionDeliveryOwnership):
                     code, resp = self._post_continuation('/command', cmd, timeout=remaining)
             elif code == 200:
                 self._uncertain_command_submissions.pop(nonce, None)
+            # A timeline cutoff can still prove the original never arrived.
+            # Keep its envelope pinned so the same nonce cannot be resubmitted.
+            if _command_never_admitted(code, resp, nonce):
+                return _CommandSubmission(False, resp.get('error', 'Command was not admitted.'), response=resp)
             if (code != 200 and code < 500 and code != 0
                     and (resp or {}).get('reason') not in {
                         'command_retry_payload_mismatch', 'nonce_family_mismatch',
@@ -4320,6 +4335,7 @@ class BridgeClient(ActionDeliveryOwnership):
 
     def discard_rendered_action_transaction(
         self, action_nonce: str, *, action_id: object = None, timeout: float = 1.5,
+        live_screens: Any = None,
     ) -> WaitResult:
         """Drain a screen action already represented by an authoritative state.
 
@@ -4338,6 +4354,8 @@ class BridgeClient(ActionDeliveryOwnership):
         story is therefore preserved exactly like the semantic rows -- kept in
         the prefetch stash for the next wait when it is parked there, and
         returned on the receipt when the transaction still holds it.
+        *live_screens* names the screens that state shows: text told by a
+        screen that has closed since is kept the same way.
         """
         try:
             rendered_action_id = int(action_id or 0)
@@ -4345,7 +4363,7 @@ class BridgeClient(ActionDeliveryOwnership):
             rendered_action_id = 0
         if rendered_action_id > 0:
             remaining_prefetch, delivered_keys = partition_rendered_action_prefetch(
-                list(self._prefetched_events or []), rendered_action_id,
+                list(self._prefetched_events or []), rendered_action_id, live_screens,
             )
             self._retain_held_events(remaining_prefetch)
             self._record_delivered_action_events(delivered_keys)
@@ -4362,7 +4380,7 @@ class BridgeClient(ActionDeliveryOwnership):
         finally:
             if action_nonce in self._active_action_nonces:
                 self._retire_auto_action_nonce(action_nonce, "rendered_screen_state")
-        receipt.events = filter_rendered_action_receipt_events(receipt.events)
+        receipt.events = filter_rendered_action_receipt_events(receipt.events, live_screens)
         return receipt
 
     def command(

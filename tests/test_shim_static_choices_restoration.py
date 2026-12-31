@@ -406,7 +406,7 @@ def test_nvl_character_callback_claims_boundary_published_row_before_push():
     source = ast.unparse(callback)
 
     claim = "_vnf_claim_nvl_prepublished_callback_event(ev, who)"
-    assert source.index(claim) < source.index("_vnf_publish_story_event(ev, _fast_parent)")
+    assert source.index(claim) < source.index("_vnf_publish_story_event(ev, _fast_parent,")
     assert source.index(claim) < source.index(
         "_vnf_note_nvl_callback_event(ev, who)")
 

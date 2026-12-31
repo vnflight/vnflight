@@ -111,7 +111,7 @@ def mcp_peer(peer, directory, *, capabilities=None, bound=True, games_dir=None):
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()  # Only this fixture's Popen-owned subprocess.
-            process.wait(timeout=5)
+            process.wait(timeout=30)
         for reader in readers:
             reader.join(timeout=3)
             assert not reader.is_alive()

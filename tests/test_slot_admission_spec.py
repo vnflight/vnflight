@@ -82,6 +82,8 @@ def _slot(**overrides: Any) -> Any:
         _rewind_landings=OrderedDict(),
         _target_occurrences={},
         _command_replay_floor=1,
+        _command_timeline_floor=0,
+        _command_settings_floor=0,
         _command_replay_epoch=5,
         _back_epoch=3,
         _back_dispatch_serial=0,

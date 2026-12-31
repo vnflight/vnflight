@@ -70,8 +70,12 @@ ENGINE_FLOOR_MESSAGE = (
 # Drop a stuck nonce from automatic selection after this much time without
 # new story from the applied action. Explicit receipt lookups still work.
 _AUTO_ACTION_NONCE_MAX_AGE_SECONDS = 600.0
-UNCONFIRMED_ACTION_RETIREMENTS = frozenset({"outcome_unconfirmed", "age_cap", "unknown_streak"})
-PERSISTED_ACTION_RETIREMENTS = UNCONFIRMED_ACTION_RETIREMENTS | {"timeline_reset"}
+# After a timeline change the old receipt may still be read, but a missing
+# receipt must never authorize submitting that nonce against a new decision.
+UNCONFIRMED_ACTION_RETIREMENTS = frozenset({
+    "outcome_unconfirmed", "age_cap", "unknown_streak", "timeline_reset",
+})
+PERSISTED_ACTION_RETIREMENTS = UNCONFIRMED_ACTION_RETIREMENTS
 # ... and this many CONSECUTIVE unknown-nonce answers on the auto path drop it
 # too: a bridge that does not know the transaction will never resolve it.
 _AUTO_ACTION_NONCE_UNKNOWN_STREAK = 3
@@ -99,6 +103,11 @@ RENDERED_ACTION_SEMANTIC_TYPES = frozenset({
     "dialogue",
     "auto_skipped",
     "notification",
+    # What a person or the game's own timer did, told once.
+    "user_choice",
+    "timed_choice_elapsed",
+    "external_timeout",
+    "choices_filtered",
     # Endings and lifecycle facts are history, never panel content.
     "ending",
     "left_to_title",
@@ -939,7 +948,13 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
         changed = True
     if changed:
         clear_table(client)
-        old_cursor = client.cursor
+        # A read since a restart zeroes the cursor; the position it replaced
+        # waits for the next poll and is still what this client has read.
+        gap_cursor = getattr(client, "_reset_gap_cursor", None)
+        old_cursor = client.cursor or reset_read_position(
+            gap_cursor, getattr(client, "_reset_read_held_min", None)) or 0
+        # Zero can be a position too: rows were held, none of them shown.
+        position_known = old_cursor > 0 or bool(gap_cursor)
         prefetched_events = list(client._prefetched_events)
         delivered_action_events = set(client._delivered_action_events)
         actions = (
@@ -1046,7 +1061,7 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
             # A native/operator load keeps the event sequence, but changes
             # its timeline. Re-read from the bridge's atomic restoration
             # boundary; poll() passes only history rows before it.
-            client.cursor = min(old_cursor, boundary - 1) if old_cursor > 0 else boundary - 1
+            client.cursor = min(old_cursor, boundary - 1) if position_known else boundary - 1
             client._abandoned_story_floor = boundary
             preserve_actions = True
         else:
@@ -1079,6 +1094,11 @@ def decide_instance_rebind(client: Any, data: dict[str, Any]) -> Any:
             client._action_boundary_floor_by_nonce.update(actions[2])
             for name, records in continuations.items():
                 getattr(client, name).update(records)
+        else:
+            # reset_binding discarded the old payloads. Keep their nonces
+            # lookup-only even if the new bridge has no record of them.
+            for nonce in actions[0]:
+                client._retire_auto_action_nonce(nonce, "timeline_reset")
 
     client.instance_id = identity
     client._instance_reset_generation = generation
@@ -1187,7 +1207,15 @@ def compute_anomaly_key(anomaly: Any) -> tuple[Any, Any, str, str] | None:
     )
 
 
-def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any]], rendered_action_id: int) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+def closed_screen_text(event: Any, live_screens: Any) -> bool:
+    """Text a screen that is no longer shown told: sent once, and in no newer state."""
+    if live_screens is None or not isinstance(event, dict) or event.get("type") != "screen_text":
+        return False
+    screens = event.get("screens")
+    return bool(screens) and not set(map(str, screens)) <= set(map(str, live_screens))
+
+
+def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any]], rendered_action_id: int, live_screens: Any=None) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     """Separate semantic/other-action prefetch rows from discarded panel scrapes."""
     remaining_prefetch = []
     delivered_keys = []
@@ -1196,7 +1224,8 @@ def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any
             event_action_id = int(event.get("action_id", 0) or 0)
         except (AttributeError, TypeError, ValueError):
             event_action_id = 0
-        if event_action_id != rendered_action_id or event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES:
+        if (event_action_id != rendered_action_id or event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES
+                or closed_screen_text(event, live_screens)):
             remaining_prefetch.append(event)
             continue
         try:
@@ -1208,15 +1237,16 @@ def partition_rendered_action_prefetch(prefetched_events: Sequence[dict[str, Any
     return remaining_prefetch, delivered_keys
 
 
-def filter_rendered_action_receipt_events(events: Sequence[Any] | None) -> list[dict[str, Any]]:
-    """Keep only semantic story/history rows and late command corrections."""
+def filter_rendered_action_receipt_events(events: Sequence[Any] | None, live_screens: Any=None) -> list[dict[str, Any]]:
+    """Keep the rows the rendered state does not repeat, and late command corrections."""
     # A held late command correction ("Save was NOT written") was claimed
     # with the unowned prefetch; the act result shows it like any other read.
     return [
         event
         for event in (events or ())
         if isinstance(event, dict)
-        and (event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES or event.get("late_command_result"))
+        and (event.get("type") in RENDERED_ACTION_SEMANTIC_TYPES or event.get("late_command_result")
+             or closed_screen_text(event, live_screens))
     ]
 
 

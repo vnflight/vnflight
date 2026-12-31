@@ -20,6 +20,8 @@ _vnf_runtime.menu_serial = 0
 _vnf_runtime.active_menu_serial = None
 # Context references must never enter Ren'Py's rollback log or saves.
 _vnf_runtime.suspended_menus = _VNF_NATIVE_LIST_TYPE()
+# Each running menu wrapper's record, by its serial.
+_vnf_runtime.menu_records = _VNF_NATIVE_DICT_TYPE()
 
 def _vnf_suspended_menu_state(wrapper_active, context, serial, menu):
     """What a nested menu displaces and its owner's resume restores.
@@ -259,6 +261,11 @@ def _vnf_menu_label_forms(label):
         stripped = None
     return reading, tuple(form for form in (reading, stripped) if form is not None)
 
+def _vnf_menu_label_explains(shown, form):
+    """Whether a shown label is this form, perhaps behind a marker ("> ")."""
+    return shown.endswith(form) and not _vnf_bi_any(
+        ch.isalnum() for ch in shown[:len(shown) - len(form)])
+
 def _vnf_match_menu_rows(sources, candidates):
     """Delegated row identity, strongest proof first, always one-to-one.
 
@@ -304,9 +311,7 @@ def _vnf_match_menu_rows(sources, candidates):
             continue
         matches = [i for i, candidate_label in enumerate(candidate_labels) if candidate_label == shown]
         explained = _vnf_bi_sum(1 for _reading, forms in source_forms if _vnf_bi_any(
-            shown.endswith(form) and not _vnf_bi_any(
-                ch.isalnum() for ch in shown[:len(shown) - len(form)])
-            for form in forms))
+            _vnf_menu_label_explains(shown, form) for form in forms))
         if len(matches) == 1 and explained == 1:
             target = matches[0]
             try:
@@ -316,6 +321,42 @@ def _vnf_match_menu_rows(sources, candidates):
                 pass  # A custom equality operation is not reliable evidence.
     targets = tuple(result.values())
     return dict((source, target) for source, target in result.items() if targets.count(target) == 1)
+
+def _vnf_menu_opens_another(menu, items):
+    """Whether a menu call inside a game's own menu function is a new decision.
+
+    The function's own request stands for the one menu it delegates. A call
+    after that one returned (a confirmation, the next page), or one that draws
+    a row the request does not have ("More..."), is a menu of its own. A drawn
+    row is the request's only when one source row has both its value and its
+    label (see _vnf_menu_label_forms): pages and Yes/No reuse numbers, a
+    confirmation can say Yes with the value of No, and "Go back" is not "Go".
+    A row the renderer reworded ("1) North") is offered as it is drawn.
+    """
+    frame = menu.get("frame") or {}
+    if frame.get("split") or frame.get("delegated_return") is not None:
+        return True
+    sources = frame.get("items", ())
+    known = _vnf_match_menu_rows(sources, items).values()
+    rows = None
+    for position, (label, value) in enumerate(items):
+        if not label or value is None or position in known:
+            continue
+        if rows is None:
+            rows = [(form, _vnf_choice_return_value(row[1]))
+                    for row in sources if row[1] is not None
+                    for form in _vnf_menu_label_forms(row[0])[1]]
+        shown = _vnf_menu_label_forms(label)[0]
+        if shown is None:
+            continue
+        # The longest label names the row: "> ? Back" is "? Back", not "Back".
+        own = [row for row in rows if _vnf_menu_label_explains(shown, row[0])]
+        longest = _vnf_bi_max(len(form) for form, returns in own) if own else 0
+        raw = _vnf_choice_return_value(value)
+        if not _vnf_bi_any(len(form) == longest and _vnf_same_return_value(returns, raw)
+                           for form, returns in own):
+            return True
+    return False
 
 def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
     """
@@ -361,13 +402,27 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
             context = renpy.game.context()
         except Exception:
             context = None
-        if (_vnf_runtime._vnf_menu_wrapper_active
+        _delegating = (_vnf_runtime.menu_records.get(_vnf_runtime.active_menu_serial)
+            if (_vnf_runtime._vnf_menu_wrapper_active
+                and getattr(_vnf_runtime, "menu_context", context) is context) else None)
+        _split = _delegating is not None and _vnf_engine_entry(
+            _vnf_menu_opens_another, _delegating, items) is True
+        if _split:
+            _vnf_engine_entry(_delegating["split"])
+        elif (_vnf_runtime._vnf_menu_wrapper_active
                 and getattr(_vnf_runtime, "menu_context", context) is context):
             menu = _vnf_current_menu_context[0] or _vnf_autoskip.resolve_menu
             native = menu.get("native_input") if menu else None
             binding = _vnf_native_menu_screen_binding(original_fn, items, args, kwargs)
+            def delegated(result):
+                if _delegating is not None:
+                    # The rows drawn were the request's own, so this answers
+                    # it now: the function may say a line before it returns.
+                    _delegating["frame"]["delegated_return"] = (result,)
+                    _vnf_engine_entry(_delegating["split"])
+                return result
             if native is None:
-                return original_fn(items, *args, **kwargs)
+                return delegated(original_fn(items, *args, **kwargs))
             # A custom menu can delegate to SDK display_menu. Record the
             # actual renderer even though the outer wrapper owns publishing.
             # The reverse also matters: SDK nvl_menu can delegate to a
@@ -394,7 +449,8 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
                     previous = renpy.exports.get_screen(binding["screen"], layer=binding["layer"])
                     binding["previous_screen"] = _vnf_native_screen_displayable(previous)
                     binding["entered"] = True
-                return _vnf_call_native_menu(original_fn, items, args, kwargs, observed, source_items)
+                return delegated(_vnf_call_native_menu(
+                    original_fn, items, args, kwargs, observed, source_items))
             finally:
                 frame["sdk_renderer"] = previous_renderer
                 if menu.get("native_input") is observed:
@@ -406,7 +462,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
             getattr(_vnf_runtime, "menu_context", None),
             _vnf_runtime.active_menu_serial, _vnf_current_menu_context[0])
         timeline = _vnf_runtime.timeline_serial
-        if outer["wrapper_active"]:
+        if outer["wrapper_active"] and not _split:
             # Preserve the parent before entering a different context. Its
             # next interaction, not the child's return, restores the owner.
             if not _vnf_bi_any(saved[0]["serial"] == outer["serial"]
@@ -443,6 +499,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
                 _vnf_runtime._vnf_menu_wrapper_active = outer["wrapper_active"]
                 _vnf_runtime.menu_context = outer["context"]
                 _vnf_runtime.active_menu_serial = outer["serial"]
+            _vnf_runtime.menu_records.pop(serial, None)
             _vnf_runtime.suspended_menus[:] = [saved for saved in _vnf_runtime.suspended_menus
                 if saved[0]["serial"] != serial and saved[1] == _vnf_runtime.timeline_serial]
 
@@ -614,7 +671,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
 
         def _publish_menu(choices, value_map, choice_labels, _aug_pre_sets,
                           _aug_pre_resolve, late=False, strict=False):
-            if not _owns_menu() or request_scope.publication_refused:
+            if not _owns_menu() or request_scope.publication_refused or _frame.get("split"):
                 return None
             # Any menu that reaches this point (multi-choice, or loop
             # guard fallthrough) is NOT an auto-skip — clear the flag
@@ -966,6 +1023,96 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
         _published = _VNF_NATIVE_LIST_TYPE([None])
         _scheduled_skip = _VNF_NATIVE_LIST_TYPE([None])
 
+        def _report_menu_outcome(rv):
+            # The menu already consumed the setup. Receipt delivery
+            # (including callers without a nonce) cannot undo it.
+            _vnf_finish_choice_attempt(_vnf_request.choice_attempt, False,
+                                      resolution="resolved_elsewhere")
+            try:
+                _vnf_report_menu_outcome_for_pending_choice(_published[0]["value_map"], rv)
+            except Exception as _report_exc:
+                _vnf_request.action_nonce = None
+                _vnf_log(u"Pending choice report failed: {0}".format(_vnf_text(_report_exc)))
+
+        def _retire_published(reason=None):
+            _vnf_client.cancel_request_retry(_published[0]["wrapper_req"][0])
+            if _owns_menu(require_enabled=False):
+                _vnf_deferred_choice[0] = None
+                _vnf_pending_vis_check[0] = None
+                _vnf_current_menu_context[0] = None
+                if reason is None:
+                    _vnf_clear_active_request()
+                else:
+                    _vnf_clear_active_request(reason)
+
+        def _split_menu():
+            """Close this game function's own request before it returns.
+
+            Its delegated menu returned the answer, or it draws another menu
+            instead. Every later menu is published by its own wrapper call.
+            """
+            if _frame.get("split"):
+                return
+            _frame["split"] = True
+            returned = _frame.get("delegated_return")
+            if _published[0] is not None:
+                if returned is not None:
+                    _report_menu_outcome(returned[0])
+                _retire_published(None if returned is not None else
+                                  "The game's menu function shows other choices.")
+                published, _published[0] = _published[0], None
+                if returned is not None:
+                    _complete_menu(returned[0], published)
+                else:
+                    request_scope.finish(dict(type="choice_withdrawn", success=False,
+                        reason="The game's menu function shows other choices."))
+                    # The menu drawn instead is the restored interaction.
+                    _vnf_abandon_rewind_hold(getattr(request_scope, "rewind_hold", None))
+                    # Only the withdrawn request carried the narrated prompt.
+                    prompt = u"\n".join(_vnf_text(c["label"]) for c in published["choices"]
+                                        if c.get("caption") and c.get("label")
+                                        and "_native_choice_ordinal" not in c)
+                    if prompt:
+                        _vnf_client.push_event(_VNF_NATIVE_DICT_TYPE(
+                            type="narration", text=prompt, mode="adv", menu_caption=True))
+            else:
+                caption = _frame.pop("autoskip_caption", None)
+                if returned is not None:
+                    _vnf_flush_pending_menu_caption()
+                    if caption:
+                        _vnf_client.push_event(_VNF_NATIVE_DICT_TYPE(
+                            type="narration", text=caption, mode="adv", menu_caption=True))
+                    _note_unpublished_outcome(returned[0])
+                _frame.pop("autoskip_armed", None)
+                _frame["resolved_by"] = None
+            _vnf_autoskip.clear_resolve()
+
+        def _note_unpublished_outcome(rv):
+            if _frame["resolved_by"] == "auto_skip":
+                if _scheduled_skip[0] is not None:
+                    _vnf_client.push_event(_scheduled_skip[0])
+                # The shim's own pick of the only option is a choice made,
+                # like a pick through a published request.
+                note_choice = globals().get("_vnf_note_story_choice")
+                if callable(note_choice):
+                    note_choice()
+            elif _frame.get("autoskip_armed") and _frame.get("resolved_by") is None:
+                labels = [c["label"] for c in choices if c.get("index") in value_map
+                          and _returned_value_matches(value_map[c["index"]], rv)]
+                # A result matching no choice came from a timer, HUD or
+                # game code, not a human pick.
+                if labels:
+                    note_choice = globals().get("_vnf_note_story_choice")
+                    if callable(note_choice):
+                        note_choice()
+                    _vnf_client.push_event(dict(type="user_choice", label=(
+                        labels[0] if len(labels) == 1 else _vnf_text(rv)),
+                        resolved_by="user", timestamp=_vnf_time.time()))
+                _vnf_autoskip.last_label = None
+
+        _choice_menu["split"] = _split_menu
+        _vnf_runtime.menu_records[_menu_owner] = _choice_menu
+
         def _run_native_menu():
             try:
                 # The SDK creates a new native screen in display_menu.
@@ -1008,15 +1155,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
                 raise _menu_control
             else:
                 if _published[0] is not None and _owns_menu(require_enabled=False):
-                    # The menu already consumed the setup. Receipt delivery
-                    # (including callers without a nonce) cannot undo it.
-                    _vnf_finish_choice_attempt(_vnf_request.choice_attempt, False,
-                                              resolution="resolved_elsewhere")
-                    try:
-                        _vnf_report_menu_outcome_for_pending_choice(_published[0]["value_map"], rv)
-                    except Exception as _report_exc:
-                        _vnf_request.action_nonce = None
-                        _vnf_log(u"Pending choice report failed: {0}".format(_vnf_text(_report_exc)))
+                    _report_menu_outcome(rv)
             finally:
                 try:
                     _left_by = _frame.get("left_by")
@@ -1046,36 +1185,11 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
                 except Exception:
                     pass  # Diagnostics never replace the engine's control exception.
                 if _published[0] is not None:
-                    _vnf_client.cancel_request_retry(_published[0]["wrapper_req"][0])
-                    if _owns_menu(require_enabled=False):
-                        _vnf_deferred_choice[0] = None
-                        _vnf_pending_vis_check[0] = None
-                        _vnf_current_menu_context[0] = None
-                        _vnf_clear_active_request()
+                    _retire_published()
             if _published[0] is not None and _owns_menu(require_enabled=False):
                 _complete_menu(rv, _published[0])
-            elif _owns_menu(require_enabled=False) and _frame["resolved_by"] == "auto_skip":
-                if _scheduled_skip[0] is not None:
-                    _vnf_client.push_event(_scheduled_skip[0])
-                # The shim's own pick of the only option is a choice made,
-                # like a pick through a published request.
-                note_choice = globals().get("_vnf_note_story_choice")
-                if callable(note_choice):
-                    note_choice()
-            elif (_owns_menu(require_enabled=False) and _frame.get("autoskip_armed")
-                    and _frame.get("resolved_by") is None):
-                labels = [c["label"] for c in choices if c.get("index") in value_map
-                          and _returned_value_matches(value_map[c["index"]], rv)]
-                # A result matching no choice came from a timer, HUD or
-                # game code, not a human pick.
-                if labels:
-                    note_choice = globals().get("_vnf_note_story_choice")
-                    if callable(note_choice):
-                        note_choice()
-                    _vnf_client.push_event(dict(type="user_choice", label=(
-                        labels[0] if len(labels) == 1 else _vnf_text(rv)),
-                        resolved_by="user", timestamp=_vnf_time.time()))
-                _vnf_autoskip.last_label = None
+            elif _owns_menu(require_enabled=False):
+                _note_unpublished_outcome(rv)
             _vnf_last_dialogue_push[:] = [None, None, 0.0]
             return rv
 
@@ -1733,7 +1847,7 @@ def _vnf_input_after_draw():
         # raw argument again, or stringify a game-owned object.
         raw = scope.input_prompt
         try:
-            prompt = (_vnf_plain_text(_vnf_text(raw), allow=set())
+            prompt = (_vnf_plain_text(_vnf_text(raw), allow=set(), transforms=False)
                 if _vnf_bi_any(_vnf_bi_type(raw) is cls for cls in (_vnf_bi_type(""), _vnf_bi_type(u""), _vnf_bi_type(b""))) else "")
         except Exception:
             # A hidden raw prompt need not be valid Ren'Py markup. Its
@@ -2595,11 +2709,12 @@ def _vnf_periodic_vis_check():
         original_choices = pending["choices"]
         hidden = []
         hidden_indices = set(_positive_hidden)
+        hidden_indices.update(pending.get("unrendered", ()))
         for c in original_choices:
             if c.get("caption") or c.get("disabled"):
                 continue
             if _positive_only:
-                if c.get("index") in _positive_hidden:
+                if c.get("index") in hidden_indices:
                     hidden.append(c["label"])
                 continue
             # Captions can be translated, replaced, or drawn as images.
@@ -2669,6 +2784,23 @@ def _vnf_periodic_vis_check():
             new_value_map[_ni] = _ovm.get(_old_idx)
             new_labels.append(c["label"])
             _ni += 1
+
+        # The first periodic pass can run before the reversible ShowIf
+        # projection. Preserve the original bindings before renumbering,
+        # without reviving other choices the renderer omitted entirely.
+        if not _positive_only:
+            reversible = hidden_indices.intersection(_vnf_hidden_menu_indices(pending))
+            if not still_current():
+                return
+            if reversible:
+                original = _VNF_NATIVE_DICT_TYPE(pending["req_kwargs"])
+                original["interactions"] = _VNF_NATIVE_LIST_TYPE(_prior_rows)
+                owner["visibility_source"] = _VNF_NATIVE_DICT_TYPE(
+                    choices=original_choices, value_map=_ovm, req_kwargs=original,
+                    pre_sets=_VNF_NATIVE_DICT_TYPE(_vnf_runtime._vnf_choice_pre_sets),
+                    pre_resolve=_VNF_NATIVE_DICT_TYPE(_vnf_runtime._vnf_choice_pre_resolve_steps),
+                    unrendered=hidden_indices.difference(reversible))
+                owner["visibility_hidden"] = tuple(_vnf_bi_sorted(reversible))
 
         # Keep setup attached to the same choice through renumbering.
         if not still_current():

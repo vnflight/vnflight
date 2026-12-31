@@ -280,7 +280,7 @@ def make_model(version='8.5.2'):
         '_vnf_capture_action_binding', '_vnf_compare_action_binding_records', '_vnf_binding_reduce',
         '_vnf_binding_type_name', '_vnf_action_binding_fields', '_vnf_binding_container_kind',
         '_vnf_binding_uses_sdk_dict_equality', '_vnf_capture_binding_value', '_vnf_capture_binding_header',
-        '_vnf_binding_scalar_key', '_vnf_binding_value_assessment', '_vnf_capture_sdk_action_types',
+        '_vnf_binding_scalar_key', '_vnf_is_lasting_callable', '_vnf_is_c_method', '_vnf_names_another_callable', '_vnf_names_another_value', '_vnf_binding_value_assessment', '_vnf_capture_sdk_action_types',
         '_vnf_input_mask_current', '_vnf_reoffer_native_input',
         '_vnf_capture_input_privacy',
         '_vnf_input_blocked_by_modal', '_vnf_input_covering_modal', '_vnf_observation_tick',

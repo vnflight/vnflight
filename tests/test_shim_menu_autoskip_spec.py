@@ -1386,7 +1386,7 @@ def _sma_build_nested_menu_wrapper_env(exit_kind: str):
     ]
     parent_sets, parent_steps = {1: [("class", "mage")]}, {1: ["outer-step"]}
     runtime = NS(
-        _vnf_menu_wrapper_active=True, menu_context=outer_context, active_menu_serial=8,
+        _vnf_menu_wrapper_active=True, menu_context=outer_context, active_menu_serial=8, menu_records={},
         _vnf_current_interactions=parent_rows, _vnf_choice_pre_sets=parent_sets, _vnf_choice_pre_resolve_steps=parent_steps,
     )
     menu = dict(req_kwargs=dict(choices=["Outer"]), req_id="old", wrapper_req=["old"], value_map={1: "outer"}, choices=[{"label": "Outer"}])

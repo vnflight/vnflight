@@ -394,8 +394,8 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
 # ---------------------------------------------------------------------------
 
 
-def command_replay_window_matches(slot: Any, command: Mapping[str, Any]) -> bool:
-    """Whether *command*'s replay epoch falls within ``slot``'s unbroken admission window."""
+def _command_history_covers(slot: Any, command: Mapping[str, Any]) -> bool:
+    """Can absence from this slot's nonce history prove non-admission?"""
     return (
         command.get("instance_id") == slot.instance_id
         and type(command.get("reset_generation")) is int
@@ -403,6 +403,40 @@ def command_replay_window_matches(slot: Any, command: Mapping[str, Any]) -> bool
         and type(command.get("command_replay_epoch")) is int
         and slot._command_replay_floor <= command["command_replay_epoch"] <= slot._command_replay_epoch
     )
+
+
+# Playback settings belong to the running game, not to one of its timelines.
+SETTING_COMMANDS = frozenset({"set", "auto_advance_on", "auto_advance_off", "fast_forward_on", "fast_forward_off"})
+
+
+def command_replay_window_matches(slot: Any, command: Mapping[str, Any]) -> bool:
+    """Whether a command never received here may still be admitted.
+
+    A load may cross any timeline within the retained admission history. A
+    setting may cross only a game start, and only while no other setting
+    was accepted since: a launch sends its profile while the game is still
+    starting, but an old retry must not undo a newer choice.
+    """
+    if not _command_history_covers(slot, command):
+        return False
+    name = command.get("name")
+    if name == "load":
+        return True
+    epoch = command["command_replay_epoch"]
+    return epoch >= slot._command_timeline_floor or (name in SETTING_COMMANDS and epoch >= slot._command_settings_floor)
+
+
+def _expired_command_replay(slot: Any, command: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    # Called only for a missing nonce outside its replay window. Timeline
+    # retirement alone prevents a resend but does not erase admission evidence.
+    absent = _command_history_covers(slot, command)
+    fields = dict(reason="command_replay_window_expired", command_nonce=command.get("nonce"),
+                  confirmed=absent, outcome_unconfirmed=not absent, mutation_may_have_applied=not absent,
+                  pending=False, retry_safe=False, submission_attempted=False)
+    if absent:
+        fields.update(accepted=False, execution_applied=False, not_applied=True)
+        return "The command was never admitted. The timeline changed. Read state before acting again.", fields
+    return "Original command replay window expired; inspect state before deciding what to do next.", fields
 
 
 def _reject_load(ack: dict[str, Any], reason: str, message: str, nonce: Any, extra_ack: Mapping[str, Any] | None=None) -> tuple[Any, Any]:
@@ -588,17 +622,10 @@ def submit_generic_command(slot: Any, raw_command: Mapping[str, Any], *, now_mon
             return bool(prior_ok), str(prior_msg), nonce
 
     if "command_replay_epoch" in command and not command_replay_window_matches(slot, command):
+        message, fields = _expired_command_replay(slot, command)
         if ack is not None:
-            ack.update(
-                reason="command_replay_window_expired", command_nonce=nonce,
-                outcome_unconfirmed=True, mutation_may_have_applied=True, confirmed=False,
-                pending=False, retry_safe=False,
-            )
-        return (
-            False,
-            "Original command replay window expired; inspect state before deciding what to do next.",
-            nonce,
-        )
+            ack.update(fields)
+        return False, message, nonce
     slot_lifecycle = slot.lifecycle
     if slot_lifecycle == SlotLifecycle.CLOSED:
         if ack is not None:
@@ -691,6 +718,8 @@ def submit_generic_command(slot: Any, raw_command: Mapping[str, Any], *, now_mon
         return True, result_msg, None
 
     slot._command_replay_epoch += 1
+    if cmd_name in SETTING_COMMANDS:
+        slot._command_settings_floor = slot._command_replay_epoch
     nonce_record = {
         "signature": command_replay_signature(command), "result": (True, result_msg),
         "dispatched": False, "admission": slot._command_replay_epoch, "queued_at": now_mono,
@@ -795,7 +824,8 @@ def observe_generic_command(slot: Any, command: Mapping[str, Any]) -> Any:
                     "pending": False, "retry_safe": True, "submission_attempted": False,
                 },
             )
-        return unknown("command_replay_window_expired")
+        message, fields = _expired_command_replay(slot, command)
+        return False, message, fields
     elif "args" in command:
         return unknown(
             "save_retry_identity_unavailable"

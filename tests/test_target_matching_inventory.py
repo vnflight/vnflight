@@ -181,6 +181,24 @@ def test_shown_choice_forms_use_the_same_match_kinds(choices, target, expected):
     assert (match.matched or {}).get("display_label") == expected
 
 
+def test_numbered_duplicate_labels_require_consistent_identity():
+    rows = [dict(id=name, source="choice", display_label="Stay") for name in ("b", "a")]
+    printed = [dict(id=name, label="Stay", index=i) for i, name in enumerate(("a", "b"), 1)]
+
+    def match():
+        return resolve_with_shown_choices(
+            _resolve_label_interaction, "1: Stay", rows, [], printed=printed).matched
+
+    assert match() is rows[1]
+    rows[0]["choice_index"], rows[1]["choice_index"] = 1, 2
+    assert match() is None  # The ids and choice indices contradict each other.
+    for row in rows:
+        row.pop("choice_index")
+    for choice in printed:
+        choice.pop("id")
+    assert match() is None  # Array position alone cannot distinguish the two.
+
+
 def test_shown_annotation_is_exact_only_when_typed_whole():
     choices = [{"label": "Go left", "annotation": "friendly"}, "Restart"]
     assert _shown_match(choices, "Go left  (friendly)").exact

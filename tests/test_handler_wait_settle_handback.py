@@ -170,7 +170,7 @@ def test_empty_unsettled_nonce_wait_explains_scoped_retry(ctx, transaction, monk
     })
 
     rendered = render_tool_result_text(result)
-    assert "The transaction is still settling" in rendered
+    assert "The game is still working" in rendered
     assert 'wait(action_nonce="action-pending")' in rendered
     assert "(no new events)" not in rendered
 
@@ -195,7 +195,7 @@ def test_empty_admission_open_nonce_wait_points_to_current_scene(ctx):
     assert "no longer blocks new actions" in rendered
     assert "Use wait" in rendered
     assert "wait(action_nonce=" not in rendered
-    assert "still settling" not in rendered
+    assert "still working" not in rendered
 
 
 def test_failed_nonce_wait_surfaces_error_beside_visible_story(ctx):
@@ -759,7 +759,7 @@ def test_scoped_title_controls_are_current_state_on_every_wait(ctx):
     assert "Start" in first
     assert "Stream closed" not in first
     assert "Start" in second
-    assert "has not finished the action" in second
+    assert "Not ready for a choice yet" in second
 
     ctx.client.last_presentation = {"old": "presentation"}
     ctx.client.last_decision_state = {"old": "state"}

@@ -339,8 +339,8 @@ _TOOLS = [
             "by=\"label\" to say which you mean. "
             "By default, the tool waits for "
             "the next decision, up to 240 s total. Each new story line restarts a 20 s idle timer. "
-            "If an accepted action is still settling, "
-            "continue it with wait(action_nonce=...) using the returned nonce. "
+            "If the game is still working on an action, "
+            "continue with wait(action_nonce=...) using the returned nonce. "
             "A panel may cover the story menu. Close it using its displayed controls, "
             "then read state() before choosing from that menu."
         ),

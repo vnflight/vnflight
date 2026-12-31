@@ -120,6 +120,7 @@ from .act_settle_handlers import (
     _probe_act_resolution,
     _recover_failed_act_after_advance,
     _retry_failed_act_after_resync,
+    record_superseded_act,
     _settle_after_successful_act,
     _stop_bridge_unreachable_act,
 )
@@ -578,7 +579,13 @@ def _bind_numeric_act_target(ctx: HandlerContext, call: _ActCall) -> dict | None
             call.params,
         )
         if recovered is not None:
-            return recovered
+            if recovered.get("_recovered_after_advance"):
+                return recovered
+            bind_refusal = dict(bind_refusal or refusal(
+                "nothing_numbered",
+                "Did not act: nothing is numbered. Read state again.",
+            ))
+            _merge_newer_render(bind_refusal, recovered, keep_story=True, adopt_state=False)
     return bind_refusal
 
 
@@ -1276,13 +1283,7 @@ def _act_with_auto_retry(ctx: HandlerContext, params: dict) -> dict:
                                                 _retry_presented=frozen,
                                                 _request_selector=(params.get("target"), _act_target_mode(params))))
         if previous and isinstance(result, dict) and result.get("action_nonce"):
-            superseded = getattr(ctx.client, "_act_superseded", None)
-            if not isinstance(superseded, dict):
-                superseded = {}
-                ctx.client._act_superseded = superseded
-            superseded[previous] = result["action_nonce"]
-            while len(superseded) > 64:
-                superseded.pop(next(iter(superseded)))
+            record_superseded_act(ctx.client, previous, result["action_nonce"])
     if not attempts:
         return result
     if not isinstance(result, dict):
@@ -1482,14 +1483,19 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
         if operation != "drag" and nonce and callable(getattr(ctx.client, "action_transaction", None)):
             observed = ctx.client.action_transaction(
                 nonce, timeout=min(3.0, _remaining_act_result_timeout(params)))
+            # A missing receipt permits recovery of the original request only.
+            # Compare before resolving a different selector to the same row.
+            prior = observed if isinstance(observed, dict) else (
+                getattr(ctx.client, "_uncertain_act_commands", {}).get(nonce)
+                or getattr(ctx.client, "_accepted_act_commands", {}).get(nonce))
+            if prior is not None and prior.get("request_fingerprint") != request_fingerprint:
+                return refusal("nonce_payload_mismatch" if prior.get("request_fingerprint")
+                               else "nonce_payload_unavailable",
+                               "This nonce already names an action whose original selector does not "
+                               "match this request. Use {} to read that action's "
+                               "outcome; no replacement was submitted.".format(_wait_ref(nonce)),
+                               action_nonce=nonce)
             if isinstance(observed, dict):
-                if observed.get("request_fingerprint") != request_fingerprint:
-                    return refusal("nonce_payload_mismatch" if observed.get("request_fingerprint")
-                                   else "nonce_payload_unavailable",
-                                   "This nonce already names an action whose original selector does not "
-                                   "match this request. Use {} to read that action's "
-                                   "outcome; no replacement was submitted.".format(_wait_ref(nonce)),
-                                   action_nonce=nonce)
                 # The receipt owns the original action even after its menu is
                 # gone. Do not re-resolve a number or label on the new surface.
                 result = dict(observed)
@@ -1545,7 +1551,8 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
         for phase in phases:
             phase_refusal = phase(ctx, call)
             if (isinstance(phase_refusal, dict)
-                    and phase_refusal.get("reason") in ("stale_numbered_surface", "target_not_visible")
+                    and phase_refusal.get("reason") in (
+                        "stale_numbered_surface", "target_not_visible", "ambiguous_target")
                     and _live_decision_lead_up_unread(ctx, call)):
                 # The live decision's lead-up has rows the reader has not
                 # seen (the same fence state and label acts use): read them
@@ -1554,7 +1561,7 @@ def _handle_act_pipeline(ctx: HandlerContext, params: dict, *, operation: str = 
                     "unread_story",
                     "Did not act: unread story comes first. Call {} before choosing.".format(tool_ref("wait")),
                     **{key: phase_refusal[key] for key in
-                       ("_stale_numeric_act", "stale_details", "_target_not_visible_at_act")
+                       ("_stale_numeric_act", "_target_not_visible_at_act")
                        if key in phase_refusal})
             if phase_refusal is not None:
                 if phase_refusal.get("_act_not_submitted"):
@@ -1683,6 +1690,8 @@ def _recover_numeric_act_during_autoadvance(
     We intentionally do not forward the raw number to the shim here: during
     narration the live focus list may contain unrelated nav buttons. Instead,
     use the same post-advance recovery path a transient shim error would use.
+    Without a recovery, returns what its wait consumed for the caller's
+    refusal to carry, or None when it consumed nothing.
     """
     result = {
         "success": False,
@@ -1697,7 +1706,9 @@ def _recover_numeric_act_during_autoadvance(
         pre_state_sig,
         params,
     )
-    return recovered if recovered.get("_recovered_after_advance") else None
+    if recovered.get("_recovered_after_advance") or _consumed_delivery(recovered, snapshots=False):
+        return recovered
+    return None
 
 
 # Per-call refusal evidence: {"shown": table chosen from, "preread": surface

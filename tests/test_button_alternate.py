@@ -176,3 +176,58 @@ def test_sdk_right_click_runs_alternate_not_primary(version):
     exec(compile(ast.Module(body=[method], type_ignores=[]), 'SDK ' + version, 'exec'), native)
     assert native['event'](widget, NS(type=3), 0, 0, 0) == 'alternate'
     assert calls == ['alternate']
+
+
+@pytest.mark.parametrize("conflict", [None, "global", "keysym", "keymap", "press", "declined", "sibling"])
+def test_forwarding_button_uses_the_verified_alternate_mapping(conflict):
+    e, root, Return, publish = scenario()
+    ns = e.ns
+    r = ns["renpy"]
+    r.game.context().scene_lists = NS(focused=None)
+    r.display.focus.argument = None
+    r.display.core = NS(IgnoreEvent=type("IgnoreEvent", (Exception,), {}))
+    r.display.behavior.pygame = NS(MOUSEBUTTONDOWN=5, MOUSEBUTTONUP=6,
+        event=NS(Event=lambda kind, **kw: NS(type=kind, **kw)))
+    def mapped(ev, key):
+        if key == "button_select":
+            return ev.type == 6 and (ev.button == 1 or conflict == "global")
+        if key == "mouseup_3":
+            return ev.type == 6 and ev.button == 3
+        if key == "mousedown_3":
+            return ev.type == 5 and ev.button == 3
+        return ev.button == 3 and key == {5: "button_alternate_ignore", 6: "button_alternate"}[ev.type]
+    r.display.behavior.map_event = mapped
+    events = []
+    class ForwardingButton(type(root.child)):
+        def event(self, ev, x, y, st):
+            events.append((ev.type, ev.button))
+            if conflict == "declined":
+                return None
+            if (mapped(ev, self.keysym) or mapped(ev, "button_select")
+                    or any(mapped(ev, key) for key in self.keymap)):
+                return self.action()
+            if mapped(ev, "button_alternate"):
+                return self.alternate()
+    root.child.__class__ = ForwardingButton
+    root.child.action = Return("primary")
+    root.child.keysym = "mouseup_3" if conflict == "keysym" else None
+    root.child.keymap = {"mouseup_3": root.child.action} if conflict == "keymap" else {}
+    root.child.alternate_keysym = "mousedown_3" if conflict == "press" else None
+    ns["_vnf_button_event_overridden"] = lambda w: True
+    def root_event(ev, x, y, st):
+        if conflict == "sibling" and mapped(ev, "mouseup_3"):
+            return Return("sibling")()
+        result = root.child.event(ev, x, y, st)
+        if result is None and mapped(ev, "mouseup_3"):
+            return Return("game_menu")()
+        return result
+
+    ns["_vnf_click_root_target"] = lambda w, owner: (NS(event=root_event), NS(x=10, y=30, w=50, h=50, arg=None))
+    e.act(alternate_row(publish)["id"])
+    delivered = conflict in (None, "declined", "sibling")
+    assert events == ([(5, 3), (6, 3)] if delivered else [])
+    taken = conflict in (None, "sibling")
+    assert e.calls == (["inspect"] if taken else [])
+    assert e.p.events[-1]["success"] is taken
+    if conflict == "declined":
+        assert e.p.events[-1]["reason"] == "click_not_taken"

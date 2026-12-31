@@ -11,6 +11,15 @@ from vnflight.bridge import GameState
 from vnflight.client import BridgeClient
 
 
+def test_wait_help_discloses_possible_first_execution(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(["wait", "--help"])
+    assert exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "wait may resend the original request and run it for the first time" in help_text
+    assert "unconfirmed: exit 3" in help_text
+
+
 def _run_cli(game, monkeypatch, argv, entry):
     vf.set_text_interface("cli")
     monkeypatch.setattr(cli, "_make_session", lambda *_: game.client)

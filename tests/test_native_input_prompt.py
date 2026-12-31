@@ -594,3 +594,27 @@ def test_prompt_inside_native_viewport_uses_supported_sdk_module(module, kind):
     assert [row['prompt'] for row in p.published] == (['Raw'] if kind == 'custom' else ['Resolved'])
     assert p.published[0].get('prompt_unverified', False) is (kind == 'custom')
     assert not called
+
+
+def test_passive_hidden_prompt_does_not_run_game_text_callbacks():
+    from engine_visible_text import engine
+
+    def unexpected(*args):
+        pytest.fail('A hidden prompt invoked game text processing')
+
+    p = fixture()
+    model = engine('7.5.2')
+    model.config.custom_text_tags['style'] = unexpected
+    model.config.replace_text = unexpected
+    p.ns['_vnf_plain_text'] = load_shim_functions(
+        '_vnf_plain_text', namespace=dict(renpy=model))['_vnf_plain_text']
+
+    def native(prompt, **kwargs):
+        p.draw(prompt, observe=False)
+        p.r.exports.get_screen('input').children = []
+        p.ns['_vnf_input_after_draw']()
+        return 'saved'
+    p.ns['_vnf_original_input'] = native
+    p.ns['_vnf_input_wrapper']('Name for {style}unused{/style}?')
+    assert p.published[0]['prompt_unverified'] is True
+    assert p.published[0]['prompt'] == 'Name for unused?'

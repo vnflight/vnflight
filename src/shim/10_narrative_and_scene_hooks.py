@@ -311,7 +311,8 @@ def _vnf_apply_custom_text_tags(tokens):
     function = getattr(method, "__func__", getattr(method, "im_func", method))
     return function(None, tokens)
 
-def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, transforms=True):
+def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, transforms=True,
+                    dialogue_markup=None):
     value = _vnf_text(value)
     if tokens is not None:
         value = _vnf_text_tokens_markup(tokens, icon_labels=not dialogue)
@@ -332,6 +333,10 @@ def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, 
                     raise
                 raw_tokens = [(support.TEXT, value)]
             value = _vnf_text_tokens_markup(_vnf_apply_custom_text_tags(raw_tokens), icon_labels=not dialogue)
+    if dialogue_markup is not None:
+        # Keep the actual post-substitution, post-transform markup for the
+        # fast boundary. Running a game's tag callbacks twice is unsafe.
+        dialogue_markup.append(value)
     if safe or bool(getattr(getattr(renpy, "config", None), "safe_text", False)):
         # Native safe text draws an unknown tag's CONTENT as literal text
         # (without braces). Use the engine's own tag registry/tokenizer,
@@ -369,7 +374,9 @@ def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, 
                 return match.group(3)
             return u"" if match.group(2) == u"{image=}" else match.group(2)
         value = _vnf_alt_re.sub(r"(\{\{)|(\{image=[^{}]*\})\{alt\}(.*?)\{/alt\}", _alt_label, value)
-    if _vnf_bi_any("{" + tag in value for tag in ("alt", "rt", "art")):
+    if (_vnf_bi_any("{" + tag in value for tag in ("alt", "rt", "art"))
+            # Ren'Py 8.2+ reads U+3010 word U+FF5C reading U+3011 as ruby too.
+            or getattr(getattr(renpy, "config", None), "lenticular_bracket_ruby", False) and u"\u3010" in value):
         # Use native tokens: escaped braces are literal text, and hidden
         # spans may contain nested formatting or other hidden spans.
         support = renpy.text.textsupport
@@ -477,13 +484,13 @@ def _vnf_player_visible_text(value):
 def _vnf_label_list(values):
     return ", ".join(u"'{}'".format(_vnf_text(value)) for value in values)
 
-def _vnf_clean_event_text(value):
+def _vnf_clean_event_text(value, dialogue_markup=None):
     """Resolve substitutions and tags before path-specific trimming."""
     _raw = _vnf_stringify(value)
     if _raw is None:
         return ""
     return _vnf_plain_text(
-        _vnf_substitute(_raw), allow=set(), dialogue=True)
+        _vnf_substitute(_raw), allow=set(), dialogue=True, dialogue_markup=dialogue_markup)
 
 def _vnf_character_raw_name_state(who):
     """Resolve the engine's speaker value, still containing text markup."""
@@ -566,6 +573,20 @@ def _vnf_extend_scope():
         return scope
     return None
 
+def _vnf_say_recorded(node):
+    """Whether this Say left its own line in the store as extend's base.
+
+    A speaker with record_say False (extend itself, a game's aside) speaks
+    without replacing _last_say_what. _last_say_who proves nothing here: a
+    switch to or from NVL mode replaces it before the line is displayed."""
+    if getattr(node, "who_fast", False):  # A plain name: looking it up runs nothing.
+        if not _vnf_stored_field(renpy.ast.eval_who(node.who, True), "record_say", True):
+            return False
+    store = renpy.store
+    absent = object()
+    own, recorded = getattr(store, "_last_raw_what", absent), getattr(store, "_last_say_what", absent)
+    return not (_vnf_is_plain_value(own) and _vnf_is_plain_value(recorded) and own != recorded)
+
 def _vnf_story_extension_delta(old, new, prefix="", suffix=""):
     """Prove an append inside the engine's known text decoration."""
     if not old or not old.startswith(prefix) or not new.startswith(prefix):
@@ -620,10 +641,6 @@ def _vnf_fast_continuation_parent(raw, text, speaker, mode):
     raw = _vnf_text(raw) if raw is not None else u""
     if mode != "adv" or "{fast" not in raw or _vnf_extend_scope() is not None:
         return None
-    support = renpy.text.textsupport
-    if not _vnf_bi_any(kind == support.TAG and value == "fast"
-                       for kind, value in support.tokenize(raw)):
-        return None
     previous = getattr(_vnf_runtime, "last_story", None)
     if not previous or previous[0] != _vnf_runtime.timeline_serial:
         return None
@@ -635,9 +652,27 @@ def _vnf_fast_continuation_parent(raw, text, speaker, mode):
     if (prefix, suffix) != (parent.get("text_prefix", ""), parent.get("text_suffix", "")):
         return None
     delta = _vnf_story_extension_delta(parent.get("text"), text, prefix, suffix)
-    # A second identical say is its own occurrence. Preserve the idiom
-    # that redraws the same words around a sprite change with {fast}.
-    if delta is None or (not delta and not parent.get("_visual_change")):
+    if delta is None:
+        return None
+    # A sprite change can redraw a non-waiting line. Once the player
+    # advanced it or saw a menu, the same words count as another say.
+    if not delta and (not parent.get("_visual_change")
+            or parent.get("_redraw_menu_serial") != getattr(_vnf_runtime, "menu_serial", 0)):
+        return None
+    # Intake already clipped {done} and expanded custom tags. The last
+    # fast tag must be exactly at the end of the visible base. A longer
+    # instant line like "Nobody came.{fast}" does not continue "No".
+    support = renpy.text.textsupport
+    tokens = list(support.tokenize(raw))
+    cut = None
+    for index, (kind, value) in enumerate(tokens):
+        if kind == support.TAG and value == "fast":
+            cut = index
+    if cut is None:
+        return None
+    visible = _vnf_plain_text(u"", allow=[], dialogue=True, tokens=tokens[:cut])
+    base = parent["text"][:-len(suffix)] if suffix else parent["text"]
+    if visible != base:
         return None
     return parent
 
@@ -670,7 +705,7 @@ def _vnf_story_edit_metadata(event, fast_parent=None, allow_edit=True):
             if delta is not None:
                 event["append_text"] = delta
 
-def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None):
+def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None, redraw_menu_serial=None):
     """Metadata failure may lose an edit hint, never the spoken line."""
     if nvl_entry is None:
         serial = (getattr(_vnf_runtime, "say_owner", None) or {}).get("serial")
@@ -690,6 +725,7 @@ def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None):
         previous = getattr(_vnf_runtime, "last_story", None)
         if previous and previous[1].get("story_id") == event.get("extends"):
             previous[1]["_say_serial"] = serial
+            previous[1]["_redraw_menu_serial"] = redraw_menu_serial
             if fast_parent is not None:
                 previous[1].pop("_visual_change", None)
         return
@@ -697,7 +733,8 @@ def _vnf_publish_story_event(event, fast_parent=None, nvl_entry=None):
     if event.get("story_id"):
         # This records what the player saw, not the mutable native history.
         # The formatter verifies both identity and text before replacing it.
-        _vnf_runtime.last_story = (_vnf_runtime.timeline_serial, _VNF_NATIVE_DICT_TYPE(event, _say_serial=serial))
+        _vnf_runtime.last_story = (_vnf_runtime.timeline_serial, _VNF_NATIVE_DICT_TYPE(
+            event, _say_serial=serial, _redraw_menu_serial=redraw_menu_serial))
         # Visual order follows displayed lines across title boundaries.
         # A load explicitly clears this identity with its abandoned story.
         _vnf_client._visual_last_story_id = event["story_id"]
@@ -758,7 +795,8 @@ def _vnf_wrap_extend(original):
         # statements likewise have no row. Keep the visual anchor intact,
         # but never attach their continuation to an earlier occurrence.
         if parent is not None and (not parent.get("text") or
-                parent.get("_say_serial") != getattr(_vnf_runtime, "say_serial", None)):
+                parent.get("_say_serial") != getattr(_vnf_runtime, "say_serial", None)
+                or not getattr(_vnf_runtime, "say_scripted", True)):
             parent = None
         state["previous"] = getattr(_vnf_runtime, "extend_scope", None)
         state["scope"] = _VNF_NATIVE_DICT_TYPE(context=context, timeline=timeline,
@@ -798,6 +836,25 @@ def _vnf_wrap_display_say(original, public_name="renpy.display_say"):
             state["hold"] = _vnf_claim_rewind_hold()
         serial = getattr(_vnf_runtime, "say_serial", 0) + 1
         _vnf_runtime.say_serial = serial
+        # A Python Character call displays a line without replacing the
+        # scripted _last_say_what used by extend. It cannot be its base,
+        # even when the two strings or their speakers happen to match. A
+        # nested context shares _last_say_what, so its line can be the base.
+        context = renpy.game.context()
+        _vnf_runtime.say_scripted = False
+        try:
+            # A Python call to extend also updates _last_say_what. Only its
+            # own replacement say can carry ownership into the next extend.
+            extending = _vnf_extend_scope()
+            extending = extending is not None and not extending.get("consumed")
+            node = renpy.game.script.lookup(context.current)
+            if (isinstance(node, renpy.ast.Say) and (extending or _vnf_say_recorded(node))
+                    or extending and state["previous_owner"] is None):
+                _vnf_runtime.say_scripted = True
+        except _VNF_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            pass  # An unknown statement cannot establish an extend parent.
         _vnf_claim_nvl_row_say(who, what, serial)
         state["owner"] = _vnf_runtime.say_owner = _VNF_NATIVE_DICT_TYPE(
             serial=serial, context=renpy.game.context(), interactive=bool(interactive),
@@ -1111,15 +1168,17 @@ def _vnf_character_callback(event, interact, **kwargs):
             who = None
 
     # Resolve who to a display name.
+    what = _vnf_text(what)
+    dialogue_markup = []
     if _display_payload is not None:
         # Character.prefix_suffix already interpolated both values.
         # Repeating substitution would turn literal [[name] into data.
         who_name = (_vnf_plain_text(_vnf_text(who), allow=[])
                     if who is not None else None)
-        clean_what = _vnf_plain_text(_vnf_text(what), allow=[], dialogue=True)
+        clean_what = _vnf_plain_text(what, allow=[], dialogue=True, dialogue_markup=dialogue_markup)
     else:
         who_name = _vnf_character_display_name(who)
-        clean_what = _vnf_clean_event_text(what)
+        clean_what = _vnf_clean_event_text(what, dialogue_markup=dialogue_markup)
     if not who_name and who is not None:
         who_name = _vnf_alt_speaker_name(
             who if _display_payload is not None else getattr(who, "name", None))
@@ -1178,7 +1237,8 @@ def _vnf_character_callback(event, interact, **kwargs):
     if _delta is None:
         try:
             _fast_parent = _vnf_fast_continuation_parent(
-                what, clean_what, _vnf_stringify(who_name) if who_name else None,
+                dialogue_markup[0] if dialogue_markup else None, clean_what,
+                _vnf_stringify(who_name) if who_name else None,
                 "nvl" if is_nvl else "adv")
         except _VNF_CONTROL_EXCEPTIONS:
             raise
@@ -1270,7 +1330,18 @@ def _vnf_character_callback(event, interact, **kwargs):
     if _menu_caption:
         _vnf_stage_menu_caption(ev)
     else:
-        _vnf_publish_story_event(ev, _fast_parent)
+        _redraw_menu_serial = None
+        if not is_nvl:
+            try:
+                # The engine handles escaped tags and {fast} cancelling
+                # an earlier {nw}. Failure to parse keeps both lines.
+                if not interact or ("{nw" in what and renpy.character.DialogueTextTags(what).no_wait):
+                    _redraw_menu_serial = getattr(_vnf_runtime, "menu_serial", 0)
+            except _VNF_CONTROL_EXCEPTIONS:
+                raise
+            except Exception:
+                pass
+        _vnf_publish_story_event(ev, _fast_parent, redraw_menu_serial=_redraw_menu_serial)
         if (not is_nvl and ev.get("story_id") and ev.get("append_text") != ""
                 and _owner is not None
                 and _owner["context"] is renpy.game.context()):
@@ -2897,7 +2968,7 @@ def _vnf_observe_visual(kind, args, kwargs):
         _vnf_client.push_event(dict(type="scene", layer=layer))
         _vnf_log("scene cleared: " + _vnf_text(layer))
 
-def _vnf_layer_caption_text(shown):
+def _vnf_layer_caption_text(shown, hidden=None):
     """Read positively identified native Text without resolving it again.
 
     Missing images also materialize as Text. Require a direct native Text
@@ -2913,17 +2984,27 @@ def _vnf_layer_caption_text(shown):
         getattr(transform_api, "ATLTransform", None)) if cls is not None)
     def native_transform(value):
         return _vnf_bi_any(_vnf_bi_type(value) is cls for cls in transform_types)
+    transparent = False
     node, seen = shown, set()
     while node is not None and _vnf_bi_id(node) not in seen and len(seen) < 32:
         seen.add(_vnf_bi_id(node))
         if _vnf_bi_type(node) is text_type:
             if getattr(node, "mask", None) is not None:
                 return None
+            if transparent:
+                if hidden is not None:
+                    hidden.append(True)
+                return None
             pieces = node.text if _vnf_is_list(node.text) else [node.text]
             return _vnf_plain_text("".join(part for part in pieces
                 if isinstance(part, basestring)), allow=set(),
                 tokens=_vnf_rendered_text_tokens(node)) or None
         if native_transform(node):
+            # An ATL transform has default opacity until the engine first
+            # evaluates it. Do not execute it just to inspect a caption.
+            transparent = transparent or _vnf_transform_hides_text(node) or (
+                _vnf_bi_type(node) is getattr(transform_api, "ATLTransform", None)
+                and getattr(node, "active", None) is False)
             # Read the current native child only. Do not render/update ATL
             # or invoke a game subclass's child property to discover text.
             node = node.child
@@ -3000,7 +3081,7 @@ def _vnf_layer_caption_snapshot():
                 rows.append(((layer, tag), text))
     return rows
 
-def _vnf_observe_layer_text(args, kwargs, kind="show"):
+def _vnf_observe_layer_text(args, kwargs, kind="show", nested_shows=()):
     """Observe successful lifetime changes and publish each caption once."""
     # The restored scene can rebuild before the first say or menu
     # reports the rollback. Its captions are not new story on the
@@ -3010,24 +3091,46 @@ def _vnf_observe_layer_text(args, kwargs, kind="show"):
         return
     scenes = renpy.game.context().scene_lists
     state = _vnf_layer_caption_state()
+    # A None baseline holds only a tag, never hidden content. Watch the
+    # current displayable until its first visible draw or removal.
+    if kind == "draw":
+        for key, previous in list(state.items()):
+            if previous is None:
+                _vnf_publish_layer_caption(scenes, key, state)
+        return
     # Custom hide/scene callbacks can be no-ops. Retire only captions
     # actually absent or replaced after the native operation succeeds.
     for key, previous in list(state.items()):
-        if _vnf_layer_caption_text(scenes.get_displayable_by_tag(*key)) != previous:
+        shown = scenes.get_displayable_by_tag(*key)
+        if shown is None or (previous is not None and _vnf_layer_caption_text(shown) != previous):
             del state[key]
     if kind != "show":
         return
-    name = args[0] if args else kwargs.get("name")
-    parts = name.split() if isinstance(name, basestring) else name
-    if not parts:
-        return
-    tag = (args[5] if len(args) > 5 else kwargs.get("tag")) or parts[0]
-    layer = args[2] if len(args) > 2 else kwargs.get("layer")
+    # A config.show hook may show another tag as well as delegating
+    # the original show. Read each tag once, from the final scene.
     default_layer = getattr(renpy.exports, "default_layer", None)
-    layer = default_layer(layer, tag) if default_layer else (layer or "master")
-    clean_text = _vnf_layer_caption_text(scenes.get_displayable_by_tag(layer, tag))
-    key = (layer, tag)
-    if clean_text and state.get(key) != clean_text:
+    seen = set()
+    for args, kwargs in [(args, kwargs)] + list(nested_shows):
+        name = args[0] if args else kwargs.get("name")
+        parts = name.split() if isinstance(name, basestring) else name
+        if not parts:
+            continue
+        tag = (args[5] if len(args) > 5 else kwargs.get("tag")) or parts[0]
+        layer = args[2] if len(args) > 2 else kwargs.get("layer")
+        layer = default_layer(layer, tag) if default_layer else (layer or "master")
+        key = (layer, tag)
+        if key not in seen:
+            seen.add(key)
+            _vnf_publish_layer_caption(scenes, key, state)
+
+def _vnf_publish_layer_caption(scenes, key, state):
+    hidden = []
+    clean_text = _vnf_layer_caption_text(scenes.get_displayable_by_tag(*key), hidden)
+    if hidden:
+        state[key] = None
+    elif not clean_text:
+        state.pop(key, None)
+    elif state.get(key) != clean_text:
         event = dict(type="narration", text=clean_text,
             source="text_overlay", story_id=_vnf_uuid_module.uuid4().hex)
         item = _vnf_client.push_event(event, return_item=True)
@@ -3047,15 +3150,20 @@ def _vnf_call_visual(kind, original, args, kwargs):
     if active is None:
         active = _VNF_NATIVE_LIST_TYPE()
         _vnf_runtime.visual_hook_stack = active
-    outer = kind not in active
-    active.append(kind)
+    nested_shows = _vnf_bi_next((calls for op, calls in active if op == kind), None)
+    outer = nested_shows is None
+    if outer:
+        nested_shows = _VNF_NATIVE_LIST_TYPE()
+    active.append((kind, nested_shows))
     try:
         if outer:
             _vnf_engine_entry(_vnf_observe_visual, kind, args, kwargs)
         # The game's original runs outside the observation boundary.
         result = original(*args, **kwargs)
         if outer:
-            _vnf_engine_entry(_vnf_observe_layer_text, args, kwargs, kind)
+            _vnf_engine_entry(_vnf_observe_layer_text, args, kwargs, kind, nested_shows)
+        elif kind == "show":
+            nested_shows.append((args, kwargs))
         if outer and (kind in ("show", "scene") or
                 (kind == "hide" and getattr(vnf_player, "see_visuals", False))):
             _vnf_engine_entry(_vnf_request_screenshot, "scene_change")

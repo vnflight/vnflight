@@ -232,3 +232,43 @@ def test_text_and_button_follow_native_opacity_bytes(version, tags, visible):
     for text.dirty in (True, False):
         assert scrape(ns, text)["texts"] == [expected]
         assert scrape(ns, button)["buttons"][0]["label"] == expected
+
+
+@pytest.mark.parametrize("kind", ["replacement", "tag"])
+def test_fast_prefix_uses_the_same_transformed_tokens_once(kind):
+    callback, rows = _character_callback_env(_FakeSayNode(), None, None)
+    ns = callback.__globals__
+    runtime = ns["_vnf_runtime"]
+    native = engine("8.5.2")
+    ns["renpy"].text, ns["renpy"].config = native.text, native.config
+    ns["renpy"].character = native.character
+    if kind == "tag":
+        calls = redactor(native)
+        base = "{redact}source{/redact}"
+    else:
+        calls = []
+        def replace(text):
+            if "source" in text:
+                calls.append(text)
+            return text.replace("source", "REDACTED")
+        native.config.replace_text = replace
+        base = "source"
+    for text in (base, base + "{fast} again"):
+        runtime.display_say_payload = (None, text)
+        callback("begin", True, type="adv")
+    assert [row["text"] for row in rows] == ["REDACTED", "REDACTED again"]
+    assert len(calls) == 2
+    assert rows[-1]["extends"] == rows[0]["story_id"]
+    assert rows[-1]["append_text"] == " again"
+
+
+def test_non_ascii_bytes_keep_the_no_wait_redraw_marker():
+    callback, rows = _character_callback_env(_FakeSayNode(), None, None)
+    ns = callback.__globals__
+    runtime = ns["_vnf_runtime"]
+    native = engine("7.5.2")
+    ns["renpy"].text, ns["renpy"].character = native.text, native.character
+    runtime.display_say_payload = (None, b"Caf\xc3\xa9{nw}")
+    callback("begin", True, type="adv")
+    assert rows[0]["text"] == "Caf\u00e9"
+    assert runtime.last_story[1]["_redraw_menu_serial"] == 0

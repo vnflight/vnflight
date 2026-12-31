@@ -224,6 +224,18 @@ def control_label_word_char(char):
     return not control_label_spaceless(char) and control_label_letter(char)
 
 
+def control_label_splits_number(text, index, end):
+    """Whether text[index:end] starts or ends inside a longer number:
+    "Buy 1" in "Buy 10", "Pay 1" in "Pay 1,000 gold" or "Pay 1 000 gold".
+    A space or an apostrophe joins only a group of three digits."""
+    import re
+    return bool(
+        re.match(r"(?u)\d", text[end - 1]) and re.match(r"(?u)[.,]?\d|[ ']\d{3}(?!\d)", text[end:])
+        or re.match(r"(?u)\d", text[index]) and (
+            re.search(r"(?u)\d[.,]?$", text[:index])
+            or re.search(r"(?u)\d[ ']$", text[:index]) and re.match(r"(?u)\d{3}(?!\d)", text[index:])))
+
+
 def control_label_match_kind(text, part, inside):
     """How part matches text: 0 a whole-word prefix, 1 whole words later in
     the text, 2 a prefix ending mid-word, 3 later words ending mid-word; None
@@ -233,7 +245,8 @@ def control_label_match_kind(text, part, inside):
     "I stalk the deer.", and "Take a rest" outranks "Restart the
     day", while act("Foggy Lake") still finds "[map: Foggy Lake - 45m]" and
     act("Rest") alone still finds "Restart chapter". A part that begins or
-    ends with punctuation names its own boundary there. A part of 2-3
+    ends with punctuation names its own boundary there. A part never splits
+    a number: "Buy 1" is not "Buy 10". A part of 2-3
     characters matches only when it holds Hangul or a script without spaces
     (a Korean or CJK word), and only whole: in scripts without spaces that
     means the label's start or a segment set off by spaces or punctuation.
@@ -253,7 +266,8 @@ def control_label_match_kind(text, part, inside):
         end = index + len(part)
         if not (joins and index and control_label_word_char(text[index - 1])) and not (
                 short and index and (control_label_letter(text[index - 1])
-                                     or end < len(text) and control_label_letter(text[end]))):
+                                     or end < len(text) and control_label_letter(text[end]))) and not (
+                control_label_splits_number(text, index, end)):
             whole = not (ends and end < len(text) and control_label_word_char(text[end]))
             kind = (0 if whole else 2) + (1 if index else 0)
             if whole or not short:

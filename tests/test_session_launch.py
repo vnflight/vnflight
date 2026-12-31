@@ -21,7 +21,8 @@ from vnflight.shim_schema import SHIM_PROTOCOL_VERSION
 
 def test_empty_pointer_environment_is_unset(launch_fixture, monkeypatch):
     monkeypatch.setenv('VNFLIGHT_MOVE_HOST_POINTER', '')
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
 
 
 @pytest.mark.parametrize('store', [False, True])
@@ -30,7 +31,8 @@ def test_launch_carries_operator_pointer_opt_out(launch_fixture, monkeypatch, st
     monkeypatch.setenv('VNFLIGHT_MOVE_HOST_POINTER', '0')
     if store:
         fx.game['launch_cmd'] = 'steam://run/fixture'
-    assert fx.launch()[0]
+    launched, message, _slot = fx.launch()
+    assert launched, message
     if store:
         payload = json.loads((fx.install / 'game/vnflight_launch.json').read_text(encoding='utf-8'))
         assert payload['move_host_pointer'] is False
@@ -161,7 +163,7 @@ def launch_fixture(running_bridge, tmp_path, monkeypatch, sleepers):
                     # This fixture launched only the tracked sleeper, not a store child.
                     if getattr(fixture, "process", None) and fixture.process.poll() is None:
                         fixture.process.kill()
-                        fixture.process.wait(timeout=5)
+                        fixture.process.wait(timeout=30)
                     from vnflight.launch_execution import release_plan
                     release_plan(runtime, identity, cleanup_confirmed=True)
                 session_runtime.stop_reservation(runtime, identity, quit_wait=0)
@@ -213,7 +215,8 @@ def test_posix_store_opener_never_becomes_owned_game(launch_fixture, monkeypatch
         assert 'VNFLIGHT_SHIM_TOKEN' not in kwargs['environment']
         return native_spawn(argv, **kwargs)
     monkeypatch.setattr(lib, '_launch_subprocess', opener)
-    assert fx.launch()[0]
+    launched, message, _slot = fx.launch()
+    assert launched, message
     assert captured == [None]
     assert fx.runtime.selected()[1]['process']['pid'] == fx.process.pid  # registration only
 
@@ -237,7 +240,8 @@ def test_replace_stops_only_own_recorded_process(launch_fixture, sleepers):
 def test_failed_pre_spawn_replacement_preserves_the_right_selection(launch_fixture, monkeypatch, outcome):
     from vnflight import launch_execution
     fx = launch_fixture
-    assert fx.launch()[0]
+    launched, message, _slot = fx.launch()
+    assert launched, message
     old_id, old_record = fx.runtime.selected()
     old_process = fx.process
     assert fx.runtime.client().free_slot(old_record['slot_id'])[0]
@@ -293,7 +297,8 @@ def test_replacement_isolates_an_old_inflight_read_and_checkpoint(launch_fixture
     """
     import threading
     from vnflight import cli
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     runtime = launch_fixture.runtime
     old = runtime.client()
     old_slot = old.credential.binding.slot_id
@@ -318,7 +323,8 @@ def test_replacement_isolates_an_old_inflight_read_and_checkpoint(launch_fixture
     worker.start()
     try:
         assert entered.wait(10), errors
-        assert launch_fixture.launch()[0]
+        launched, message, _slot = launch_fixture.launch()
+        assert launched, message
         successor = runtime.client()
         assert successor.credential.binding.slot_id > old_slot
         successor.cursor = 73
@@ -391,10 +397,12 @@ def test_registration_failure_is_reported_before_timeout_even_with_ready_state(l
 
 def test_stop_by_game_is_repeatable_after_relaunches(launch_fixture):
     fx = launch_fixture
-    assert fx.launch()[0]
+    launched, message, _slot = fx.launch()
+    assert launched, message
     first_id, _ = fx.runtime.selected()
     first_process = fx.process
-    assert fx.launch()[0]
+    launched, message, _slot = fx.launch()
+    assert launched, message
     second_id, second = fx.runtime.selected()
     second_process = fx.process
     assert first_id != second_id and first_process.poll() is not None
@@ -423,7 +431,8 @@ def test_invalid_timeout_refuses_before_reserve_or_spawn(launch_fixture, timeout
 
 
 def test_replacement_preflights_all_ownership_before_stopping_any_game(launch_fixture, sleepers):
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     owned = launch_fixture.process
     foreign_process = sleepers()
     foreign = provision(launch_fixture.server, "fixture", game_pid=foreign_process.pid)
@@ -516,7 +525,8 @@ def test_isolated_environment_handoff_avoids_shared_launch_file_and_parent_crede
 
 def test_connection_result_persists_continuation_but_not_secrets(launch_fixture):
     diagnostics = {}
-    assert launch_fixture.launch(diagnostics=diagnostics)[0]
+    launched, message, _slot = launch_fixture.launch(diagnostics=diagnostics)
+    assert launched, message
     assert diagnostics["connected_after_s"] >= 0
     assert diagnostics["session_file"] == str(launch_fixture.runtime.path)
     continuation = Path(launch_fixture.runtime.data_dir).parent / "continuation" / ".vnflight_state.json"
@@ -542,7 +552,8 @@ def test_alias_uses_canonical_game_identity_before_reserving(launch_fixture, mon
 
 def test_direct_executable_can_register_using_environment_without_install_lookup(launch_fixture, monkeypatch):
     monkeypatch.setattr(lib, "_find_game_install_path", lambda *a: None)
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     assert not (launch_fixture.install / "game" / "vnflight_launch.json").exists()
     assert "launch_file" not in launch_fixture.runtime.selected()[1]
 
@@ -581,7 +592,8 @@ def test_rejected_launch_mode_preserves_the_connected_game(launch_fixture, monke
 
 
 def test_store_preflight_refuses_before_teardown(launch_fixture, monkeypatch):
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     previous = launch_fixture.process
     launch_fixture.game["launch_cmd"] = "steam://run/fixture"
     monkeypatch.setattr(lib, "_probe_launch_file_writable", lambda *a: "Cannot write store handshake")
@@ -597,7 +609,8 @@ def test_a_replacement_target_windows_cannot_start_leaves_the_running_game(launc
     # game was stopped, then Windows refused the spawn (error 216).
     from vnflight import launch_isolation
     monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', True)  # The Windows rule, on any host.
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     previous = launch_fixture.process
     (launch_fixture.install / 'fixture.exe').write_text('fixture, not an exe', encoding='utf-8')
     ok, message, slot = launch_fixture.launch()
@@ -616,7 +629,8 @@ def test_a_replacement_target_posix_cannot_execute_leaves_the_running_game(
     # resolved file for its execute permission before anything is stopped.
     from vnflight import launch_isolation
     monkeypatch.setattr(launch_isolation, '_WINDOWS_PATHS', False)  # The POSIX rule, on any host.
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     previous = launch_fixture.process
     if os.name == 'nt':  # Windows grants every file X_OK; ask its POSIX mode instead.
         monkeypatch.setattr(launch_isolation, '_posix_executable', lambda path: bool(mode & 0o100))
@@ -646,7 +660,8 @@ def test_a_real_program_with_an_unusual_suffix_replaces_the_running_game(launch_
     # game.bin, is admitted (on Windows by the real check), and replaces
     # the running game.
     import shutil
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     previous = launch_fixture.process
     program = launch_fixture.install / 'game.bin'
     shutil.copyfile(sys.executable, program)
@@ -681,7 +696,8 @@ def test_a_bare_name_found_through_pathext_is_judged_by_the_file_found(launch_fi
         lookup = shutil.which
         monkeypatch.setattr(shutil, 'which', lambda name, *a, **kw: (
             str(program) if name == 'testgame' else lookup(name, *a, **kw)))
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     previous = launch_fixture.process
     launch_fixture.game.update(launch_cmd='testgame', handoff='environment')
     ok, message, slot = launch_fixture.launch()
@@ -699,7 +715,8 @@ def test_a_bare_name_found_through_pathext_is_judged_by_the_file_found(launch_fi
 def test_ready_claim_does_not_consult_old_registration_rejection(launch_fixture, monkeypatch):
     monkeypatch.setattr(BridgeClient, "registration_rejection",
         lambda *a, **kw: pytest.fail("Confirmed exact claim must supersede earlier diagnostic"))
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
 
 
 def test_failure_receipt_arriving_during_ready_read_is_not_hidden(launch_fixture, monkeypatch):
@@ -728,7 +745,8 @@ def test_store_timeout_keeps_claim_intent_without_guessing_a_stale_shim(launch_f
 
 
 def test_bridge_loss_before_replacement_leaves_owned_game_alone(launch_fixture, monkeypatch):
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     previous = launch_fixture.process
     monkeypatch.setattr(session_runtime, "probe_bridge", lambda *a, **kw: None)
     with pytest.raises(CredentialError, match="binding changed"):
@@ -796,11 +814,12 @@ def test_cleanup_lost_reservation_acceptance(launch_fixture, monkeypatch, accept
 
 
 def test_relaunch_after_own_game_crashes_keeps_foreign_game(launch_fixture, sleepers):
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     dead = launch_fixture.process
     old_id, _ = launch_fixture.runtime.selected()
     dead.kill()
-    dead.wait(timeout=5)
+    dead.wait(timeout=30)
     other = sleepers()
     foreign = provision(launch_fixture.server, "fixture", game_pid=other.pid)
     ok, message, slot = launch_fixture.launch()
@@ -812,7 +831,8 @@ def test_relaunch_after_own_game_crashes_keeps_foreign_game(launch_fixture, slee
 
 def test_relaunch_retires_two_owned_reservations_only(launch_fixture, sleepers):
     from vnflight.process_ownership import read_owned_process
-    assert launch_fixture.launch()[0]
+    launched, message, _slot = launch_fixture.launch()
+    assert launched, message
     first = launch_fixture.process
     first_id, _ = launch_fixture.runtime.selected()
     second, outsider = sleepers(), sleepers()

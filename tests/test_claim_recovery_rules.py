@@ -32,7 +32,7 @@ def test_crashed_game_reclaimed_while_creator_remains_alive(tmp_path, monkeypatc
         game = read_owned_process(child.pid)
     finally:
         child.terminate()
-        child.wait(timeout=5)
+        child.wait(timeout=30)
     path = tmp_path/'claims'/('a'*64+'.json')
     with claims.session_lock(claims._claim_lock()):
         claims._write_claim(path, dict(version=1, phase='running', creator=read_owned_process(os.getpid()),

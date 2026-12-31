@@ -242,11 +242,11 @@ Declare only screens whose timers you verified cannot end or change a decision
 (for example: with `timed_choices` set to `real_time`, the decision stays put
 while they fire). Every other timer on screen during a decision is still held.
 Registrations reset on shim reload. Under the default `auto` policy only timers
-whose action can end the decision (Jump/Call/Return) and one-shot timers with an
-unreadable game callback are held, so an exemption matters for those and for
-games run with `hold`. A repeating `Function(...)` poll (a music quantizer) is
-background polling under `auto` and needs no exemption; the held-line check
-reads timers by the same rule.
+whose action can end the decision (Jump/Call/Return), one-shot timers with an
+unreadable game callback, and repeating game callbacks whose code names a jump,
+call or return are held, so an exemption matters for those and for games run
+with `hold`. Any other repeating `Function(...)` poll (a music quantizer) is
+background polling under `auto` and needs no exemption.
 
 `_vnf_expect_text_after(target, seconds)` declares a decision surface whose
 text comes a moment after its controls: a game that draws the controls in one

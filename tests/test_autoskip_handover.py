@@ -996,3 +996,44 @@ def test_observers_propagate_native_control_transfers(where):
         ns.update(_vnf_timed_metadata=transfer, _VNF_CONTROL_EXCEPTIONS=(Transfer,))
         with pytest.raises(Transfer):
             p.render()
+
+
+@pytest.mark.parametrize("outcome", ["decline", "allow", "no_target", "auto"])
+def test_choice_cannot_bypass_custom_button_event(outcome):
+    from test_shim_static import exec_shim_nodes
+    p = pipeline()
+    ns = p.ns
+    ns["vnf_player"].auto_skip_single_choice = outcome == "auto"
+    exec_shim_nodes(shim_nodes("_vnf_button_event_overridden", "_vnf_begin_observation",
+        "_vnf_observation_max_duration", "_vnf_resolve_act_interaction", "_vnf_cmd_act",
+        "_vnf_act_decision_is_current"), ns)
+    ns["renpy"].display.behavior = NS(Button=Button)
+    ns["_vnf_runtime"].native_button_event = ns["_vnf_key_function"](lambda self, *args: None)
+    events = []
+
+    class ConfirmButton(Button):
+        def event(self, *args):
+            events.append("click")
+            return 0 if outcome == "allow" else None
+
+    ns["_vnf_click_root_target"] = lambda w, owner: None if outcome == "no_target" else (w, None)
+    ns["_vnf_click_through_root"] = lambda w, target: (True, True, w.event())
+
+    def native(items):
+        p.render()
+        p.screens["nvl"].children[0].__class__ = ConfirmButton
+        p.render()
+        p.env["now"] = 12
+        if outcome == "auto":
+            ns["_vnf_periodic_auto_resolve"]()
+        else:
+            ns["_vnf_cmd_act"]("act", dict(id="1", nonce="select"))
+            ns["_vnf_finish_observation"]()
+        return 0
+
+    try:
+        p.run(native)
+        assert events == (["click"] if outcome in ("allow", "decline") else [])
+        assert p.ends == ([0] if outcome == "allow" else [])
+    finally:
+        p.bridge._durability.close()

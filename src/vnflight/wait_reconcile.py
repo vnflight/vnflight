@@ -18,7 +18,7 @@ import hashlib
 import json
 
 from .act_resolution import _numbered_choice_labels
-from .act_settle import _mark_act_story_continues
+from .act_settle import _mark_act_story_continues, NEXT_STEP_NOTES
 from .action_outcome import action_outcome, transaction_lookup_evidence
 from .delivery_ownership import (_PREFETCH_BOOKKEEPING_EVENT_TYPES, row_shown_in_story_order)
 from .format import (
@@ -49,6 +49,7 @@ from .shim_schema import (
     transport_health,
 )
 from .target_matching import match_control_label
+from .wait_format import WITHHELD_ROWS_KEY
 
 
 # ---------------------------------------------------------------------------
@@ -180,10 +181,7 @@ def _normalize_terminal_act_result(result: dict[str, Any]) -> None:
     result["success"] = False
     warning = result.get("warning")
     if isinstance(warning, str) and warning.startswith((
-        "The choice resolved,", "The action was accepted, but its result is still settling.",
-        "Available output is shown.",
-        "The successor menu is visible, but the prior action is still settling.",
-        "The transaction is still settling.",
+        *NEXT_STEP_NOTES, "Available output is shown.",
         "The action was submitted, but execution is not confirmed.",
     )):
         result.pop("warning", None)
@@ -1503,7 +1501,7 @@ def _adopt_render(result: dict[str, Any], wait_result: dict[str, Any], *, merge_
         "command_results", "command_result_note", "overlay_note", "buttons", "_buttons_categorized",
         "controls", "brief", "stream_closed", "process", "endings", "lifecycle", "_footer", "_data",
         "_pending_raw", "_title_boundary", "_foreign_action_boundary", _OVERLAY_DELIVERIES_KEY,
-        _SCREEN_TEXT_BEFORE_STORY_KEY, _STORY_RENDER_SECTIONS_KEY,
+        _SCREEN_TEXT_BEFORE_STORY_KEY, _STORY_RENDER_SECTIONS_KEY, WITHHELD_ROWS_KEY,
     )
     # The newer render's screen is adopted whole (format.SCREEN_FIELDS).
     keys += tuple(key for key in SCREEN_FIELDS if key not in keys)
@@ -1568,7 +1566,21 @@ def _adopt_render_keeping_story(result: dict[str, Any], wait_result: dict[str, A
     """Adopt a newer render's screen after the story already delivered
     (_merge_newer_render, keep_story=True). Also records it as ``result["wait"]``."""
     previous_sections = _complete_story_sections(result)
+    # JSON shows a called screen's text as the screen only. Once another
+    # screen replaces it, that text is story: it was read once (a chapter card).
+    # New text on the same screen (a clock) closes nothing, and a read that
+    # does not name its screens decides nothing, unless the game has ended.
+    newer_data = wait_result.get("_data") or {}
+    live = newer_data.get("_live_prompt_screens")
+    if live is None and any(source.get(key) for source in (wait_result, newer_data)
+                            for key in ("stream_closed", "_closure_pending", "_title_boundary")):
+        live = ()
+    withheld = list(result.get(WITHHELD_ROWS_KEY) or ())
+    closed = [row for row in withheld if live is not None
+              and not set(map(str, row.get("_screen_tags") or ())) & set(map(str, live))]
+    still_shown = [row for row in withheld if row not in closed]
     if _active_overlay_snapshot_replaces_previous(result, wait_result):
+        closed = []
         # Blocking overlays are current-state snapshots, not occurrences. A
         # settle chain can observe the same LOG/KIT panel several times; only
         # explicitly identified historical rows are additive across those
@@ -1605,7 +1617,7 @@ def _adopt_render_keeping_story(result: dict[str, Any], wait_result: dict[str, A
         data = wait_result.get("_data")
         if isinstance(data, dict) and data.get("story"):
             wait_result["_data"] = {**data, "story": []}
-    previous_story = list(result.get("_story_rows", result.get("story")) or [])
+    previous_story = list(result.get("_story_rows", result.get("story")) or []) + closed
     previous_deliveries = _overlay_delivery_records(result)
     story_deliveries = [record for record in previous_deliveries if record.get("channel") == "story"]
     result[_OVERLAY_DELIVERIES_KEY] = [
@@ -1615,6 +1627,11 @@ def _adopt_render_keeping_story(result: dict[str, Any], wait_result: dict[str, A
     ]
     result["wait"] = wait_result
     _adopt_render(result, wait_result, merge_status=False)
+    if still_shown:
+        # Read again without its event: the row is still owed when it closes.
+        newer_rows = list(result.get(WITHHELD_ROWS_KEY) or ())
+        texts = {row.get("text") for row in newer_rows}
+        result[WITHHELD_ROWS_KEY] = [row for row in still_shown if row.get("text") not in texts] + newer_rows
     # Status events are occurrences just like story text. A follow-up state
     # render often carries the successor menu/footer but no event batch; it
     # must not erase a stats/inventory update already delivered by the

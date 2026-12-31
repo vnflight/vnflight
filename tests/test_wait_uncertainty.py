@@ -63,7 +63,7 @@ def test_lost_action_verdict_and_current_decision_share_one_wait(
     assert result["transaction"]["pending"] is False
     assert result["outcome_unconfirmed"] is True
     assert "unconfirmed" in result["warning"].lower()
-    assert "state" in result["warning"] and "still settling" not in result["warning"]
+    assert "state" in result["warning"] and "still working" not in result["warning"]
     shown = json.dumps(result) if frontend == "cli" else render_tool_result_text(result)
     assert "unconfirmed" in shown.lower()
     if not explicit:
@@ -93,7 +93,7 @@ def test_lookup_failure_remains_an_unconfirmed_action(agent_sessions, monkeypatc
     assert result["action_nonce"] == nonce
     assert result["outcome_unconfirmed"] is True
     assert result["error"]
-    assert "still settling" not in result.get("warning", "")
+    assert "still working" not in result.get("warning", "")
     assert action_exit_code(result) == 3
 
 
@@ -168,7 +168,7 @@ def test_zero_budget_retired_wait_keeps_terminal_guidance(agent_sessions, monkey
     result = json.loads(capsys.readouterr().out)
     assert result["action_nonce"] == nonce
     assert result["transaction"]["pending"] is False
-    assert "state" in result["warning"] and "still settling" not in result["warning"]
+    assert "state" in result["warning"] and "still working" not in result["warning"]
 
 
 def test_interruption_keeps_the_failed_lookup_evidence(agent_sessions, monkeypatch):
@@ -244,7 +244,7 @@ def test_retired_occurrence_survives_cli_persistence(agent_sessions, monkeypatch
     assert action_exit_code(result) == 3
     assert result["action_nonce"] == "known"
     assert result["transaction"]["pending"] is False
-    assert "state" in result["warning"] and "still settling" not in result["warning"]
+    assert "state" in result["warning"] and "still working" not in result["warning"]
 
 
 @pytest.mark.parametrize("state", ["accepted", "settled"])
@@ -271,4 +271,4 @@ def test_event_callback_exit_uses_the_same_occurrence_evidence(state):
     assert action_exit_code(result) == (0 if state == "settled" else 3)
     if state == "accepted":
         assert result["transaction"]["pending"] is False
-        assert "state" in result["warning"] and "still settling" not in result["warning"]
+        assert "state" in result["warning"] and "still working" not in result["warning"]

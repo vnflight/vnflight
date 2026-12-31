@@ -628,7 +628,7 @@ def test_cr6_locks_session_lock_orig_sfl(tmp_path, monkeypatch):
         mp.setattr(c, "_session_file_lock", swap_on_close)
         assert prune_session_lock(p_rep) is False
 
-    # 4. _replace_private_file retry (2 failures succeed, 5 failures fail cleanly), directory sync non-retry, corrupt/binding/principal immutability
+    # 4. _replace_private_file retry (2 failures succeed, 11 failures fail cleanly), directory sync non-retry, corrupt/binding/principal immutability
     p_mut = tmp_path / "mut.json"
     with pytest.raises(FileNotFoundError):
         load_session(p_mut)
@@ -636,7 +636,7 @@ def test_cr6_locks_session_lock_orig_sfl(tmp_path, monkeypatch):
         update_session(p_mut, lambda _v: None)
     update_session(p_mut, lambda _v: None, initial=new_session(_binding()))
 
-    for fail_n in (2, 5):
+    for fail_n in (2, 11):
         real_rep = os.replace
         cnt = [0]
         r_sleeps: list[float] = []
@@ -650,10 +650,10 @@ def test_cr6_locks_session_lock_orig_sfl(tmp_path, monkeypatch):
         before_b = p_mut.read_bytes()
         with monkeypatch.context() as mp:
             mp.setattr(c.os, "replace", flaky)
-            if fail_n == 5:
+            if fail_n == 11:
                 with pytest.raises(PermissionError):
                     update_session(p_mut, lambda v: v.update(launcher_token="x"), sleep=r_sleeps.append)
-                assert p_mut.read_bytes() == before_b and len(r_sleeps) == 4
+                assert p_mut.read_bytes() == before_b and len(r_sleeps) == 10 and sum(r_sleeps) < 5
             else:
                 update_session(p_mut, lambda v: v.update(launcher_token="recovered"), sleep=r_sleeps.append)
                 assert load_session(p_mut)["launcher_token"] == "recovered" and r_sleeps == [0.05, 0.1]
@@ -1164,7 +1164,7 @@ def test_cs_launch_executable_resolution_windows_junction(tmp_path: Path, monkey
                 for ch in kids:
                     if ch.poll() is None:
                         ch.kill()
-                    ch.wait(timeout=10)
+                    ch.wait(timeout=30)
                 os.rmdir(eng)
 
     cap_popen: list[Any] = []
@@ -2266,7 +2266,7 @@ def test_cs_unicode_ids_live_child_liveness_and_win_wait_handles(tmp_path: Path,
             assert proc_own.runtime_process_state([uni_root]) == "alive"
         finally:
             p_child.terminate()
-            p_child.wait(timeout=5)
+            p_child.wait(timeout=30)
         assert proc_own.runtime_process_state([uni_root]) == "dead"
 
         waits_seen: list[int] = []
@@ -2333,7 +2333,7 @@ def test_cs_win_exit_races_and_posix_proc_census_scoping(tmp_path: Path, monkeyp
             finally:
                 if live_c.poll() is None:
                     live_c.kill()
-                live_c.wait(timeout=5)
+                live_c.wait(timeout=30)
                 live_c.stdin.close()
 
     for cmdline, uid, exe, expected in ((b"", 1000, PermissionError(), "dead"), (b"root-service\0", 0, PermissionError(), "dead"), (b"game\0", 1000, PermissionError(), "unknown"), (b"game\0", 1000, FileNotFoundError(), "dead"), (b"game\0", 1000, "native", "alive")):

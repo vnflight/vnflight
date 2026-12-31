@@ -49,7 +49,7 @@ def test_real_private_bridge_retries_a_port_taken_by_an_unrelated_listener(tmp_p
         for child in children:
             if child.poll() is None:
                 child.terminate()
-            child.wait(5)
+            child.wait(30)
         if runtime is not None:
             session_runtime.cleanup_private_runtime(runtime, record)
         other.shutdown(); other.server_close(); worker.join(3)

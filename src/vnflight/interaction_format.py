@@ -1193,9 +1193,23 @@ def _printed_choice_lines(printed: list) -> dict:
             continue
         # The bare line, and the whole line as printed with its decoration.
         shown = [label] + ([label + choice_line_suffix(choice)] if choice_line_suffix(choice) else [])
-        lines.setdefault(_shown_label_key(label), []).append(
-            [u"%d%s %s" % (number, mark, text) for text in shown for mark in (":", ".")])
+        forms = [u"%d%s %s" % (number, mark, text) for text in shown for mark in (":", ".")]
+        lines.setdefault(_shown_label_key(label), []).append((choice, forms))
     return lines
+
+
+def _same_numbered_choice(choice: dict, row: dict) -> bool:
+    """Resolve a repeated label only when the available identities agree."""
+    cid = choice.get("id")
+    index = row.get("choice_index", row.get("index"))
+    if cid is not None and row.get("id") != cid:
+        return False
+    if index is not None and (type(index) is not int or index != choice["index"]):
+        return False
+    if choice.get("annotation") and row.get("annotation"):
+        if _shown_label_key(choice["annotation"]) != _shown_label_key(row["annotation"]):
+            return False
+    return cid is not None or index is not None
 
 
 def resolve_with_shown_choices(resolve, target: str, interactions: list, choices: list,
@@ -1208,8 +1222,8 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
     already knows it), so a same-label sibling's note never names it.
     ``printed`` holds the reply's numbered choice rows: "2: Go right" and
     "2. Go right" name the choice row printed there, whole only (like an
-    id). Same-label rows pair with their lines in order; when the counts
-    differ every such row takes every line, so the line ties and refuses.
+    id). Same-label rows need a unique binding for each line. Interaction
+    order is not evidence of which numbered option the player saw.
     """
     names = shown_choice_aliases(choices)
     lines = _printed_choice_lines(printed)
@@ -1218,12 +1232,21 @@ def resolve_with_shown_choices(resolve, target: str, interactions: list, choices
         row.get("type") == "choice" and row.get("source") not in ("button", "screen"))
     numbered = {}
     for label_key, label_lines in lines.items():
-        rows = [row for row in interactions or [] if is_choice(row) and key(row) == label_key]
-        if len(rows) == len(label_lines):
-            numbered.update((id(row), forms) for row, forms in zip(rows, label_lines))
+        rows = [row for row in interactions or [] if is_choice(row) and key(row) == label_key
+                and not item_is_disabled(row) and not row.get("caption")]
+        if len(rows) != len(label_lines):
+            continue
+        if len(rows) == 1:
+            numbered[id(rows[0])] = label_lines[0][1]
+            continue
+        bindings = {}
+        for choice, forms in label_lines:
+            matches = [row for row in rows if _same_numbered_choice(choice, row)]
+            if len(matches) != 1 or id(matches[0]) in bindings:
+                break
+            bindings[id(matches[0])] = forms
         else:
-            every = [form for forms in label_lines for form in forms]
-            numbered.update((id(row), every) for row in rows)
+            numbered.update(bindings)
     originals, pool = {}, []
     for row in interactions or []:
         extra = names.get(key(row)) if names and not row.get("annotation") else None

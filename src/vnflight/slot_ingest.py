@@ -21,7 +21,7 @@ from .admission_outcome import SlotLifecycle
 from .decision import decision_target_key
 from .diagnostics import diagnostic
 from .input_contract import INPUT_PROMPT_CHANGED, input_prompt_identity, public_input_record
-from .slot_admission import decision_timeline
+from .slot_admission import SETTING_COMMANDS, decision_timeline
 from .overlay import align_row_provenance, passive_rows_delta
 from .reservations import ReservationError
 from .shim_schema import TRANSPORT_HEALTH, drag_result_error, shim_payload_error
@@ -1592,7 +1592,7 @@ def cancel_queued_commands(slot: Any, reason: str, cause_nonce: str | None=None)
             and accepted.get("dispatched")
         ):
             continue
-        if reason == "game_started" and qname in ("set", "auto_advance_on", "auto_advance_off"):
+        if reason == "game_started" and qname in SETTING_COMMANDS:
             continue
         prior = latest.get(nonce)
         if (prior is not None and not prior.get("execution_pending")) or (

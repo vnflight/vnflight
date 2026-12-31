@@ -82,3 +82,26 @@ def test_unavailable_oldest_archive_does_not_pin_later_verified_journals(tmp_pat
     # The unreadable archive stays recoverable; the others are bounded.
     assert slot in recovered.transaction_archives
     assert len(recovered.transaction_archives) <= 3, sorted(recovered.transaction_archives)
+
+
+def test_restart_with_delayed_prune_grants_recovery_to_newest_archives(tmp_path):
+    import json
+    count = SlotManager._MAX_TRANSACTION_ARCHIVES + 1
+    with (tmp_path / "transaction_archives.jsonl").open("w", encoding="utf-8") as index:
+        for slot in range(1, count + 1):
+            journal = tmp_path / f"transactions_{slot}.jsonl"
+            seal = f"seal-{slot}"
+            journal.write_text(json.dumps(dict(journal_type="act_transaction_seal", seal_id=seal))
+                               + "\n", encoding="utf-8")
+            index.write(json.dumps(dict(slot_id=slot, seal_id=seal, game_id="owned", game_pid=1,
+                bridge_launch_id="old", game_launch_id=f"game-{slot}", journal_path=str(journal),
+                token_hash=hashlib.sha256(f"slot-{slot}".encode()).hexdigest(), timestamp=slot)) + "\n")
+    manager = manager_at(tmp_path, "new")
+    assert manager.get_transaction_archive(1) is not None
+    assert manager.get_transaction_archive(count) is not None
+    manager._prune_transaction_archives()
+    assert sorted(manager.transaction_archives) == list(range(2, count + 1))
+    for slot in manager.transaction_archives:
+        route = f"/{slot}/transaction?bridge_launch_id=old&game_launch_id=game-{slot}"
+        access = manager.authority.authorize("GET", route, [("X-Slot-Token", f"slot-{slot}")])
+        assert access.historical and access.slot_id == slot

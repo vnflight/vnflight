@@ -358,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait = sub.add_parser(
         "wait", help="Watch the story; stop when a choice is needed"
     )
-    p_wait.add_argument("--action-nonce", help="Observe an existing action without resubmitting it (unconfirmed: exit 3)")
+    p_wait.add_argument("--action-nonce", help="Check an action by nonce. If admission is uncertain, wait may resend the original request and run it for the first time (unconfirmed: exit 3).")
     p_wait.add_argument(
         "--timeout",
         type=float,

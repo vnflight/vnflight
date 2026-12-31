@@ -362,10 +362,17 @@ def _shim_fingerprint(path: Path) -> str:
     translation — so a byte hash reports "drifted" for files that are identical
     code. What we care about is whether the game is running the same SOURCE.
     """
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    for delay in (0.1, 0.3, 0.6, None):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            break
+        except PermissionError:
+            # A scanner's brief hold is not a modified shim.
+            if delay is None:
+                return ""
+            time.sleep(delay)
+        except OSError:
+            return ""
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 

@@ -266,3 +266,46 @@ def test_restored_hidden_choices_keep_original_native_actions(target, expected_v
         return expected_value
 
     assert e.ns['_vnf_make_menu_wrapper'](native)(e.items) == expected_value
+
+
+@pytest.mark.parametrize("order", [None, [0, 1]])
+def test_first_visibility_pass_restores_choice_identity_and_setup(order):
+    from test_visible_action_scrape import ShowIf
+
+    e = menu_engine(("North", "South", "West"))
+    ns = e.ns
+    exec_shim_nodes(shim_nodes("_vnf_periodic_vis_check"), ns)
+    ns["vnf_player"].filter_hidden_choices = True
+    ns["vnf_player"].vis_check_filter = None
+    ns["renpy"].end_interaction = e.p.ends.append
+
+    def add_setup(rows, context):
+        for row in rows:
+            if row["source"] == "choice" and row["label"] == "North":
+                row["pre_set"] = [("attitude", "polite")]
+        return rows
+
+    ns["_vnf_action_transforms"].append((29, add_setup))
+
+    def native(items):
+        root = draw(e, order)
+        children = [ShowIf(True, button) for button in root.children]
+        root.children, root.child = children, children[-1]
+        menu = ns["_vnf_current_menu_context"][0]
+        children[0].condition = False
+        ns["_vnf_periodic_vis_check"]()
+        assert menu["value_map"] == ({1: 22, 2: 33} if order is None else {1: 22})
+        e.scrape()
+        children[0].condition = True
+        ns["_vnf_update_menu_visibility"](menu)
+        e.scrape()
+        assert menu["value_map"] == ({1: 11, 2: 22, 3: 33} if order is None else {1: 11, 2: 22})
+        ns["_vnf_cmd_act"]("act", dict(id="1", nonce="restored"))
+        ns["_vnf_finish_observation"]()
+        if ns["_vnf_runtime"]._vnf_native_action_queue:
+            ns["_vnf_execute_native_action_once"]()
+        assert ns["renpy"].store.attitude == "polite"
+        assert e.p.ends == [11]
+        return 11
+
+    assert ns["_vnf_make_menu_wrapper"](native)(e.items) == 11

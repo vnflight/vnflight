@@ -195,6 +195,8 @@ def build_state_data(raw: dict) -> dict:
         data["_text_follows"] = text_follows
     screen = raw.get("screen")
     button_screen = None if lifecycle.get("stale_menu_overlay") else screen
+    if isinstance(screen, dict) and isinstance(screen.get("screens"), list):
+        data["_visible_screens"] = list(screen["screens"])
     # A click can settle directly on a state read, without a nested wait.
     # Require the drawn title, not a page in the main-menu context.
     if (button_screen and button_screen.get("title_showing") is True

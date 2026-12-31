@@ -72,7 +72,7 @@ def test_correlated_failure_after_stats_overrides_receipt_and_stops_followups(mo
     assert handlers._stop_failed_or_preempted_act(handlers.HandlerContext(client), result)
     assert result["ok"] is False
     assert result["error"] == "native failed after stats"
-    result["warning"] = "The choice resolved, but its successor menu is still settling."
+    result["warning"] = "The next choices are not ready yet, call wait()."
     handlers.finalize_act_presentation(result, actionable_decision=False)
     assert "warning" not in result
 
@@ -94,12 +94,12 @@ def test_scheduled_but_unexecuted_choice_has_no_resolution_claim():
                      "success": True, "execution_pending": True, "resolved_as": "choice"})
     receipt = game.get_action_transaction("one")
     result = {"ok": True, "transaction": receipt,
-              "warning": "The choice resolved, but its successor menu is still settling."}
+              "warning": "The next choices are not ready yet, call wait()."}
     handlers.finalize_act_presentation(result, actionable_decision=False)
     assert receipt["transaction_state"] == "accepted"
     assert result["outcome_confirmed"] is False
     assert "execution is not confirmed" in result["warning"]
-    assert "choice resolved" not in result["warning"]
+    assert "choices are not ready" not in result["warning"]
 
 
 def test_actual_shim_receipt_without_observation_stays_unconfirmed(monkeypatch):
@@ -131,7 +131,7 @@ def test_actual_shim_receipt_without_observation_stays_unconfirmed(monkeypatch):
     result = {"ok": True, "transaction": receipt}
     handlers.finalize_act_presentation(result, actionable_decision=False)
     assert result["outcome_confirmed"] is False
-    assert "choice resolved" not in str(result).lower()
+    assert "choices are not ready" not in str(result).lower()
 
 
 def test_unexecuted_choice_does_not_send_recovery_advances(monkeypatch):
@@ -220,7 +220,7 @@ def test_confirmed_failure_keeps_its_verdict_after_bridge_loss(state):
     result = {"ok": True, "transaction_state": state, "error": "native error",
               "transaction": {"transaction_state": state, "action_nonce": "one"},
               "_bridge_unreachable": True,
-              "warning": "The choice resolved, but its successor menu is still settling."}
+              "warning": "The next choices are not ready yet, call wait()."}
     handlers.finalize_act_presentation(result, actionable_decision=False)
     assert result["ok"] is False
     assert result["error"] == "native error"

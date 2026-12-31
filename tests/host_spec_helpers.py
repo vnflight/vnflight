@@ -311,7 +311,7 @@ class MockClient(ActionDeliveryOwnership):
         return dict(record) if record is not None else None
 
     def discard_rendered_action_transaction(
-        self, action_nonce, *, action_id=None, timeout=1.5,
+        self, action_nonce, *, action_id=None, timeout=1.5, live_screens=None,
     ):
         self.calls.append(("discard_rendered_action_transaction", {
             "action_nonce": action_nonce,
