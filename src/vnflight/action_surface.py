@@ -401,12 +401,48 @@ def presentation_chrome(item: object) -> bool:
             and not item.get("category") and not item.get("_category"))
 
 
+_ASKING_FRAME_FIELDS = (
+    "overlay_active", "modal_screens", "awaited_screens", "timed_choice", "main_menu", "title_showing",
+)
+
+
+def with_playback_navigation(raw: dict) -> dict:
+    """List a game's own Auto and Skip buttons as navigation while the story plays.
+
+    Offered as something to pick, they would end every read at its first
+    line. Only while playback runs and no screen asks anything: otherwise
+    the button can be one of the answers.
+    """
+    frame, screen = raw.get("game_state"), raw.get("screen")
+    status = frame.get("playback_status") if isinstance(frame, dict) else None
+    if (not isinstance(status, dict) or not playback_in_progress(status)
+            or not (status.get("auto_advance_requested") or status.get("native_afm_enabled"))
+            or raw.get("pending_request")
+            or any(source.get(key) for source in (frame, screen) if isinstance(source, dict)
+                   for key in _ASKING_FRAME_FIELDS)):
+        return raw
+
+    def listed(source):
+        if not isinstance(source, dict):
+            return source
+        return {**source, **{
+            key: [dict(row, category="navigation")
+                  if isinstance(row, dict) and row.get("playback_control") is True and not row.get("category") else row
+                  for row in source[key]]
+            for key in ("interactions", "screen_buttons", "buttons") if isinstance(source.get(key), list)}}
+    return dict(raw, game_state=listed(frame), screen=listed(screen))
+
+
 def playback_shortcut(row: dict) -> bool:
     """A menu shortcut or stock playback control beside automatic story."""
     if row.get("modal") or (row.get("_category") or row.get("category")) not in (None, "navigation"):
         return False
     actions = row.get("actions") or row.get("action_names") or []
     if actions == ["ShowMenu"] or row.get("screen") == "quick_menu":
+        return True
+    # A game may draw its own Auto and Skip buttons on a screen of its own.
+    # Names and descriptions prove nothing: only the shim sees the action.
+    if row.get("playback_control") is True:
         return True
     if row.get("screen") != "_focus_list":
         return False

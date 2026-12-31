@@ -299,3 +299,31 @@ for function, ends in cases:
     assert shim['_vnf_function_may_end'](function) is ends, function
 print('countdowns passed:', len(cases))
 '''
+
+
+def test_the_auto_forward_field_is_read_in_either_text_type_in_real_python2(tmp_path):
+    # Ren'Py compiles the shim with unicode_literals: a plain "" there is
+    # unicode, while an engine action may name its field in bytes.
+    source = ast.unparse(next(node for node in parse_shim_python().body
+                              if isinstance(node, ast.FunctionDef) and node.name == '_vnf_fact_moves_story'))
+    runner = tmp_path / 'probe.py'
+    runner.write_text('import __future__\nSOURCE = ' + ascii(source) + PY2_MOVES_STORY, encoding='utf-8')
+    result = subprocess.run(python_script_command(python2(), runner), cwd=tmp_path,
+                            text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.split() == ['True', 'True', 'False', 'False'] * 2
+
+
+PY2_MOVES_STORY = """
+class Holder(object): pass
+class Field(str):
+    def __eq__(self, other): raise RuntimeError("the game's comparison ran")
+prefs = Holder()
+for flag in (0, __future__.unicode_literals.compiler_flag):
+    renpy = Holder(); renpy.store = Holder(); renpy.store._preferences = prefs
+    space = dict(renpy=renpy, _vnf_bi_type=type, _vnf_binding_instance_dict=vars)
+    exec(compile(SOURCE, "shim", "exec", flag, True), space)
+    for field in (b"afm_enable", u"afm_enable", Field("afm_enable"), u"skip_unseen"):
+        part = Holder(); part.object, part.field = prefs, field
+        print(space["_vnf_fact_moves_story"](dict(native="SetField", part=part)))
+"""

@@ -1144,6 +1144,8 @@ def _vnf_build_interactions(actions, set_global=True):
                 interaction[field] = a[field]
         if "is_selected" in a:
             interaction["is_selected"] = bool(a["is_selected"])
+        if a.get("playback_control") is True:
+            interaction["playback_control"] = True
         # For choices, keep the value_map index for resolution.
         if a["source"] == "choice":
             interaction["choice_index"] = _choice_value_index
@@ -1493,6 +1495,9 @@ def _vnf_build_action_list(choices, buttons, modal_screens, menu=None):
             "caption": False,
             "modal": b.get("screen", "") in modal_screens,
         }
+        # Only the action itself proves this; a label or class name does not.
+        if _vnf_button_is_playback_control(b):
+            _bact["playback_control"] = True
         # Carry raw refs for direct button resolution.
         if b.get("_displayable") is not None:
             _bact["_displayable"] = b["_displayable"]

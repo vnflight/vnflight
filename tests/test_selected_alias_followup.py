@@ -81,6 +81,7 @@ def shim():
     return load_shim_functions(
         "_vnf_walk_screen", "_vnf_button_subtree", "_vnf_button_label",
         "_vnf_build_action_list", "_vnf_build_interactions", "_vnf_categorize_action",
+        "_vnf_fact_moves_story", "_vnf_action_is_playback_control", "_vnf_story_reads_on", "_vnf_button_is_playback_control",
         "_vnf_normalize_quotes", "_vnf_normalize_focus_label",
         "_vnf_resolve_act_interaction", "_vnf_cmd_act", "_vnf_act_candidate_desc",
         namespace={
@@ -91,7 +92,7 @@ def shim():
             "_vnf_alias_providers": [], "_vnf_pipeline_shared": {},
             "_VNF_SCREEN_CATEGORIES": {}, "_VNF_NAV_ACTIONS": frozenset({"ShowMenu"}),
             "_VNF_QUICK_FILE_ACTIONS": frozenset(), "_VNF_FILE_SLOT_SCREENS": frozenset(),
-            "renpy": NS(text=NS(extras=NS(filter_text_tags=lambda text, **kw: text)),
+            "renpy": NS(store=NS(), text=NS(extras=NS(filter_text_tags=lambda text, **kw: text)),
                         exports=NS(is_sensitive=lambda action: True)),
         })
 

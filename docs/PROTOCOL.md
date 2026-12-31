@@ -453,6 +453,8 @@ Numbered acts retain the previously presented binding revision. Label acts retai
 
 Observed pacing is separate from requested configuration. `game_state.playback_status` reports `auto_advance_requested`, the resolved dialogue `mode` when requested, `native_afm_enabled` (or null when unavailable), and `pause_reason`. `native_afm_disabled` means active AFM was requested and claimed but its native enable preference is off, outside a rewind hold. It does not identify who changed the preference or guarantee that all other dialogue blockers are absent. State and wait responses expose explicit resume guidance; observation never reasserts AFM. The guidance says to continue with `advance`, or to resume with CLI `cmd auto_advance_on` or, in MCP, `set_profile` with a configured profile that enables auto-advance.
 
+A button row can carry `playback_control: true`: its whole action is the engine's own Skip, or a change of the auto-forward preference. The shim decides this from the action objects, never from a label or class name, and leaves the field out otherwise. Beside a line that automatic playback is reading, such a button does not end a wait.
+
 ### Story delivery policies
 
 Story occurrences retry transient failures with bounded backoff without entering

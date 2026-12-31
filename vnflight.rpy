@@ -14313,6 +14313,8 @@ init -990 python:
                     interaction[field] = a[field]
             if "is_selected" in a:
                 interaction["is_selected"] = bool(a["is_selected"])
+            if a.get("playback_control") is True:
+                interaction["playback_control"] = True
             # For choices, keep the value_map index for resolution.
             if a["source"] == "choice":
                 interaction["choice_index"] = _choice_value_index
@@ -14662,6 +14664,9 @@ init -990 python:
                 "caption": False,
                 "modal": b.get("screen", "") in modal_screens,
             }
+            # Only the action itself proves this; a label or class name does not.
+            if _vnf_button_is_playback_control(b):
+                _bact["playback_control"] = True
             # Carry raw refs for direct button resolution.
             if b.get("_displayable") is not None:
                 _bact["_displayable"] = b["_displayable"]
@@ -16889,19 +16894,48 @@ init -990 python:
         _vnf_runtime.drag_button_unfocus_function = _vnf_key_function(_vnf_button_unfocus)
         renpy.display.behavior.Button.unfocus = _vnf_button_unfocus
 
+    def _vnf_fact_moves_story(fact):
+        preferences = getattr(getattr(renpy, "store", None), "_preferences", None)
+        if fact["native"] in ("SetField", "ToggleField") and preferences is not None:
+            fields = _vnf_binding_instance_dict(fact["part"]) or {}
+            field = fields.get("field")
+            kind = _vnf_bi_type(field)
+            # A game's text subclass is not compared: its __eq__ is game code.
+            return (fields.get("object") is preferences and (kind is _vnf_bi_type(b"") or kind is _vnf_bi_type(u""))
+                    and field == "afm_enable")
+        return fact["native"] == "Skip"
+
     def _vnf_action_moves_story(action):
         """The SDK's own Skip, or the auto-forward preference: the click sets
         the story moving by itself, so leaving the clicked statement is its
         effect, not a lost render."""
-        preferences = getattr(renpy.store, "_preferences", None)
-        for fact in _vnf_choice_action_facts(action):
-            if fact["native"] == "Skip":
-                return True
-            if fact["native"] in ("SetField", "ToggleField") and preferences is not None:
-                fields = _vnf_binding_instance_dict(fact["part"]) or {}
-                if fields.get("object") is preferences and fields.get("field") == "afm_enable":
-                    return True
-        return False
+        return _vnf_bi_any(_vnf_fact_moves_story(fact) for fact in _vnf_choice_action_facts(action))
+
+    def _vnf_action_is_playback_control(action):
+        """Does the button do nothing but switch Skip or auto-forward?"""
+        facts = _vnf_choice_action_facts(action)
+        return bool(facts) and _vnf_bi_all(_vnf_fact_moves_story(fact) for fact in facts)
+
+    def _vnf_story_reads_on():
+        """Is a line shown, or a pause or transition that ends by itself?
+
+        On anything else the game waits, and "Read manually" can be the very
+        answer it waits for, even while its other buttons are still disabled.
+        """
+        # "with" runs no ui.interact of its own: the type is still that of the
+        # interaction before it, while the engine names the transition itself.
+        if getattr(getattr(renpy.game, "interface", None), "trans_pause", None) is True:
+            return True
+        kind = renpy.exports.current_interact_type()
+        return kind in ("say", "nvl") or (
+            kind == "pause" and _vnf_pause_ends_by_itself(_vnf_current_pause()))
+
+    def _vnf_button_is_playback_control(button):
+        """A drawn Skip or Auto button that does nothing else, beside the story."""
+        action = button.get("_action_obj")
+        return bool(action is not None and _vnf_action_is_playback_control(action)
+            and not _vnf_button_event_overridden(button.get("_displayable"))
+            and _vnf_story_reads_on())
 
     def _vnf_story_motion_state():
         """(skipping, auto-forward): whether the engine moves the story by itself."""
@@ -39294,6 +39328,8 @@ init 999 python:
                     _eb["annotation"] = _ea["annotation"]
                 if _ea.get("_suppress_pending_action"):
                     _eb["_suppress_pending_action"] = True
+                if _ea.get("playback_control") is True:
+                    _eb["playback_control"] = True
                 if _ea.get("_category") is not None:
                     _eb["_category"] = _ea["_category"]
                     _eb["category"] = _ea["_category"]
@@ -39336,6 +39372,8 @@ init 999 python:
                     _gb["action_strs"] = _sb["action_strs"]
                 if _sb.get("annotation"):
                     _gb["annotation"] = _sb["annotation"]
+                if _vnf_button_is_playback_control(_sb):
+                    _gb["playback_control"] = True
                 for _field in ("operations", "control_id", "units", "value", "range", "step", "integer_range", "description", "tooltip", "group_description"):
                     if _field in _sb:
                         _gb[_field] = _sb[_field]
@@ -40794,7 +40832,9 @@ init 999 python:
         # (Preferences toggles) must also reach the bridge's settle witness.
         btn_sigs = tuple(
             (b.get("label", ""), tuple(b.get("actions", [])),
-             bool(b.get("is_selected")), bool(b.get("is_disabled") or b.get("disabled")))
+             bool(b.get("is_selected")), bool(b.get("is_disabled") or b.get("disabled")),
+             # The same button can be rebound from the preference to game state.
+             b.get("playback_control") is True)
             for b in _surface_buttons
         )
         _scrape_inventory_stats = None

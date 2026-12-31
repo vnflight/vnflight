@@ -446,12 +446,13 @@ SHIM_INTERACTION_FIELDS = frozenset({
     # "the click runs script" -- distinct from wait_after_action, which only
     # means "the UI rebuilds after this frame".  See the act settle policy.
     "story_entry", "is_selected", "binding_revision", "binding_support",
+    "playback_control",
 }) | INPUT_OPERATION_FIELDS | CONTROL_DESCRIPTION_FIELDS
 
 SHIM_GAME_STATE_BUTTON_FIELDS = frozenset({
     "id", "label", "screen", "actions", "is_disabled", "index", "action_strs",
     "annotation", "_suppress_pending_action", "_category", "category",
-    "is_selected",
+    "is_selected", "playback_control",
 }) | INPUT_OPERATION_FIELDS | CONTROL_DESCRIPTION_FIELDS
 
 SHIM_REQUEST_BUTTON_FIELDS = frozenset({
@@ -676,6 +677,8 @@ def shim_payload_error(payload: dict) -> str | None:
                         return f"{key}.{field} must be an integer."
                 if "binding_revision" in row and (type(row["binding_revision"]) is not int or row["binding_revision"] <= 0):
                     return f"{key}.binding_revision must be a positive integer."
+                if row.get("playback_control", True) is not True:
+                    return f"{key}.playback_control must be true when present."
                 if "binding_support" in row and row["binding_support"] not in ("snapshot", "identity_only"):
                     return f"{key}.binding_support must be snapshot or identity_only."
                 for field in ("actions", "action_strs", "action_names", "aliases"):

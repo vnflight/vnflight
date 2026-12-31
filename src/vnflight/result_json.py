@@ -233,7 +233,7 @@ def _described_row(row: Any) -> Any:
         return row
     shown = shown_control_descriptions(row)
     return {key: value for key, value in row.items()
-            if not (key in CONTROL_DESCRIPTION_FIELDS and key not in shown)}
+            if key != "playback_control" and not (key in CONTROL_DESCRIPTION_FIELDS and key not in shown)}
 
 
 def _control_row(row: Any) -> Any:

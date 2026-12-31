@@ -43,7 +43,7 @@ def test_only_the_sdk_skip_and_auto_forward_actions_move_the_story(engine):
     from test_timed_choices import sdk_fixture
     q = decision_timer(engine)
     sdk = install(q.ns, sdk_fixture(engine))
-    q.ns.update(load_shim_functions("_vnf_action_moves_story", "_vnf_binding_instance_dict",
+    q.ns.update(load_shim_functions("_vnf_action_moves_story", "_vnf_fact_moves_story", "_vnf_binding_instance_dict",
                                     namespace=q.ns))
     preferences = type("Preferences", (), {})()
     q.ns["renpy"].store._preferences = preferences
@@ -59,6 +59,64 @@ def test_only_the_sdk_skip_and_auto_forward_actions_move_the_story(engine):
     assert not moves(sdk.ToggleField(SimpleNamespace(), "afm_enable"))
     assert not moves(type("Skip", (), {"__call__": lambda self: None})())  # A game class named Skip.
     assert not moves(sdk.Return("done"))
+
+
+@pytest.mark.parametrize("engine", ["6.99.4", "7.5.2", "8.5.2"])
+def test_only_a_button_that_does_nothing_else_is_marked_as_a_playback_control(engine):
+    from test_timed_choices import sdk_fixture
+    q = decision_timer(engine)
+    sdk = install(q.ns, sdk_fixture(engine))
+    kind, pause, own_event = ["say"], [None], []
+    q.ns["renpy"].exports = SimpleNamespace(current_interact_type=lambda: kind[0])
+    q.ns.update(load_shim_functions(
+        "_vnf_fact_moves_story", "_vnf_action_is_playback_control", "_vnf_build_action_list",
+        "_vnf_story_reads_on", "_vnf_button_is_playback_control",
+        "_vnf_build_interactions", "_vnf_binding_instance_dict", namespace=q.ns))
+    q.ns["_vnf_button_is_playback_control"].__globals__.update(
+        _vnf_current_pause=lambda: pause[0],
+        _vnf_pause_ends_by_itself=lambda record: bool(record and record["timed"]),
+        _vnf_button_event_overridden=lambda widget: bool(own_event))
+    preferences = type("Preferences", (), {})()
+    q.ns["renpy"].store._preferences = preferences
+    auto = sdk.SetField(preferences, "afm_enable", True)
+    class Field(str):
+        __hash__ = str.__hash__
+        def __eq__(self, other):
+            raise RuntimeError("the game's comparison ran")
+
+    def marked(action):
+        names = [type(part).__name__ for part in (action if isinstance(action, list) else [action])]
+        rows, _ = q.ns["_vnf_build_action_list"](
+            [], [dict(label="Auto", screen="reading", actions=names, _action_obj=action, _displayable=object())], [])
+        assert rows[0].get("playback_control") in (None, True)
+        return rows[0].get("playback_control") is True
+
+    assert marked(auto) and marked([auto]) and marked(sdk.ToggleField(preferences, "afm_enable"))
+    # Only beside the story. Where the game waits, it can be the answer.
+    for kind[0] in ("misc", "screen", "menu", "input", None, "pause"):
+        assert not marked(auto), kind
+    pause[0] = dict(timed=False)
+    assert not marked(auto)
+    # A transition ends by itself, whatever interaction came before it.
+    q.ns["renpy"].game.interface = SimpleNamespace(trans_pause=True)
+    assert marked(auto)
+    q.ns["renpy"].game.interface.trans_pause = False
+    assert not marked(auto)
+    pause[0] = dict(timed=True)
+    assert marked(auto)
+    kind[0] = "nvl"
+    assert marked(auto)
+    own_event.append(True)  # A game button whose click does something of its own.
+    assert not marked(auto)
+    own_event.clear()
+    # Whatever else the click does is the game's: it stays a decision.
+    assert not marked([auto, sdk.Jump("skip_intro")])
+    assert not marked([auto, sdk.Return("automatic")])
+    assert not marked([auto, sdk.SetField(SimpleNamespace(), "met", True)])
+    assert not marked(sdk.SetField(SimpleNamespace(), "afm_enable", True))  # A game's own autopilot.
+    assert not marked(type("Skip", (), {"__call__": lambda self: None})())  # A game class named Skip.
+    assert not marked(sdk.SetField(preferences, Field("skip_unseen"), True))
+    assert not marked(sdk.Return("done"))
 
 
 def test_the_bridge_settles_a_skip_click_on_the_next_frame(monkeypatch):
@@ -142,3 +200,26 @@ def test_a_game_function_that_sets_the_story_moving_is_confirmed_by_cause(effect
     assert bool(lost) is (not confirmed)
     if lost:
         assert "do not repeat" in lost[0]["error"].lower() and lost[0]["retry_safe"] is False
+
+
+@pytest.mark.parametrize("engine", ["6.99.4", "7.5.2", "8.5.2"])
+def test_rebinding_auto_to_game_state_republishes_the_screen_without_the_mark(engine):
+    # Label, selection and availability stay the same: only the mark changes.
+    from screen_snapshot_helpers import Button, Container, snapshot_pipeline
+    from test_timed_choices import sdk_fixture
+    flow = snapshot_pipeline()
+    sdk = install(flow.ns, sdk_fixture(engine))
+    preferences = SimpleNamespace(afm_enable=True)
+    flow.ns["renpy"].store._preferences = preferences
+    button = Button("Auto", sdk.SetField(preferences, "afm_enable", False))
+    root = Container(button)
+    root.modal = False
+    flow.p.screens["control"] = root
+    flow.ns["renpy"].exports.current_interact_type = lambda: "say"
+    for owner, expected in ((preferences, True), (SimpleNamespace(afm_enable=True), None)):
+        button.action = sdk.SetField(owner, "afm_enable", False)
+        flow.ns["_vnf_scrape_visible_screens"](force=True)
+        state = flow.p.bridge.get_state()
+        for rows in (state["screen"]["buttons"], state["screen"]["interactions"],
+                     state["game_state"]["screen_buttons"], state["game_state"]["interactions"]):
+            assert [row.get("playback_control") for row in rows] == [expected]

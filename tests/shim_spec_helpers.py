@@ -323,6 +323,7 @@ def handover_pipeline():
         "_vnf_build_action_list",
         "_vnf_build_interactions",
         "_vnf_categorize_action",
+        "_vnf_fact_moves_story", "_vnf_action_is_playback_control", "_vnf_story_reads_on", "_vnf_button_is_playback_control",
         "_vnf_apply_action_transforms",
         "_vnf_action_transform_modal_filter",
         "_vnf_action_transform_dedup_choice_button",

@@ -631,6 +631,8 @@ def _vnf_prepare_action_surface(all_data, modal_screens, overlay_active=False):
                 _eb["annotation"] = _ea["annotation"]
             if _ea.get("_suppress_pending_action"):
                 _eb["_suppress_pending_action"] = True
+            if _ea.get("playback_control") is True:
+                _eb["playback_control"] = True
             if _ea.get("_category") is not None:
                 _eb["_category"] = _ea["_category"]
                 _eb["category"] = _ea["_category"]
@@ -673,6 +675,8 @@ def _vnf_prepare_action_surface(all_data, modal_screens, overlay_active=False):
                 _gb["action_strs"] = _sb["action_strs"]
             if _sb.get("annotation"):
                 _gb["annotation"] = _sb["annotation"]
+            if _vnf_button_is_playback_control(_sb):
+                _gb["playback_control"] = True
             for _field in ("operations", "control_id", "units", "value", "range", "step", "integer_range", "description", "tooltip", "group_description"):
                 if _field in _sb:
                     _gb[_field] = _sb[_field]
@@ -2131,7 +2135,9 @@ def _vnf_scrape_visible_screens(force=False, verify_option=None):
     # (Preferences toggles) must also reach the bridge's settle witness.
     btn_sigs = tuple(
         (b.get("label", ""), tuple(b.get("actions", [])),
-         bool(b.get("is_selected")), bool(b.get("is_disabled") or b.get("disabled")))
+         bool(b.get("is_selected")), bool(b.get("is_disabled") or b.get("disabled")),
+         # The same button can be rebound from the preference to game state.
+         b.get("playback_control") is True)
         for b in _surface_buttons
     )
     _scrape_inventory_stats = None

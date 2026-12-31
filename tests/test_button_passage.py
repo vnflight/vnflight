@@ -72,6 +72,143 @@ def test_wait_ignores_preferences_shortcut_while_narration_advances(virtual_game
     assert 'Two paths.' in text and '1: Left' in text, text
 
 
+AUTO_ON = dict(actions=['SetField'], action_strs=['SetField field=afm_enable value=True'], playback_control=True)
+AUTO_TOGGLE = dict(actions=['ToggleField'], action_strs=['ToggleField field=afm_enable'], playback_control=True)
+
+
+def toolbar(g, screen, auto, status, **frame):
+    """A game's own quick menu: Back, Auto, Save, Load and Settings."""
+    menu = lambda page: dict(actions=['ShowMenu'], action_strs=['ShowMenu screen=' + page])
+    specs = [('BACK', dict(actions=['Rollback'], action_strs=['Rollback']))] if screen == '_focus_list' else []
+    specs += [('AUTO', auto), ('SAVE', menu('save')), ('LOAD', menu('load')), ('SETTINGS', menu('preferences'))]
+    rows, buttons = [], []
+    for index, (label, action) in enumerate(specs, 1):
+        same = dict(id=screen + ':' + label, screen=screen, index=index, action_strs=action['action_strs'],
+                    is_selected=label == 'AUTO')
+        if action.get('playback_control'):
+            same['playback_control'] = True
+        rows.append(dict(same, display_label=label, source='button', disabled=False, binding_revision=g.serial,
+                         action_names=action['actions'], type='nav' if action['actions'] == ['ShowMenu'] else 'other'))
+        buttons.append(dict(same, label=label, is_disabled=False, actions=action['actions']))
+    g.ev('screen_content', interactions=rows, buttons=buttons, screens=[screen])
+    g.frame(rows, buttons, new=True, status=status, **frame)
+
+
+@pytest.mark.parametrize("screen", ["_focus_list", "toolbar"])
+@pytest.mark.parametrize("auto", [AUTO_ON, AUTO_TOGGLE, dict(actions=['Skip'], action_strs=['Skip'], playback_control=True)])
+def test_one_wait_reads_past_a_games_own_auto_button(virtual_game, screen, auto):
+    # Preference("auto-forward", "enable") is a SetField, not a ToggleField:
+    # each page of a game with that button used to end the wait.
+    g = virtual_game('own-toolbar')
+    between = dict(AFM, line_awaits_click=False)
+
+    def page(n):
+        g.ev('narration', text='Page %d.' % n)
+        toolbar(g, screen, auto, AFM)
+        if n < 9:
+            g.after(6.0, lambda: toolbar(g, screen, auto, between))
+            g.after(7.0, lambda: page(n + 1))
+        else:
+            g.after(7.0, lambda: (g.ev('narration', text='A fork.'), g.menu('fork', ['Left', 'Right'])))
+    page(1)
+    _, text, _ = call(g.ctx, 'wait', {'timeout': 200})
+    assert all('Page %d.' % n in text for n in range(1, 10)), text
+    assert '1: Left' in text, text
+
+
+@pytest.mark.parametrize("screen", ["_focus_list", "toolbar"])
+@pytest.mark.parametrize("lead", ["line", "redraw"])
+def test_an_act_reads_past_a_games_own_auto_button(virtual_game, screen, lead):
+    # The opening act used to end at its first line, offering "1: AUTO".
+    g = virtual_game('own-toolbar-act')
+    panel(g, 'Route', 'routes', 'Jump', AFM)
+    assert 'Route' in call(g.ctx, 'state')[1]
+    between = dict(AFM, line_awaits_click=False)
+
+    def page(n):
+        g.ev('narration', text='Page %d.' % n)
+        toolbar(g, screen, AUTO_ON, AFM)
+        if n < 6:
+            g.after(6.0, lambda: toolbar(g, screen, AUTO_ON, between))
+            g.after(7.0, lambda: page(n + 1))
+        else:
+            g.after(7.0, lambda: (g.ev('narration', text='A fork.'), g.menu('fork', ['Left', 'Right'])))
+
+    def click(g, command):
+        g.ev('command_result', command='act', nonce=command['nonce'], success=True, resolved_as='button',
+             click_executed=True, execution_pending=False, label='Route')
+        if lead == "redraw":
+            toolbar(g, screen, AUTO_ON, between)
+            g.after(0.7, lambda: page(1))
+        else:
+            page(1)
+    g.script['act'] = click
+    _, text, _ = call(g.ctx, 'act', {'target': '1', 'timeout': 200})
+    assert all('Page %d.' % n in text for n in range(1, 7)), text
+    assert '1: Left' in text, text
+
+
+@pytest.mark.parametrize("asks", [
+    None, "awaited_screens", "modal_screens", "overlay_active", "timed_choice", "title_showing", "off", "held", "request"])
+def test_auto_is_listed_as_navigation_only_while_the_story_plays(asks):
+    # Beside a real question the button can be one of the answers.
+    from vnflight.action_surface import with_playback_navigation
+    auto = dict(AUTO_ON, id='toolbar:AUTO', screen='toolbar')
+    other = dict(actions=['SetField'], action_strs=AUTO_ON['action_strs'], id='toolbar:Fly', screen='toolbar')
+    status = dict(AFM)
+    if asks == "off":
+        status.update(auto_advance_requested=False, native_afm_enabled=False)
+    if asks == "held":
+        status.update(pause_reason='held_for_advance')
+    raw = dict(game_state=dict(playback_status=status, interactions=[auto, other], screen_buttons=[auto, other]),
+               screen=dict(buttons=[auto, other]), pending_request={'id': 'r'} if asks == "request" else None)
+    if asks and asks not in ("off", "held", "request"):
+        raw['game_state'][asks] = ['toolbar']
+    shown = with_playback_navigation(raw)
+    for rows in (shown['game_state']['interactions'], shown['game_state']['screen_buttons'], shown['screen']['buttons']):
+        assert rows[0].get('category') == (None if asks else 'navigation')
+        assert 'category' not in rows[1]
+    assert 'category' not in auto  # The bridge's own snapshot stays as it was.
+
+
+def test_a_games_own_auto_button_still_answers_to_its_name(virtual_game):
+    g = virtual_game('own-toolbar-click')
+    g.ev('narration', text='Page 1.')
+    toolbar(g, 'toolbar', AUTO_ON, AFM)
+    call(g.ctx, 'wait', {'timeout': 3})
+    text = call(g.ctx, 'state')[1]
+    assert 'AUTO' in text and '1: AUTO' not in text, text
+    clicked = []
+
+    def click(g, command):
+        clicked.append(command['args'].get('id') or command['args'].get('expected_interaction', {}).get('id'))
+        g.ev('command_result', command='act', nonce=command['nonce'], success=True, resolved_as='button',
+             click_executed=True, execution_pending=False, label='AUTO')
+    g.script['act'] = click
+    call(g.ctx, 'act', {'target': 'AUTO', 'timeout': 5})
+    assert clicked == ['toolbar:AUTO']
+
+
+def test_a_mark_the_current_frame_no_longer_carries_does_not_hide_a_button(virtual_game):
+    # The game rebinds the same Auto button to its own state; the cached
+    # screen still carries the mark from before.
+    from vnflight.client import _only_playback_shortcuts
+    cached = dict(AUTO_ON, id='toolbar:AUTO', screen='toolbar', label='AUTO')
+    rebound = {key: value for key, value in cached.items() if key != 'playback_control'}
+    assert _only_playback_shortcuts(dict(buttons=[cached]), dict(playback_status=AFM, screen_buttons=[cached]))
+    assert not _only_playback_shortcuts(dict(buttons=[cached]), dict(playback_status=AFM, screen_buttons=[rebound]))
+    g = virtual_game('rebound')
+    g.ev('narration', text='The door opens.')
+    toolbar(g, 'toolbar', AUTO_ON, AFM)
+    own = dict(rebound, index=1, is_disabled=False)
+    row = dict(id=own['id'], screen='toolbar', index=1, display_label='AUTO', source='button', type='other',
+               action_names=own['actions'], action_strs=own['action_strs'], disabled=False, binding_revision=9)
+    g.frame([row], [own], new=True, status=AFM)
+    g.after(9.0, lambda: (g.ev('narration', text='The door shuts.'), g.menu('end', ['North', 'South'])))
+    _, text, _ = call(g.ctx, 'wait', {'timeout': 30})
+    assert '1: AUTO' in text and 'North' not in text, text
+
+
 def test_a_prompt_or_a_paused_game_is_not_a_playback_shortcut():
     from vnflight.client import _only_playback_shortcuts
     button = dict(screen='_focus_list', actions=['ShowMenu'], label='Next')
@@ -82,6 +219,17 @@ def test_a_prompt_or_a_paused_game_is_not_a_playback_shortcut():
     assert not _only_playback_shortcuts(dict(buttons=[dict(button, actions=['Return'])]), dict(playback_status=AFM))
     toolbar = [dict(button, screen='toolbar', label=name) for name in ('Log', 'Options')]
     assert _only_playback_shortcuts(dict(buttons=toolbar), dict(playback_status=AFM))
+    own_auto = [dict(AUTO_ON, screen='toolbar', label='AUTO'), dict(AUTO_TOGGLE, screen='toolbar', label='Auto')]
+    assert _only_playback_shortcuts(dict(buttons=toolbar + own_auto), dict(playback_status=AFM))
+    # A game's own Skip class, or its own afm_enable field, looks the same.
+    for other in (dict(actions=['Skip'], action_strs=['Skip']),
+                  dict(actions=['SetField'], action_strs=['SetField field=afm_enable value=True']),
+                  dict(actions=['SetField', 'Jump'], action_strs=['SetField field=afm_enable value=True', 'Jump end']),
+                  dict(actions=['Skip', 'Return'], action_strs=['Skip', 'Return'])):
+        row = dict(other, screen='toolbar', label='AUTO')
+        assert not _only_playback_shortcuts(dict(buttons=toolbar + [row]), dict(playback_status=AFM)), other
+    # Shown on a screen the game waits on, the button is one of its answers.
+    assert not _only_playback_shortcuts(dict(buttons=own_auto, awaited_screens=['toolbar']), dict(playback_status=AFM))
     for guard in (dict(title_showing=True), dict(awaited_screens=['toolbar']),
                   dict(timed_choice={'seconds': 1}), dict(overlay_active=True)):
         assert not _only_playback_shortcuts(dict(buttons=toolbar), dict(playback_status=AFM, **guard))

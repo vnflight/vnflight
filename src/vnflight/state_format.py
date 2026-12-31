@@ -19,6 +19,7 @@ from .input_contract import public_input_record
 from .action_surface import (
     selectable_row,
     surface_overlay_state,
+    with_playback_navigation,
 )
 from .decision import (
     decision_interactions,
@@ -136,6 +137,7 @@ def build_state_data(raw: dict) -> dict:
         # (archival may still be pending) is not a live control.
         return {"status": "ended", "_effective_status": "ended", "stream_closed": True,
                 "process": raw.get("process") or "unconfirmed", "controls": []}
+    raw = with_playback_navigation(raw)
     status = raw.get("status", "unknown")
     lifecycle = classify_lifecycle(raw)
     data: dict[str, Any] = {

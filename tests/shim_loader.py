@@ -329,7 +329,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_wrap_browser_opener", "_vnf_install_external_url_guards",
         "_vnf_target_focus_entry", "_vnf_prepare_focus_actions", "_vnf_run_focus_actions",
         "_vnf_target_activation_current", "_vnf_click_scope", "_vnf_click_scope_current",
-        "_vnf_click_masked", "_vnf_release_target_hover", "_vnf_click_render_ready", "_vnf_abandon_click_render", "_vnf_action_moves_story", "_vnf_story_motion_state", "_vnf_click_started_story_motion", "_vnf_click_story_moved_on",
+        "_vnf_click_masked", "_vnf_release_target_hover", "_vnf_click_render_ready", "_vnf_abandon_click_render", "_vnf_fact_moves_story", "_vnf_action_moves_story", "_vnf_action_is_playback_control", "_vnf_story_reads_on", "_vnf_button_is_playback_control", "_vnf_story_motion_state", "_vnf_click_started_story_motion", "_vnf_click_story_moved_on",
         "_vnf_retire_target_hover_claim", "_vnf_leave_target_hover_claim",
         "_vnf_begin_native_menu_entry", "_vnf_finish_native_menu_entry", "_vnf_complete_click",
         "_vnf_cancel_unexecuted_native_actions", "_vnf_finish_native_command",

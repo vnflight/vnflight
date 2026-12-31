@@ -540,6 +540,17 @@ def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any]) -> b
         and status.get("native_afm_enabled")
         and playback_in_progress(status)
     )
+    # The frame is newer than the cached screen: a mark it no longer carries
+    # is stale, and the button may now be the game's own.
+    current = frame.get("screen_buttons")
+    marked = ({row.get("id") for row in current if isinstance(row, dict) and row.get("playback_control") is True}
+              if isinstance(current, list) else None)
+
+    def shortcut(button):
+        if button.get("playback_control") is True and marked is not None and button.get("id") not in marked:
+            button = {key: value for key, value in button.items() if key != "playback_control"}
+        return playback_shortcut(button)
+
     return (
         (auto_reading_line(status) or redraw)
         and not any(
@@ -550,7 +561,7 @@ def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any]) -> b
                 "title_showing",
             )
         )
-        and all(item_is_disabled(b) or playback_shortcut(b) for b in screen.get("buttons") or ())
+        and all(item_is_disabled(b) or shortcut(b) for b in screen.get("buttons") or ())
     )
 
 

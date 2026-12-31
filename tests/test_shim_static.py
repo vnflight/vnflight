@@ -1459,7 +1459,8 @@ def test_actionable_schema_matches_shim_emitters():
         SHIM_CHOICE_REQUEST_PAYLOAD_FIELDS
     )
 
-    presentation_fields = {"annotation", "category", "_category", "is_selected", "tooltip", "group_description"}
+    presentation_fields = {"annotation", "category", "_category", "is_selected", "tooltip", "group_description",
+                           "playback_control"}
     emitted_actionable = (
         SHIM_INTERACTION_FIELDS
         | SHIM_GAME_STATE_BUTTON_FIELDS
