@@ -2185,8 +2185,12 @@ init -990 python:
         stat_vars = ["strength", "dexterity", "intelligence", "charisma",
                      "hp", "max_hp", "energy", "money", "gold", "faith", "sanity"]
         for var in stat_vars:
-            if hasattr(renpy.store, var):
-                stats[var] = getattr(renpy.store, var)
+            # "faith" can just as well be a Character: not a stat, and its text
+            # is a memory address that changes with every load.
+            value = getattr(renpy.store, var, None)
+            if value is not None and (_vnf_is_plain_value(value)
+                    or _vnf_is_sequence(value) or _vnf_is_mapping(value)):
+                stats[var] = value
 
         # Check for stats object
         if hasattr(renpy.store, "stats") and hasattr(renpy.store.stats, "__dict__"):
@@ -4659,6 +4663,13 @@ init -990 python:
         result[("timer_display",)] = _VNF_NATIVE_LIST_TYPE(
             cls for cls in (getattr(getattr(renpy, "store", None), name, None) for name in (
                 "Notify", "ToggleScreen", "With", "SetMixer", "SetMute", "ToggleMute", "PauseAudio"))
+            if isinstance(cls, _vnf_bi_type))
+        # Exact SDK actions that name a picture button and need no binding
+        # contract of their own (_vnf_standard_action_name).
+        result[("naming",)] = _VNF_NATIVE_LIST_TYPE(
+            (cls, name) for cls, name in (
+                (getattr(getattr(renpy, "store", None), name, None), name)
+                for name in ("Quit", "HideInterface"))
             if isinstance(cls, _vnf_bi_type))
         # Curried control flow a timer can end a decision with (ui.jumps,
         # renpy.jump/renpy.call in Function or renpy.partial).
@@ -10737,6 +10748,136 @@ init -990 python:
             verdict="covered" if _vnf_pointer_snapshot(facts["snapshot"])["cuts"] else "clipped")
         return True
 
+    def _vnf_label_words(value):
+        return u" ".join(_vnf_text(value).split())
+
+    def _vnf_text_names_label(shown, label):
+        """Whether *shown* has *label* in it as whole words ("1) Talk" has "Talk")."""
+        import re
+        return bool(label) and label in shown and re.search(
+            u"(?<!\\w)" + re.escape(label) + u"(?!\\w)", shown, re.U) is not None
+
+    def _vnf_label_named_by(shown, own, others):
+        """Which choice a control's text names: "own", "other", "both" or None.
+
+        A renderer may decorate its text or change its case; case counts only
+        between two choices that nothing else tells apart ("May" and "may"). A
+        shorter label inside this one ("Talk" in "Talk to Ada") is no competing
+        name. "both": the text has this label and, apart from it, another one.
+        """
+        import re
+        own, shown = _vnf_label_words(own), _vnf_label_words(shown)
+        if own and shown == own:
+            return "own"
+        others = [other for other in (_vnf_label_words(other) for other in others) if other and other != own]
+        cased = _vnf_bi_any(other.lower() == own.lower() for other in others)
+
+        def _fold(value, label):
+            # Only a label that differs from ours by case is read with its case.
+            return value if cased and label.lower() == own.lower() else value.lower()
+
+        def _named(value, label):
+            return _vnf_text_names_label(_fold(value, label), _fold(label, label))
+
+        # A list marker is a number or one letter. "1) 2" is likely the choice
+        # "2", but where "1" is a choice too, the text alone does not prove it.
+        marker = re.match(u"\\W?(\\d{1,3}|\\w)[.):\\]]\\s*", shown, re.U)
+        def _listed(other):
+            # With or without its signs: "$5", "#1" and "[A]" are choices as well.
+            # The whole number counts: "10)" does not name the choice "1".
+            bare = re.sub(u"\\W+", u"", other, flags=re.U).lower()
+            return bare == marker.group(1).lower() if bare else other in marker.group(0)
+
+        listed = bool(marker) and _vnf_bi_any(_listed(other) for other in others)
+        for value in (shown, shown[marker.end():] if marker else shown):
+            if own and _fold(value, own) == _fold(own, own):
+                return "both" if listed and value != shown else "own"
+            if _vnf_bi_any(_fold(value, other) == _fold(other, other) for other in others):
+                return "other"
+        rivals = [other for other in others if _named(shown, other) and not _named(own, other)]
+        if not _named(shown, own):
+            return "other" if rivals else None
+        if _vnf_bi_any(_vnf_text_names_label(other.lower(), own.lower()) for other in rivals):
+            return "other"  # "Talk to Ada" is not "Talk".
+        return "both" if rivals else "own"
+
+    def _vnf_menu_entry_action(screen, binding, ordinal, value, original=None):
+        """The return action that a menu screen's own item list holds for one row.
+
+        A screen may sort, filter or rebuild that list in place, so a position
+        never names the row. In order of strength: the menu's own action object;
+        the label, place and value the engine built its action from; an entry or
+        action that names this row; the only entry with a value no other row
+        has, if its text names no other row either. None when nothing proves the row: another row's action
+        may return the same value and still do something else first.
+        """
+        rows = binding.get("rows", binding.get("items", ()))
+        if not 0 <= ordinal < len(rows):
+            return None
+        own = rows[ordinal][0]
+        location = binding.get("location")
+        # Equal rows: only an untouched list still tells them apart.
+        twins = _vnf_bi_any(other != ordinal and row[0] == own and _vnf_same_return_value(row[1], value)
+                            for other, row in enumerate(rows))
+        captions, found_parts = [], []
+        for position, entry in enumerate(getattr(screen, "scope", {}).get("items", ())):
+            sequence = _vnf_is_sequence(entry)
+            caption = entry[0] if sequence and len(entry) else getattr(entry, "caption", None)
+            if not isinstance(caption, basestring):
+                caption = None
+            action = getattr(entry, "action", None)
+            if action is None and sequence and len(entry) >= 2:
+                action = entry[1]
+            captions.append(caption)
+            for part in _vnf_choice_action_parts(action):
+                sdk_choice = _vnf_bi_type(part).__name__ == "ChoiceReturn"
+                if sdk_choice:
+                    returned = getattr(part, "value", None)
+                elif part is None:
+                    continue
+                else:
+                    fact = _vnf_choice_action_facts(part)
+                    if not fact or fact[0]["kind"] != "returning":
+                        continue
+                    returned = fact[0]["value"]
+                if part is not original and not _vnf_same_return_value(returned, value):
+                    continue  # Cheap, and it leaves few rows to read.
+                label = getattr(part, "label", None) if sdk_choice else None
+                place = getattr(part, "location", None) if sdk_choice else None
+                found_parts.append((position, caption, part, sdk_choice, label, place))
+        unmoved = captions == [row[0] for row in rows]
+        if twins and original is None and not unmoved:
+            return None
+        others = [row[0] for row in rows if row[0] != own and row[0] and row[1] is not None]
+        strong, named, valued = [], [], []
+        for position, caption, part, sdk_choice, label, place in found_parts:
+            by_caption = None if caption is None else _vnf_label_named_by(caption, own, others)
+            if by_caption == "other":
+                continue  # Its text says that it is another row.
+            if part is original:
+                return part
+            if place is not None and place != location:
+                continue  # Another menu's action.
+            by_label = _vnf_label_named_by(label, own, others) if isinstance(label, basestring) else None
+            if by_label == "other":
+                continue  # Another row's action.
+            if sdk_choice and label == own and place is not None:
+                strong.append((position, part))
+            elif "own" in (by_caption, by_label):
+                named.append((position, part))
+            elif "both" not in (by_caption, by_label):
+                valued.append((position, part))
+        if _vnf_bi_any(other != ordinal and _vnf_same_return_value(row[1], value) for other, row in enumerate(rows)):
+            valued = []
+        for found in (strong, named, valued):
+            if not found:
+                continue
+            placed = [part for position, part in found if position == ordinal]
+            if len(found) > 1 and len(placed) == 1 and twins and unmoved:
+                return placed[0]
+            return found[0][1] if len(found) == 1 else None
+        return None
+
     def _vnf_plan_choice(menu, index, snapshot=None):
         """Resolve one selected row without changing game state.
 
@@ -10786,16 +10927,32 @@ init -990 python:
                     plan["error"] = "The delegated menu changed or duplicated this choice"
                     return plan
             screen = renpy.exports.get_screen(binding["screen"], layer=binding["layer"])
-            entries = getattr(screen, "scope", {}).get("items", ())
-            if 0 <= ordinal < len(entries):
-                entry = entries[ordinal]
-                original = getattr(entry, "action", None)
-                if original is None and _vnf_is_sequence(entry) and len(entry) >= 2:
-                    original = entry[1]
+            original = _vnf_menu_entry_action(screen, binding, ordinal, plan["value"], original)
         snapshot = snapshot if snapshot is not None else _vnf_screen_input_snapshot()
-        rows = [row for row in _vnf_menu_pointer_targets(snapshot, native)
+        targets = _vnf_menu_pointer_targets(snapshot, native)
+        rows = [row for row in targets
                 if (original is None or _vnf_bi_any(part is original for part in _vnf_choice_action_parts(row[3])))
                 and _vnf_same_return_value(row[0], plan["value"])]
+        if rows:
+            # Whatever a control does, text that names another choice rules it
+            # out: a reader would click it for that one.
+            others = [choice.get("label") for choice in menu.get("choices") or ()
+                      if choice is not selected and not choice.get("caption")
+                      and choice.get("label") != selected.get("label")]
+            own_labels = [label for label in (selected.get("label"), selected.get("_native_choice_label")) if label]
+
+            def _shows_another(row):
+                shown = _vnf_button_label(row[2], row[3], _vnf_bi_type(row[2]).__name__)
+                return bool(shown and own_labels) and not _vnf_bi_any(
+                    _vnf_label_named_by(shown, label, others) != "other" for label in own_labels)
+
+            agreeing = [row for row in rows if not _shows_another(row)]
+            if not agreeing:
+                plan["error"] = ("The game's own menu renderer gives no proof which control selects this choice"
+                                 if policy["source"] == "custom_menu"
+                                 else "The control for this choice shows another choice's text")
+                return plan
+            rows = agreeing
         if (original is None and policy["source"] == "custom_menu"
               and _vnf_bi_type(plan["value"]) in (_vnf_bi_type(0), _vnf_bi_type(1 << 64))):
             # Ren'Py 6.99 menu items are plain AST positions, so a game's own
@@ -10806,27 +10963,25 @@ init -990 python:
             # non-integer values name their choice and still bind by value.
             # A renderer may decorate its text ("1) Talk"); accept a control
             # that shows this label as whole words and no other choice's label.
-            import re
+            own = _vnf_label_words(selected.get("label"))
+            rivals = [_vnf_label_words(choice.get("label")) for choice in menu.get("choices") or ()
+                      if choice is not selected and not choice.get("caption")]
+            case_rivals = [rival for rival in rivals if rival.lower() == own.lower()]
+            def _shows(row, label):
+                names = [choice.get("label") for choice in menu.get("choices") or ()
+                         if _vnf_label_words(choice.get("label")) != label]
+                return _vnf_label_named_by(
+                    _vnf_button_label(row[2], row[3], _vnf_bi_type(row[2]).__name__), label, names) == "own"
 
-            def _key(value):
-                return u" ".join(_vnf_text(value).split()).lower()
-
-            def _names(shown, label):
-                return bool(label) and re.search(
-                    u"(?<!\\w)" + re.escape(label) + u"(?!\\w)", shown, re.U) is not None
-
-            wanted = _key(selected.get("label"))
-            # A shorter label inside this one ("Talk" in "Talk to Ada") is not
-            # a competing name for this control.
-            others = set(other for other in (_key(choice.get("label")) for choice in menu.get("choices") or ())
-                         if other != wanted and not _names(wanted, other))
-
-            def _shows_choice(row):
-                shown = _key(_vnf_button_label(row[2], row[3], _vnf_bi_type(row[2]).__name__))
-                return shown == wanted or (_names(shown, wanted) and not _vnf_bi_any(
-                    _names(shown, other) for other in others))
-
-            rows = [row for row in rows if wanted and _shows_choice(row)]
+            # Two choices with the same text: no control can show which it is.
+            # Nor can it when another control was drawn with this text too, or
+            # when a renderer may have changed the case that told two apart.
+            rows = [row for row in rows if own and own not in rivals and _shows(row, own)]
+            if rows:
+                peers = [row for row in targets if not _vnf_same_return_value(row[0], plan["value"])]
+                if (_vnf_bi_any(_shows(row, own) for row in peers)
+                        or _vnf_bi_any(not _vnf_bi_any(_shows(row, rival) for row in peers) for rival in case_rivals)):
+                    rows = []
             if not rows:
                 plan["error"] = ("The game's own menu renderer gives no proof which control "
                                  "selects this choice")
@@ -10838,6 +10993,10 @@ init -990 python:
                 and getattr(part, "label", None) == label
                 and location is not None and getattr(part, "location", None) == location
                 for part in _vnf_choice_action_parts(row[3]))]
+            if len(rows) == 1 and _vnf_bi_any(choice is not selected and choice.get("_native_choice_label") == label
+                    and _vnf_same_return_value(menu["value_map"].get(choice.get("index")), plan["value"])
+                    for choice in menu.get("choices") or ()):
+                rows = []  # One control is left for two equal choices.
         facts = dict(rows=rows, original=original, binding=binding, snapshot=snapshot, native=native,
                      originals=native[4] if native and len(native) == 6 else ())
         # Ordered resolvers: an explicit adapter grant cannot accidentally fall
@@ -14930,6 +15089,35 @@ init -990 python:
                                     break
                     break
 
+    def _vnf_standard_action_name(action):
+        """Name a button that does one thing, and that is the SDK's own.
+
+        A picture of the word Start has no text to read. Only an exact SDK
+        class on its standard target counts: a game's label, screen or variable
+        name can tell what the picture does not, so those stay unnamed.
+        """
+        parts = _vnf_choice_action_parts(action) if action is not None else ()
+        if len(parts) != 1:
+            return u""
+        part = parts[0]
+        kind = _vnf_bi_type(part)
+        for cls, name in _vnf_runtime.action_binding_types.get(("naming",), ()):
+            if cls is kind:
+                return {"Quit": u"Quit", "HideInterface": u"Hide interface"}[name]
+        name = _vnf_binding_type_name(kind)
+        if name == "Rollback":
+            return u"Back"
+        fields = (_vnf_binding_instance_dict(part) or {}) if name in ("Start", "ShowMenu") else {}
+        target = fields.get("label" if name == "Start" else "screen")
+        if name == "Start" and target is None:
+            return u"Start"
+        if _vnf_bi_type(target) not in (_vnf_bi_type(b""), _vnf_bi_type(u"")):
+            return u""
+        if name == "Start":
+            return u"Start" if target == "start" else u""
+        return {"load": u"Load", "save": u"Save", "preferences": u"Preferences",
+                "history": u"History", "about": u"About", "help": u"Help"}.get(target, u"")
+
     def _vnf_position_buttons(actions, context):
         """Sort only anonymous button slots. Never renumber names by sibling count."""
         slots, located = [], []
@@ -14962,7 +15150,9 @@ init -990 python:
                 col = ("left", "center", "right")[x * 3 // renpy.config.screen_width]
                 line = ("top", "middle", "bottom")[y * 3 // renpy.config.screen_height]
                 suffix = "" if repeated else row["label"][len("[unlabelled]"):]
-                row["label"] = u"[image button, {} {}, x{} y{}]{}".format(line, col, x, y, suffix)
+                name = u"" if repeated else _vnf_standard_action_name(row.get("_action_obj"))
+                row["label"] = u"{}[image button, {} {}, x{} y{}]{}".format(
+                    name + u" " if name else u"", line, col, x, y, suffix)
                 row.setdefault("_category", "other")
                 slots.append(i)
                 located.append((y, x, i, row))
@@ -18069,23 +18259,26 @@ init -990 python:
         if now - _vnf_loop_last_interact[0] >= 10.0:
             _vnf_loop_warned[0] = True
             elapsed = now - _vnf_loop_last_interact[0]
-            # Capture current execution position.
+            # A log line must never raise into the statement the game is
+            # running. Python 2 hands back source lines as raw bytes.
             try:
-                ctx_current = renpy.game.context().current
+                try:
+                    ctx_current = renpy.game.context().current
+                except Exception:
+                    ctx_current = "?"
+                # Find the game script frame (game/*.rpy) in the call stack.
+                import traceback as _tb
+                game_frame = u""
+                for f in _tb.format_stack():
+                    f = _vnf_text(f)
+                    if u"game/" in f and u".rpy" in f:
+                        game_frame = f.strip()
+                renpy.write_log(u"[vnflight] WARNING: possible infinite loop detected "
+                                u"({} batches, {:.1f}s since last interact). "
+                                u"Current node: {}. Location: {}".format(
+                                    _vnf_loop_check_count[0] // 1000, elapsed, _vnf_text(ctx_current), game_frame))
             except Exception:
-                ctx_current = "?"
-            # Get the game script location from the call stack.
-            import traceback as _tb
-            frames = _tb.format_stack()
-            # Find the game script frame (game/*.rpy).
-            game_frame = ""
-            for f in frames:
-                if "game/" in f and ".rpy" in f:
-                    game_frame = f.strip()
-            renpy.write_log("[vnflight] WARNING: possible infinite loop detected "
-                            "({} batches, {:.1f}s since last interact). "
-                            u"Current node: {}. Location: {}".format(
-                                _vnf_loop_check_count[0] // 1000, elapsed, ctx_current, game_frame))
+                pass
 
     def _vnf_reset_loop_counter():
         """Called from interact callbacks to reset the loop detector."""
@@ -21709,23 +21902,25 @@ init -990 python:
                     bound_root = (renpy.exports.get_screen(binding["screen"], layer=binding["layer"])
                                   if binding is not None else None)
                     for layer, tag, root, screen, sensitive, modal in records:
-                        scoped = []
+                        scoped, unchanged = [], False
                         if (bound_root is not None and (root is bound_root or screen is bound_root)
                                 and binding.get("entered")
                                 and screen is not binding.get("previous_screen")):
                             # SDK display_menu constructs raw-value actions in
-                            # this renderer's actual scope. Match the complete
-                            # native item sequence, then use action identities.
-                            scoped = [item[1] for item in screen.scope.get("items", ())
-                                      if item[1] is not None]
-                            expected = binding["items"]
-                            if (len(scoped) != len(expected) or _vnf_bi_any(
-                                    _vnf_bi_type(action).__name__ != "ChoiceReturn"
-                                    or action.location != binding["location"]
-                                    or action.label != label
-                                    or not _vnf_same_return_value(action.value, value)
-                                    for action, (label, value) in _vnf_bi_zip(scoped, expected))):
+                            # this renderer's actual scope. Match every native
+                            # row to its own entry, then use action identities.
+                            scoped = [_vnf_menu_entry_action(screen, binding, ordinal, value)
+                                      for ordinal, (label, value) in enumerate(binding.get("rows", binding["items"]))
+                                      if label and value is not None]
+                            drawn = [item for item in screen.scope.get("items", ()) if item[1] is not None]
+                            if (len(scoped) != len(drawn) or _vnf_bi_any(action is None for action in scoped)
+                                    or len(set(_vnf_bi_id(action) for action in scoped)) != len(scoped)):
                                 scoped = []
+                            unchanged = bool(scoped) and len(drawn) == len(binding["items"]) and not _vnf_bi_any(
+                                _vnf_bi_type(item[1]).__name__ != "ChoiceReturn"
+                                or item[1].location != binding["location"] or item[1].label != label
+                                or not _vnf_same_return_value(item[1].value, value)
+                                for item, (label, value) in _vnf_bi_zip(drawn, binding["items"]))
                         buttons = []
                         _vnf_collect_button_actions(root, buttons, tag)
                         rendered_choice = False
@@ -21735,7 +21930,7 @@ init -990 python:
                                 _vnf_bi_type(a).__name__ == "ChoiceReturn" for a in actions)
                             if _vnf_bi_any(a is original for a in actions for original in tuple(originals) + tuple(scoped)):
                                 owners.add(_vnf_bi_id(root))
-                        if scoped and not rendered_choice:
+                        if unchanged and not rendered_choice:
                             # The renderer's own scope holds this menu's exact
                             # item sequence. Screen conditions can hide every
                             # row (a game resetting a selector), leaving no
@@ -26280,22 +26475,25 @@ init 999 python:
 
     def _vnf_restore_raw_menu_captions(choices, raw_items, clean_label):
         """Restore narrator-menu rows omitted from display_menu items."""
-        if not getattr(renpy.config, "narrator_menu", False):
+        if (not getattr(renpy.config, "narrator_menu", False)
+                or _vnf_bi_any(choice.get("caption") for choice in choices)):
             return choices
-        captions = []
-        for item in (raw_items or []):
-            if not item.get("is_caption"):
-                continue
-            label = clean_label(item.get("label", ""))
-            if label:
-                captions.append(label)
-        if captions and not _vnf_bi_any(choice.get("caption") for choice in choices):
+        raw_captions = [item.get("label", "") for item in (raw_items or []) if item.get("is_caption")]
+        # The narrator already spoke the prompt: that is the text on screen.
+        staged = (_vnf_pending_menu_caption[0] or {}).get("text")
+        if staged and raw_captions:
+            spoken = staged
+        else:
+            # Converted as the one line the narrator speaks: a {done}, also one
+            # that a substitution puts in, ends all the captions after it.
+            spoken = clean_label("\n".join(_vnf_stringify(caption) for caption in raw_captions if caption))
+        if spoken:
             # Menu.execute speaks every nonempty caption without evaluating
             # its condition, joined into one narrator payload. Preserve that
             # exact unit so screen-text dedup sees the string Ren'Py drew.
             choices.insert(0, {
                 "index": None,
-                "label": "\n".join(captions),
+                "label": spoken,
                 "caption": True,
                 "disabled": False,
             })
@@ -26548,7 +26746,7 @@ init 999 python:
             lambda match: "{{" if match.group(1) else " ", value)
         return renpy.text.extras.filter_text_tags(value, allow=allow).replace("{{", "{")
 
-    def _vnf_player_visible_text(value):
+    def _vnf_player_visible_text(value, dialogue=False):
         """Convert raw display text once: translate, substitute, then strip tags.
 
         Menu AST labels and parameterized layer text reach Text untranslated.
@@ -26559,7 +26757,7 @@ init 999 python:
             raw = renpy.translation.translate_string(raw)
         except Exception:
             pass
-        return _vnf_plain_text(_vnf_substitute(raw), allow=set())
+        return _vnf_plain_text(_vnf_substitute(raw), allow=set(), dialogue=dialogue)
 
     def _vnf_label_list(values):
         return ", ".join(u"'{}'".format(_vnf_text(value)) for value in values)
@@ -29737,7 +29935,9 @@ init 999 python:
             binding = _vnf_screen_binding(screen, layer, scope.get("_tag"))
             binding.update(entered=False, previous_screen=None, location=renpy.game.context().current,
                 items=tuple((label, _vnf_choice_return_value(value))
-                            for label, value in items if label and value is not None))
+                            for label, value in items if label and value is not None),
+                rows=tuple((label, None if value is None else _vnf_choice_return_value(value))
+                           for label, value in items))
             return binding
         except Exception:
             return None
@@ -30092,14 +30292,9 @@ init 999 python:
             # Ren'Py strips them.  Used to distinguish dice from cost icons.
             import re as _re_label
             _image_tag_re = _re_label.compile(r'\{image=([^}]+)\}')
-            _display_ast_items = _VNF_NATIVE_LIST_TYPE()
-            try:
-                for _ri in (_vnf_raw_menu_items[0] or []):
-                    _display_row = _VNF_NATIVE_DICT_TYPE(_ri)
-                    _display_row["label"] = _clean_label(_ri.get("label", ""))
-                    _display_ast_items.append(_display_row)
-            except Exception:
-                _display_ast_items = None
+            def _clean_caption(lbl):
+                """A caption the narrator speaks: what {done} cuts off is not shown."""
+                return _vnf_player_visible_text(lbl, dialogue=True)
 
             # Build choice list and value map.
             choices = []
@@ -30108,6 +30303,7 @@ init 999 python:
             _renderer_source = ("native" if _vnf_bi_any(original_fn is fn for fn in (
                 globals().get("_vnf_sdk_display_menu"), globals().get("_vnf_sdk_nvl_menu")))
                 else "custom_menu")
+            _display_labels = _VNF_NATIVE_LIST_TYPE()
             idx = 1  # Start at 1 for 1-based indexing (consistent with user-facing choice indices)
             for ordinal, (label, value) in enumerate(items):
                 # Extract image tags from raw label before stripping.
@@ -30152,6 +30348,7 @@ init 999 python:
                     if _img_tags:
                         _c["_image_tags"] = _img_tags
                     choices.append(_c)
+                _display_labels.append((label, _c["label"]))
                 _c["_native_choice_ordinal"] = ordinal
                 _c["_choice_policy"] = dict(source=("native" if _vnf_bi_type(value).__name__ == "ChoiceReturn"
                     else _renderer_source), selectable_by="widget")
@@ -30162,7 +30359,7 @@ init 999 python:
             # Menu AST captured by our execute hook. Modern callback staging
             # remains the fallback for dynamically assembled menu prompts.
             _vnf_restore_raw_menu_captions(
-                choices, _vnf_raw_menu_items[0], _clean_label)
+                choices, _vnf_raw_menu_items[0], _clean_caption)
 
             # Reset shared pipeline state for this menu cycle.
             _vnf_runtime._vnf_pipeline_shared = _VNF_NATIVE_DICT_TYPE()
@@ -30172,6 +30369,18 @@ init 999 python:
             _aug_pre_sets = {}
             _aug_pre_resolve = {}
             if _vnf_raw_menu_items[0] is not None and _vnf_menu_augmenters:
+                # Reading a label runs the game's own [expressions]: read only for
+                # an adapter that uses them, and a listed row's label only once.
+                _display_ast_items = _VNF_NATIVE_LIST_TYPE()
+                try:
+                    for _ri in _vnf_raw_menu_items[0]:
+                        _display_row = _VNF_NATIVE_DICT_TYPE(_ri)
+                        _raw_label = _ri.get("label", "")
+                        _shown = [text for label, text in _display_labels if label is _raw_label]
+                        _display_row["label"] = _shown[0] if _shown else _clean_label(_raw_label)
+                        _display_ast_items.append(_display_row)
+                except Exception:
+                    _display_ast_items = None
                 _aug_ctx = {
                     "raw_ast_items": _vnf_raw_menu_items[0],
                     "display_ast_items": _display_ast_items,
@@ -31051,7 +31260,11 @@ init 999 python:
             _published[0] = _publish_menu(choices, value_map, choice_labels,
                 _aug_pre_sets, _aug_pre_resolve, strict=_strict_autoskip_request)
             if _published[0] is None and _frame.pop("no_selectable_row", False) and _owns_menu():
-                rv = original_fn(items, *args, **kwargs)
+                try:
+                    rv = original_fn(items, *args, **kwargs)
+                finally:
+                    # As in _run_native_menu: the next visit's spoken prompt is new.
+                    _vnf_last_dialogue_push[:] = [None, None, 0.0]
                 # A pick of its option is still a choice made (FR-31);
                 # a HUD or game-code value is not.
                 note_choice = globals().get("_vnf_note_story_choice")
@@ -37159,8 +37372,9 @@ init 999 python:
                 continue
             kinds = [_vnf_control_label_match_kind(_vnf_control_label_key(alias, exact=True), exact, False)
                      for alias in _vnf_control_label_aliases(row, ids=False)]
-            kinds.append(_vnf_control_label_match_kind(_vnf_control_label_key(
-                row.get("display_label") or row.get("label"), exact=True), exact, True))
+            # A picture's position is not searched, only the name before it.
+            label = _vnf_control_label_text(row.get("display_label") or row.get("label")).partition(u" [image button, ")[0]
+            kinds.append(_vnf_control_label_match_kind(_vnf_control_label_key(label, exact=True), exact, True))
             kinds = [kind for kind in kinds if kind is not None]
             if kinds:
                 ranked.append((_vnf_bi_min(kinds), row))
@@ -40213,7 +40427,12 @@ init 999 python:
     def _vnf_observe_transient_text():
         """Story rows for _vnf_transient_text, under the prompt-screen rule
         (_vnf_prompt_body_due_tags): its text at the first frame of each
-        showing, and what changed in a frame drawn after an agent action."""
+        showing, and what changed in a frame drawn after an agent action.
+
+        A loop that calls ui.interact() again on a timer builds new widgets
+        every tick. With no agent action and no other frame between, only its
+        new lines are story; beside a line that stayed, one whose digits alone
+        changed is a clock."""
         found = _vnf_transient_text()
         shown = getattr(_vnf_runtime, "transient_text_shown", None)
         if shown is None:
@@ -40222,9 +40441,16 @@ init 999 python:
         identity, texts = found if found is not None else (None, [])
         previous = _vnf_bi_next((entry[2] for entry in shown
                                  if entry[0] == tag and entry[1] is identity), ())
+        drawn, context = _vnf_prompt_drawn_action(), _vnf_prompt_context()
+        redrawn = _vnf_bi_next((entry[2] for entry in shown if entry[0] == tag and entry[1] is not identity
+                                and entry[3] == drawn and entry[4] is context[0]), ())
         due = _vnf_prompt_body_due_tags([tag] if found else [], [dict(_tag=tag, texts=texts)],
-                                        shown, showing=lambda _tag: identity)
-        delta = [text for text in texts if text not in previous]
+                                        shown, showing=lambda _tag: identity, drawn=drawn, context=context)
+        delta = [text for text in texts if text not in previous and text not in redrawn]
+        if delta and _vnf_bi_any(text in redrawn for text in texts):
+            import re
+            clocks = [re.sub(u"[0-9]+", u"0", text) for text in redrawn]
+            delta = [text for text in delta if re.sub(u"[0-9]+", u"0", text) not in clocks]
         if due and delta:
             _vnf_client.push_event(dict(type="screen_text", texts=delta, screens=[tag]))
 

@@ -167,6 +167,13 @@ def _vnf_capture_sdk_action_types():
         cls for cls in (getattr(getattr(renpy, "store", None), name, None) for name in (
             "Notify", "ToggleScreen", "With", "SetMixer", "SetMute", "ToggleMute", "PauseAudio"))
         if isinstance(cls, _vnf_bi_type))
+    # Exact SDK actions that name a picture button and need no binding
+    # contract of their own (_vnf_standard_action_name).
+    result[("naming",)] = _VNF_NATIVE_LIST_TYPE(
+        (cls, name) for cls, name in (
+            (getattr(getattr(renpy, "store", None), name, None), name)
+            for name in ("Quit", "HideInterface"))
+        if isinstance(cls, _vnf_bi_type))
     # Curried control flow a timer can end a decision with (ui.jumps,
     # renpy.jump/renpy.call in Function or renpy.partial).
     result[("control_flow",)] = _VNF_NATIVE_LIST_TYPE(

@@ -29,7 +29,7 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .credentials import Credential, CredentialRole, CredentialError, credential_bridge_url
 from .action_surface import screen_signature
@@ -51,7 +51,7 @@ from .client_decisions import (
     _command_observation_unavailable, _decode_bridge_json, _ended_command_result,
     _game_ids_match, _is_dynamic_slot_selector, _is_single_continue_pending, _load_in_progress,
     _load_redelivery, _load_retry_payload_matches, _normalized_game_id_collision,
-    _nvl_continue_signature, _only_playback_shortcuts, _project_actionable_items,
+    _nvl_continue_signature, _only_playback_shortcuts, _project_actionable_items, SHOWN_CONTROLS_KEPT, still_shown_controls,
     _read_through_screen_decision,
     _save_preflight_refusal, _screen_read_caught_up, _sole_option_auto_advancing, _superseded_reply,
     _timeline_history_row, _transcript_starts_after, _unconfirmed_check,
@@ -398,6 +398,8 @@ class BridgeClient(ActionDeliveryOwnership):
         # unchanged custom-screen decision.
         self._last_delivered_actionable_screen: dict | None = None
         self._last_delivered_actionable_screen_signature: tuple = ()
+        # Buttons earlier replies listed, oldest first (shown_control_key).
+        self._shown_controls: list[tuple] = []
         self._acted_request_id: str | None = None
         # Nonce of the most recent logical command sent via command().  A
         # transport-timeout retry REUSES this so the bridge dedups the replay
@@ -522,6 +524,12 @@ class BridgeClient(ActionDeliveryOwnership):
         """Retire the fast-wait hint before any command may change the UI."""
         self._last_delivered_actionable_screen = None
         self._last_delivered_actionable_screen_signature = ()
+
+    def remember_shown_controls(self, keys: Iterable[Any]) -> None:
+        """Keep the buttons a reply listed, newest last."""
+        keys = [tuple(key) for key in keys if isinstance(key, (list, tuple))]
+        kept = [key for key in getattr(self, "_shown_controls", ()) if key not in keys]
+        self._shown_controls = (kept + keys)[-SHOWN_CONTROLS_KEPT:]
 
     # -- slot resolution -----------------------------------------------------
 
@@ -688,6 +696,7 @@ class BridgeClient(ActionDeliveryOwnership):
         self._action_numbers_by_nonce.clear()
         self._action_boundary_floor_by_nonce.clear()
         self._invalidate_delivered_screen_hint()
+        self._shown_controls = []
         for callback in self._binding_reset_callbacks:
             callback()
 
@@ -1608,6 +1617,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 self._observe_action_delivery_generation(data.get("reset_generation"))
                 self._remember_actionable_state(data)
                 self._last_poll_game_state = data.get("game_state")
+                if getattr(self, "_shown_controls", None):
+                    self._shown_controls = still_shown_controls(
+                        self._shown_controls, data.get("game_state"), events)
                 from .lifecycle import held_for_advance, line_held_for_click, title_waiting
                 self._last_poll_held_for_advance = held_for_advance(data)
                 self._last_poll_line_held = line_held_for_click(data)
@@ -3183,7 +3195,9 @@ class BridgeClient(ActionDeliveryOwnership):
                         _btn_count = len(screen.get("buttons", []))
                         _has_actionable_buttons = (
                             has_actionable_screen_buttons(screen)
-                            and not _only_playback_shortcuts(screen, screen_data.get("game_state") or {}))
+                            and not _only_playback_shortcuts(
+                                screen, screen_data.get("game_state") or {},
+                                getattr(self, "_shown_controls", ())))
                         _dbg(
                             f"loop {_loop}: screen has {_btn_count} buttons, "
                             f"screen_seq={_event_seq(screen)} "

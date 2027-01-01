@@ -1334,23 +1334,25 @@ def _vnf_has_modal_overlay(input_screen=None, strict=False, menu_input=None, req
                 bound_root = (renpy.exports.get_screen(binding["screen"], layer=binding["layer"])
                               if binding is not None else None)
                 for layer, tag, root, screen, sensitive, modal in records:
-                    scoped = []
+                    scoped, unchanged = [], False
                     if (bound_root is not None and (root is bound_root or screen is bound_root)
                             and binding.get("entered")
                             and screen is not binding.get("previous_screen")):
                         # SDK display_menu constructs raw-value actions in
-                        # this renderer's actual scope. Match the complete
-                        # native item sequence, then use action identities.
-                        scoped = [item[1] for item in screen.scope.get("items", ())
-                                  if item[1] is not None]
-                        expected = binding["items"]
-                        if (len(scoped) != len(expected) or _vnf_bi_any(
-                                _vnf_bi_type(action).__name__ != "ChoiceReturn"
-                                or action.location != binding["location"]
-                                or action.label != label
-                                or not _vnf_same_return_value(action.value, value)
-                                for action, (label, value) in _vnf_bi_zip(scoped, expected))):
+                        # this renderer's actual scope. Match every native
+                        # row to its own entry, then use action identities.
+                        scoped = [_vnf_menu_entry_action(screen, binding, ordinal, value)
+                                  for ordinal, (label, value) in enumerate(binding.get("rows", binding["items"]))
+                                  if label and value is not None]
+                        drawn = [item for item in screen.scope.get("items", ()) if item[1] is not None]
+                        if (len(scoped) != len(drawn) or _vnf_bi_any(action is None for action in scoped)
+                                or len(set(_vnf_bi_id(action) for action in scoped)) != len(scoped)):
                             scoped = []
+                        unchanged = bool(scoped) and len(drawn) == len(binding["items"]) and not _vnf_bi_any(
+                            _vnf_bi_type(item[1]).__name__ != "ChoiceReturn"
+                            or item[1].location != binding["location"] or item[1].label != label
+                            or not _vnf_same_return_value(item[1].value, value)
+                            for item, (label, value) in _vnf_bi_zip(drawn, binding["items"]))
                     buttons = []
                     _vnf_collect_button_actions(root, buttons, tag)
                     rendered_choice = False
@@ -1360,7 +1362,7 @@ def _vnf_has_modal_overlay(input_screen=None, strict=False, menu_input=None, req
                             _vnf_bi_type(a).__name__ == "ChoiceReturn" for a in actions)
                         if _vnf_bi_any(a is original for a in actions for original in tuple(originals) + tuple(scoped)):
                             owners.add(_vnf_bi_id(root))
-                    if scoped and not rendered_choice:
+                    if unchanged and not rendered_choice:
                         # The renderer's own scope holds this menu's exact
                         # item sequence. Screen conditions can hide every
                         # row (a game resetting a selector), leaving no

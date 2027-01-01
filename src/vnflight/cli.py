@@ -400,6 +400,9 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
             and live["reset_generation"] == saved.get("instance_reset_generation")
             and saved.get("shown_screen_seq")):
         session.restore_prompt_hint(saved["shown_screen_seq"], live)
+    remember = getattr(session, "remember_shown_controls", None)
+    if callable(remember):
+        remember(saved.get("shown_controls") or ())
     session._cli_entry_last_shown = session.last_shown_decision
     session.rendered_receipts = list(saved.get("rendered_receipts") or [])[-64:]
     superseded = saved.get("act_superseded")
@@ -542,6 +545,7 @@ def _write_session(
             "load_parked_unread": list(getattr(session, "_load_parked_unread", None) or []),
             **shown_decision_snapshot(session),
             "shown_screen_seq": (getattr(session, "_last_delivered_actionable_screen", None) or {}).get("_seq"),
+            "shown_controls": list(getattr(session, "_shown_controls", None) or []),
             "rendered_receipts": list(getattr(session, "rendered_receipts", None) or [])[-64:],
             "act_superseded": dict(list((getattr(session, "_act_superseded", None) or {}).items())[-64:]),
             "pending_load": getattr(session, "_pending_load", None),

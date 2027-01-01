@@ -179,8 +179,9 @@ def control_label_ranked_match(target, rows, partial):
             continue
         kinds = [control_label_match_kind(control_label_key(alias, exact=True), exact, False)
                  for alias in control_label_aliases(row, ids=False)]
-        kinds.append(control_label_match_kind(control_label_key(
-            row.get("display_label") or row.get("label"), exact=True), exact, True))
+        # A picture's position is not searched, only the name before it.
+        label = control_label_text(row.get("display_label") or row.get("label")).partition(u" [image button, ")[0]
+        kinds.append(control_label_match_kind(control_label_key(label, exact=True), exact, True))
         kinds = [kind for kind in kinds if kind is not None]
         if kinds:
             ranked.append((min(kinds), row))

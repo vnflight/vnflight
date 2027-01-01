@@ -481,6 +481,9 @@ extra call or image pixels. Automatic images stay clean so later controls never 
 
 An unnamed image button with a known position gets a name such as `[image button, top left, x92 y51]`.
 The coordinates are its center on the game's virtual screen. Use its number, unique exact name or id.
+If all it does is one of Ren'Py's standard actions, that comes first: `Start [image button, top left, x92 y51]`.
+These are Start, Load, Save, Preferences, History, About, Help, Quit, Back (rollback) and Hide interface, and
+`act` accepts the name alone. The picture itself may use other words.
 Buttons with the same center can share a name. Use the current numbers to distinguish them.
 If several buttons cover the full screen, the screenshot badges identify their shared area.
 Removing a neighbor may change the number but leaves a stationary button's name alone.

@@ -858,6 +858,27 @@ def test_menu_left_by_a_jump_forgets_its_spoken_prompt():
     assert p.ns['_vnf_last_dialogue_push'] == [None, None, 0.0]
 
 
+@pytest.mark.parametrize('leaves', [False, True])
+def test_menu_with_nothing_to_offer_forgets_its_spoken_prompt(leaves):
+    """The player alone can answer it; the next visit's prompt is told again all the same."""
+    p = pipeline()
+    p.ns['vnf_player'].auto_skip_single_choice = False
+    p.ns['_vnf_make_menu_wrapper'].__globals__['_vnf_menu_offers_a_choice'] = lambda choices, menu=None: False
+    p.ns['_vnf_last_dialogue_push'][:] = ['Eileen', 'Where will you go?', 1.0]
+
+    def native(items):
+        if leaves:
+            raise EngineSignal()
+        return 0
+    p.ns['_vnf_original_display_menu'] = p.ns['_vnf_sdk_display_menu'] = native
+    try:
+        p.ns['_vnf_make_menu_wrapper'](native)([('Continue', p.action)])
+    except EngineSignal:
+        assert leaves
+    assert not [e for e in p.events if e['type'] == 'choice_request']
+    assert p.ns['_vnf_last_dialogue_push'] == [None, None, 0.0]
+
+
 @pytest.mark.parametrize('blocked, override, native_value, counted', [
     (True, True, 0, 1),        # adapter keeps it manual; the pick still counts (FR-31)
     (True, True, 'hud', 0),    # a HUD/game-code value through the pass-through does not

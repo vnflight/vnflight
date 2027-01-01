@@ -255,7 +255,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_menu_pointer_verdict", "_vnf_menu_pointer_targets",
         "_vnf_story_extension_delta", "_vnf_same_source_rows", "_vnf_returns_same_object", "_vnf_names_another_object", "_vnf_binding_objects", "_vnf_shown_object_changed",
         "_vnf_control_owner", "_vnf_current_row_bindings", "_vnf_unread_binding_value", "_vnf_current_key_bindings", "_vnf_same_facts", "_vnf_story_decoration", "_vnf_say_recorded", "_vnf_is_plain_value",
-        "_vnf_prepare_menu_choice", "_vnf_plan_choice", "_vnf_choice_action_parts", "_vnf_decide_auto_resolve",
+        "_vnf_prepare_menu_choice", "_vnf_plan_choice", "_vnf_menu_entry_action", "_vnf_label_words", "_vnf_text_names_label", "_vnf_label_named_by", "_vnf_choice_action_parts", "_vnf_decide_auto_resolve",
         "_vnf_competing_input", "_vnf_autoskip_other_controls", "_vnf_button_is_decision_control", "_vnf_categorize_action",
         "_vnf_run_menu_choice", "_vnf_reveal_menu_choice", "_vnf_mark_focus_snapshot_stale",
         "_vnf_button_event_overridden", "_vnf_click_root_target", "_vnf_click_through_root", "_vnf_root_event",

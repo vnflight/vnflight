@@ -11,6 +11,7 @@ from typing import Any, Callable, Protocol
 
 from .act_settle import note_wait_again
 from .action_outcome import _session_ended_text, refusal
+from .action_surface import selectable_row
 from .call_scope import cancellation_requested
 from .client import (
     ENDED_GAME_MESSAGE,
@@ -19,7 +20,7 @@ from .client import (
     actionable_state_snapshot,
     unclaimed_reservation_error,
 )
-from .client_decisions import _watched_outcome
+from .client_decisions import _watched_outcome, shown_control_key
 from .delivery_ownership import (
     ActionDeliveryOwnership,
     _VISIBLE_STORY_EVENT_TYPES,
@@ -438,6 +439,9 @@ def _remember_delivered_actionable_screen(
             ctx.client._last_delivered_actionable_screen = None
             ctx.client._last_delivered_actionable_screen_signature = ()
         return
+    remember = getattr(ctx.client, "remember_shown_controls", None)
+    if callable(remember):
+        remember(shown_control_key(row) for row in screen.get("buttons") or () if selectable_row(row))
     ctx.client._last_delivered_actionable_screen = dict(screen)
     ctx.client._last_delivered_actionable_screen_signature = screen_signature(
         screen,

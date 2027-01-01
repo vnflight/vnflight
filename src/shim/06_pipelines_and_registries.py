@@ -1761,6 +1761,35 @@ def _vnf_cropped_focus_rects(rects, full):
                                 break
                 break
 
+def _vnf_standard_action_name(action):
+    """Name a button that does one thing, and that is the SDK's own.
+
+    A picture of the word Start has no text to read. Only an exact SDK
+    class on its standard target counts: a game's label, screen or variable
+    name can tell what the picture does not, so those stay unnamed.
+    """
+    parts = _vnf_choice_action_parts(action) if action is not None else ()
+    if len(parts) != 1:
+        return u""
+    part = parts[0]
+    kind = _vnf_bi_type(part)
+    for cls, name in _vnf_runtime.action_binding_types.get(("naming",), ()):
+        if cls is kind:
+            return {"Quit": u"Quit", "HideInterface": u"Hide interface"}[name]
+    name = _vnf_binding_type_name(kind)
+    if name == "Rollback":
+        return u"Back"
+    fields = (_vnf_binding_instance_dict(part) or {}) if name in ("Start", "ShowMenu") else {}
+    target = fields.get("label" if name == "Start" else "screen")
+    if name == "Start" and target is None:
+        return u"Start"
+    if _vnf_bi_type(target) not in (_vnf_bi_type(b""), _vnf_bi_type(u"")):
+        return u""
+    if name == "Start":
+        return u"Start" if target == "start" else u""
+    return {"load": u"Load", "save": u"Save", "preferences": u"Preferences",
+            "history": u"History", "about": u"About", "help": u"Help"}.get(target, u"")
+
 def _vnf_position_buttons(actions, context):
     """Sort only anonymous button slots. Never renumber names by sibling count."""
     slots, located = [], []
@@ -1793,7 +1822,9 @@ def _vnf_position_buttons(actions, context):
             col = ("left", "center", "right")[x * 3 // renpy.config.screen_width]
             line = ("top", "middle", "bottom")[y * 3 // renpy.config.screen_height]
             suffix = "" if repeated else row["label"][len("[unlabelled]"):]
-            row["label"] = u"[image button, {} {}, x{} y{}]{}".format(line, col, x, y, suffix)
+            name = u"" if repeated else _vnf_standard_action_name(row.get("_action_obj"))
+            row["label"] = u"{}[image button, {} {}, x{} y{}]{}".format(
+                name + u" " if name else u"", line, col, x, y, suffix)
             row.setdefault("_category", "other")
             slots.append(i)
             located.append((y, x, i, row))

@@ -10406,8 +10406,9 @@ def control_label_ranked_match(target, rows, partial):
             continue
         kinds = [control_label_match_kind(control_label_key(alias, exact=True), exact, False)
                  for alias in control_label_aliases(row, ids=False)]
-        kinds.append(control_label_match_kind(control_label_key(
-            row.get("display_label") or row.get("label"), exact=True), exact, True))
+        # A picture's position is not searched, only the name before it.
+        label = control_label_text(row.get("display_label") or row.get("label")).partition(u" [image button, ")[0]
+        kinds.append(control_label_match_kind(control_label_key(label, exact=True), exact, True))
         kinds = [kind for kind in kinds if kind is not None]
         if kinds:
             ranked.append((min(kinds), row))
@@ -21598,8 +21599,43 @@ def _screen_read_caught_up(snapshot: dict[str, Any], cursor: int) -> bool:
     return snapshot.get("transcript") == [] and (snapshot.get("transcript_floor") or 0) <= cursor
 
 
-def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any]) -> bool:
-    """Focus can republish a menu shortcut beside every automatic line."""
+SHOWN_CONTROLS_KEPT = 64
+
+
+def shown_control_key(button: dict[str, Any]) -> tuple[str, ...]:
+    """What a reader was shown: the same button, drawn again beside the next line."""
+    actions = button.get("action_strs") or button.get("actions") or ()
+    texts = shown_control_descriptions(button)
+    return tuple(str(part or "") for part in (
+        button.get("screen"), button.get("id"), button.get("label"), button.get("annotation"),
+        texts.get("group_description"), texts.get("description"), texts.get("tooltip"),
+        "selected" if button.get("is_selected") is True else "", *actions))
+
+
+def still_shown_controls(shown: list[tuple], frame: Any, events: Iterable[Any]) -> list[tuple]:
+    """Drop the listed buttons that have left the screen since.
+
+    One that comes back is news again, and so is every button after a load,
+    a rewind or a new game. Between lines a redraw can publish no rows at
+    all; that alone proves nothing.
+    """
+    if any(isinstance(event, dict) and event.get("type") in ("game_started", "game_resumed") for event in events):
+        return []
+    rows = frame.get("interactions") if isinstance(frame, dict) else None
+    if not isinstance(rows, list) or not (rows or auto_reading_line(frame.get("playback_status"))):
+        return shown
+    live = {(str(row.get("screen") or ""), str(row.get("id") or "")) for row in rows if isinstance(row, dict)}
+    return [key for key in shown if key[:2] in live]
+
+
+def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any], shown: Iterable[tuple]=()) -> bool:
+    """Are all the buttons beside an automatic line no reason to stop reading?
+
+    Focus republishes a menu shortcut beside every line. So does a game that
+    draws its own picture buttons there, and nothing tells what those do. A
+    reader who was *shown* them and reads on has answered: stopping again
+    at each long line would only list them once more.
+    """
     status = frame.get("playback_status") or {}
     # Between automatic lines the click flag drops during the redraw.
     redraw = (
@@ -21617,7 +21653,7 @@ def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any]) -> b
     def shortcut(button):
         if button.get("playback_control") is True and marked is not None and button.get("id") not in marked:
             button = {key: value for key, value in button.items() if key != "playback_control"}
-        return playback_shortcut(button)
+        return playback_shortcut(button) or shown_control_key(button) in shown
 
     return (
         (auto_reading_line(status) or redraw)
@@ -23921,6 +23957,8 @@ class BridgeClient(ActionDeliveryOwnership):
         # unchanged custom-screen decision.
         self._last_delivered_actionable_screen: dict | None = None
         self._last_delivered_actionable_screen_signature: tuple = ()
+        # Buttons earlier replies listed, oldest first (shown_control_key).
+        self._shown_controls: list[tuple] = []
         self._acted_request_id: str | None = None
         # Nonce of the most recent logical command sent via command().  A
         # transport-timeout retry REUSES this so the bridge dedups the replay
@@ -24048,6 +24086,12 @@ class BridgeClient(ActionDeliveryOwnership):
         """Retire the fast-wait hint before any command may change the UI."""
         self._last_delivered_actionable_screen = None
         self._last_delivered_actionable_screen_signature = ()
+
+    def remember_shown_controls(self, keys: Iterable[Any]) -> None:
+        """Keep the buttons a reply listed, newest last."""
+        keys = [tuple(key) for key in keys if isinstance(key, (list, tuple))]
+        kept = [key for key in getattr(self, "_shown_controls", ()) if key not in keys]
+        self._shown_controls = (kept + keys)[-SHOWN_CONTROLS_KEPT:]
 
     # -- slot resolution -----------------------------------------------------
 
@@ -24214,6 +24258,7 @@ class BridgeClient(ActionDeliveryOwnership):
         self._action_numbers_by_nonce.clear()
         self._action_boundary_floor_by_nonce.clear()
         self._invalidate_delivered_screen_hint()
+        self._shown_controls = []
         for callback in self._binding_reset_callbacks:
             callback()
 
@@ -25138,6 +25183,9 @@ class BridgeClient(ActionDeliveryOwnership):
                 self._observe_action_delivery_generation(data.get("reset_generation"))
                 self._remember_actionable_state(data)
                 self._last_poll_game_state = data.get("game_state")
+                if getattr(self, "_shown_controls", None):
+                    self._shown_controls = still_shown_controls(
+                        self._shown_controls, data.get("game_state"), events)
                 # (intra-package import stripped by build)
                 pass
                 self._last_poll_held_for_advance = held_for_advance(data)
@@ -26714,7 +26762,9 @@ class BridgeClient(ActionDeliveryOwnership):
                         _btn_count = len(screen.get("buttons", []))
                         _has_actionable_buttons = (
                             has_actionable_screen_buttons(screen)
-                            and not _only_playback_shortcuts(screen, screen_data.get("game_state") or {}))
+                            and not _only_playback_shortcuts(
+                                screen, screen_data.get("game_state") or {},
+                                getattr(self, "_shown_controls", ())))
                         _dbg(
                             f"loop {_loop}: screen has {_btn_count} buttons, "
                             f"screen_seq={_event_seq(screen)} "
@@ -41318,7 +41368,7 @@ def _completed_image_click(transaction: dict, result: dict) -> bool:
         transaction.get("resolved_as") == "button"
         and transaction.get("transaction_state") == "settled"
         and transaction.get("click_executed") is True
-        and str(label).startswith("[image button, ")
+        and "[image button, " in str(label)
     )
 
 
@@ -44144,6 +44194,7 @@ def _reset_timeline_context(
     client.last_decision_state = None
     client._last_delivered_actionable_screen = None
     client._last_delivered_actionable_screen_signature = ()
+    client._shown_controls = []
     client._acted_request_id = None
     retire_action_nonces = getattr(
         client, "retire_auto_action_nonces", None)
@@ -47291,6 +47342,9 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
     start = starts[0] if len(starts) == 1 else None
     if start:
         label = str(start["label"])
+        name = label.partition(" [image button, ")[0]
+        if match_control_label(name, buttons_list)[0] is start:
+            label = name  # "Start" for a picture listed with its position.
         interactions = (data.get("_decision_interactions") or data.get("_interactions") or [])
         matched = (match_control_label(label, interactions)[0] if interactions else start)
         if (
@@ -49661,6 +49715,9 @@ def _remember_delivered_actionable_screen(
             ctx.client._last_delivered_actionable_screen = None
             ctx.client._last_delivered_actionable_screen_signature = ()
         return
+    remember = getattr(ctx.client, "remember_shown_controls", None)
+    if callable(remember):
+        remember(shown_control_key(row) for row in screen.get("buttons") or () if selectable_row(row))
     ctx.client._last_delivered_actionable_screen = dict(screen)
     ctx.client._last_delivered_actionable_screen_signature = screen_signature(
         screen,
@@ -51389,6 +51446,16 @@ def _merge_late_transcript_events(
         transcript, last_seq=last_seq, seen_seqs=seen, rescued_seqs=ctx.overlay.transcript_rescued_seqs,
         pending_id=pending_id,
     )
+    if action_scoped:
+        # Another action's story precedes this decision: leave it, and the
+        # decision, to an ordinary wait or the wait for that action.
+        # Rows that an earlier reply already told hold nothing back.
+        own_action = int(ordinary_action_id or 0)
+        told = getattr(ctx.client, "_action_event_was_delivered", None)
+        if any(action_id not in (0, own_action)
+               and not (callable(told) and told((action_id, int(event.get("_seq", 0) or 0))) is True)
+               for event in late for action_id in (int(event.get("action_id", 0) or 0),)):
+            return True
     prefix = []
     if late:
         claim_prefix = getattr(ctx.client, "claim_prefetched_visible_prefix", None)
@@ -51460,6 +51527,36 @@ def _mark_closing_from_state(ctx: HandlerContext, data: dict, raw: dict) -> bool
     if raw.get("process") in ("exiting", "gone"):
         ctx.client._stream_process = raw["process"]
     return True
+
+
+def _shown_control_changed(data: dict, state_data: dict) -> bool:
+    """Whether a control in *data* reads differently, or is gone, in the newer sample."""
+    def shown(source, key):
+        return {row["id"]: (row.get("index"), row.get("display_label") or row.get("label"), row.get("annotation"),
+                            row.get("is_selected") is True, shown_control_descriptions(row))
+                for row in source.get(key) or () if isinstance(row, dict) and row.get("id")}
+
+    for key in ("buttons", "_decision_interactions"):
+        newer = shown(state_data, key)
+        # No rows at all says nothing: the sample may lack this surface.
+        if newer and any(newer.get(row_id) != text for row_id, text in shown(data, key).items()):
+            return True
+    return False
+
+
+def _adopt_current_controls(data: dict, state_data: dict) -> None:
+    """Bind the same request's controls to the newest sample of them.
+
+    A row may keep its id and number while what it does changes ("Open the
+    door" to "Open the chest"). The new binding then goes with the new text:
+    an act must never run something the reply did not say.
+    """
+    if not presentation_value(state_data):
+        return
+    if _shown_control_changed(data, state_data):
+        _merge_decision_data(data, state_data)
+    else:
+        copy_presentation(data, state_data)
 
 
 def _replace_stale_pending_from_state(
@@ -51539,8 +51636,7 @@ def _replace_stale_pending_from_state(
             _merge_decision_data(data, state_data, replace_pending=True)
         return
     if state_id == current_id:
-        if presentation_value(state_data):
-            copy_presentation(data, state_data)
+        _adopt_current_controls(data, state_data)
         return
     if not state_id:
         remaining = (
@@ -51568,12 +51664,17 @@ def _replace_stale_pending_from_state(
         state_data = _build_decision_state_data(raw)
         state_id = _pending_id_from_data(state_data)
         if state_id == current_id:
-            if presentation_value(state_data):
-                copy_presentation(data, state_data)
+            _adopt_current_controls(data, state_data)
             return
         if not raw:
             return
         if not state_id:
+            sampled = raw.get("game_state") or {}
+            if sampled.get("screen_buttons") == [] and not sampled.get("interactions"):
+                # The screen was read after the menu went, and it has no
+                # controls: the menu's own buttons went with it.
+                for key in ("buttons", "_interactions", "_decision_interactions", "_button_categories"):
+                    data.pop(key, None)
             _merge_decision_data(data, state_data, replace_pending=True)
             return
     acted_id = getattr(ctx.client, "_acted_request_id", None)
@@ -53144,6 +53245,8 @@ def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict
         clear_presentation(view)
     result["_data"] = dict(result.get("_data") or {}, unread_story=True)
     result["controls"] = []
+    # The reads behind this reply listed buttons it now leaves out.
+    ctx.client._shown_controls = []
     result.update(_attach_playback_status({}, {"unread_story": True}))
     if shortcut_only:
         # Withhold the toolbar just as conservatively, without promising
@@ -73810,6 +73913,9 @@ def _make_session(args: argparse.Namespace, client_state: ClientState) -> Bridge
             and live["reset_generation"] == saved.get("instance_reset_generation")
             and saved.get("shown_screen_seq")):
         session.restore_prompt_hint(saved["shown_screen_seq"], live)
+    remember = getattr(session, "remember_shown_controls", None)
+    if callable(remember):
+        remember(saved.get("shown_controls") or ())
     session._cli_entry_last_shown = session.last_shown_decision
     session.rendered_receipts = list(saved.get("rendered_receipts") or [])[-64:]
     superseded = saved.get("act_superseded")
@@ -73952,6 +74058,7 @@ def _write_session(
             "load_parked_unread": list(getattr(session, "_load_parked_unread", None) or []),
             **shown_decision_snapshot(session),
             "shown_screen_seq": (getattr(session, "_last_delivered_actionable_screen", None) or {}).get("_seq"),
+            "shown_controls": list(getattr(session, "_shown_controls", None) or []),
             "rendered_receipts": list(getattr(session, "rendered_receipts", None) or [])[-64:],
             "act_superseded": dict(list((getattr(session, "_act_superseded", None) or {}).items())[-64:]),
             "pending_load": getattr(session, "_pending_load", None),

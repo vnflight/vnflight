@@ -194,6 +194,7 @@ def _reset_timeline_context(
     client.last_decision_state = None
     client._last_delivered_actionable_screen = None
     client._last_delivered_actionable_screen_signature = ()
+    client._shown_controls = []
     client._acted_request_id = None
     retire_action_nonces = getattr(
         client, "retire_auto_action_nonces", None)

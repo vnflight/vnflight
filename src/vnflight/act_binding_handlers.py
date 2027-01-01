@@ -1056,6 +1056,8 @@ def _withhold_act_decision_behind_unread_story(ctx: HandlerContext, result: dict
         clear_presentation(view)
     result["_data"] = dict(result.get("_data") or {}, unread_story=True)
     result["controls"] = []
+    # The reads behind this reply listed buttons it now leaves out.
+    ctx.client._shown_controls = []
     result.update(_attach_playback_status({}, {"unread_story": True}))
     if shortcut_only:
         # Withhold the toolbar just as conservatively, without promising

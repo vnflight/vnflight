@@ -2819,7 +2819,7 @@ _NVL_OBSERVATION_NAMES = {
     "_vnf_clear_active_request", "_vnf_set_active_choice_request", "_vnf_set_active_input_request",
     "_vnf_menu_is_current", "_vnf_suspend_foreign_menu",
     "_vnf_menu_pointer_verdict", "_vnf_menu_pointer_targets",
-    "_vnf_plan_choice", "_vnf_choice_action_parts", "_vnf_choice_action_facts",
+    "_vnf_plan_choice", "_vnf_menu_entry_action", "_vnf_label_words", "_vnf_text_names_label", "_vnf_label_named_by", "_vnf_choice_action_parts", "_vnf_choice_action_facts",
     "_vnf_prepare_menu_choice", "_vnf_run_menu_choice", "_vnf_pointer_snapshot",
     "_vnf_choice_setup_apply", "_vnf_finish_choice_attempt",
     "_vnf_resolve_promoted_choice", "_vnf_resolve_widget_choice",
@@ -2868,6 +2868,7 @@ def nvl_choice_scroll_pipeline(version="7.5.2"):
         _vnf_request=NS(poll_scope=None, request_id=None, scroll_claim=None),
         _VNF_CONTROL_EXCEPTIONS=(),
         _vnf_text=str,
+        _vnf_button_label=lambda button, *_args: "".join(button.children[0].text),
         _vnf_log=lambda *args: None,
         renpy=NS(
             display=NS(focus=NS(focus_list=[focus]), viewport=NS(Viewport=type(vp))),

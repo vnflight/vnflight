@@ -407,6 +407,9 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
     start = starts[0] if len(starts) == 1 else None
     if start:
         label = str(start["label"])
+        name = label.partition(" [image button, ")[0]
+        if match_control_label(name, buttons_list)[0] is start:
+            label = name  # "Start" for a picture listed with its position.
         interactions = (data.get("_decision_interactions") or data.get("_interactions") or [])
         matched = (match_control_label(label, interactions)[0] if interactions else start)
         if (

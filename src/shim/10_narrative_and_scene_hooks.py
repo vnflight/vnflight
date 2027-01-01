@@ -200,22 +200,25 @@ def _vnf_commit_pending_menu_caption():
 
 def _vnf_restore_raw_menu_captions(choices, raw_items, clean_label):
     """Restore narrator-menu rows omitted from display_menu items."""
-    if not getattr(renpy.config, "narrator_menu", False):
+    if (not getattr(renpy.config, "narrator_menu", False)
+            or _vnf_bi_any(choice.get("caption") for choice in choices)):
         return choices
-    captions = []
-    for item in (raw_items or []):
-        if not item.get("is_caption"):
-            continue
-        label = clean_label(item.get("label", ""))
-        if label:
-            captions.append(label)
-    if captions and not _vnf_bi_any(choice.get("caption") for choice in choices):
+    raw_captions = [item.get("label", "") for item in (raw_items or []) if item.get("is_caption")]
+    # The narrator already spoke the prompt: that is the text on screen.
+    staged = (_vnf_pending_menu_caption[0] or {}).get("text")
+    if staged and raw_captions:
+        spoken = staged
+    else:
+        # Converted as the one line the narrator speaks: a {done}, also one
+        # that a substitution puts in, ends all the captions after it.
+        spoken = clean_label("\n".join(_vnf_stringify(caption) for caption in raw_captions if caption))
+    if spoken:
         # Menu.execute speaks every nonempty caption without evaluating
         # its condition, joined into one narrator payload. Preserve that
         # exact unit so screen-text dedup sees the string Ren'Py drew.
         choices.insert(0, {
             "index": None,
-            "label": "\n".join(captions),
+            "label": spoken,
             "caption": True,
             "disabled": False,
         })
@@ -468,7 +471,7 @@ def _vnf_plain_text(value, allow=None, dialogue=False, safe=False, tokens=None, 
         lambda match: "{{" if match.group(1) else " ", value)
     return renpy.text.extras.filter_text_tags(value, allow=allow).replace("{{", "{")
 
-def _vnf_player_visible_text(value):
+def _vnf_player_visible_text(value, dialogue=False):
     """Convert raw display text once: translate, substitute, then strip tags.
 
     Menu AST labels and parameterized layer text reach Text untranslated.
@@ -479,7 +482,7 @@ def _vnf_player_visible_text(value):
         raw = renpy.translation.translate_string(raw)
     except Exception:
         pass
-    return _vnf_plain_text(_vnf_substitute(raw), allow=set())
+    return _vnf_plain_text(_vnf_substitute(raw), allow=set(), dialogue=dialogue)
 
 def _vnf_label_list(values):
     return ", ".join(u"'{}'".format(_vnf_text(value)) for value in values)

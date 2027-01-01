@@ -202,7 +202,7 @@ def test_image_names_sort_by_position_and_follow_the_native_button():
         NS(widget=btn, x=x, y=y, w=40, h=20)
         for btn, (x, y) in zip(root.children, [(400, 490), (120, 40), (10, 40)])]
     actions = e.ns['_vnf_apply_action_transforms'].__globals__
-    exec_shim_nodes(shim_nodes('_vnf_position_buttons', '_vnf_focus_rectangles', '_vnf_cropped_focus_rects'), actions)
+    exec_shim_nodes(shim_nodes('_vnf_position_buttons', '_vnf_standard_action_name', '_vnf_focus_rectangles', '_vnf_cropped_focus_rects'), actions)
     actions['_vnf_action_transforms'].append((999, actions['_vnf_position_buttons']))
     rows = e.publish()['controls']
     assert [r['label'] for r in rows] == ['[image button, top left, x30 y50]',
@@ -225,7 +225,7 @@ def test_right_click_shares_the_position_name_and_gets_a_separate_badge():
     rects = {id(widget): (40, 50, 160, 170)}
     refs = {key: (widget,) for key in ('left', 'right')}
     live = [dict(id=key, source='button', binding_revision=1) for key in refs]
-    ns = load_shim_functions('_vnf_position_buttons', '_vnf_mark_screenshot', namespace={
+    ns = load_shim_functions('_vnf_position_buttons', '_vnf_standard_action_name', '_vnf_mark_screenshot', namespace={
         'renpy': NS(config=NS(screen_width=200, screen_height=200)),
         '_vnf_runtime': NS(_vnf_current_interactions=live, _vnf_interaction_raw_refs=refs),
         '_vnf_control_label_is_hidden_chrome': lambda row: False,
@@ -356,7 +356,7 @@ def test_full_canvas_image_buttons_use_their_own_drawn_masks():
         button.focuses.append((widget, None, 0, 0, 640, 480, 0, 0, button))
         root.children.append((button, 0, 0, True, True))
     focus = [NS(widget=w, x=0, y=0, w=640, h=480) for w in buttons]
-    ns = load_shim_functions('_vnf_position_buttons', '_vnf_focus_rectangles', '_vnf_cropped_focus_rects', namespace={
+    ns = load_shim_functions('_vnf_position_buttons', '_vnf_standard_action_name', '_vnf_focus_rectangles', '_vnf_cropped_focus_rects', namespace={
         'renpy': NS(config=NS(screen_width=640, screen_height=480),
                     display=NS(focus=NS(focus_list=focus), render=NS(screen_render=root, Render=Render))),
         '_vnf_focus_snapshot_is_current': lambda: True,
@@ -427,7 +427,7 @@ def test_called_picker_using_menu_tag_keeps_only_its_own_buttons(layer, alt):
         NS(screen=root, widget=btn, arg=None, x=100, y=y, w=180, h=70)
         for btn, y in zip(root.children, [200, 100])]
     actions = e.ns['_vnf_apply_action_transforms'].__globals__
-    exec_shim_nodes(shim_nodes('_vnf_position_buttons', '_vnf_focus_rectangles', '_vnf_cropped_focus_rects'), actions)
+    exec_shim_nodes(shim_nodes('_vnf_position_buttons', '_vnf_standard_action_name', '_vnf_focus_rectangles', '_vnf_cropped_focus_rects'), actions)
     actions['_vnf_action_transforms'].append((999, actions['_vnf_position_buttons']))
     scrape()
     state = e.p.bridge.get_state()

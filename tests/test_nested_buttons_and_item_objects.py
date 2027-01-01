@@ -46,6 +46,11 @@ def test_a_dict_of_item_objects_lists_the_items():
     assert stats == {"might": 3}
 
 
+def test_a_character_named_like_a_stat_is_not_one():
+    _, stats = capture(faith=Item("Faith", 1), gold=7, energy=(2, 5), hp=None)
+    assert stats == {"gold": 7, "energy": (2, 5)}
+
+
 def test_item_objects_are_read_without_running_game_code():
     """A property may raise or change something: one broken item must not
     withhold the inventory and stats around it."""

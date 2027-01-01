@@ -1499,7 +1499,12 @@ def _vnf_transient_text():
 def _vnf_observe_transient_text():
     """Story rows for _vnf_transient_text, under the prompt-screen rule
     (_vnf_prompt_body_due_tags): its text at the first frame of each
-    showing, and what changed in a frame drawn after an agent action."""
+    showing, and what changed in a frame drawn after an agent action.
+
+    A loop that calls ui.interact() again on a timer builds new widgets
+    every tick. With no agent action and no other frame between, only its
+    new lines are story; beside a line that stayed, one whose digits alone
+    changed is a clock."""
     found = _vnf_transient_text()
     shown = getattr(_vnf_runtime, "transient_text_shown", None)
     if shown is None:
@@ -1508,9 +1513,16 @@ def _vnf_observe_transient_text():
     identity, texts = found if found is not None else (None, [])
     previous = _vnf_bi_next((entry[2] for entry in shown
                              if entry[0] == tag and entry[1] is identity), ())
+    drawn, context = _vnf_prompt_drawn_action(), _vnf_prompt_context()
+    redrawn = _vnf_bi_next((entry[2] for entry in shown if entry[0] == tag and entry[1] is not identity
+                            and entry[3] == drawn and entry[4] is context[0]), ())
     due = _vnf_prompt_body_due_tags([tag] if found else [], [dict(_tag=tag, texts=texts)],
-                                    shown, showing=lambda _tag: identity)
-    delta = [text for text in texts if text not in previous]
+                                    shown, showing=lambda _tag: identity, drawn=drawn, context=context)
+    delta = [text for text in texts if text not in previous and text not in redrawn]
+    if delta and _vnf_bi_any(text in redrawn for text in texts):
+        import re
+        clocks = [re.sub(u"[0-9]+", u"0", text) for text in redrawn]
+        delta = [text for text in delta if re.sub(u"[0-9]+", u"0", text) not in clocks]
     if due and delta:
         _vnf_client.push_event(dict(type="screen_text", texts=delta, screens=[tag]))
 

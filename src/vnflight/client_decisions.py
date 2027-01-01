@@ -28,6 +28,7 @@ from .decision import (
     interaction_fingerprint,
 )
 from .delivery_ownership import (_VISIBLE_STORY_EVENT_TYPES, _event_seq)
+from .format_primitives import shown_control_descriptions
 from .game_ids import game_selector_key
 from .lifecycle import classify_lifecycle, item_is_disabled
 from .input_contract import input_prompt_changed_refusal, input_prompt_identity
@@ -530,8 +531,43 @@ def _screen_read_caught_up(snapshot: dict[str, Any], cursor: int) -> bool:
     return snapshot.get("transcript") == [] and (snapshot.get("transcript_floor") or 0) <= cursor
 
 
-def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any]) -> bool:
-    """Focus can republish a menu shortcut beside every automatic line."""
+SHOWN_CONTROLS_KEPT = 64
+
+
+def shown_control_key(button: dict[str, Any]) -> tuple[str, ...]:
+    """What a reader was shown: the same button, drawn again beside the next line."""
+    actions = button.get("action_strs") or button.get("actions") or ()
+    texts = shown_control_descriptions(button)
+    return tuple(str(part or "") for part in (
+        button.get("screen"), button.get("id"), button.get("label"), button.get("annotation"),
+        texts.get("group_description"), texts.get("description"), texts.get("tooltip"),
+        "selected" if button.get("is_selected") is True else "", *actions))
+
+
+def still_shown_controls(shown: list[tuple], frame: Any, events: Iterable[Any]) -> list[tuple]:
+    """Drop the listed buttons that have left the screen since.
+
+    One that comes back is news again, and so is every button after a load,
+    a rewind or a new game. Between lines a redraw can publish no rows at
+    all; that alone proves nothing.
+    """
+    if any(isinstance(event, dict) and event.get("type") in ("game_started", "game_resumed") for event in events):
+        return []
+    rows = frame.get("interactions") if isinstance(frame, dict) else None
+    if not isinstance(rows, list) or not (rows or auto_reading_line(frame.get("playback_status"))):
+        return shown
+    live = {(str(row.get("screen") or ""), str(row.get("id") or "")) for row in rows if isinstance(row, dict)}
+    return [key for key in shown if key[:2] in live]
+
+
+def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any], shown: Iterable[tuple]=()) -> bool:
+    """Are all the buttons beside an automatic line no reason to stop reading?
+
+    Focus republishes a menu shortcut beside every line. So does a game that
+    draws its own picture buttons there, and nothing tells what those do. A
+    reader who was *shown* them and reads on has answered: stopping again
+    at each long line would only list them once more.
+    """
     status = frame.get("playback_status") or {}
     # Between automatic lines the click flag drops during the redraw.
     redraw = (
@@ -549,7 +585,7 @@ def _only_playback_shortcuts(screen: dict[str, Any], frame: dict[str, Any]) -> b
     def shortcut(button):
         if button.get("playback_control") is True and marked is not None and button.get("id") not in marked:
             button = {key: value for key, value in button.items() if key != "playback_control"}
-        return playback_shortcut(button)
+        return playback_shortcut(button) or shown_control_key(button) in shown
 
     return (
         (auto_reading_line(status) or redraw)

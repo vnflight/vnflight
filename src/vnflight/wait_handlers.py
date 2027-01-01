@@ -37,6 +37,7 @@ from .format import (
     names_tool,
     tool_ref,
 )
+from .format_primitives import shown_control_descriptions
 from .lifecycle import has_actionable_screen_buttons
 from .overlay_presentation import (
     _OVERLAY_DELIVERIES_KEY,
@@ -1020,6 +1021,16 @@ def _merge_late_transcript_events(
         transcript, last_seq=last_seq, seen_seqs=seen, rescued_seqs=ctx.overlay.transcript_rescued_seqs,
         pending_id=pending_id,
     )
+    if action_scoped:
+        # Another action's story precedes this decision: leave it, and the
+        # decision, to an ordinary wait or the wait for that action.
+        # Rows that an earlier reply already told hold nothing back.
+        own_action = int(ordinary_action_id or 0)
+        told = getattr(ctx.client, "_action_event_was_delivered", None)
+        if any(action_id not in (0, own_action)
+               and not (callable(told) and told((action_id, int(event.get("_seq", 0) or 0))) is True)
+               for event in late for action_id in (int(event.get("action_id", 0) or 0),)):
+            return True
     prefix = []
     if late:
         claim_prefix = getattr(ctx.client, "claim_prefetched_visible_prefix", None)
@@ -1091,6 +1102,36 @@ def _mark_closing_from_state(ctx: HandlerContext, data: dict, raw: dict) -> bool
     if raw.get("process") in ("exiting", "gone"):
         ctx.client._stream_process = raw["process"]
     return True
+
+
+def _shown_control_changed(data: dict, state_data: dict) -> bool:
+    """Whether a control in *data* reads differently, or is gone, in the newer sample."""
+    def shown(source, key):
+        return {row["id"]: (row.get("index"), row.get("display_label") or row.get("label"), row.get("annotation"),
+                            row.get("is_selected") is True, shown_control_descriptions(row))
+                for row in source.get(key) or () if isinstance(row, dict) and row.get("id")}
+
+    for key in ("buttons", "_decision_interactions"):
+        newer = shown(state_data, key)
+        # No rows at all says nothing: the sample may lack this surface.
+        if newer and any(newer.get(row_id) != text for row_id, text in shown(data, key).items()):
+            return True
+    return False
+
+
+def _adopt_current_controls(data: dict, state_data: dict) -> None:
+    """Bind the same request's controls to the newest sample of them.
+
+    A row may keep its id and number while what it does changes ("Open the
+    door" to "Open the chest"). The new binding then goes with the new text:
+    an act must never run something the reply did not say.
+    """
+    if not presentation_value(state_data):
+        return
+    if _shown_control_changed(data, state_data):
+        _merge_decision_data(data, state_data)
+    else:
+        copy_presentation(data, state_data)
 
 
 def _replace_stale_pending_from_state(
@@ -1170,8 +1211,7 @@ def _replace_stale_pending_from_state(
             _merge_decision_data(data, state_data, replace_pending=True)
         return
     if state_id == current_id:
-        if presentation_value(state_data):
-            copy_presentation(data, state_data)
+        _adopt_current_controls(data, state_data)
         return
     if not state_id:
         remaining = (
@@ -1199,12 +1239,17 @@ def _replace_stale_pending_from_state(
         state_data = _build_decision_state_data(raw)
         state_id = _pending_id_from_data(state_data)
         if state_id == current_id:
-            if presentation_value(state_data):
-                copy_presentation(data, state_data)
+            _adopt_current_controls(data, state_data)
             return
         if not raw:
             return
         if not state_id:
+            sampled = raw.get("game_state") or {}
+            if sampled.get("screen_buttons") == [] and not sampled.get("interactions"):
+                # The screen was read after the menu went, and it has no
+                # controls: the menu's own buttons went with it.
+                for key in ("buttons", "_interactions", "_decision_interactions", "_button_categories"):
+                    data.pop(key, None)
             _merge_decision_data(data, state_data, replace_pending=True)
             return
     acted_id = getattr(ctx.client, "_acted_request_id", None)

@@ -761,6 +761,7 @@ def test_renpy7_narrator_menu_restores_engine_joined_captions_from_ast():
             "renpy": renpy,
             "basestring": str,
             "_vnf_is_mapping": lambda value: hasattr(value, "get"),
+            "_vnf_pending_menu_caption": [None],
         },
     )
     choices = [{

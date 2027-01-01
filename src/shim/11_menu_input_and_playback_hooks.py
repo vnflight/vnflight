@@ -158,7 +158,9 @@ def _vnf_native_menu_screen_binding(original_fn, items, args, kwargs, resolved_a
         binding = _vnf_screen_binding(screen, layer, scope.get("_tag"))
         binding.update(entered=False, previous_screen=None, location=renpy.game.context().current,
             items=tuple((label, _vnf_choice_return_value(value))
-                        for label, value in items if label and value is not None))
+                        for label, value in items if label and value is not None),
+            rows=tuple((label, None if value is None else _vnf_choice_return_value(value))
+                       for label, value in items))
         return binding
     except Exception:
         return None
@@ -513,14 +515,9 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
         # Ren'Py strips them.  Used to distinguish dice from cost icons.
         import re as _re_label
         _image_tag_re = _re_label.compile(r'\{image=([^}]+)\}')
-        _display_ast_items = _VNF_NATIVE_LIST_TYPE()
-        try:
-            for _ri in (_vnf_raw_menu_items[0] or []):
-                _display_row = _VNF_NATIVE_DICT_TYPE(_ri)
-                _display_row["label"] = _clean_label(_ri.get("label", ""))
-                _display_ast_items.append(_display_row)
-        except Exception:
-            _display_ast_items = None
+        def _clean_caption(lbl):
+            """A caption the narrator speaks: what {done} cuts off is not shown."""
+            return _vnf_player_visible_text(lbl, dialogue=True)
 
         # Build choice list and value map.
         choices = []
@@ -529,6 +526,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
         _renderer_source = ("native" if _vnf_bi_any(original_fn is fn for fn in (
             globals().get("_vnf_sdk_display_menu"), globals().get("_vnf_sdk_nvl_menu")))
             else "custom_menu")
+        _display_labels = _VNF_NATIVE_LIST_TYPE()
         idx = 1  # Start at 1 for 1-based indexing (consistent with user-facing choice indices)
         for ordinal, (label, value) in enumerate(items):
             # Extract image tags from raw label before stripping.
@@ -573,6 +571,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
                 if _img_tags:
                     _c["_image_tags"] = _img_tags
                 choices.append(_c)
+            _display_labels.append((label, _c["label"]))
             _c["_native_choice_ordinal"] = ordinal
             _c["_choice_policy"] = dict(source=("native" if _vnf_bi_type(value).__name__ == "ChoiceReturn"
                 else _renderer_source), selectable_by="widget")
@@ -583,7 +582,7 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
         # Menu AST captured by our execute hook. Modern callback staging
         # remains the fallback for dynamically assembled menu prompts.
         _vnf_restore_raw_menu_captions(
-            choices, _vnf_raw_menu_items[0], _clean_label)
+            choices, _vnf_raw_menu_items[0], _clean_caption)
 
         # Reset shared pipeline state for this menu cycle.
         _vnf_runtime._vnf_pipeline_shared = _VNF_NATIVE_DICT_TYPE()
@@ -593,6 +592,18 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
         _aug_pre_sets = {}
         _aug_pre_resolve = {}
         if _vnf_raw_menu_items[0] is not None and _vnf_menu_augmenters:
+            # Reading a label runs the game's own [expressions]: read only for
+            # an adapter that uses them, and a listed row's label only once.
+            _display_ast_items = _VNF_NATIVE_LIST_TYPE()
+            try:
+                for _ri in _vnf_raw_menu_items[0]:
+                    _display_row = _VNF_NATIVE_DICT_TYPE(_ri)
+                    _raw_label = _ri.get("label", "")
+                    _shown = [text for label, text in _display_labels if label is _raw_label]
+                    _display_row["label"] = _shown[0] if _shown else _clean_label(_raw_label)
+                    _display_ast_items.append(_display_row)
+            except Exception:
+                _display_ast_items = None
             _aug_ctx = {
                 "raw_ast_items": _vnf_raw_menu_items[0],
                 "display_ast_items": _display_ast_items,
@@ -1472,7 +1483,11 @@ def _vnf_make_menu_wrapper(original_fn, is_nvl_menu=False, public_name=None):
         _published[0] = _publish_menu(choices, value_map, choice_labels,
             _aug_pre_sets, _aug_pre_resolve, strict=_strict_autoskip_request)
         if _published[0] is None and _frame.pop("no_selectable_row", False) and _owns_menu():
-            rv = original_fn(items, *args, **kwargs)
+            try:
+                rv = original_fn(items, *args, **kwargs)
+            finally:
+                # As in _run_native_menu: the next visit's spoken prompt is new.
+                _vnf_last_dialogue_push[:] = [None, None, 0.0]
             # A pick of its option is still a choice made (FR-31);
             # a HUD or game-code value is not.
             note_choice = globals().get("_vnf_note_story_choice")

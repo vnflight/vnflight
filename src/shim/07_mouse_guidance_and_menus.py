@@ -2492,23 +2492,26 @@ def _vnf_patched_check_infinite_loop():
     if now - _vnf_loop_last_interact[0] >= 10.0:
         _vnf_loop_warned[0] = True
         elapsed = now - _vnf_loop_last_interact[0]
-        # Capture current execution position.
+        # A log line must never raise into the statement the game is
+        # running. Python 2 hands back source lines as raw bytes.
         try:
-            ctx_current = renpy.game.context().current
+            try:
+                ctx_current = renpy.game.context().current
+            except Exception:
+                ctx_current = "?"
+            # Find the game script frame (game/*.rpy) in the call stack.
+            import traceback as _tb
+            game_frame = u""
+            for f in _tb.format_stack():
+                f = _vnf_text(f)
+                if u"game/" in f and u".rpy" in f:
+                    game_frame = f.strip()
+            renpy.write_log(u"[vnflight] WARNING: possible infinite loop detected "
+                            u"({} batches, {:.1f}s since last interact). "
+                            u"Current node: {}. Location: {}".format(
+                                _vnf_loop_check_count[0] // 1000, elapsed, _vnf_text(ctx_current), game_frame))
         except Exception:
-            ctx_current = "?"
-        # Get the game script location from the call stack.
-        import traceback as _tb
-        frames = _tb.format_stack()
-        # Find the game script frame (game/*.rpy).
-        game_frame = ""
-        for f in frames:
-            if "game/" in f and ".rpy" in f:
-                game_frame = f.strip()
-        renpy.write_log("[vnflight] WARNING: possible infinite loop detected "
-                        "({} batches, {:.1f}s since last interact). "
-                        u"Current node: {}. Location: {}".format(
-                            _vnf_loop_check_count[0] // 1000, elapsed, ctx_current, game_frame))
+            pass
 
 def _vnf_reset_loop_counter():
     """Called from interact callbacks to reset the loop detector."""

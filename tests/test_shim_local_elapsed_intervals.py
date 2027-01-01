@@ -161,6 +161,28 @@ def test_loop_warning_is_ten_elapsed_seconds_after_interaction(wall_jump):
     assert len(warnings) == 1 and len(native) == 3
 
 
+def test_the_loop_warning_never_raises_into_the_game(monkeypatch):
+    import traceback
+    log = []
+    ns = load_shim_functions('_vnf_patched_check_infinite_loop', namespace={
+        '_vnf_elapsed_time': lambda: 60.0, '_vnf_cil_orig': lambda: None, 'vnf_player': NS(enabled=True),
+        '_vnf_loop_last_interact': [0.0], '_vnf_loop_check_count': [5999], '_vnf_loop_warned': [False],
+        'renpy': NS(write_log=log.append, game=NS(context=lambda: NS(current='fixture'))),
+    })
+    # Python 2 returns the source line as bytes, whatever its characters.
+    monkeypatch.setattr(traceback, 'format_stack', lambda: ['File "game/day.rpy"\n  \u00e9t\u00e9()'.encode('utf-8')])
+    ns['_vnf_patched_check_infinite_loop']()
+    assert ns['_vnf_loop_warned'] == [True] and '\u00e9t\u00e9()' in log[0]
+
+    def broken():
+        raise UnicodeDecodeError('ascii', b'x', 0, 1, 'source line')
+    monkeypatch.setattr(traceback, 'format_stack', broken)
+    ns['_vnf_loop_warned'][0] = False
+    ns['_vnf_loop_check_count'][0] = 6999
+    ns['_vnf_patched_check_infinite_loop']()
+    assert ns['_vnf_loop_warned'] == [True] and len(log) == 1
+
+
 @pytest.mark.parametrize('wall_jump', [-3600, 3600])
 def test_dialogue_owner_and_auto_advance_share_elapsed_pacing(wall_jump):
     from test_advance_attribution import dialogue

@@ -103,3 +103,49 @@ def test_decorated_label_containing_a_shorter_choice_still_binds():
             plan = plan_for(items, lambda n, value: value, index, decorate=decorate)
             assert plan["verdict"] == "reachable", (label, plan.get("error"))
             assert plan["widget"].label == decorate(index - 1, label)
+
+
+def test_labels_that_differ_only_by_case_bind_by_their_exact_text():
+    items = [("Which one?", None), ("May", 1), ("may", 2)]
+    for index, label in ((1, "May"), (2, "may")):
+        assert plan_for(items, lambda n, value: n, index)["widget"] is None
+        plan = plan_for(items, lambda n, value: value, index)
+        assert plan["verdict"] == "reachable" and plan["widget"].label == label
+
+
+def test_a_renderer_that_drops_the_case_cannot_prove_which_of_two_it_drew():
+    items = [("Which one?", None), ("YES", 1), ("yes", 2)]
+    for decorate in (lambda n, label: label.upper(), lambda n, label: label.lower()):
+        for index in (1, 2):
+            plan = plan_for(items, lambda n, value: n, index, decorate=decorate)
+            assert plan["widget"] is None and "no proof" in plan["error"]
+
+
+def test_a_prefix_that_is_a_choice_is_no_list_marker():
+    for verb in ("Buy", "Use", "Sell", "A", "a", "1", "$5", "-1", "#1", "[A]", "(A)", "1.", "$", "5 $"):
+        items = [("What now?", None), ("Potion", 1), (verb, 2)]
+        # The first is hidden; the second is drawn as what it would buy.
+        plan = plan_for(items, lambda n, value: n, 1, decorate=lambda n, label: ("", verb + ": Potion")[n])
+        assert plan["widget"] is None and "no proof" in plan["error"]
+    plan = plan_for([("What now?", None), ("Potion", 1), ("Leave", 2)], lambda n, value: value, 1,
+                    decorate=lambda n, label: "%d: %s" % (n + 1, label))
+    assert plan["widget"].label == "1: Potion"
+
+
+def test_a_longer_choice_does_not_stand_in_for_a_hidden_one():
+    shown = ("", "YES", "yes please")  # The first is hidden, the second drawn in capitals.
+    for longer in ("yes please", "Yes please"):
+        items = [("Which one?", None), ("YES", 1), ("yes", 2), (longer, 3)]
+        plan = plan_for(items, lambda n, value: n, 1, decorate=lambda n, label: shown[n])
+        assert plan["widget"] is None and "no proof" in plan["error"]
+
+
+def test_a_renderer_may_still_change_the_case_of_distinct_labels():
+    plan = plan_for(CAPTIONED, lambda n, value: value, 2, decorate=lambda n, label: label.upper())
+    assert plan["verdict"] == "reachable" and plan["widget"].label == "TAKE THE RIGHT PATH"
+
+
+def test_choices_with_the_same_text_are_refused():
+    for second in ("Go", "Go "):
+        plan = plan_for([("Which one?", None), ("Go", 1), (second, 2)], lambda n, value: n, 1)
+        assert plan["widget"] is None and "no proof" in plan["error"]

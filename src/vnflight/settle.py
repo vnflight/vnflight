@@ -831,7 +831,7 @@ def _completed_image_click(transaction: dict, result: dict) -> bool:
         transaction.get("resolved_as") == "button"
         and transaction.get("transaction_state") == "settled"
         and transaction.get("click_executed") is True
-        and str(label).startswith("[image button, ")
+        and "[image button, " in str(label)
     )
 
 

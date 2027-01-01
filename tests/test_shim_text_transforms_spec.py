@@ -2081,7 +2081,16 @@ def test_ui_transient_text_is_one_story_row_per_showing_and_filters_non_story_co
     assert pushed == [{"type": "screen_text", "texts": ["A question?"], "screens": ["_transient"]}]
     show((None, ["A question?"]))
     observe()
-    assert len(pushed) == 2
+    assert len(pushed) == 1  # redrawn by a loop: nothing new to read
+    show()
+    observe()
+    show((None, ["A question?"]))
+    observe()
+    assert len(pushed) == 2  # asked again after another frame
+    state.drawn = 1
+    show((None, ["A question?"]))
+    observe()
+    assert len(pushed) == 3  # asked again after an action
 
     pushed.clear()
     show(("hud", ["Day 3"]))
@@ -2098,6 +2107,41 @@ def test_ui_transient_text_is_one_story_row_per_showing_and_filters_non_story_co
     observe()
     assert pushed == []
     assert ns["_vnf_transient_text"]() is not None
+
+
+def test_a_ui_loop_redrawn_by_a_timer_tells_only_its_new_lines() -> None:
+    pushed: list[list[str]] = []
+    context = NS(interacting=True, scene_lists=NS(layers={}))
+    ns = load_shim_functions(
+        "_vnf_transient_text", "_vnf_observe_transient_text", "_vnf_prompt_body_due_tags",
+        namespace={"renpy": NS(game=NS(context=lambda: context, interface=NS(trans_pause=False)),
+                               exports=NS(current_interact_type=lambda: "misc"),
+                               config=NS(transient_layers=["transient"])),
+                   "_vnf_runtime": NS(), "_VNF_NATIVE_LIST_TYPE": list})
+    action = [0]
+    ns.update(_vnf_called_screen_owner=lambda binding=False: None,
+              _vnf_walk_screen=lambda d, data: data["texts"].extend(d.texts),
+              _vnf_prompt_drawn_action=lambda: action[0], _vnf_prompt_context=lambda: (context, [context]),
+              _vnf_in_game_menu_context=lambda: False,
+              _vnf_client=NS(push_event=lambda event: pushed.append(event["texts"])))
+
+    def frame(*texts: str) -> None:
+        context.scene_lists.layers = {"transient": [NS(tag=None, displayable=NS(texts=list(texts)))]}
+        ns["_vnf_observe_transient_text"]()
+        ns["_vnf_observe_transient_text"]()
+
+    for left in (11, 10, 9, 8):
+        frame("Where will you go?", "Time: %d" % left)
+    assert pushed == [["Where will you go?", "Time: 11"]]
+    frame("Where will you go?", "Time: 7", "A bell rings.")
+    assert pushed[1:] == [["A bell rings."]]
+    action[0] = 1
+    frame("Where will you go?", "Time: 6")
+    assert pushed[2:] == [["Where will you go?", "Time: 6"]]
+    # Cards that replace each other are all told, whatever differs.
+    for card in ("1998", "2003", "Years later"):
+        frame(card)
+    assert pushed[3:] == [["1998"], ["2003"], ["Years later"]]
 
 
 @pytest.mark.parametrize("version", ["6.99.12", "7.5.2", "8.5.2"])

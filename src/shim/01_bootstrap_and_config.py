@@ -2143,8 +2143,12 @@ def _vnf_get_inventory_stats():
     stat_vars = ["strength", "dexterity", "intelligence", "charisma",
                  "hp", "max_hp", "energy", "money", "gold", "faith", "sanity"]
     for var in stat_vars:
-        if hasattr(renpy.store, var):
-            stats[var] = getattr(renpy.store, var)
+        # "faith" can just as well be a Character: not a stat, and its text
+        # is a memory address that changes with every load.
+        value = getattr(renpy.store, var, None)
+        if value is not None and (_vnf_is_plain_value(value)
+                or _vnf_is_sequence(value) or _vnf_is_mapping(value)):
+            stats[var] = value
 
     # Check for stats object
     if hasattr(renpy.store, "stats") and hasattr(renpy.store.stats, "__dict__"):
