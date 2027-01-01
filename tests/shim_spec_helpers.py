@@ -1427,7 +1427,7 @@ def preference_session(prefs=None, persistent=None):
         "_vnf_sync_turbo",
         "_vnf_install_turbo_pause_patch",
         "_vnf_remove_turbo_pause_patch",
-        "_vnf_playback_status",
+        "_vnf_playback_status", "_vnf_video_playing",
         "_vnf_native_afm_plays",
     ]
     names += [

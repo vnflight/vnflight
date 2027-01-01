@@ -193,7 +193,7 @@ def _support_prelude_code(source: str, filename: str):
         "_vnf_bind_menu_setup", "_vnf_suspended_menu_state",
         "_vnf_validate_wire_json", "_vnf_repair_wire_surrogates",
         "_vnf_encode_wire",
-        "_vnf_playback_status", "_vnf_native_afm_plays",
+        "_vnf_playback_status", "_vnf_video_playing", "_vnf_native_afm_plays",
         "_vnf_rebase_nvl_scroll", "_vnf_choice_scroll_live",
         "_vnf_release_choice_scroll", "_vnf_choice_scroll_active",
         "_vnf_choice_scroll_failed", "_vnf_choice_scroll_guard", "_vnf_choice_scroll_scope_current",

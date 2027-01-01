@@ -218,6 +218,11 @@ def line_awaits_click(status: object) -> bool:
                 and status.get("line_awaits_click") is True)
 
 
+def video_playing(status: object) -> bool:
+    """Does the shim report a video with no line or question beside it?"""
+    return isinstance(status, dict) and status.get("video_playing") is True
+
+
 def is_interaction_successor(initial_serial: object, screen: dict | None) -> bool:
     """The click's ordered frame is a new interaction awaiting a decision.
 

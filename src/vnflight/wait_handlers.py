@@ -26,7 +26,7 @@ from .act_settle import (
     story_handback_seconds,
 )
 from .action_outcome import refusal
-from .action_surface import request_decision_id
+from .action_surface import request_decision_id, video_playing
 from .call_scope import cancellation_requested
 from .client import actionable_state_snapshot
 from .format import (
@@ -80,6 +80,7 @@ from .settle import (
     _delivered_rollback_hold,
     _has_actionable_rendered_state,
     _line_awaits_click,
+    _playback_status,
     _meaningful_rendered_output,
     _only_menu_shortcut,
     _owned_passage_continues,
@@ -892,8 +893,8 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             # Navigation alone may still stop a looping CLI wait below.
             out["_input_idle"] = True
         else:
-            note_wait_again(out, "No new dialogue or decision yet; call {} to continue.".format(
-                tool_ref("wait")), replace=True)
+            seen = "A video is playing" if video_playing(_playback_status(out)) else "No new dialogue or decision yet"
+            note_wait_again(out, "{}; call {} to continue.".format(seen, tool_ref("wait")), replace=True)
     if (out.get("_title_boundary") and not out.get("pending") and not out.get("stream_closed")
             and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")

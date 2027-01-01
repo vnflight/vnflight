@@ -5,23 +5,26 @@ import threading
 import pytest
 
 from vnflight import format as vf
-from scripted_game import call, game, running_bridge  # noqa: F401
+from scripted_game import HELD, call, game, running_bridge, virtual_clock, virtual_game  # noqa: F401
 
 
 POSITION = "[image button, middle center, x320 y240]"
 
 
-def show_title(g, labels, *, actions=("Show", "Start", "Quit"), screen="title", texts=()):
+def show_title(g, labels, *, actions=("Show", "Start", "Quit"), screen="title", texts=(), kind="button", frame_after=0.0):
     buttons = [dict(id="title:%d" % i, label=label, screen=screen, source="button",
-                    actions=[action], action_strs=[action], index=i, category="other")
+                    actions=[action], action_strs=[action], index=i, category="other" if kind == "button" else None)
                for i, (label, action) in enumerate(zip(labels, actions), 1)]
-    rows = [dict(id=b["id"], display_label=b["label"], source="button", type="button",
-                 screen=screen, category="other", index=b["index"], action_names=b["actions"],
+    rows = [dict(id=b["id"], display_label=b["label"], source="button", type=kind,
+                 screen=screen, category=b["category"], index=b["index"], action_names=b["actions"],
                  action_strs=b["action_strs"], disabled=False) for b in buttons]
     g.ev("context", context="main_menu")
     g.ev("screen_content", screens=[screen], texts=list(texts), buttons=buttons, interactions=rows,
          main_menu=True, title_showing=True, choices_covered=False, modal_screens=[])
-    g.frame(rows, buttons, new=True, awaited_screens=[screen])
+    if frame_after:
+        g.after(frame_after, lambda: g.frame(rows, buttons, new=True, awaited_screens=[screen]))
+    else:
+        g.frame(rows, buttons, new=True, awaited_screens=[screen])
 
 
 @pytest.mark.parametrize("iface,fmt", [("mcp", "text"), ("cli", "text"), ("mcp", "quiet"),
@@ -94,6 +97,78 @@ def test_picker_click_announces_the_drawn_title_and_its_start_control(game, labe
     _, text, _ = call(g.ctx, "act", {"target": "Select", "timeout": 8})
     assert text.count("title screen") == 1, text
     assert ('act(target="2")' if labels[0] == POSITION else 'act(target="Begin")') in text, text
+
+
+@pytest.mark.parametrize("frame_after", [0.0, 0.3, 3.0])
+@pytest.mark.parametrize("arrives", [3.0, 17.0, 18.5, 19.5, 20.0])
+def test_a_click_before_the_title_names_its_start_control_not_another_wait(virtual_game, arrives, frame_after):
+    # A language menu, splash cards, then the title just as the act ends: the
+    # reply said "No choice yet; call wait()" above the title's own controls.
+    g = virtual_game("language")
+    g.menu("language", ["English", "Polski"])
+    assert "English" in call(g.ctx, "state")[1]
+
+    def click(g, command):
+        g.ack_choice(command, "English")
+        g.frame(new=True, status=HELD)
+        for at in (0.5, 2.5, 6.5, 11.5):
+            if at < arrives:
+                g.after(at, lambda: (g.ev("scene"), g.ev("pause", delay=4)))
+        # The context is known first, then the buttons, then the whole frame.
+        g.after(arrives - 0.3, lambda: g.ev("context", context="main_menu"))
+        g.after(arrives, lambda: show_title(
+            g, ["Options", "Begin", "Exit"], actions=("ShowMenu", "Start", "Quit"),
+            screen="menu", texts=["1.3"], kind="nav", frame_after=frame_after))
+
+    g.script["act"] = click
+    _, text, _ = call(g.ctx, "act", {"target": "1"})
+    if "Begin" not in text:
+        assert arrives > 19, text
+        return
+    assert 'act(target="Begin")' in text and "No choice yet" not in text, text
+
+
+@pytest.mark.parametrize("frame_after", [0.0, 0.3, 3.0])
+def test_a_picker_with_several_starts_is_not_answered_by_the_hint(virtual_game, frame_after):
+    # "Easy" and "Hard" both start the game: neither is the one to suggest.
+    g = virtual_game("difficulty")
+    g.menu("language", ["English", "Polski"])
+    assert "English" in call(g.ctx, "state")[1]
+
+    def click(g, command):
+        g.ack_choice(command, "English")
+        g.frame(new=True, status=HELD)
+        for at in (0.5, 2.5, 6.5, 11.5):
+            g.after(at, lambda: (g.ev("scene"), g.ev("pause", delay=4)))
+        g.after(19.5, lambda: show_title(g, ["Easy", "Hard"], actions=("Start", "Start"),
+                                         screen="menu", kind="nav", frame_after=frame_after))
+
+    g.script["act"] = click
+    _, text, _ = call(g.ctx, "act", {"target": "1"})
+    assert "Easy" in text and "Hard" in text, text
+    assert 'act(target=' not in text and "waits for one of its controls" in text, text
+
+
+@pytest.mark.parametrize("note,replaced", [("handback", True), ("other", False), ("no title", False)])
+def test_only_the_plain_wait_note_gives_way_to_the_title_hint(note, replaced):
+    from vnflight.act_settle import act_story_handback_hint
+    from vnflight.wait_reconcile import _guide_from_title
+    buttons = [dict(label=label, screen="title", actions=[action], id=label)
+               for label, action in (("Begin", "Start"), ("Exit", "Quit"))]
+    warning = "The outcome is unknown." if note == "other" else act_story_handback_hint()
+    out = dict(text="This story is fiction.", buttons=buttons, warning=warning, _wait_again_notes=[warning])
+    data = {} if note == "no title" else {"_title_controls": buttons}
+    _guide_from_title(out, data)
+    if replaced:
+        # Just clicked, with the title still drawn: do not ask for it again.
+        for label, state, kept in (("Begin", "applied", True), ("English", "applied", False), ("Begin", "settled", False)):
+            again = dict(text="This story is fiction.", buttons=buttons, warning=warning,
+                         label=label, transaction_state=state)
+            _guide_from_title(again, data)
+            assert (again["warning"] == warning) is kept, (label, state)
+        assert "Begin" in out["warning"] and "_wait_again_notes" not in out, out
+    else:
+        assert out["warning"] == warning and out["_wait_again_notes"] == [warning], out
 
 
 @pytest.mark.parametrize("drawn", [None, True])

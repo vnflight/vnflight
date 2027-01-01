@@ -3225,6 +3225,21 @@ def _vnf_native_afm_paused(requested, mode):
         and getattr(_vnf_runtime, "rewind_hold", None) is None
         and claim is not None and claim[1] is True)
 
+def _vnf_video_playing():
+    """Is a video on the engine's movie channel all there is to follow?
+
+    Nothing else changes while a cutscene plays, so without this the host
+    sees an idle game. A video behind a line or a menu is only scenery.
+    """
+    try:
+        if renpy.exports.current_interact_type() in ("say", "nvl", "menu", "input", "screen"):
+            return False
+        return bool(renpy.audio.music.get_playing("movie"))
+    except _VNF_CONTROL_EXCEPTIONS:
+        raise
+    except Exception:
+        return False
+
 def _vnf_playback_status():
     """Observe requested pacing and native AFM without taking ownership.
 
@@ -3262,6 +3277,8 @@ def _vnf_playback_status():
                 if getattr(vnf_player, "enabled", False) else None))
     if returned:
         status["rewind_returned"] = True
+    if _vnf_video_playing():
+        status["video_playing"] = True
     transient = globals().get("_vnf_has_transient_custom_screen")
     if rewind_held and transient is not None and _vnf_engine_entry(transient) is not None:
         # A called screen waits for one of its controls: advance() cannot

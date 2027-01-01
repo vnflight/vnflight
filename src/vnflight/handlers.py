@@ -144,6 +144,7 @@ from .wait_reconcile import (
     _GAME_MENU_PAGE_SCREENS,
     _SCRIPT_STORY_MARKER,
     _add_title_guidance,
+    _guide_from_title,
     _apply_transaction_to_output,
     _build_current_decision_data,
     _build_decision_state_data,
@@ -761,12 +762,10 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         # Back carries the restored frame in its receipt. Use only the
         # controls published with this reply, without another screen read.
         if result.get("buttons") and (
-                (name == "act" and result.get("transaction_state") == "settled")
+                (name == "act" and result.get("transaction_state") in ("settled", "applied"))
                 or (name == "back" and result.get("presentation_ready") and _result_succeeded(result))):
             data = result.get("_data") or {}
-            if (data.get("_title_controls")
-                    and not any(result.get(key) for key in ("pending", "error", "brief", "warning", "stream_closed"))):
-                _add_title_guidance(result, data, data["_title_controls"], drawn=True)
+            _guide_from_title(result, data)
         if name in ("wait", "act", "back"):
             _number_title_hint(context, result, epoch)
         if name == "wait":

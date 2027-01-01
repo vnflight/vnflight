@@ -396,16 +396,15 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
         )
         if not (title_heading or start_menu or (drawn and returned)):
             return
-    start = next(
-        (
-            b
-            for b in buttons_list
-            if b.get("label")
-            and not item_is_disabled(b)
-            and "Start" in (b.get("actions") or ())
-        ),
-        None,
-    )
+    starts = [
+        b
+        for b in buttons_list
+        if b.get("label")
+        and not item_is_disabled(b)
+        and "Start" in (b.get("actions") or ())
+    ]
+    # Several ways to start (a difficulty picker) are the player's to pick.
+    start = starts[0] if len(starts) == 1 else None
     if start:
         label = str(start["label"])
         interactions = (data.get("_decision_interactions") or data.get("_interactions") or [])
@@ -422,6 +421,22 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
             out["_title_start_id"] = start["id"]
     if not out.get("warning"):
         out["warning"] = _title_wait_hint()
+
+
+def _guide_from_title(result: dict[str, Any], data: dict[str, Any]) -> None:
+    """Name the title's own controls, in place of a plain note to wait."""
+    from .act_settle import WAIT_AGAIN_NOTES_KEY, act_story_handback_hint
+    if (not data.get("_title_controls")
+            or any(result.get(key) for key in ("pending", "error", "brief", "stream_closed"))
+            or result.get("warning") not in (None, "", act_story_handback_hint())):
+        return
+    if result.get("transaction_state") == "applied" and result.get("label") in [
+            row.get("label") for row in data["_title_controls"] if isinstance(row, dict)]:
+        return  # This title's own Start was just clicked and has yet to leave.
+    waiting = {key: result.pop(key) for key in ("warning", WAIT_AGAIN_NOTES_KEY) if key in result}
+    _add_title_guidance(result, data, data["_title_controls"], drawn=True)
+    if not result.get("warning"):
+        result.update(waiting)
 
 
 def _surface_transport_suspension(out: dict[str, Any], transport: Any) -> None:

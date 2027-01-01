@@ -161,7 +161,7 @@ def test_explicit_auto_advance_takes_back_a_zero_auto_forward_speed():
     ns = load_shim_functions(
         "_vnf_pref_player_changed", "_vnf_pref_apply", "_vnf_pref_claim", "_vnf_pref_release",
         "_vnf_pref_sync_auto_advance", "_vnf_stash_pref", "_vnf_unstash_pref",
-        "_vnf_playback_status", "_vnf_native_afm_plays",
+        "_vnf_playback_status", "_vnf_video_playing", "_vnf_native_afm_plays",
         namespace=dict(
             renpy=NS(game=game, restart_interaction=lambda: None, config=NS(afm_characters=250)),
             _vnf_runtime=NS(preference_claims={}, rewind_hold=None, _vnf_auto_advance_active=True),

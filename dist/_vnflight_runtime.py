@@ -10720,6 +10720,11 @@ def line_awaits_click(status: object) -> bool:
                 and status.get("line_awaits_click") is True)
 
 
+def video_playing(status: object) -> bool:
+    """Does the shim report a video with no line or question beside it?"""
+    return isinstance(status, dict) and status.get("video_playing") is True
+
+
 def is_interaction_successor(initial_serial: object, screen: dict | None) -> bool:
     """The click's ordered frame is a new interaction awaiting a decision.
 
@@ -39136,12 +39141,18 @@ def format_state_text(
     if not footer_only and not result.get("pacing_guidance") and not data.get("pending"):
         # (intra-package import stripped by build)
         pass
+        # (intra-package import stripped by build)
+        pass
         if line_awaits_click(data.get("playback_status")):
             # The game holds its line for a click: say so as wait() does,
             # not only "status: playing". An action's footer
             # view stays quiet (owner decision).
             result["pacing_guidance"] = "Auto-advance is off; call {} to continue.".format(
                 tool_ref("advance"))
+        elif (video_playing(data.get("playback_status"))
+                and not _rendered_game_controls(dict(result, _data=data))):
+            # As for wait(): behind the game's own controls it is scenery.
+            result["pacing_guidance"] = "A video is playing; call {} to continue.".format(tool_ref("wait"))
     return _attach_input_controls(result, data)
 
 
@@ -47269,16 +47280,15 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
         )
         if not (title_heading or start_menu or (drawn and returned)):
             return
-    start = next(
-        (
-            b
-            for b in buttons_list
-            if b.get("label")
-            and not item_is_disabled(b)
-            and "Start" in (b.get("actions") or ())
-        ),
-        None,
-    )
+    starts = [
+        b
+        for b in buttons_list
+        if b.get("label")
+        and not item_is_disabled(b)
+        and "Start" in (b.get("actions") or ())
+    ]
+    # Several ways to start (a difficulty picker) are the player's to pick.
+    start = starts[0] if len(starts) == 1 else None
     if start:
         label = str(start["label"])
         interactions = (data.get("_decision_interactions") or data.get("_interactions") or [])
@@ -47295,6 +47305,23 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
             out["_title_start_id"] = start["id"]
     if not out.get("warning"):
         out["warning"] = _title_wait_hint()
+
+
+def _guide_from_title(result: dict[str, Any], data: dict[str, Any]) -> None:
+    """Name the title's own controls, in place of a plain note to wait."""
+    # (intra-package import stripped by build)
+    pass
+    if (not data.get("_title_controls")
+            or any(result.get(key) for key in ("pending", "error", "brief", "stream_closed"))
+            or result.get("warning") not in (None, "", act_story_handback_hint())):
+        return
+    if result.get("transaction_state") == "applied" and result.get("label") in [
+            row.get("label") for row in data["_title_controls"] if isinstance(row, dict)]:
+        return  # This title's own Start was just clicked and has yet to leave.
+    waiting = {key: result.pop(key) for key in ("warning", WAIT_AGAIN_NOTES_KEY) if key in result}
+    _add_title_guidance(result, data, data["_title_controls"], drawn=True)
+    if not result.get("warning"):
+        result.update(waiting)
 
 
 def _surface_transport_suspension(out: dict[str, Any], transport: Any) -> None:
@@ -51232,8 +51259,8 @@ def handle_wait(ctx: HandlerContext, params: dict) -> dict:
             # Navigation alone may still stop a looping CLI wait below.
             out["_input_idle"] = True
         else:
-            note_wait_again(out, "No new dialogue or decision yet; call {} to continue.".format(
-                tool_ref("wait")), replace=True)
+            seen = "A video is playing" if video_playing(_playback_status(out)) else "No new dialogue or decision yet"
+            note_wait_again(out, "{}; call {} to continue.".format(seen, tool_ref("wait")), replace=True)
     if (out.get("_title_boundary") and not out.get("pending") and not out.get("stream_closed")
             and not (isinstance(lifecycle_context, dict) and lifecycle_context.get("save_permission"))
             and not out.get("warning")
@@ -59920,12 +59947,10 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
         # Back carries the restored frame in its receipt. Use only the
         # controls published with this reply, without another screen read.
         if result.get("buttons") and (
-                (name == "act" and result.get("transaction_state") == "settled")
+                (name == "act" and result.get("transaction_state") in ("settled", "applied"))
                 or (name == "back" and result.get("presentation_ready") and _result_succeeded(result))):
             data = result.get("_data") or {}
-            if (data.get("_title_controls")
-                    and not any(result.get(key) for key in ("pending", "error", "brief", "warning", "stream_closed"))):
-                _add_title_guidance(result, data, data["_title_controls"], drawn=True)
+            _guide_from_title(result, data)
         if name in ("wait", "act", "back"):
             _number_title_hint(context, result, epoch)
         if name == "wait":

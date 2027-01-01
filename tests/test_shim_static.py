@@ -346,7 +346,7 @@ def test_playback_changes_invalidate_unchanged_screen_snapshot(key_name, snapsho
     player = types.SimpleNamespace(enabled=True, auto_advance=True, auto_advance_delay=0.3,
                                    dialogue_advance_mode="auto", allow_user_override=True)
     prefs = types.SimpleNamespace(afm_enable=True)
-    ns = load_shim_functions("_vnf_playback_status", namespace=dict(
+    ns = load_shim_functions("_vnf_playback_status", "_vnf_video_playing", namespace=dict(
               vnf_player=player, _vnf_text=str,
               renpy=types.SimpleNamespace(game=types.SimpleNamespace(preferences=prefs)),
               _vnf_runtime=types.SimpleNamespace(_vnf_auto_advance_active=True,

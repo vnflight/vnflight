@@ -616,13 +616,18 @@ def format_state_text(
     copy_visual_view(result, data)
     result = _attach_playback_status(result, data, fmt)
     if not footer_only and not result.get("pacing_guidance") and not data.get("pending"):
-        from .action_surface import line_awaits_click
+        from .action_surface import line_awaits_click, video_playing
+        from .settle import _rendered_game_controls
         if line_awaits_click(data.get("playback_status")):
             # The game holds its line for a click: say so as wait() does,
             # not only "status: playing". An action's footer
             # view stays quiet (owner decision).
             result["pacing_guidance"] = "Auto-advance is off; call {} to continue.".format(
                 tool_ref("advance"))
+        elif (video_playing(data.get("playback_status"))
+                and not _rendered_game_controls(dict(result, _data=data))):
+            # As for wait(): behind the game's own controls it is scenery.
+            result["pacing_guidance"] = "A video is playing; call {} to continue.".format(tool_ref("wait"))
     return _attach_input_controls(result, data)
 
 
