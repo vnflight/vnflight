@@ -88,3 +88,14 @@ def test_a_button_that_left_beside_an_open_menu_was_not_shown(virtual_game, gone
     text = call(g.ctx, "wait", {"timeout": 1.5})[1]
     assert "1: Stay" in text and ("Door" in text) is not gone, text
     assert bool(g.client._shown_controls) is not gone, g.client._shown_controls
+
+
+def test_a_shown_button_is_remembered_with_the_action_its_number_is_bound_to():
+    from vnflight.read_handlers import _shown_button_keys
+    # The same menu was read again before the reply went out. Only what the
+    # button does had changed, so its text stayed and its binding was renewed.
+    before = dict(id="hud", screen="hud", label="Enter", action_strs=["SetField field=old"])
+    now = dict(before, action_strs=["SetField field=new"])
+    listed = dict(id="hud", screen="hud", label="Enter", index=3)
+    reply = dict(_data=dict(buttons=[listed], _interactions=[before], _decision_interactions=[now]))
+    assert _shown_button_keys(reply, dict(buttons=[before])) == [shown_control_key(now)]

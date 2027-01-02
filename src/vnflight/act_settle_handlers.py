@@ -1247,11 +1247,13 @@ def _settle_wait_after_action(
     if outcome == "completed_button":
         return
     if outcome == "ended_choice_needs_wait":
+        # A button beside the menu (Inventory) can close it as well: that is no
+        # choice, and a panel it opens does not end a wait.
         note_wait_again(
             result,
-            "The choice was taken. Call {} for the game's next screen.".format(
-                tool_ref("wait")
-            ),
+            "The menu closed, but the next screen is not up yet. Call {} to see it.".format(tool_ref("state"))
+            if button_context
+            else "The choice was taken. Call {} for the game's next screen.".format(tool_ref("wait")),
         )
         return
     if outcome == "story_continues_handback":

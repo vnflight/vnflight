@@ -169,3 +169,39 @@ def test_coin_popup_beside_a_story_menu_does_not_refuse_in_seen(bridge, sameness
         return
     assert not result.get("error"), result
     assert command is not None and "I step away." in str(command["args"])
+
+
+@pytest.mark.parametrize("change", ["kept", "replaced", "new_request"])
+def test_choice_listed_without_its_id_is_still_the_same_choice(bridge, monkeypatch, change):
+    # A reply listed the choices with ids "1" and "2"; the next sample of the
+    # same menu listed them without ids, beside a button that had just appeared.
+    from test_act_decision_binding import provision
+    from vnflight.presented_table import table_record
+    monkeypatch.setenv("VNFLIGHT_ACT_SAMENESS", "seen")
+    client = provision(bridge, "sameness-no-id-" + change)
+    game = bridge.slots.get(client.credential.binding.slot_id)
+    game.push_event(dict(type="context", context="in_game"))
+
+    def show(request, labels, ids, buttons=()):
+        choices = [dict(label=label, **(dict(id=str(i + 1)) if ids else {})) for i, label in enumerate(labels)]
+        game.set_pending_request(dict(type="choice_request", id=request, timeline_serial=1, choices=choices))
+        story = [dict(id=str(i + 1), index=i + 1, source="choice", type="choice", display_label=label)
+                 for i, label in enumerate(labels)]
+        rows = [dict(id=label.lower(), source="button", type="button", display_label=label, label=label,
+                     screen="nav", enabled=True) for label in buttons]
+        game.push_event(dict(type="game_state", choice_request_id=request, choices=choices,
+                             interactions=story + rows, screen_buttons=rows, screen_texts=["Day 3"]))
+
+    show("menu", ["Yes", "No"], True)
+    ctx = handlers.HandlerContext(client)
+    handlers.handle_tool(ctx, "state", {})
+    assert [row.get("id") for row in table_record(client)["controls"]] == ["1", "2"]
+    show("menu" if change != "new_request" else "menu-2",
+         ["Yes", "No"] if change != "replaced" else ["Maybe", "No"], False, ["Bag"])
+    result = handlers.handle_tool(ctx, "act", dict(target="1", wait=False))
+    command = game.consume_command()
+    if change == "kept":
+        assert not result.get("error"), result
+        assert command is not None and "Yes" in str(command["args"])
+    else:
+        assert result.get("error") and command is None

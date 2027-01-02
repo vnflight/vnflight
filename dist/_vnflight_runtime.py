@@ -42851,12 +42851,24 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
             return None
         if not row.get("id") and row.get("label") == "[unlabelled choice]":
             return None
+        # Within one request a choice may be listed with its position as an id
+        # in one reply and without an id in the next. The label finds it; the
+        # recorded binding below still proves that it is the same choice.
+        same_request = (
+            row.get("source") == "choice"
+            and current_decision.get("request_id") is not None
+            and call.expected_decision.get("request_id") == current_decision.get("request_id")
+        )
         found = [
             now
             for now in current
             if now.get("source") == row.get("source")
             and now.get("label") == row.get("label")
-            and (not row.get("id") or now.get("id") == row.get("id"))
+            and (
+                not row.get("id")
+                or now.get("id") == row.get("id")
+                or (same_request and not now.get("id"))
+            )
         ]
         if not found:
             return refusal(
@@ -49820,9 +49832,10 @@ def _shown_button_keys(rendered: dict, screen: dict) -> list:
         return [shown_control_key(row) for row in rows]
     sampled = {place(row): row for row in rows}
     # The listed rows are exactly what was displayed, so a tooltip they lack
-    # was not shown. Only what a button does comes from elsewhere.
-    actions = {place(row): row["action_strs"] for row in data.get("_interactions") or ()
-               if isinstance(row, dict) and row.get("action_strs")}
+    # was not shown. Only what a button does comes from elsewhere: last from the
+    # rows that the reply's own numbers are bound to.
+    actions = {place(row): row["action_strs"] for key in ("_interactions", "_decision_interactions")
+               for row in data.get(key) or () if isinstance(row, dict) and row.get("action_strs")}
     keys = []
     for listed in data.get("buttons") or ():
         if not (isinstance(listed, dict) and selectable_row(listed)):
@@ -54849,11 +54862,13 @@ def _settle_wait_after_action(
     if outcome == "completed_button":
         return
     if outcome == "ended_choice_needs_wait":
+        # A button beside the menu (Inventory) can close it as well: that is no
+        # choice, and a panel it opens does not end a wait.
         note_wait_again(
             result,
-            "The choice was taken. Call {} for the game's next screen.".format(
-                tool_ref("wait")
-            ),
+            "The menu closed, but the next screen is not up yet. Call {} to see it.".format(tool_ref("state"))
+            if button_context
+            else "The choice was taken. Call {} for the game's next screen.".format(tool_ref("wait")),
         )
         return
     if outcome == "story_continues_handback":

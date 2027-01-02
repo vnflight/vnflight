@@ -241,3 +241,33 @@ def test_a_click_into_an_endless_video_ends_at_the_cap_without_spinning(virtual_
     text = _click(g, after)
     assert "call wait() to continue" in text, text
     assert len(waits) < 8, len(waits)
+
+
+@pytest.mark.parametrize("delay", [0, 3, 8])
+def test_a_button_that_closes_a_menu_is_not_reported_as_a_choice(virtual_game, delay):  # noqa: F811
+    # Inventory beside a road menu: the menu left and the bag came up slowly.
+    g = virtual_game("bag")
+    buttons, rows = _rows("hud", ["Inventory"], "other")
+    g.menu("road", ["Ford the river", "Turn back"], extra_inter=rows, extra_btn=buttons)
+    assert "Inventory" in call(g.ctx, "state")[1]
+
+    def bag():
+        buttons, rows = _rows("bag", ["Rope", "Close"], "other")
+        g.ev("screen_content", screens=["bag"], texts=["Your bag"], buttons=buttons, interactions=rows)
+        g.frame(rows, buttons, new=True, modal_screens=["bag"], awaited_screens=["bag"])
+
+    def act(g, command):
+        for pending in (True, False):
+            g.ev("command_result", command="act", nonce=command["nonce"], success=True, execution_pending=pending,
+                 resolved_as="button", interaction_type="other", label="Inventory", click_executed=not pending)
+        g.ev("choice_withdrawn", request_id="road")
+        g.after(delay, bag)
+    g.script["act"] = act
+    _, text, _ = call(g.ctx, "act", {"target": "Inventory"})
+    assert "choice was taken" not in text, text
+    if delay < 5:
+        assert "1: Rope" in text and "not up yet" not in text, text
+    else:
+        assert "The menu closed, but the next screen is not up yet. Call state() to see it." in text, text
+        g.clock.sleep(delay)
+        assert "1: Rope" in call(g.ctx, "state")[1]

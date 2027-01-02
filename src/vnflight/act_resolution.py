@@ -646,12 +646,24 @@ def _seen_numbered_follow(call: Any) -> dict | bool | None:
             return None
         if not row.get("id") and row.get("label") == "[unlabelled choice]":
             return None
+        # Within one request a choice may be listed with its position as an id
+        # in one reply and without an id in the next. The label finds it; the
+        # recorded binding below still proves that it is the same choice.
+        same_request = (
+            row.get("source") == "choice"
+            and current_decision.get("request_id") is not None
+            and call.expected_decision.get("request_id") == current_decision.get("request_id")
+        )
         found = [
             now
             for now in current
             if now.get("source") == row.get("source")
             and now.get("label") == row.get("label")
-            and (not row.get("id") or now.get("id") == row.get("id"))
+            and (
+                not row.get("id")
+                or now.get("id") == row.get("id")
+                or (same_request and not now.get("id"))
+            )
         ]
         if not found:
             return refusal(

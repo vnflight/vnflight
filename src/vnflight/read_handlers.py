@@ -426,9 +426,10 @@ def _shown_button_keys(rendered: dict, screen: dict) -> list:
         return [shown_control_key(row) for row in rows]
     sampled = {place(row): row for row in rows}
     # The listed rows are exactly what was displayed, so a tooltip they lack
-    # was not shown. Only what a button does comes from elsewhere.
-    actions = {place(row): row["action_strs"] for row in data.get("_interactions") or ()
-               if isinstance(row, dict) and row.get("action_strs")}
+    # was not shown. Only what a button does comes from elsewhere: last from the
+    # rows that the reply's own numbers are bound to.
+    actions = {place(row): row["action_strs"] for key in ("_interactions", "_decision_interactions")
+               for row in data.get(key) or () if isinstance(row, dict) and row.get("action_strs")}
     keys = []
     for listed in data.get("buttons") or ():
         if not (isinstance(listed, dict) and selectable_row(listed)):

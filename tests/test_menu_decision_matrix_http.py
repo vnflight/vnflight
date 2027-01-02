@@ -258,6 +258,13 @@ def run_decision(peer, directory, menu, scrape, selector, source, monkeypatch):
             admitted = handlers.handle_act(ctx, {'target': target, 'wait': False})
         report['admitted'] = admitted
         code, body = poll_shim_command(peer, base + '/command')
+        # An accepted act is handed over once its record is on disk. As the
+        # shim does, ask again meanwhile; a refused one is asked for once.
+        deadline = time.monotonic() + 15
+        while (admitted.get('ok') and not should_refuse and code == 200
+               and body.get('command') is None and time.monotonic() < deadline):
+            time.sleep(.1)
+            code, body = poll_shim_command(peer, base + '/command')
         assert code == 200, body
         executing = body.get('command')
         if not admitted.get('ok'):
