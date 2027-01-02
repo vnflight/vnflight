@@ -101,7 +101,7 @@ _INTERNAL_VIEW_KEYS = frozenset({
     "events", "drain_index", "settle_observed", "command", "invocation", "payload_signature",
     "initial_request_signature", "initial_request_content_signature", "initial_screen_signature",
     "initial_screen_choice_content_signature", "initial_button_content_signature",
-    "initial_interaction_serial", "click_render_floor", "choice_render_floor", "drag_render_floor",
+    "initial_interaction_serial", "initial_title_showing", "click_render_floor", "choice_render_floor", "drag_render_floor",
     "settle_observed_at", "settle_observed_by", "settle_observed_first_at", "revision", "dispatched",
     "dispatched_at", "reserved_at", "last_event_at", "events_journalled", "gate_released",
     "gate_released_by", "gate_released_at",

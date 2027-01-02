@@ -24,6 +24,7 @@ from .act_settle import (
     act_story_handback_hint,
     navigation_receipt_completed,
     note_wait_again,
+    strip_wait_again_notes,
     story_handback_seconds,
 )
 from .action_outcome import DELIVERY_NOT_SENT
@@ -65,6 +66,7 @@ from .settle import (
     _click_render_receipt_completed,
     _has_actionable_rendered_state,
     _meaningful_rendered_output,
+    _nothing_shown_yet,
     _rendered_has_script_story,
     _rendered_has_story_text,
     _rendered_text_follows,
@@ -85,6 +87,7 @@ from .settle import (
 from .wait_handlers import (
     _STORY_READ,
     _drain_story_gap_after_choice_action,
+    _drop_outdated_empty_note,
     _drop_auto_taken_from_act_result,
     _judge_act_settle,
     _merge_newer_render,
@@ -1777,6 +1780,50 @@ def _await_act_admission(
         transaction["admission_pending"] = True
 
 
+# Each read ends at the idle limit or at a change; this only bounds the loop.
+_FIRST_LINE_READS = 20
+
+
+def _read_on_to_first_line(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """An action whose reply would be empty reads on, as the wait it would ask for.
+
+    A finished click proves only that the game took it. A fade, a pause or a
+    video can stand between it and its first line. The read ends like any
+    wait: at a line that waits, a decision, or the idle limit.
+    """
+    for _ in range(_FIRST_LINE_READS):
+        transaction = _transaction_view(result.get("transaction"))
+        if (not transaction or transaction.get("transaction_state") != "settled"
+                or not _nothing_shown_yet(result) or _act_interrupt_requested(ctx)):
+            return
+        if _remaining_story_pause(params) <= 0.1:
+            return
+        shared = _STORY_READ.get() is not None
+        read = handle_wait(ctx, {
+            # The shared clock ends the read; without one its idle limit does.
+            "timeout": (_remaining_act_result_timeout(params) if shared
+                        else _remaining_story_pause(params)),
+            "_result_deadline": _act_settle_deadline(params), "_min_wait": 1,
+            "_ordinary_only": True, "_ordinary_action_id": transaction.get("action_id"),
+            "format": params.get("format", ctx.output_format),
+        })
+        if read.get("error") and not read.get("_interrupted"):
+            return
+        prior = result.get("wait") or {}
+        strip_wait_again_notes(result)
+        _merge_newer_render(result, read, keep_story=True)
+        receipt = (prior.get("_data") or {}).get("transaction") or prior.get("transaction")
+        if receipt and not ((read.get("_data") or {}).get("transaction") or read.get("transaction")):
+            # handle_act reads the act's final transaction from result["wait"].
+            read = dict(read, transaction=receipt)
+        result["wait"] = read
+        if read.get("_interrupted"):
+            result["_interrupted"] = True
+            return
+        if not shared:
+            return
+
+
 def _settle_after_successful_act(
     ctx: HandlerContext,
     result: dict,
@@ -1823,6 +1870,8 @@ def _settle_after_successful_act(
             pre_was_button_only=settle_ctx.pre_was_button_only,
             pre_act_seq=settle_ctx.pre_act_seq,
         )
+        _read_on_to_first_line(ctx, result, params)
+        _drop_outdated_empty_note(result)
     else:
         _settle_state_after_screen_action(
             ctx,

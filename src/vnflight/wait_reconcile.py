@@ -20,6 +20,7 @@ import json
 from .act_resolution import _numbered_choice_labels
 from .act_settle import _mark_act_story_continues, NEXT_STEP_NOTES
 from .action_outcome import action_outcome, transaction_lookup_evidence
+from .action_surface import leads_on
 from .delivery_ownership import (_PREFETCH_BOOKKEEPING_EVENT_TYPES, row_shown_in_story_order)
 from .format import (
     DECISION_FIELDS, ENDING_ROW_TYPE, LIFECYCLE_ROW_TYPES, SCREEN_FIELDS, _attach_playback_status,
@@ -359,6 +360,11 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
     # The menu tag can stay drawn through an opening story or difficulty
     # picker. Ending text, however, can accompany a real return to title.
     if drawn is False or _has_open_menu_page(buttons_list):
+        return
+    # A timed splash can look like the title, with only Mute and Options.
+    # Nothing there waits for a click.
+    enabled = [b for b in buttons_list if not item_is_disabled(b)]
+    if enabled and all(b.get("actions") and not leads_on(b["actions"]) for b in enabled):
         return
     if buttons_list and (_rendered_has_story_text(out) or data.get("_screen_texts")):
         returned = any(

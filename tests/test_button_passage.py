@@ -351,8 +351,9 @@ def test_completed_click_before_a_first_line_reads_once_or_names_wait(virtual_ga
         assert 10 <= elapsed < 15, elapsed
 
 
+@pytest.mark.parametrize("decision", [False, True])
 @pytest.mark.parametrize("image", [False, True])
-def test_first_line_probe_requires_an_image_and_no_decision(virtual_game, monkeypatch, image):
+def test_a_click_reads_on_only_while_nothing_answers_it(virtual_game, monkeypatch, image, decision):
     from vnflight import handlers
     g = virtual_game("no-probe")
     label = "[image button, middle center, x320 y240]" if image else "Open"
@@ -365,7 +366,7 @@ def test_first_line_probe_requires_an_image_and_no_decision(virtual_game, monkey
         g.ev("command_result", execution_pending=True, **ack)
         g.ev("command_result", execution_pending=False, target_hovered=True,
              click_executed=True, click_render_pending=True, **ack)
-        button = ("Travel", "routes", "Jump") if image else ("Options", "_focus_list", "ShowMenu")
+        button = ("Travel", "routes", "Jump") if decision else ("Options", "_focus_list", "ShowMenu")
         panel(g, *button, dict(AFM, line_awaits_click=False), click_completed_nonce=command["nonce"])
 
     waits = []
@@ -379,7 +380,7 @@ def test_first_line_probe_requires_an_image_and_no_decision(virtual_game, monkey
     g.script["act"] = click
     result, text, _ = call(g.ctx, "act", {"target": 1, "timeout": 12})
     assert result["transaction_state"] == "settled" and "Clicked 1" in text, text
-    assert waits and not any(p.get("_ordinary_only") for p in waits), waits
+    assert waits and any(p.get("_ordinary_only") for p in waits) is not decision, waits
 
 
 @pytest.mark.parametrize("lost_reply", [False, True])
@@ -472,7 +473,7 @@ def test_advance_reads_through_a_held_line(virtual_game, reason, monkeypatch):
     assert result.get("success") and text.count("Past the old line.") == 1, text
     assert "Still unread." in text and not result.get("unread_story"), result
     assert flushed == [True]
-    assert "were waiting to be delivered" in text, text
+    assert "were waiting to be delivered" not in text, text
     assert "1: Left" in text, text
 
 

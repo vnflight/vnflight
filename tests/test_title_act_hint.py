@@ -353,3 +353,16 @@ def test_empty_scoped_receipt_distinguishes_an_open_page_from_a_title_toggle():
                    _title_boundary=True, buttons="Start", _data=dict(buttons=buttons, _title_controls=buttons))
         _ensure_empty_scoped_wait_receipt(out, {"action_nonce": "opening"})
         assert expected in out["brief"]
+
+
+@pytest.mark.parametrize("actions,told", [
+    (["ToggleField", "ShowMenu"], False), (["SetField", "NullAction"], False),
+    (["ToggleField", "Start"], True), (["ShowMenu", "Quit"], True), (["ShowMenu", "Function"], True),
+])
+def test_a_splash_with_only_settings_asks_for_no_click(actions, told):
+    from vnflight.handlers import _add_title_guidance
+    out = {}
+    _add_title_guidance(out, {}, [
+        {"id": str(n), "label": "Button %d" % n, "screen": "menu", "actions": [action]}
+        for n, action in enumerate(actions)], drawn=True)
+    assert bool(out.get("warning")) is told, out

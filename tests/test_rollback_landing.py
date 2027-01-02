@@ -812,7 +812,7 @@ def test_a_rewind_that_read_its_landing_does_not_send_the_agent_to_wait(monkeypa
     landed = [True]
     monkeypatch.setattr(navigation_handlers, '_read_rewind_landing',
                         lambda ctx, result, params: dict(result, wait={}) if landed[0] else result)
-    ctx = NS(client=NS(), hooks=NS(before_action=None, after_command=None))
+    ctx = NS(client=NS(), hooks=NS(before_action=None, after_command=None), output_format='text')
     result = handlers._handle_story_navigation_command(ctx, {}, tool_name='rewind', command_name='rewind')
     # It says only that the game was ahead: the landing read may have delivered nothing.
     assert 'past what you had received' in result['warning'] and 'to read them' not in result['warning']
@@ -821,9 +821,11 @@ def test_a_rewind_that_read_its_landing_does_not_send_the_agent_to_wait(monkeypa
     landed[0] = False
     result = handlers._handle_story_navigation_command(ctx, {}, tool_name='rewind', command_name='rewind')
     assert 'past what you had received' in result['warning'] and 'to read them' not in result['warning']
-    # Advance still sends the agent to read them.
-    result = handlers._handle_story_navigation_command(ctx, {}, tool_name='advance', command_name='advance')
-    assert 'to read them' in result['warning']
+    # Advance reads them itself; only a failed read leaves the note.
+    for waited, noted in ((dict(text='[Guide] Hello.'), False), (dict(error='The bridge is away.'), True)):
+        monkeypatch.setattr(navigation_handlers, 'handle_wait', lambda ctx, params, waited=waited: dict(waited))
+        result = handlers._handle_story_navigation_command(ctx, {}, tool_name='advance', command_name='advance')
+        assert ('story line(s) were waiting' in str(result.get('warning'))) is noted, result
 
 
 def choice_session(points, current=None, checkpoints=None, lookup=True, logged=(), reach=None):

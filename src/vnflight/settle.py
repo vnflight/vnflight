@@ -210,6 +210,12 @@ class StoryWindow:
         self.last_story = None
         self._screen_lines = {}
         self._panels = {}
+        # Asked now and then during silence: does the game play something
+        # that has no text, such as a video? Given the seconds it may take.
+        self.still_playing: Callable[[float], bool] | None = None
+        # When the call itself ends, whatever plays.
+        self.call_ends: float | None = None
+        self._asked_playing = self.last_activity
 
     def new_story(self, event: dict) -> bool:
         """Clock evidence only. Always deliver the original, unfiltered batch."""
@@ -256,7 +262,24 @@ class StoryWindow:
             self.started = now
         self.last_story = self.last_activity = now
 
+    def _hold_while_playing(self, now: float) -> None:
+        """A playing video is activity: silence counts from its end."""
+        if (self.still_playing is None or self.idle_seconds is None or self.capped(now)
+                or now < max(self.last_activity, self._asked_playing) + PLAYING_RECHECK_SECONDS):
+            return
+        left = 1.0
+        if self.call_ends is not None:
+            if self.last_activity + self.idle_seconds >= self.call_ends:
+                return  # Silence cannot end this call before its own limit.
+            left = min(left, self.call_ends - now)
+            if left <= 0:
+                return
+        self._asked_playing = now
+        if self.still_playing(left):
+            self.last_activity = now
+
     def idle_remaining(self, now: float) -> float:
+        self._hold_while_playing(now)
         return max(0.0, self.last_activity + self.idle_seconds - now)
 
     def idle(self, now: float) -> bool:
@@ -267,9 +290,12 @@ class StoryWindow:
 
     @property
     def deadline(self) -> float:
+        self._hold_while_playing(time.monotonic() if self._clock is None else self._clock())
         return min(self.started + self.seconds, self.last_activity + self.idle_seconds)
 
 
+# During silence, how often the idle clock asks whether a video plays.
+PLAYING_RECHECK_SECONDS = 5.0
 STORY_READ = ContextVar("story_read", default=None)
 
 
@@ -326,6 +352,8 @@ class WaitStoryHandback:
                 if self._saw_story
                 else (self.window.last_activity + self.window.idle_seconds)
             )
+            if self.window.still_playing is not None:
+                remaining = min(remaining, PLAYING_RECHECK_SECONDS)
             return min(remaining, max(0.1, until - self._now(now)))
         return remaining
 
@@ -845,6 +873,30 @@ def _before_first_line(rendered: dict) -> bool:
             for key in ("error", "pending", "_outage_reported", "unread_story")
         )
     )
+
+
+def _nothing_shown_yet(rendered: dict) -> bool:
+    """Has the reply nothing to read, answer or operate, beside the quick menu?"""
+    data = rendered.get("_data") if isinstance(rendered.get("_data"), dict) else {}
+    every = [row for row in data.get("_interactions") or () if isinstance(row, dict)]
+    # A title may be drawn by a screen of any name, "menu" included.
+    if every and (rendered.get("_title_boundary") or data.get("title_showing") or data.get("_title_controls")):
+        return False
+    # So may the question the game waits for.
+    if has_selectable_prompt_button(data):
+        return False
+    rows = [row for row in every if row.get("screen") not in ("quick_menu", "menu")]
+    return not (
+        _rendered_has_story_text(rendered)
+        or _story_tail_has_boundary(rendered)
+        or any(rendered.get(key) for key in (
+            "error", "pending", "screen_text", "_outage_reported", "unread_story", "stream_closed"))
+        or data.get("timed_choice")
+        or _line_awaits_click(rendered)
+        or any(isinstance(row, dict) and row.get("operations")
+               for row in rendered.get("input_controls") or data.get("input_controls") or ())
+        or (rows and not _only_menu_shortcut(rendered, include_navigation=True))
+        or (not every and rendered.get("buttons")))
 
 
 def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:

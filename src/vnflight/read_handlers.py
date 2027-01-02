@@ -412,6 +412,37 @@ def _observe_timeline_boundaries(
     ctx.overlay.transcript_rescued_seqs.update(rescued)
 
 
+def _shown_button_keys(rendered: dict, screen: dict) -> list:
+    """The buttons of *screen* as the reply listed them.
+
+    The reply can have taken a newer sample than *screen*: a button that left
+    was not shown, and one whose text or action changed was shown as it is now.
+    """
+    def place(row):
+        return row.get("screen"), row.get("id") or row.get("label")
+    rows = [row for row in screen.get("buttons") or () if selectable_row(row)]
+    data = rendered.get("_data")
+    if not isinstance(data, dict):
+        return [shown_control_key(row) for row in rows]
+    sampled = {place(row): row for row in rows}
+    # The listed rows are exactly what was displayed, so a tooltip they lack
+    # was not shown. Only what a button does comes from elsewhere.
+    actions = {place(row): row["action_strs"] for row in data.get("_interactions") or ()
+               if isinstance(row, dict) and row.get("action_strs")}
+    keys = []
+    for listed in data.get("buttons") or ():
+        if not (isinstance(listed, dict) and selectable_row(listed)):
+            continue
+        key = place(listed)
+        before = sampled.get(key) or {}
+        if key in actions and (before.get("action_strs") or not before):
+            does = actions[key]
+        else:
+            does = before.get("action_strs") or before.get("actions")
+        keys.append(shown_control_key(dict(listed, action_strs=does)))
+    return keys
+
+
 def _remember_delivered_actionable_screen(
     ctx: HandlerContext,
     rendered: dict,
@@ -441,7 +472,7 @@ def _remember_delivered_actionable_screen(
         return
     remember = getattr(ctx.client, "remember_shown_controls", None)
     if callable(remember):
-        remember(shown_control_key(row) for row in screen.get("buttons") or () if selectable_row(row))
+        remember(_shown_button_keys(rendered, screen))
     ctx.client._last_delivered_actionable_screen = dict(screen)
     ctx.client._last_delivered_actionable_screen_signature = screen_signature(
         screen,

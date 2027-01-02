@@ -18,10 +18,11 @@ import secrets
 
 from .action_outcome import DELIVERY_NOT_SENT, load_superseded_result
 from .action_surface import (
+    selectable_row,
     actionable_request_signature, actionable_request_surface, actionable_screen_signature,
     decision_surface_rows, drag_request_endpoints, enabled_button_content,
     enabled_button_content_signature, has_new_actionable_button, has_new_actionable_choice_button,
-    is_interaction_successor, line_awaits_click, project_presented_actionable_items,
+    is_interaction_successor, leads_on, line_awaits_click, project_presented_actionable_items,
     request_decision_id,
 )
 from .admission_outcome import AdmissionOutcome, ApplicationEvidence, SlotLifecycle
@@ -228,6 +229,22 @@ def withdraw_held_line_record(record: Mapping[str, Any] | None, screen: Mapping[
     return True
 
 
+def shows_title_control(screen: Mapping[str, Any]) -> bool:
+    """Does a title frame offer a control of the title itself?
+
+    A timed splash before the title can carry the title's flag and its screen
+    tag, with buttons of its own (Mute, Options). Only starting the game, or
+    a button that leads on from the screen the game waits for, proves that
+    the title is up.
+    """
+    awaited = screen.get("awaited_screens") or ()
+    return any(
+        isinstance(row, Mapping) and row.get("source") == "button" and selectable_row(row)
+        and ("Start" in (row.get("action_names") or ())
+             or (row.get("screen") in awaited and leads_on(row.get("action_names"))))
+        for row in screen.get("interactions") or ())
+
+
 def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[str, Any] | None=None, ended: bool=False, screen: Mapping[str, Any] | None=None) -> Any:
     """Evaluate settle boundaries in place for ``slot``'s active act transaction."""
     nonce = slot._active_action_nonce
@@ -342,7 +359,21 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
         )
         if completed_native_choice:
             record["settled_by"] = "native_choice_screen_successor"
-        if not (completed_ui_return or completed_story_choice or completed_native_choice):
+        # A choice drawn as a screen can lead to the title too (a notice
+        # before it, a last page). Nothing of the action follows a title
+        # that was not there when it was clicked.
+        reached_title = bool(
+            custom_screen_choice and screen_boundary and record.get("click_executed") is True
+            and screen_dict is not None and screen_dict.get("title_showing") is True
+            and record.get("initial_title_showing") is False
+            and type(record.get("initial_interaction_serial")) is int
+            and type(screen_dict.get("interaction_serial")) is int
+            and screen_dict["interaction_serial"] > record["initial_interaction_serial"]
+            and not slot_pending_request
+            and shows_title_control(screen_dict))
+        if reached_title:
+            record["settled_by"] = "title_successor"
+        if not (completed_ui_return or completed_story_choice or completed_native_choice or reached_title):
             screen_boundary = False
 
     if (
@@ -1312,6 +1343,7 @@ def prepare_act_candidate(slot: Any, command: Mapping[str, Any], *, shim_command
         ),
         "initial_button_content_signature": enabled_button_content_signature(gs_dict),
         "initial_interaction_serial": (gs_dict or {}).get("interaction_serial"), "revision": 1,
+        "initial_title_showing": (gs_dict or {}).get("title_showing") is True,
     }
     if args.get("operation") == "drag":
         endpoints = drag_request_endpoints(dict(args), list(interactions))

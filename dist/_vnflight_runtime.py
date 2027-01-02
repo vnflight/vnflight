@@ -10726,6 +10726,36 @@ def video_playing(status: object) -> bool:
     return isinstance(status, dict) and status.get("video_playing") is True
 
 
+# Settings and side pages, which a splash can offer as well as a title.
+_SIDE_ACTIONS = ("Toggle", "Set", "Preference", "NullAction", "ShowMenu")
+
+
+def leads_on(action_names: object) -> bool:
+    """Does a button do more than change a setting or open a side page?"""
+    return any(not str(name).startswith(_SIDE_ACTIONS) for name in action_names or ())
+
+
+def only_video_playing(state: object) -> bool:
+    """Is a video all that *state* shows: nothing to read, click or answer?"""
+    if not (isinstance(state, dict) and video_playing(state.get("playback_status"))):
+        return False
+    if line_awaits_click(state.get("playback_status")) or any(
+            state.get(key) for key in ("choice_request_id", "pending", "title_showing", "main_menu", "timed_choice")):
+        return False
+    if any(isinstance(row, dict) and row.get("operations") for row in state.get("input_controls") or ()):
+        return False
+    texts = state.get("modal_texts_by_screen")
+    if isinstance(texts, dict) and any(texts.values()):
+        return False
+    # The quick menu beside a video is no answer to it, unless the game asks
+    # for one there.
+    idle = () if "quick_menu" in (state.get("awaited_screens") or ()) else ("quick_menu",)
+    return not any(
+        isinstance(row, dict) and not row.get("disabled") and row.get("type") != "info"
+        and (row.get("screen") not in idle or row.get("type") == "choice")
+        for row in state.get("interactions") or ())
+
+
 def is_interaction_successor(initial_serial: object, screen: dict | None) -> bool:
     """The click's ordered frame is a new interaction awaiting a decision.
 
@@ -16894,7 +16924,7 @@ _INTERNAL_VIEW_KEYS = frozenset({
     "events", "drain_index", "settle_observed", "command", "invocation", "payload_signature",
     "initial_request_signature", "initial_request_content_signature", "initial_screen_signature",
     "initial_screen_choice_content_signature", "initial_button_content_signature",
-    "initial_interaction_serial", "click_render_floor", "choice_render_floor", "drag_render_floor",
+    "initial_interaction_serial", "initial_title_showing", "click_render_floor", "choice_render_floor", "drag_render_floor",
     "settle_observed_at", "settle_observed_by", "settle_observed_first_at", "revision", "dispatched",
     "dispatched_at", "reserved_at", "last_event_at", "events_journalled", "gate_released",
     "gate_released_by", "gate_released_at",
@@ -17993,6 +18023,22 @@ def withdraw_held_line_record(record: Mapping[str, Any] | None, screen: Mapping[
     return True
 
 
+def shows_title_control(screen: Mapping[str, Any]) -> bool:
+    """Does a title frame offer a control of the title itself?
+
+    A timed splash before the title can carry the title's flag and its screen
+    tag, with buttons of its own (Mute, Options). Only starting the game, or
+    a button that leads on from the screen the game waits for, proves that
+    the title is up.
+    """
+    awaited = screen.get("awaited_screens") or ()
+    return any(
+        isinstance(row, Mapping) and row.get("source") == "button" and selectable_row(row)
+        and ("Start" in (row.get("action_names") or ())
+             or (row.get("screen") in awaited and leads_on(row.get("action_names"))))
+        for row in screen.get("interactions") or ())
+
+
 def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[str, Any] | None=None, ended: bool=False, screen: Mapping[str, Any] | None=None) -> Any:
     """Evaluate settle boundaries in place for ``slot``'s active act transaction."""
     nonce = slot._active_action_nonce
@@ -18107,7 +18153,21 @@ def observe_transaction_settle(slot: Any, *, now_mono: float, pending: Mapping[s
         )
         if completed_native_choice:
             record["settled_by"] = "native_choice_screen_successor"
-        if not (completed_ui_return or completed_story_choice or completed_native_choice):
+        # A choice drawn as a screen can lead to the title too (a notice
+        # before it, a last page). Nothing of the action follows a title
+        # that was not there when it was clicked.
+        reached_title = bool(
+            custom_screen_choice and screen_boundary and record.get("click_executed") is True
+            and screen_dict is not None and screen_dict.get("title_showing") is True
+            and record.get("initial_title_showing") is False
+            and type(record.get("initial_interaction_serial")) is int
+            and type(screen_dict.get("interaction_serial")) is int
+            and screen_dict["interaction_serial"] > record["initial_interaction_serial"]
+            and not slot_pending_request
+            and shows_title_control(screen_dict))
+        if reached_title:
+            record["settled_by"] = "title_successor"
+        if not (completed_ui_return or completed_story_choice or completed_native_choice or reached_title):
             screen_boundary = False
 
     if (
@@ -19077,6 +19137,7 @@ def prepare_act_candidate(slot: Any, command: Mapping[str, Any], *, shim_command
         ),
         "initial_button_content_signature": enabled_button_content_signature(gs_dict),
         "initial_interaction_serial": (gs_dict or {}).get("interaction_serial"), "revision": 1,
+        "initial_title_showing": (gs_dict or {}).get("title_showing") is True,
     }
     if args.get("operation") == "drag":
         endpoints = drag_request_endpoints(dict(args), list(interactions))
@@ -40747,6 +40808,12 @@ class StoryWindow:
         self.last_story = None
         self._screen_lines = {}
         self._panels = {}
+        # Asked now and then during silence: does the game play something
+        # that has no text, such as a video? Given the seconds it may take.
+        self.still_playing: Callable[[float], bool] | None = None
+        # When the call itself ends, whatever plays.
+        self.call_ends: float | None = None
+        self._asked_playing = self.last_activity
 
     def new_story(self, event: dict) -> bool:
         """Clock evidence only. Always deliver the original, unfiltered batch."""
@@ -40793,7 +40860,24 @@ class StoryWindow:
             self.started = now
         self.last_story = self.last_activity = now
 
+    def _hold_while_playing(self, now: float) -> None:
+        """A playing video is activity: silence counts from its end."""
+        if (self.still_playing is None or self.idle_seconds is None or self.capped(now)
+                or now < max(self.last_activity, self._asked_playing) + PLAYING_RECHECK_SECONDS):
+            return
+        left = 1.0
+        if self.call_ends is not None:
+            if self.last_activity + self.idle_seconds >= self.call_ends:
+                return  # Silence cannot end this call before its own limit.
+            left = min(left, self.call_ends - now)
+            if left <= 0:
+                return
+        self._asked_playing = now
+        if self.still_playing(left):
+            self.last_activity = now
+
     def idle_remaining(self, now: float) -> float:
+        self._hold_while_playing(now)
         return max(0.0, self.last_activity + self.idle_seconds - now)
 
     def idle(self, now: float) -> bool:
@@ -40804,9 +40888,12 @@ class StoryWindow:
 
     @property
     def deadline(self) -> float:
+        self._hold_while_playing(time.monotonic() if self._clock is None else self._clock())
         return min(self.started + self.seconds, self.last_activity + self.idle_seconds)
 
 
+# During silence, how often the idle clock asks whether a video plays.
+PLAYING_RECHECK_SECONDS = 5.0
 STORY_READ = ContextVar("story_read", default=None)
 
 
@@ -40863,6 +40950,8 @@ class WaitStoryHandback:
                 if self._saw_story
                 else (self.window.last_activity + self.window.idle_seconds)
             )
+            if self.window.still_playing is not None:
+                remaining = min(remaining, PLAYING_RECHECK_SECONDS)
             return min(remaining, max(0.1, until - self._now(now)))
         return remaining
 
@@ -41382,6 +41471,30 @@ def _before_first_line(rendered: dict) -> bool:
             for key in ("error", "pending", "_outage_reported", "unread_story")
         )
     )
+
+
+def _nothing_shown_yet(rendered: dict) -> bool:
+    """Has the reply nothing to read, answer or operate, beside the quick menu?"""
+    data = rendered.get("_data") if isinstance(rendered.get("_data"), dict) else {}
+    every = [row for row in data.get("_interactions") or () if isinstance(row, dict)]
+    # A title may be drawn by a screen of any name, "menu" included.
+    if every and (rendered.get("_title_boundary") or data.get("title_showing") or data.get("_title_controls")):
+        return False
+    # So may the question the game waits for.
+    if has_selectable_prompt_button(data):
+        return False
+    rows = [row for row in every if row.get("screen") not in ("quick_menu", "menu")]
+    return not (
+        _rendered_has_story_text(rendered)
+        or _story_tail_has_boundary(rendered)
+        or any(rendered.get(key) for key in (
+            "error", "pending", "screen_text", "_outage_reported", "unread_story", "stream_closed"))
+        or data.get("timed_choice")
+        or _line_awaits_click(rendered)
+        or any(isinstance(row, dict) and row.get("operations")
+               for row in rendered.get("input_controls") or data.get("input_controls") or ())
+        or (rows and not _only_menu_shortcut(rendered, include_navigation=True))
+        or (not every and rendered.get("buttons")))
 
 
 def _rendered_new_controls(rendered: dict, pre_rendered: dict | None) -> bool:
@@ -47295,6 +47408,11 @@ def _add_title_guidance(out: dict[str, Any], data: dict[str, Any], buttons: Any,
     # picker. Ending text, however, can accompany a real return to title.
     if drawn is False or _has_open_menu_page(buttons_list):
         return
+    # A timed splash can look like the title, with only Mute and Options.
+    # Nothing there waits for a click.
+    enabled = [b for b in buttons_list if not item_is_disabled(b)]
+    if enabled and all(b.get("actions") and not leads_on(b["actions"]) for b in enabled):
+        return
     if buttons_list and (_rendered_has_story_text(out) or data.get("_screen_texts")):
         returned = any(
             payload.get("endings")
@@ -49688,6 +49806,37 @@ def _observe_timeline_boundaries(
     ctx.overlay.transcript_rescued_seqs.update(rescued)
 
 
+def _shown_button_keys(rendered: dict, screen: dict) -> list:
+    """The buttons of *screen* as the reply listed them.
+
+    The reply can have taken a newer sample than *screen*: a button that left
+    was not shown, and one whose text or action changed was shown as it is now.
+    """
+    def place(row):
+        return row.get("screen"), row.get("id") or row.get("label")
+    rows = [row for row in screen.get("buttons") or () if selectable_row(row)]
+    data = rendered.get("_data")
+    if not isinstance(data, dict):
+        return [shown_control_key(row) for row in rows]
+    sampled = {place(row): row for row in rows}
+    # The listed rows are exactly what was displayed, so a tooltip they lack
+    # was not shown. Only what a button does comes from elsewhere.
+    actions = {place(row): row["action_strs"] for row in data.get("_interactions") or ()
+               if isinstance(row, dict) and row.get("action_strs")}
+    keys = []
+    for listed in data.get("buttons") or ():
+        if not (isinstance(listed, dict) and selectable_row(listed)):
+            continue
+        key = place(listed)
+        before = sampled.get(key) or {}
+        if key in actions and (before.get("action_strs") or not before):
+            does = actions[key]
+        else:
+            does = before.get("action_strs") or before.get("actions")
+        keys.append(shown_control_key(dict(listed, action_strs=does)))
+    return keys
+
+
 def _remember_delivered_actionable_screen(
     ctx: HandlerContext,
     rendered: dict,
@@ -49717,7 +49866,7 @@ def _remember_delivered_actionable_screen(
         return
     remember = getattr(ctx.client, "remember_shown_controls", None)
     if callable(remember):
-        remember(shown_control_key(row) for row in screen.get("buttons") or () if selectable_row(row))
+        remember(_shown_button_keys(rendered, screen))
     ctx.client._last_delivered_actionable_screen = dict(screen)
     ctx.client._last_delivered_actionable_screen_signature = screen_signature(
         screen,
@@ -50618,6 +50767,15 @@ def _latest_pending_request_event(events: list[dict] | None) -> dict | None:
     return None
 
 
+_NOTHING_NEW = "Nothing new since your last action. Use wait for what comes next."
+
+
+def _drop_outdated_empty_note(result: dict) -> None:
+    """A later read filled the reply that this sentence called empty."""
+    if result.get("brief") == _NOTHING_NEW and not _nothing_shown_yet(result):
+        result.pop("brief")
+
+
 def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     """Make every empty explicit-nonce receipt honest and actionable."""
     transaction = rendered.get("transaction")
@@ -50643,6 +50801,8 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     visible = bool(
         _rendered_has_story_text(rendered)
         or _has_actionable_rendered_state(rendered)
+        or (rendered.get("_title_boundary") and rendered.get("buttons")
+            and transaction.get("settled_by") == "title_successor")
         or rendered.get("status")
         or rendered.get("brief")
     )
@@ -50664,9 +50824,7 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
             rendered["brief"] = ("Nothing more is coming from this action. "
                                  + _all_options_disabled_hint(disabled_only))
             return
-        rendered["brief"] = (
-            "Nothing new since your last action. Use wait for what comes next."
-        )
+        rendered["brief"] = _NOTHING_NEW
         return
     if transaction.get("admission_open"):
         rendered["brief"] = (
@@ -51544,6 +51702,16 @@ def _shown_control_changed(data: dict, state_data: dict) -> bool:
     return False
 
 
+def _drop_departed_buttons(data: dict, state_data: dict) -> None:
+    """A newer sample that has the menu but no buttons says that they left.
+
+    Without any rows it says nothing: it may lack the surface altogether.
+    """
+    if state_data.get("_decision_interactions") and "buttons" not in state_data:
+        for key in ("buttons", "_button_categories"):
+            data.pop(key, None)
+
+
 def _adopt_current_controls(data: dict, state_data: dict) -> None:
     """Bind the same request's controls to the newest sample of them.
 
@@ -51555,6 +51723,7 @@ def _adopt_current_controls(data: dict, state_data: dict) -> None:
         return
     if _shown_control_changed(data, state_data):
         _merge_decision_data(data, state_data)
+        _drop_departed_buttons(data, state_data)
     else:
         copy_presentation(data, state_data)
 
@@ -51681,6 +51850,7 @@ def _replace_stale_pending_from_state(
     if acted_id and state_id == acted_id:
         return
     _merge_decision_data(data, state_data, replace_pending=True)
+    _drop_departed_buttons(data, state_data)
 
 
 def _bind_current_decision(ctx: HandlerContext, current: dict, *, gs, pending, screen, context) -> None:
@@ -52194,8 +52364,16 @@ def _plain_settling_continuation(ctx, params, result) -> None:
         # "No choice yet" only when nothing is on screen to choose: with choices
         # shown, agents read the old "more story may follow" as a contradiction.
         note_wait_again(result, (_plain_wait_hint()
-                                 if _successor_shown(result)
+                                 if _successor_shown(result) and not _mid_passage(result)
                                  else act_story_handback_hint()), replace=True)
+
+
+def _mid_passage(result: dict) -> bool:
+    """Story was delivered and its next line is running by itself: buttons
+    beside it belong to the screen, they are not the action's choices."""
+    decision = result.get("pending")
+    return bool((not decision or decision is True) and _rendered_has_story_text(result)
+                and auto_reading_line(_playback_status(result)))
 
 
 def _successor_shown(result: dict) -> bool:
@@ -53130,7 +53308,11 @@ def _merge_probed_transaction(result: dict, probed: dict) -> None:
 def _remaining_story_pause(params):
     """First-line reads share the passage's remaining idle allowance."""
     window = _STORY_READ.get()
-    idle = window.idle_remaining(time.monotonic()) if window else WAIT_IDLE_SECONDS
+    now = time.monotonic()
+    idle = window.idle_remaining(now) if window else WAIT_IDLE_SECONDS
+    if window and window.started is not None:
+        # A video can keep the idle clock open up to the cap, not past it.
+        idle = min(idle, max(0.0, window.started + window.seconds - now))
     return _remaining_act_result_timeout(params, idle)
 
 
@@ -55200,6 +55382,50 @@ def _await_act_admission(
         transaction["admission_pending"] = True
 
 
+# Each read ends at the idle limit or at a change; this only bounds the loop.
+_FIRST_LINE_READS = 20
+
+
+def _read_on_to_first_line(ctx: HandlerContext, result: dict, params: dict) -> None:
+    """An action whose reply would be empty reads on, as the wait it would ask for.
+
+    A finished click proves only that the game took it. A fade, a pause or a
+    video can stand between it and its first line. The read ends like any
+    wait: at a line that waits, a decision, or the idle limit.
+    """
+    for _ in range(_FIRST_LINE_READS):
+        transaction = _transaction_view(result.get("transaction"))
+        if (not transaction or transaction.get("transaction_state") != "settled"
+                or not _nothing_shown_yet(result) or _act_interrupt_requested(ctx)):
+            return
+        if _remaining_story_pause(params) <= 0.1:
+            return
+        shared = _STORY_READ.get() is not None
+        read = handle_wait(ctx, {
+            # The shared clock ends the read; without one its idle limit does.
+            "timeout": (_remaining_act_result_timeout(params) if shared
+                        else _remaining_story_pause(params)),
+            "_result_deadline": _act_settle_deadline(params), "_min_wait": 1,
+            "_ordinary_only": True, "_ordinary_action_id": transaction.get("action_id"),
+            "format": params.get("format", ctx.output_format),
+        })
+        if read.get("error") and not read.get("_interrupted"):
+            return
+        prior = result.get("wait") or {}
+        strip_wait_again_notes(result)
+        _merge_newer_render(result, read, keep_story=True)
+        receipt = (prior.get("_data") or {}).get("transaction") or prior.get("transaction")
+        if receipt and not ((read.get("_data") or {}).get("transaction") or read.get("transaction")):
+            # handle_act reads the act's final transaction from result["wait"].
+            read = dict(read, transaction=receipt)
+        result["wait"] = read
+        if read.get("_interrupted"):
+            result["_interrupted"] = True
+            return
+        if not shared:
+            return
+
+
 def _settle_after_successful_act(
     ctx: HandlerContext,
     result: dict,
@@ -55246,6 +55472,8 @@ def _settle_after_successful_act(
             pre_was_button_only=settle_ctx.pre_was_button_only,
             pre_act_seq=settle_ctx.pre_act_seq,
         )
+        _read_on_to_first_line(ctx, result, params)
+        _drop_outdated_empty_note(result)
     else:
         _settle_state_after_screen_action(
             ctx,
@@ -58881,7 +59109,7 @@ def _handle_story_navigation_command(
         if "count" in params:
             extra["count"] = params["count"]
     result = _run_transport_bounded_command(ctx, command_name, params, **extra)
-    if (held_line and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
+    if ((held_line or (unread and command_name == "advance")) and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
             and result.get("success") is True
             and not result.get("pending") and not result.get("execution_pending")
             and not result.get("outcome_unconfirmed")):
@@ -58895,7 +59123,11 @@ def _handle_story_navigation_command(
     if unread and isinstance(result, dict) and result.get("success") is True:
         if command_name == "rewind" or "wait" not in result:
             result["unread_story"] = True
-        if command_name == "rewind" or "wait" in result:
+        if (command_name == "advance" and isinstance(result.get("wait"), dict)
+                and not result["wait"].get("error") and not result["wait"].get("_interrupted")):
+            # This reply already has those lines and what followed them.
+            pass
+        elif command_name == "rewind" or "wait" in result:
             # The follow-up read owns any remaining unread flag. Preserve
             # its guidance as well as the earlier position of the reader.
             note = ("{} story line(s) were waiting to be delivered when you "
@@ -59922,6 +60154,17 @@ _INTEGER_SELECTOR_ARGUMENTS = {
 }
 
 
+def _video_still_playing(ctx: HandlerContext, seconds: float) -> bool:
+    """For the idle clock: does the game show a video and nothing else?"""
+    # (intra-package import stripped by build)
+    pass
+    try:
+        return only_video_playing(_call_with_timeout(ctx.client.game_state, seconds))
+    except Exception:
+        return False
+
+
+
 def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check=None) -> dict:
     if not isinstance(params, dict):
         return refusal('invalid_arguments', 'Tool arguments must be an object.')
@@ -60011,6 +60254,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
             start = time.monotonic()
             cap = story_handback_seconds(CALL_BUDGET_SECONDS, _story_window(context))
             window = _StoryWindow(start, min(cap, STORY_READ_SECONDS), WAIT_IDLE_SECONDS)
+            window.still_playing = functools.partial(_video_still_playing, context)
             # Hard transport bound independent of any shorter configured hand-back.
             end = start + min(CALL_BUDGET_SECONDS - 10.0, STORY_CAP_SECONDS)
             for key in ("_result_deadline", "_transport_deadline", "_response_deadline"):
@@ -60020,6 +60264,11 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
             if name == "input_text" and type(explicit) in (float, int) and 0 < explicit < STORY_CAP_SECONDS:
                 end = min(end, start + explicit)
             arguments = dict(arguments, _result_deadline=end)
+            window.call_ends = end
+            if name in ("act", "adjust"):
+                explicit = arguments.get("result_timeout", explicit)
+            if name in ("act", "adjust", "wait") and type(explicit) in (float, int) and explicit >= 0:
+                window.call_ends = min(end, start + explicit)
         capture_token = _ACT_REFUSAL_CAPTURE.set(capture)
         token = _COMPOSING_PUBLIC_RESPONSE.set(_COMPOSING_PUBLIC_RESPONSE.get() + 1)
         clock_token = _STORY_READ.set(window)

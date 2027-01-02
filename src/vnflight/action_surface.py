@@ -223,6 +223,36 @@ def video_playing(status: object) -> bool:
     return isinstance(status, dict) and status.get("video_playing") is True
 
 
+# Settings and side pages, which a splash can offer as well as a title.
+_SIDE_ACTIONS = ("Toggle", "Set", "Preference", "NullAction", "ShowMenu")
+
+
+def leads_on(action_names: object) -> bool:
+    """Does a button do more than change a setting or open a side page?"""
+    return any(not str(name).startswith(_SIDE_ACTIONS) for name in action_names or ())
+
+
+def only_video_playing(state: object) -> bool:
+    """Is a video all that *state* shows: nothing to read, click or answer?"""
+    if not (isinstance(state, dict) and video_playing(state.get("playback_status"))):
+        return False
+    if line_awaits_click(state.get("playback_status")) or any(
+            state.get(key) for key in ("choice_request_id", "pending", "title_showing", "main_menu", "timed_choice")):
+        return False
+    if any(isinstance(row, dict) and row.get("operations") for row in state.get("input_controls") or ()):
+        return False
+    texts = state.get("modal_texts_by_screen")
+    if isinstance(texts, dict) and any(texts.values()):
+        return False
+    # The quick menu beside a video is no answer to it, unless the game asks
+    # for one there.
+    idle = () if "quick_menu" in (state.get("awaited_screens") or ()) else ("quick_menu",)
+    return not any(
+        isinstance(row, dict) and not row.get("disabled") and row.get("type") != "info"
+        and (row.get("screen") not in idle or row.get("type") == "choice")
+        for row in state.get("interactions") or ())
+
+
 def is_interaction_successor(initial_serial: object, screen: dict | None) -> bool:
     """The click's ordered frame is a new interaction awaiting a decision.
 

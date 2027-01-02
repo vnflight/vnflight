@@ -26,7 +26,7 @@ from .act_settle import (
     story_handback_seconds,
 )
 from .action_outcome import refusal
-from .action_surface import request_decision_id, video_playing
+from .action_surface import auto_reading_line, request_decision_id, video_playing
 from .call_scope import cancellation_requested
 from .client import actionable_state_snapshot
 from .format import (
@@ -81,6 +81,7 @@ from .settle import (
     _delivered_rollback_hold,
     _has_actionable_rendered_state,
     _line_awaits_click,
+    _nothing_shown_yet,
     _playback_status,
     _meaningful_rendered_output,
     _only_menu_shortcut,
@@ -198,6 +199,15 @@ def _latest_pending_request_event(events: list[dict] | None) -> dict | None:
     return None
 
 
+_NOTHING_NEW = "Nothing new since your last action. Use wait for what comes next."
+
+
+def _drop_outdated_empty_note(result: dict) -> None:
+    """A later read filled the reply that this sentence called empty."""
+    if result.get("brief") == _NOTHING_NEW and not _nothing_shown_yet(result):
+        result.pop("brief")
+
+
 def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     """Make every empty explicit-nonce receipt honest and actionable."""
     transaction = rendered.get("transaction")
@@ -222,6 +232,8 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
     visible = bool(
         _rendered_has_story_text(rendered)
         or _has_actionable_rendered_state(rendered)
+        or (rendered.get("_title_boundary") and rendered.get("buttons")
+            and transaction.get("settled_by") == "title_successor")
         or rendered.get("status")
         or rendered.get("brief")
     )
@@ -243,9 +255,7 @@ def _ensure_empty_scoped_wait_receipt(rendered: dict, params: dict) -> None:
             rendered["brief"] = ("Nothing more is coming from this action. "
                                  + _all_options_disabled_hint(disabled_only))
             return
-        rendered["brief"] = (
-            "Nothing new since your last action. Use wait for what comes next."
-        )
+        rendered["brief"] = _NOTHING_NEW
         return
     if transaction.get("admission_open"):
         rendered["brief"] = (
@@ -1119,6 +1129,16 @@ def _shown_control_changed(data: dict, state_data: dict) -> bool:
     return False
 
 
+def _drop_departed_buttons(data: dict, state_data: dict) -> None:
+    """A newer sample that has the menu but no buttons says that they left.
+
+    Without any rows it says nothing: it may lack the surface altogether.
+    """
+    if state_data.get("_decision_interactions") and "buttons" not in state_data:
+        for key in ("buttons", "_button_categories"):
+            data.pop(key, None)
+
+
 def _adopt_current_controls(data: dict, state_data: dict) -> None:
     """Bind the same request's controls to the newest sample of them.
 
@@ -1130,6 +1150,7 @@ def _adopt_current_controls(data: dict, state_data: dict) -> None:
         return
     if _shown_control_changed(data, state_data):
         _merge_decision_data(data, state_data)
+        _drop_departed_buttons(data, state_data)
     else:
         copy_presentation(data, state_data)
 
@@ -1256,6 +1277,7 @@ def _replace_stale_pending_from_state(
     if acted_id and state_id == acted_id:
         return
     _merge_decision_data(data, state_data, replace_pending=True)
+    _drop_departed_buttons(data, state_data)
 
 
 def _bind_current_decision(ctx: HandlerContext, current: dict, *, gs, pending, screen, context) -> None:
@@ -1769,8 +1791,16 @@ def _plain_settling_continuation(ctx, params, result) -> None:
         # "No choice yet" only when nothing is on screen to choose: with choices
         # shown, agents read the old "more story may follow" as a contradiction.
         note_wait_again(result, (_plain_wait_hint()
-                                 if _successor_shown(result)
+                                 if _successor_shown(result) and not _mid_passage(result)
                                  else act_story_handback_hint()), replace=True)
+
+
+def _mid_passage(result: dict) -> bool:
+    """Story was delivered and its next line is running by itself: buttons
+    beside it belong to the screen, they are not the action's choices."""
+    decision = result.get("pending")
+    return bool((not decision or decision is True) and _rendered_has_story_text(result)
+                and auto_reading_line(_playback_status(result)))
 
 
 def _successor_shown(result: dict) -> bool:

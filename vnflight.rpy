@@ -33018,14 +33018,22 @@ init 999 python:
             and claim is not None and claim[1] is True)
 
     def _vnf_video_playing():
-        """Is a video on the engine's movie channel all there is to follow?
+        """Is a playing video all there is to follow?
 
         Nothing else changes while a cutscene plays, so without this the host
-        sees an idle game. A video behind a line or a menu is only scenery.
+        sees an idle game. A video behind a line or a menu is only scenery. A
+        called screen can be a video player of its own; the host knows whether
+        that screen also has something to read or click.
         """
         try:
-            if renpy.exports.current_interact_type() in ("say", "nvl", "menu", "input", "screen"):
+            kind = renpy.exports.current_interact_type()
+            if kind in ("say", "nvl", "menu", "input"):
                 return False
+            if kind == "screen":
+                # The title and the game menu's pages are called screens too.
+                if getattr(renpy.store, "main_menu", False) or getattr(renpy.context(), "_menu", False):
+                    return False
+                return bool(renpy.display.video.playing())
             return bool(renpy.audio.music.get_playing("movie"))
         except _VNF_CONTROL_EXCEPTIONS:
             raise

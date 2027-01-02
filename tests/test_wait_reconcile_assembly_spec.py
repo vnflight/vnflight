@@ -978,7 +978,11 @@ def test_wr41b_rewind_and_advance_unread_story_warnings_and_repeated_landings(
                 shim_u.push_event({"type": "dialogue", "character": "Guide", "text": f"Unread {i}."})
             res_u = handle_tool(ctx_u, tool_nm, {})
             transport.after_dispatch_hooks.pop()
-            assert res_u["unread_story"] is True and res_u["warning"].startswith("3 story line(s)")
+            if tool_nm == "rewind":
+                assert res_u["unread_story"] is True and res_u["warning"].startswith("3 story line(s)")
+            else:  # advance reads them itself
+                assert not res_u.get("unread_story") and "story line(s)" not in str(res_u.get("warning"))
+                assert [f"Unread {i}." in res_u["text"] for i in (1, 2, 3)] == [True] * 3
 
         cl_r, shim_r, _ = transport.provision_slot("rewind-repeat")
         ctx_r = HandlerContext(cl_r, output_format="text")

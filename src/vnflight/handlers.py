@@ -99,6 +99,7 @@ from .presentation_lane import (
     run_public_tool,
 )
 from .settle import (
+    _call_with_timeout,
     _ActSettleObserver,
     _STORY_TRANSITION_DRAIN_CHUNK_SECONDS,
     _action_surface_changed,
@@ -634,6 +635,16 @@ _INTEGER_SELECTOR_ARGUMENTS = {
 }
 
 
+def _video_still_playing(ctx: HandlerContext, seconds: float) -> bool:
+    """For the idle clock: does the game show a video and nothing else?"""
+    from .action_surface import only_video_playing
+    try:
+        return only_video_playing(_call_with_timeout(ctx.client.game_state, seconds))
+    except Exception:
+        return False
+
+
+
 def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_check=None) -> dict:
     if not isinstance(params, dict):
         return refusal('invalid_arguments', 'Tool arguments must be an object.')
@@ -723,6 +734,7 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
             start = time.monotonic()
             cap = story_handback_seconds(CALL_BUDGET_SECONDS, _story_window(context))
             window = _StoryWindow(start, min(cap, STORY_READ_SECONDS), WAIT_IDLE_SECONDS)
+            window.still_playing = functools.partial(_video_still_playing, context)
             # Hard transport bound independent of any shorter configured hand-back.
             end = start + min(CALL_BUDGET_SECONDS - 10.0, STORY_CAP_SECONDS)
             for key in ("_result_deadline", "_transport_deadline", "_response_deadline"):
@@ -732,6 +744,11 @@ def _dispatch_tool(ctx: HandlerContext, name: str, params: dict, *, admission_ch
             if name == "input_text" and type(explicit) in (float, int) and 0 < explicit < STORY_CAP_SECONDS:
                 end = min(end, start + explicit)
             arguments = dict(arguments, _result_deadline=end)
+            window.call_ends = end
+            if name in ("act", "adjust"):
+                explicit = arguments.get("result_timeout", explicit)
+            if name in ("act", "adjust", "wait") and type(explicit) in (float, int) and explicit >= 0:
+                window.call_ends = min(end, start + explicit)
         capture_token = _ACT_REFUSAL_CAPTURE.set(capture)
         token = _COMPOSING_PUBLIC_RESPONSE.set(_COMPOSING_PUBLIC_RESPONSE.get() + 1)
         clock_token = _STORY_READ.set(window)

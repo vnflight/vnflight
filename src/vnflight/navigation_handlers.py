@@ -1043,7 +1043,7 @@ def _handle_story_navigation_command(
         if "count" in params:
             extra["count"] = params["count"]
     result = _run_transport_bounded_command(ctx, command_name, params, **extra)
-    if (held_line and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
+    if ((held_line or (unread and command_name == "advance")) and not (params or {}).get("_screen_deferred") and isinstance(result, dict)
             and result.get("success") is True
             and not result.get("pending") and not result.get("execution_pending")
             and not result.get("outcome_unconfirmed")):
@@ -1057,7 +1057,11 @@ def _handle_story_navigation_command(
     if unread and isinstance(result, dict) and result.get("success") is True:
         if command_name == "rewind" or "wait" not in result:
             result["unread_story"] = True
-        if command_name == "rewind" or "wait" in result:
+        if (command_name == "advance" and isinstance(result.get("wait"), dict)
+                and not result["wait"].get("error") and not result["wait"].get("_interrupted")):
+            # This reply already has those lines and what followed them.
+            pass
+        elif command_name == "rewind" or "wait" in result:
             # The follow-up read owns any remaining unread flag. Preserve
             # its guidance as well as the earlier position of the reader.
             note = ("{} story line(s) were waiting to be delivered when you "

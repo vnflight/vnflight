@@ -943,7 +943,11 @@ def _merge_probed_transaction(result: dict, probed: dict) -> None:
 def _remaining_story_pause(params):
     """First-line reads share the passage's remaining idle allowance."""
     window = _STORY_READ.get()
-    idle = window.idle_remaining(time.monotonic()) if window else WAIT_IDLE_SECONDS
+    now = time.monotonic()
+    idle = window.idle_remaining(now) if window else WAIT_IDLE_SECONDS
+    if window and window.started is not None:
+        # A video can keep the idle clock open up to the cap, not past it.
+        idle = min(idle, max(0.0, window.started + window.seconds - now))
     return _remaining_act_result_timeout(params, idle)
 
 
